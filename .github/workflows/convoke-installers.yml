@@ -72,19 +72,28 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci
-      - name: Build and check the Mac installer
+      - name: Build the Mac disk image
+        timeout-minutes: 8
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           test "$(node -p process.arch)" = "$EXPECTED_ARCH"
           node scripts/package-macos-installer.cjs
+      - name: Verify and launch the Mac install
+        timeout-minutes: 3
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
           volume=$(mktemp -d)
+          installed=$(mktemp -d)/Convoke.app
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" release/installers/Convoke-*-macOS-"$EXPECTED_ARCH".dmg
           trap 'hdiutil detach "$volume"' EXIT
           test "$(readlink "$volume/Applications")" = /Applications
-          app="$volume/Convoke.app"
-          codesign --verify --deep --strict "$app"
-          node scripts/verify-installed-app.cjs "$app/Contents/MacOS/Convoke"
+          ditto "$volume/Convoke.app" "$installed"
+          hdiutil detach "$volume"
+          trap - EXIT
+          codesign --verify --deep --strict "$installed"
+          node scripts/verify-installed-app.cjs "$installed/Contents/MacOS/Convoke"
       - uses: actions/upload-artifact@v7
         with:
           name: convoke-macos-${{ matrix.arch }}

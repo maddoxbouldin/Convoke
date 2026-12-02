@@ -43,6 +43,9 @@ async function packageMac() {
   const partial = path.join(output, `.Convoke-${version}-macOS-${arch}.partial.dmg`);
 
   try {
+    console.log(`Preparing the Convoke icon for ${arch}.`);
+    const icon = makeIcon(temp);
+    console.log(`Packaging and signing Convoke.app for ${arch}.`);
     const [bundle] = await packager({
       dir: root,
       name: 'Convoke',
@@ -50,7 +53,7 @@ async function packageMac() {
       arch,
       out: temp,
       tmpdir: temp,
-      icon: makeIcon(temp),
+      icon,
       appBundleId: 'app.convoke.desktop',
       appCategoryType: 'public.app-category.productivity',
       protocols: [{ name: 'Convoke', schemes: ['convoke'] }],
@@ -87,9 +90,11 @@ async function packageMac() {
     fs.renameSync(path.join(bundle, 'Convoke.app'), path.join(volume, 'Convoke.app'));
     fs.symlinkSync('/Applications', path.join(volume, 'Applications'));
     fs.mkdirSync(output, { recursive: true });
+    console.log(`Creating the Convoke disk image for ${arch}.`);
     execFileSync('hdiutil', ['create', '-ov', '-fs', 'APFS', '-format', 'UDZO', '-volname', 'Convoke',
-      '-srcfolder', volume, partial], { stdio: 'inherit' });
-    execFileSync('hdiutil', ['verify', partial], { stdio: 'inherit' });
+      '-srcfolder', volume, partial], { stdio: 'inherit', timeout: 180_000, killSignal: 'SIGKILL' });
+    console.log(`Verifying the Convoke disk image for ${arch}.`);
+    execFileSync('hdiutil', ['verify', partial], { stdio: 'inherit', timeout: 60_000, killSignal: 'SIGKILL' });
     fs.renameSync(partial, target);
     console.log(target);
   } finally {

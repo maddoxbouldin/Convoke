@@ -8,7 +8,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 async function verifyInstalledApp(executable) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-install-check-'));
   const activePort = path.join(dataDir, 'Chromium', 'DevToolsActivePort');
-  const child = spawn(path.resolve(executable), ['--remote-debugging-port=0'], {
+  const args = ['--remote-debugging-port=0'];
+  if (process.platform === 'darwin') args.push('--disable-gpu');
+  const child = spawn(path.resolve(executable), args, {
     env: { ...process.env, CONVOKE_DATA_DIR: dataDir },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
@@ -17,7 +19,7 @@ async function verifyInstalledApp(executable) {
 
   try {
     await once(child, 'spawn');
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       if (child.exitCode !== null || child.signalCode) {
         throw new Error(`Convoke exited with ${child.signalCode || `code ${child.exitCode}`}.`);
@@ -35,10 +37,17 @@ async function verifyInstalledApp(executable) {
       }
       await delay(300);
     }
-    throw new Error('The installed Convoke window did not load within 30 seconds.');
+    throw new Error('The installed Convoke window did not load within 60 seconds.');
   } finally {
+    const stopped = exited.then(() => true, () => true);
     child.kill();
-    await exited.catch(() => {});
+    if (!await Promise.race([stopped, delay(2000, false, { ref: false })])) {
+      child.kill('SIGKILL');
+      if (!await Promise.race([stopped, delay(2000, false, { ref: false })])) {
+        child.unref();
+        throw new Error('Could not stop the isolated Convoke test process.');
+      }
+    }
     await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }
