@@ -16,9 +16,12 @@ async function verifyInstalledApp(executable) {
   exited.catch(() => {});
 
   try {
+    await once(child, 'spawn');
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      if (child.exitCode !== null) throw new Error(`Convoke exited with code ${child.exitCode}.`);
+      if (child.exitCode !== null || child.signalCode) {
+        throw new Error(`Convoke exited with ${child.signalCode || `code ${child.exitCode}`}.`);
+      }
       try {
         const [port] = (await fs.readFile(activePort, 'utf8')).split(/\r?\n/);
         const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) });
@@ -28,7 +31,7 @@ async function verifyInstalledApp(executable) {
           return;
         }
       } catch (error) {
-        if (!['ENOENT', 'TimeoutError', 'TypeError'].includes(error.code || error.name)) throw error;
+        if (error.code !== 'ENOENT' && !['TimeoutError', 'TypeError'].includes(error.name)) throw error;
       }
       await delay(300);
     }
