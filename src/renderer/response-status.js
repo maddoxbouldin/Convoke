@@ -1,0 +1,88 @@
+'use strict';
+
+window.convokeResponseStatus = (() => {
+  const activeStatuses = new Set(['planning', 'queued', 'running']);
+  const toolLabels = new Map([
+    ['command_activity', 'Running a command…'],
+    ['web_search_activity', 'Searching the web…'],
+    ['mcp_tool_activity', 'Using an MCP tool…'],
+    ['computer_activity', 'Using the computer…'],
+  ]);
+  const finishingLabels = {
+    planning: 'Preparing the next step…',
+    review: 'Finishing the action review…',
+    worker: 'Finishing the report…',
+  };
+
+  function label(run, agentId = 'lead', status = run?.status) {
+    if (run?.status !== 'running' || !activeStatuses.has(status)) return '';
+    if (status === 'queued') return 'Queued…';
+
+    const agent = run.agents?.find(item => item.id === agentId);
+    if (status === 'planning' || agent?.status === 'planning') return 'Planning this turn…';
+    const approvals = run.approvals?.filter(item => item.agentId === agentId) ?? [];
+    if (approvals.some(item => item.status === 'pending')) return 'Waiting for your approval…';
+    if (approvals.some(item => item.status === 'reviewing')) return 'Waiting for an action review…';
+
+    if (agentId === 'lead' || agent?.role === 'lead') {
+      const workers = run.agents?.filter(item => item.role === 'worker' && item.status === 'running').length ?? 0;
+      if (workers) return `Waiting for ${workers} sub-agent${workers === 1 ? '' : 's'}…`;
+    }
+
+    const events = (run.events ?? []).filter(event => event.agentId === agentId || agentId === 'lead' && event.agentId == null);
+    const start = events.findLastIndex(event => event.type === 'provider_call_started');
+    const call = events[start];
+    const next = events.slice(start + 1).filter(event => !call?.callId || !event.callId || event.callId === call.callId);
+    const finished = next.findLast(event => event.type === 'provider_call_finished');
+    if (finished?.status === 'failed') return 'Handling a model error…';
+    if (finished?.status === 'cancelled') return 'Stopping…';
+    if (finished) return finishingLabels[call?.phase] ?? 'Finishing the response…';
+    if (call?.phase === 'planning') return 'Planning this turn…';
+    if (call?.phase === 'review' || agent?.role === 'reviewer') return 'Reviewing an action…';
+
+    const tools = new Map();
+    let modelActivity = '';
+    let reasoningSection;
+    for (const event of next) {
+      let toolLabel = toolLabels.get(event.type);
+      if (toolLabel) {
+        const id = event.commandId ?? event.searchId ?? event.activityId ?? event.id ?? event.type;
+        if (event.type === 'mcp_tool_activity' && event.listing) toolLabel = 'Listing MCP tools…';
+        if (event.type === 'computer_activity' && event.title === 'Capturing the desktop') toolLabel = 'Capturing the desktop…';
+        if (event.status === 'running') tools.set(id, toolLabel);
+        else tools.delete(id);
+        modelActivity = '';
+      } else if (event.type === 'reasoning_status' && event.status === 'started' ||
+          event.type === 'reasoning_delta' && event.text?.trim()) {
+        modelActivity = 'Reasoning…';
+        reasoningSection = event.sectionId;
+      } else if (event.type === 'reasoning_status' && event.status === 'completed') {
+        if (modelActivity === 'Reasoning…' && event.sectionId === reasoningSection) modelActivity = '';
+      } else if (event.type === 'text_delta' && event.text?.trim()) {
+        modelActivity = 'Streaming a response…';
+      } else if (event.type === 'assistant_commentary_delta' && event.text?.trim()) {
+        modelActivity = 'Streaming an update…';
+      } else if (event.type === 'assistant_commentary' || event.type === 'workspace_file' || event.type === 'action_approval') {
+        modelActivity = '';
+      }
+    }
+    if (tools.size) return [...tools.values()].at(-1);
+    if (modelActivity) return modelActivity;
+    if (call?.phase === 'synthesis') return 'Combining sub-agent reports…';
+    return call ? 'Waiting for the model…' : 'Starting this turn…';
+  }
+
+  function render(text, mark) {
+    const line = document.createElement('p');
+    line.className = 'thinking';
+    line.setAttribute('role', 'status');
+    if (mark) {
+      mark.setAttribute('aria-hidden', 'true');
+      line.append(mark);
+    }
+    line.append(text);
+    return line;
+  }
+
+  return { label, render };
+})();

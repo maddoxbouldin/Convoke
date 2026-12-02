@@ -1,0 +1,368 @@
+'use strict';
+
+(() => {
+  let dialog;
+  let list;
+  let search;
+  let details;
+  let close;
+  let status;
+  let catalog = [];
+  let providers = [];
+  let selected;
+  let loading = false;
+  let busy = false;
+  let viewId = 0;
+  const signingIn = new Set();
+  let loadError = '';
+  let acceptState;
+  let catalogRequest;
+  let providersSignature;
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  }
+
+  function button(className, text) {
+    const node = element('button', className, text);
+    node.type = 'button';
+    return node;
+  }
+
+  function icon(id) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-' + id);
+    svg.append(use);
+    return svg;
+  }
+
+  function authMode(option) {
+    return String(option.authMode || (option.group === 'Local models' ? 'local' : option.needsKey || option.optionalKey ? 'api-key' : 'cli')).toLowerCase();
+  }
+
+  function authLabel(option) {
+    if (option.authLabel) return option.authLabel;
+    if (option.kind === 'aider-cli') return 'Environment credentials';
+    const mode = authMode(option);
+    if (mode === 'cli' || mode === 'subscription') return 'CLI sign-in';
+    if (mode === 'local') return 'Local server';
+    if (mode === 'environment' || mode === 'credentials') return 'Environment credentials';
+    return option.optionalKey ? 'Optional API key' : 'API key';
+  }
+
+  function connections(option) {
+    return providers.filter(provider => provider.id === option.kind || provider.kind === option.kind);
+  }
+
+  function setStatus(text, error = false) {
+    status.textContent = text;
+    status.classList.toggle('failed', error);
+  }
+
+  function errorText(error, secret) {
+    const message = String(error?.message || error || 'Something went wrong.')
+      .replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+    return secret ? message.split(secret).join('[redacted]') : message;
+  }
+
+  function drawList() {
+    const query = search.value.toLowerCase().trim();
+    const groups = new Map();
+    for (const option of catalog) {
+      const group = option.group || 'Providers';
+      const haystack = [option.label, group, authLabel(option), option.description].filter(Boolean).join(' ').toLowerCase();
+      if (!query.split(/\s+/).every(word => haystack.includes(word))) continue;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(option);
+    }
+    const rows = document.createDocumentFragment();
+    for (const [name, choices] of groups) {
+      const group = element('section', 'cvpc-option-group');
+      group.append(element('h3', '', name));
+      for (const option of choices) {
+        const choice = button('cvpc-option');
+        const label = element('span', 'cvpc-option-text');
+        label.append(element('strong', '', option.label), element('small', '', authLabel(option)));
+        choice.append(icon(window.convokePickers.providerIcon({ kind: option.kind, local: authMode(option) === 'local' })), label);
+        if (connections(option).some(window.convokePickers.providerReady)) choice.append(icon('check'));
+        choice.setAttribute('aria-pressed', String(selected?.kind === option.kind));
+        choice.dataset.kind = option.kind;
+        choice.disabled = busy;
+        choice.addEventListener('click', () => {
+          if (selected?.kind === option.kind) return;
+          selected = option;
+          drawList();
+          drawDetails();
+          list.querySelector('[aria-pressed="true"]')?.focus();
+        });
+        group.append(choice);
+      }
+      rows.append(group);
+    }
+    if (!groups.size) rows.append(element('p', 'cvpc-note', loading ? 'Loading providers…' : loadError || 'No matching providers.'));
+    list.replaceChildren(rows);
+  }
+
+  function connectionRows(option) {
+    const block = element('div', 'cvpc-connections');
+    for (const provider of connections(option)) {
+      const row = element('div', 'cvpc-connection');
+      const description = element('div');
+      const ready = window.convokePickers.providerReady(provider);
+      const count = window.convokePickers.modelOptions(provider).length;
+      description.append(element('strong', '', provider.label || option.label));
+      const message = ready
+        ? count + (count === 1 ? ' model available' : ' models available')
+        : provider.message || 'Connection unavailable';
+      description.append(element('small', '', message));
+      row.append(description);
+      if (provider.removable || provider.id.startsWith('connection-')) {
+        const remove = button('outline-button', 'Disconnect');
+        remove.disabled = busy;
+        remove.addEventListener('click', () => void disconnect(provider.id));
+        row.append(remove);
+      }
+      block.append(row);
+    }
+    return block;
+  }
+
+  function appendField(fields, name, label, { type = 'text', value = '', placeholder = '', required = true } = {}) {
+    const input = element('input');
+    input.name = name;
+    input.id = 'provider-field-' + name;
+    input.type = type;
+    input.defaultValue = value;
+    input.placeholder = placeholder;
+    input.required = required;
+    input.autocomplete = type === 'password' ? 'new-password' : 'off';
+    input.spellcheck = false;
+    const caption = element('label', '', label);
+    caption.htmlFor = input.id;
+    fields.append(caption, input);
+  }
+
+  function setBusy(value) {
+    busy = value;
+    search.disabled = value;
+    for (const control of dialog.querySelectorAll('button, input')) {
+      if (control !== close) control.disabled = value || (control.dataset.setupKind && signingIn.has(control.dataset.setupKind));
+    }
+  }
+
+  function applyResult(result) {
+    if (result?.state) {
+      providers = result.state.providers ?? providers;
+      acceptState?.(result.state);
+    }
+  }
+
+  async function disconnect(id) {
+    if (busy) return;
+    const requestedView = viewId;
+    setStatus('Disconnecting…');
+    setBusy(true);
+    let message = 'Provider disconnected.';
+    let failed = false;
+    try {
+      applyResult(await window.convoke.disconnectProvider({ id }));
+    } catch (error) {
+      message = errorText(error);
+      failed = true;
+    }
+    setBusy(false);
+    if (dialog.open && requestedView === viewId) {
+      drawList();
+      drawDetails();
+      setStatus(message, failed);
+    }
+  }
+
+  async function connect(option, form) {
+    if (busy) return;
+    const requestedView = viewId;
+    const values = Object.fromEntries(new FormData(form));
+    setStatus('Checking connection…');
+    setBusy(true);
+    let failed = false;
+    let message;
+    try {
+      const result = await window.convoke.connectProvider({ kind: option.kind, ...values });
+      applyResult(result);
+      const provider = result?.provider;
+      const ready = window.convokePickers.providerReady(provider);
+      failed = !ready;
+      message = ready ? (provider.label || option.label) + ' connected.' : provider?.message || 'Provider is unavailable.';
+      if (ready) form.reset();
+    } catch (error) {
+      failed = true;
+      message = errorText(error, values.apiKey);
+    }
+    setBusy(false);
+    if (dialog.open && requestedView === viewId) {
+      drawList();
+      const rows = details.querySelector('.cvpc-connections');
+      rows?.replaceWith(connectionRows(option));
+      setStatus(message, failed);
+    }
+  }
+
+  async function beginSetup(option, control) {
+    if (signingIn.has(option.kind)) return;
+    signingIn.add(option.kind);
+    control.disabled = true;
+    setStatus(option.setupLabel === 'Log in'
+      ? (option.kind === 'gemini-cli' ? 'Choose Sign in with Google in Gemini CLI. You can check the connection once signed in.' : 'Finish signing in with the provider. You can check the connection here at any time.')
+      : 'Opening official setup…');
+    try {
+      const result = await window.convoke.startProviderSetup({ kind: option.kind });
+      if (selected?.kind !== option.kind || !dialog.open) return;
+      const currentForm = details.querySelector('form');
+      if (result.verify && !busy && currentForm) await connect(option, currentForm);
+      else if (!busy && result.message) setStatus(result.message);
+    } catch (error) {
+      if (dialog.open && selected?.kind === option.kind && !busy) setStatus(errorText(error), true);
+    } finally {
+      signingIn.delete(option.kind);
+      if (selected?.kind === option.kind && !busy) {
+        const setup = details.querySelector('[data-setup-kind]');
+        if (setup) setup.disabled = false;
+      }
+    }
+  }
+
+  function drawDetails() {
+    details.replaceChildren();
+    setStatus('');
+    if (!selected) {
+      details.append(element('p', 'cvpc-note', loading ? 'Loading providers…' : 'Choose a provider to see its connection options.'));
+      return;
+    }
+    const option = selected;
+    const form = element('form', 'cvpc-form');
+    const title = element('h3', 'cvpc-provider-name');
+    title.append(icon(window.convokePickers.providerIcon({ kind: option.kind })), document.createTextNode(option.label));
+    form.append(title, element('p', 'cvpc-auth-label', authLabel(option)));
+    if (option.description) form.append(element('p', 'cvpc-note', option.description));
+    form.append(connectionRows(option));
+    if (option.available === false || option.supported === false) {
+      form.append(element('p', 'cvpc-note', option.message || 'This connection method is unavailable.'));
+    } else {
+      if (option.setupLabel) {
+        const setup = button('primary-button', option.setupLabel);
+        setup.dataset.setupKind = option.kind;
+        setup.disabled = signingIn.has(option.kind);
+        setup.addEventListener('click', () => void beginSetup(option, setup));
+        form.append(setup);
+      }
+      const fields = element('div', 'fields');
+      if (option.needsKey || option.optionalKey) appendField(fields, 'apiKey', option.keyLabel || 'API key', {
+        type: 'password', required: option.needsKey === true,
+      });
+      if (option.needsUrl) appendField(fields, 'baseUrl', option.urlLabel || 'Endpoint URL', { value: option.defaultUrl || '' });
+      if (option.needsModel) appendField(fields, 'model', option.modelLabel || 'Model ID', { placeholder: option.modelPlaceholder || '' });
+      if (fields.childElementCount) form.append(fields);
+      const action = button(option.setupLabel ? 'outline-button cvpc-verify' : 'primary-button', ['cli', 'local', 'subscription'].includes(authMode(option)) ? 'Check connection' : 'Connect');
+      action.type = 'submit';
+      form.append(action);
+    }
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void connect(option, form);
+    });
+    details.append(form);
+  }
+
+  function prepare() {
+    dialog = document.getElementById('provider-connections-dialog');
+    if (!dialog || close) return;
+    const shell = element('div', 'cvpc-shell');
+    const heading = element('div', 'cvpc-heading');
+    const title = element('h2', '', 'Add provider');
+    title.id = 'provider-connections-heading';
+    close = button('icon-button');
+    close.title = 'Close';
+    close.setAttribute('aria-label', 'Close');
+    close.append(icon('close'));
+    close.addEventListener('click', () => dialog.close());
+    heading.append(title, close);
+    const main = element('div', 'cvpc-main');
+    const catalogPanel = element('div', 'cvpc-catalog');
+    search = element('input', 'cvpc-search');
+    search.type = 'search';
+    search.placeholder = 'Search providers';
+    search.setAttribute('aria-label', 'Search providers');
+    search.autocomplete = 'off';
+    search.addEventListener('input', drawList);
+    list = element('div', 'cvpc-options');
+    catalogPanel.append(search, list);
+    const configuration = element('div', 'cvpc-configuration');
+    details = element('div');
+    status = element('p', 'cvpc-status');
+    status.setAttribute('role', 'status');
+    configuration.append(details, status);
+    main.append(catalogPanel, configuration);
+    shell.append(heading, main);
+    dialog.replaceChildren(shell);
+    dialog.addEventListener('close', () => {
+      if (dialog.open) return;
+      details.replaceChildren();
+      setStatus('');
+    });
+  }
+
+  async function open() {
+    prepare();
+    if (!dialog || dialog.open) return;
+    viewId += 1;
+    catalog = [];
+    selected = null;
+    loading = true;
+    loadError = '';
+    search.value = '';
+    drawList();
+    drawDetails();
+    dialog.showModal();
+    search.focus();
+    const request = Promise.resolve().then(() => window.convoke.providerOptions());
+    catalogRequest = request;
+    try {
+      const options = await request;
+      if (catalogRequest !== request) return;
+      catalog = options;
+      if (!Array.isArray(catalog)) throw new Error('The provider catalog is unavailable.');
+    } catch (error) {
+      if (catalogRequest !== request) return;
+      catalog = [];
+      loadError = errorText(error);
+    } finally {
+      if (catalogRequest === request) {
+        loading = false;
+        if (dialog.open) { drawList(); drawDetails(); }
+      }
+    }
+  }
+
+  function render(state, onState) {
+    acceptState = onState;
+    const next = state.providers ?? [];
+    if (providers === next) return;
+    providers = next;
+    if (!dialog?.open || busy) return;
+    const signature = JSON.stringify(providers.map(({ id, kind, label, installed, authenticated, status, message, models }) =>
+      [id, kind, label, installed, authenticated, status, message, models?.length]));
+    if (signature === providersSignature) return;
+    providersSignature = signature;
+    const activeOption = list.contains(document.activeElement) ? document.activeElement.dataset.kind : '';
+    drawList();
+    if (activeOption) [...list.querySelectorAll('button')].find(choice => choice.dataset.kind === activeOption)?.focus();
+    if (selected) details.querySelector('.cvpc-connections')?.replaceWith(connectionRows(selected));
+  }
+
+  window.convokeProviderConnections = { open, render };
+})();

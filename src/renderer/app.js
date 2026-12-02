@@ -1,0 +1,1760 @@
+'use strict';
+
+const api = window.convoke;
+const byId = id => document.getElementById(id);
+const providerNames = { claude: 'Claude', codex: 'Codex' };
+const turnStatuses = { planning: 'Planning', queued: 'Queued', pending: 'Queued', running: 'Running', waiting_for_input: 'Needs your input', completed: 'Complete', failed: 'Failed', cancelled: 'Cancelled', skipped: 'Skipped', ready: 'Ready' };
+const defaultSettings = () => ({ lead: null, workers: [], autoDelegate: true, accessMode: 'ask', reviewCommands: false });
+const dragType = 'application/x-convoke-conversation';
+const app = byId('app');
+const prompt = byId('prompt');
+const transcript = byId('conversation-scroll');
+const projectMenu = byId('project-menu');
+const modelMenu = byId('model-menu');
+const popovers = {
+  project: { button: byId('project-picker'), element: projectMenu },
+  model: { button: byId('model-picker'), element: modelMenu },
+  access: { button: byId('access-picker'), element: byId('access-menu') },
+  notifications: { button: byId('notification-button'), element: byId('notification-popover') },
+};
+
+let state = { conversations: [], projects: [], providers: [], providerUsage: [], activeConversationId: null };
+let draftSettings = defaultSettings();
+let draftProject = null;
+let statusMessage = '';
+let currentMenu = null;
+let openChatContext = null;
+let sending = false;
+let transcribingToSend = false;
+let dictation;
+let leadSlash;
+let leadHistory;
+let projectPending = false;
+let renamePending = false;
+let editingAgent = null;
+let agentSelection = null;
+let renameTarget = null;
+let projectFolder = '';
+let draggedChat = '';
+let started = false;
+let updateSequence = 0;
+let sidebarExpanded = loadPreference('sidebar', !window.matchMedia('(max-width: 720px)').matches);
+const shortcutActions = Object.entries(window.convokeShortcutBindings).map(([id, definition]) => ({ id, ...definition }));
+let shortcutBindings = Object.fromEntries(shortcutActions.map(({ id, accelerator }) => [id, { enabled: true, accelerator }]));
+let gitPreferences;
+
+const projectExpansion = new Map();
+const promptDrafts = new Map();
+let leadAttachments;
+const leadAttachmentKey = (id = state.activeConversationId) => JSON.stringify([id ?? null, 'main']);
+const snapshotSignatures = {};
+const speedMenus = new WeakMap();
+let activeSpeedMenu;
+const pendingMenuWarmups = new Map();
+let menuWarmupCallback = null;
+
+function loadPreference(name, fallback) {
+  try {
+    const value = localStorage.getItem('convoke.' + name);
+    return value === null ? fallback : value === 'true';
+  } catch {
+    return fallback;
+  }
+}
+
+function savePreference(name, value) {
+  try { localStorage.setItem('convoke.' + name, String(value)); } catch { /* storage may be disabled */ }
+}
+
+function element(tag, classes, text) {
+  const node = document.createElement(tag);
+  if (classes) node.className = classes;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function icon(name, classes = '') {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  if (classes) node.setAttribute('class', classes);
+  node.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#i-' + name);
+  node.append(use);
+  return node;
+}
+
+function makeButton(label, classes, iconName, onClick, showLabel = true) {
+  const control = element('button', classes);
+  control.type = 'button';
+  control.title = label;
+  if (iconName) control.append(icon(iconName));
+  if (showLabel) control.append(element('span', '', label));
+  else control.setAttribute('aria-label', label);
+  if (onClick) control.addEventListener('click', onClick);
+  return control;
+}
+
+function currentConversation() {
+  return state.conversations.find(chat => chat.id === state.activeConversationId) ?? null;
+}
+
+function currentProjectId() {
+  const chat = currentConversation();
+  return chat ? chat.projectId ?? null : draftProject;
+}
+
+function currentProject() {
+  return state.projects.find(project => project.id === currentProjectId());
+}
+
+function currentSettings() {
+  return currentConversation()?.settings ?? draftSettings;
+}
+
+function activeRun() {
+  return currentConversation()?.runs?.findLast(run => run.status === 'running');
+}
+
+function provider(id) {
+  return state.providers.find(candidate => candidate.id === id);
+}
+
+function providerName(id) {
+  return provider(id)?.label || providerNames[id] || id || 'Provider';
+}
+
+function modelOptions(id) {
+  return window.convokePickers.modelOptions(provider(id));
+}
+
+function resolveSavedModel(selection) {
+  if (!selection?.model) return null;
+  const saved = provider(selection.provider)?.models?.find(model => model.id === selection.model);
+  if (!window.convokePickers.isDefaultAlias(saved ?? { id: selection.model })) return selection;
+  if (!saved?.resolvedModel) return null;
+  const exactModel = modelOptions(selection.provider).find(model => model.resolvedModel === saved.resolvedModel);
+  return exactModel ? { ...selection, model: exactModel.id } : null;
+}
+
+function modelLabel(specification) {
+  if (!specification?.provider) return 'Choose model';
+  const selection = resolveSavedModel(specification);
+  if (!selection) return providerName(specification.provider);
+  const selected = modelOptions(selection.provider).find(model => model.id === selection.model);
+  return selected?.label || selection.model;
+}
+
+function providerReady(configuration) {
+  return window.convokePickers.providerReady(configuration);
+}
+
+function resolvedLead(settings = currentSettings()) {
+  const saved = resolveSavedModel(settings.lead);
+  if (saved) return saved;
+  const preferred = settings.lead?.provider;
+  const ready = id => providerReady(provider(id)) && modelOptions(id).length > 0;
+  const chosen = [preferred, 'claude', 'codex', ...state.providers.map(item => item.id)].find(ready);
+  if (!chosen) return null;
+  const models = modelOptions(chosen);
+  const alias = provider(chosen).models.find(window.convokePickers.isDefaultAlias);
+  const current = alias?.resolvedModel ? resolveSavedModel({ provider: chosen, model: alias.id }) : null;
+  return current ?? { provider: chosen, model: (models.find(model => model.isDefault) ?? models[0]).id };
+}
+
+function providerIconName(id) {
+  return id ? window.convokePickers.providerIcon(provider(id) || { id }) : 'agents';
+}
+
+function providerIcon(id) {
+  return icon(providerIconName(id), 'provider-icon provider-' + (id ?? ''));
+}
+
+function displayDate(value, timeOnly = false) {
+  if (value === undefined || value === null || value === '') return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.valueOf())) return '';
+  return timeOnly ? date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) : date.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function humanize(value) {
+  if (!value) return '';
+  const readable = String(value).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_.-]+/g, ' ');
+  return readable.charAt(0).toUpperCase() + readable.slice(1);
+}
+
+function renderOnce(name, data, draw) {
+  const signature = JSON.stringify(data);
+  if (snapshotSignatures[name] === signature) return;
+  snapshotSignatures[name] = signature;
+  draw();
+}
+
+function showError(message) {
+  statusMessage = message || '';
+  const target = byId('error-banner');
+  target.textContent = statusMessage;
+  target.hidden = !statusMessage;
+}
+
+function applyPreferences(preferences) {
+  window.convokeAppearance.apply(preferences.appearance);
+  shortcutBindings = preferences.shortcuts ?? shortcutBindings;
+  const search = shortcutBindings.search;
+  byId('search-chats').title = search?.enabled ? `Search chats (${search.accelerator})` : 'Search chats';
+  if (JSON.stringify(gitPreferences) !== JSON.stringify(preferences.git)) {
+    gitPreferences = preferences.git;
+    window.convokeWorkbench.refreshConfiguration?.();
+  }
+}
+
+function matchesShortcut(id, event) {
+  const binding = shortcutBindings[id];
+  if (!binding?.enabled || event.repeat || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return false;
+  const key = window.convokeSettings.shortcutAccelerator(event);
+  return key != null && key.toLowerCase() === binding.accelerator.toLowerCase();
+}
+
+window.convokeAppShortcuts = { matches: matchesShortcut };
+
+function showSettings(open) {
+  closeMenu();
+  activeSpeedMenu?.close();
+  closeChatContext();
+  if (open) dictation?.cancel();
+  app.classList.toggle('showing-settings', open);
+  byId('open-settings').setAttribute('aria-pressed', String(open));
+  if (open && !sidebarExpanded) setSidebar(true);
+}
+
+function errorMessage(error) {
+  return String(error?.message || error || 'Something went wrong.').replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+}
+
+function providerFields(snapshot) {
+  const { providerStateRevision } = snapshot;
+  if (Number.isSafeInteger(state.providerStateRevision) &&
+    (!Number.isSafeInteger(providerStateRevision) || providerStateRevision <= state.providerStateRevision)) return null;
+  const sameCatalog = Number.isSafeInteger(snapshot.providerRevision) && snapshot.providerRevision === state.providerRevision;
+  return {
+    providers: sameCatalog ? state.providers : snapshot.providers ?? state.providers,
+    providerRevision: snapshot.providerRevision ?? state.providerRevision,
+    providerUsage: snapshot.providerUsage ?? state.providerUsage,
+    providerStateRevision,
+  };
+}
+
+function acceptProviderState(snapshot) {
+  if (!snapshot || !Number.isSafeInteger(snapshot.providerStateRevision)) return;
+  const fields = providerFields(snapshot);
+  if (!fields) return;
+  const catalogChanged = fields.providers !== state.providers;
+  state = { ...state, ...fields };
+  if (catalogChanged) render();
+  else window.convokeUsage.render(state);
+}
+
+function acceptState(snapshot, sequence = null) {
+  if (!snapshot || !Array.isArray(snapshot.conversations) || !Array.isArray(snapshot.projects)) return false;
+  if (Number.isFinite(snapshot.revision) && Number.isFinite(state.revision) && snapshot.revision <= state.revision) {
+    acceptProviderState(snapshot);
+    return false;
+  }
+  if (!Number.isFinite(snapshot.revision) && sequence !== null && sequence !== updateSequence) return false;
+  const previous = state.activeConversationId;
+  const fields = providerFields(snapshot) ?? {
+    providers: state.providers, providerRevision: state.providerRevision,
+    providerUsage: state.providerUsage, providerStateRevision: state.providerStateRevision,
+  };
+  state = { ...snapshot, ...fields };
+  if (state.activeConversationId !== previous) {
+    activeSpeedMenu?.close();
+    dictation?.cancel();
+    leadHistory?.restore();
+    leadSlash?.reset();
+    promptDrafts.set(previous ?? null, prompt.value);
+    prompt.value = promptDrafts.get(state.activeConversationId ?? null) ?? '';
+    adjustPrompt();
+    closeChatContext();
+    showError('');
+  }
+  render();
+  return true;
+}
+
+async function mutate(name, payload) {
+  if (!api || typeof api[name] !== 'function') throw new Error('The desktop connection is unavailable.');
+  const sequence = updateSequence;
+  const result = await api[name](payload);
+  acceptState(result, sequence);
+  return result;
+}
+
+function report(promise) {
+  void promise.catch(error => showError(errorMessage(error)));
+}
+
+function adjustPrompt() {
+  // The field-sizing rule grows the textarea while the composer keeps a fixed send row.
+  const archived = currentConversation()?.archived === true;
+  prompt.readOnly = archived;
+  const recording = dictation?.recording === true;
+  leadAttachments?.enabled(!archived && !sending && started);
+  byId('send').disabled = archived || (!recording && !prompt.value.trim() && !leadAttachments?.ids().length) || leadAttachments?.busy || transcribingToSend ||
+    (dictation?.busy && !recording) || sending || Boolean(activeRun()) || !started;
+  byId('dictate').disabled = archived || !started || Boolean(activeRun()) || sending || Boolean(dictation?.busy && !recording);
+}
+
+function setSidebar(expanded, focusButton = false) {
+  sidebarExpanded = expanded;
+  if (!expanded) sidebarResize.cancel();
+  savePreference('sidebar', expanded);
+  app.classList.toggle('sidebar-collapsed', !expanded);
+  byId('show-sidebar').setAttribute('aria-expanded', String(expanded));
+  byId('sidebar').inert = !expanded;
+  if (focusButton) byId(expanded ? 'hide-sidebar' : 'show-sidebar').focus();
+}
+
+function scheduleMenuWarmups() {
+  if (document.hidden || !pendingMenuWarmups.size) {
+    if (menuWarmupCallback !== null) window.cancelIdleCallback(menuWarmupCallback);
+    menuWarmupCallback = null;
+    return;
+  }
+  if (menuWarmupCallback !== null) return;
+  menuWarmupCallback = window.requestIdleCallback(deadline => {
+    menuWarmupCallback = null;
+    if (pendingMenuWarmups.size && !document.hidden && deadline.timeRemaining() >= 4 &&
+      !document.documentElement.classList.contains('docking-chat-tab')) {
+      const [host, prepare] = pendingMenuWarmups.entries().next().value;
+      pendingMenuWarmups.delete(host);
+      if (host.hidden && prepare(deadline) === false) pendingMenuWarmups.set(host, prepare);
+    }
+    scheduleMenuWarmups();
+  });
+}
+
+function warmMenu(host, prepare) {
+  if (!host.hidden || typeof window.requestIdleCallback !== 'function') return;
+  pendingMenuWarmups.set(host, prepare);
+  scheduleMenuWarmups();
+}
+
+function stopWarmingMenu(host) {
+  pendingMenuWarmups.delete(host);
+  scheduleMenuWarmups();
+}
+
+function openMenu(name) {
+  if (popovers[name].button.disabled) return;
+  activeSpeedMenu?.close();
+  if (currentMenu === name) {
+    closeMenu(true);
+    return;
+  }
+  closeMenu();
+  closeChatContext();
+  currentMenu = name;
+  const entry = popovers[name];
+  stopWarmingMenu(entry.element);
+  entry.element.hidden = false;
+  entry.button.setAttribute('aria-expanded', 'true');
+  if (name === 'project') renderProjectMenu();
+  if (name === 'model') renderModelMenu();
+  if (name === 'access') renderAccessMenu(true);
+  if (name === 'notifications') renderNotifications();
+}
+
+function closeMenu(focusButton = false) {
+  if (!currentMenu) return;
+  const entry = popovers[currentMenu];
+  entry.element.hidden = true;
+  entry.button.setAttribute('aria-expanded', 'false');
+  currentMenu = null;
+  if (focusButton) entry.button.focus();
+}
+
+function renderNotifications() {
+  window.convokeNotifications.render(state.conversations, ({ id, agentId }) => {
+    closeMenu();
+    report(selectChat(id, agentId));
+  });
+}
+
+function menuChoice(label, iconName, action, { checked, note, disabled, providerId } = {}) {
+  const choice = makeButton(label, 'menu-choice', null, action, false);
+  if (iconName) choice.append(providerId ? providerIcon(providerId) : icon(iconName));
+  choice.append(element('span', 'menu-label', label));
+  if (note) choice.append(element('span', 'menu-note', note));
+  if (checked) {
+    choice.append(icon('check', 'selected-icon'));
+    choice.setAttribute('aria-label', label + ', selected');
+  }
+  choice.disabled = Boolean(disabled);
+  return choice;
+}
+
+async function updateSettings(change) {
+  const chat = currentConversation();
+  if (chat) await mutate('updateSettings', { id: chat.id, ...change });
+  else {
+    draftSettings = { ...draftSettings, ...change };
+    render();
+  }
+}
+
+function renderAccessMenu(focus = false) {
+  window.convokeAccess.renderMenu({
+    settings: currentSettings(), archived: currentConversation()?.archived === true, providers: state.providers,
+    reviewerLabel: selection => [modelLabel(selection), reasoningLabel(selection)].filter(Boolean).join(' · '),
+    onChange: updateSettings, onClose: () => closeMenu(true), onError: error => showError(errorMessage(error)), focus,
+  });
+}
+
+function slashModelCommands(agentId) {
+  const worker = () => currentSettings().workers?.find(agent => agent.id === agentId);
+  const selection = () => agentId ? resolveSavedModel(worker()) : resolvedLead();
+  const setSelection = value => {
+    if (!agentId) return updateSettings({ lead: value });
+    const agents = currentSettings().workers;
+    if (!agents?.some(agent => agent.id === agentId)) throw new Error('This sub-agent is no longer configured.');
+    return updateSettings({ workers: agents.map(agent => agent.id === agentId ? { ...agent, ...value } : agent) });
+  };
+  const modelChoices = group => {
+    const current = selection();
+    const choices = group.providers.flatMap(item => {
+      if (!providerReady(provider(item.id))) return [];
+      return modelOptions(item.id).map(model => {
+        const selected = current?.provider === item.id && current.model === model.id;
+        return {
+          id: item.id + '/' + model.id, label: model.label || model.id, icon: group.icon,
+          detail: group.local ? providerName(item.id) : model.label && model.label !== model.id ? model.id : '',
+          keywords: [model.id, model.resolvedModel].filter(Boolean).join(' '), current: selected,
+          run: () => setSelection({ provider: item.id, model: model.id, serviceTier: selected ? current.serviceTier || '' : '', reasoningMode: selected ? current.reasoningMode || '' : '' }),
+        };
+      });
+    });
+    if (group.local) choices.push({
+      id: 'find-local-models', label: 'Find local models', icon: 'search',
+      run: () => window.ConvokeLocalModels.open(),
+    });
+    return choices;
+  };
+  if (agentId && !worker()) return [];
+  return [
+    {
+      id: 'model', label: '/model', detail: 'Switch models', icon: 'mark', title: 'Choose a provider',
+      empty: 'No connected providers with models',
+      items: () => window.convokePickers.providerGroups(state.providers)
+        .filter(group => group.local || group.providers.some(item => providerReady(item) && modelOptions(item.id).length))
+        .map(group => ({
+          id: group.id, label: group.label, icon: group.icon,
+          title: group.local ? group.label : group.label + ' models',
+          items: () => modelChoices(window.convokePickers.providerGroups(state.providers).find(item => item.id === group.id) ?? group),
+        })),
+    },
+    {
+      id: 'reasoning', label: '/reasoning', detail: 'Change reasoning effort', icon: 'chart', title: 'Reasoning effort',
+      empty: 'No reasoning modes available for this model',
+      items: () => {
+        const current = selection();
+        if (!current || !providerReady(provider(current.provider))) return [];
+        const model = modelOptions(current.provider).find(item => item.id === current.model);
+        const modes = model ? window.convokePickers.reasoningModes(model) : [];
+        return modes.map(mode => ({
+          id: mode.id, label: mode.label, keywords: mode.id, icon: 'chart',
+          current: window.convokePickers.effectiveReasoningMode(current, model) === mode.id,
+          run: () => setSelection({ ...current, reasoningMode: mode.id }),
+        }));
+      },
+    },
+  ];
+}
+
+function slashCommands(agentId) {
+  const chat = currentConversation();
+  if (!started || chat?.archived) return null;
+  const commands = slashModelCommands(agentId);
+  commands.push(
+    { id: 'new', label: '/new', detail: 'Start a new chat', icon: 'compose', run: () => newChat(currentProjectId()) },
+    {
+      id: 'agents', label: '/agents', detail: 'Open or add a sub-agent', icon: 'agents', title: 'Agents',
+      items: () => [
+        { id: 'main', label: 'Lead chat', icon: 'chat', run: () => window.convokeAgentTabs.openAgent('main') },
+        ...(currentSettings().workers ?? []).map(agent => ({
+          id: agent.id, label: agent.label, detail: modelLabel(agent), icon: providerIconName(agent.provider),
+          run: () => window.convokeAgentTabs.openAgent(agent.id),
+        })),
+        { id: 'add', label: 'Add sub-agent', icon: 'agent-plus', run: () => openAgentDialog() },
+      ],
+    },
+    { id: 'search', label: '/search', detail: 'Search chats', icon: 'search', run: () => window.convokeLibrary.openSearch() },
+  );
+  if (!agentId) commands.push({ id: 'access', label: '/access', detail: 'Configure computer access', icon: 'shield', run: () => openMenu('access') });
+  if (chat) commands.push({
+    id: 'archive', label: '/archive', detail: 'Archive this chat', icon: 'archive', title: 'Archive this chat?',
+    items: () => [
+      { id: 'cancel', label: 'Cancel', icon: 'close', back: true },
+      { id: 'confirm', label: 'Archive chat', detail: 'Restore from Archived chats', icon: 'archive', run: () => mutate('archiveConversation', { id: chat.id, archived: true }) },
+    ],
+  });
+  return commands;
+}
+
+function renderProjectMenu() {
+  const selected = currentProjectId();
+  renderOnce('project-menu', [selected, state.projects.map(project => [project.id, project.name, project.folder])], () => {
+    const nodes = [
+      element('div', 'popover-title', 'Project'),
+      menuChoice('No Project', 'folder', () => report(changeProject(null)), { checked: !selected }),
+    ];
+    for (const project of state.projects) {
+      const choice = menuChoice(project.name, 'folder', () => report(changeProject(project.id)), { checked: selected === project.id });
+      if (project.folder) choice.title = project.folder;
+      nodes.push(choice);
+    }
+    nodes.push(element('div', 'menu-separator'), menuChoice('Create project…', 'plus', () => openProjectDialog()));
+    projectMenu.replaceChildren(...nodes);
+  });
+}
+
+function reasoningLabel(selection, includeDefault = true) {
+  const resolved = resolveSavedModel(selection);
+  const model = modelOptions(resolved?.provider).find(item => item.id === resolved?.model);
+  const effort = window.convokePickers.effectiveReasoningMode(selection, includeDefault ? model : null);
+  if (!effort) return '';
+  return window.convokePickers.reasoningModes(model ?? {}).find(mode => mode.id === effort)?.label || humanize(effort);
+}
+
+function renderSelectionLabel(target, selection, fallback) {
+  const name = selection ? modelLabel(selection) : fallback;
+  const reasoning = reasoningLabel(selection);
+  if (!reasoning) { target.textContent = name; return; }
+  const ultra = selection.provider === 'codex' && (selection.reasoningMode === 'ultra' || reasoning.toLowerCase() === 'ultra');
+  target.replaceChildren(element('span', 'model-selection-name', name),
+    element('span', ultra ? 'model-selection-reason model-ultra' : 'model-selection-reason', ' · ' + reasoning));
+}
+
+function createSpeedMenu(host) {
+  const trigger = makeButton('Speed', 'tool-button speed-dropdown', 'speed-gauge', null, false);
+  const label = element('span', '', 'Speed');
+  trigger.append(label, icon('chevron-down', 'caret'));
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('aria-haspopup', 'menu');
+  const list = element('div', 'popover speed-popover');
+  list.setAttribute('role', 'menu');
+  list.setAttribute('aria-label', 'Speed options');
+  list.hidden = true;
+  const menu = { trigger, label, list, choices: [] };
+  menu.close = (refocus = false) => {
+    if (list.hidden) return;
+    list.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (activeSpeedMenu === menu) activeSpeedMenu = undefined;
+    if (refocus) trigger.focus({ preventScroll: true });
+  };
+  function open(focus) {
+    activeSpeedMenu?.close();
+    closeMenu();
+    closeChatContext();
+    if (!byId('agent-model-menu').hidden) setAgentModelMenu(false);
+    activeSpeedMenu = menu;
+    list.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    if (focus !== undefined) menu.choices.at(focus)?.focus({ preventScroll: true });
+  }
+  trigger.addEventListener('click', event => {
+    if (!list.hidden) menu.close();
+    else open(event.detail === 0 ? Math.max(0, menu.choices.findIndex(item => item.getAttribute('aria-checked') === 'true')) : undefined);
+  });
+  trigger.addEventListener('keydown', event => {
+    if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    open(event.key === 'ArrowUp' ? -1 : 0);
+  });
+  list.addEventListener('keydown', event => {
+    const choices = menu.choices;
+    const index = choices.indexOf(document.activeElement);
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1
+      : (index + (event.key === 'ArrowDown' ? 1 : choices.length - 1)) % choices.length;
+    choices[next]?.focus({ preventScroll: true });
+  });
+  host.addEventListener('focusout', event => { if (event.relatedTarget && !host.contains(event.relatedTarget)) menu.close(); });
+  host.replaceChildren(trigger, list);
+  speedMenus.set(host, menu);
+  return menu;
+}
+
+function renderSpeedControl(host, selection, onSelect) {
+  const model = modelOptions(selection?.provider).find(item => item.id === selection?.model);
+  const tiers = providerReady(provider(selection?.provider)) && model?.serviceTiers || [];
+  host.hidden = !tiers.length;
+  if (!tiers.length) {
+    speedMenus.get(host)?.close();
+    return;
+  }
+  const menu = speedMenus.get(host) ?? createSpeedMenu(host);
+  const signature = JSON.stringify(tiers);
+  if (menu.signature !== signature) {
+    menu.signature = signature;
+    menu.choices = [{ id: '', label: 'Standard' }, ...tiers].map(tier => {
+      const option = makeButton(tier.label, 'menu-choice speed-option', null, null, false);
+      option.setAttribute('role', 'menuitemradio');
+      option.dataset.tier = tier.id;
+      option.append(element('span', 'menu-label', tier.label), icon('check', 'selected-icon'));
+      if (tier.description) option.title = tier.description;
+      option.addEventListener('click', event => {
+        menu.close(event.detail === 0);
+        if (option.getAttribute('aria-checked') !== 'true') menu.select(tier.id);
+      });
+      return option;
+    });
+    menu.list.replaceChildren(...menu.choices);
+  }
+  const active = tiers.find(tier => tier.id === selection.serviceTier);
+  for (const option of menu.choices) option.setAttribute('aria-checked', String(option.dataset.tier === (active?.id || '')));
+  host.classList.toggle('model-fast', Boolean(active));
+  menu.trigger.querySelector('use').setAttribute('href', active ? '#i-speed-bolt' : '#i-speed-gauge');
+  menu.label.textContent = active?.label || 'Speed';
+  menu.trigger.title = active?.description || 'Choose speed';
+  menu.select = serviceTier => onSelect({ ...selection, serviceTier });
+}
+
+function leadModelMenuOptions() {
+  return {
+    providers: state.providers,
+    selection: resolvedLead(),
+    onFindLocal: () => closeMenu(true),
+    onSelect(selection) {
+      closeMenu(true);
+      report(updateSettings({ lead: selection }));
+    },
+  };
+}
+
+function renderModelMenu() {
+  window.convokePickers.render(modelMenu, leadModelMenuOptions());
+}
+
+function renderBreadcrumbs() {
+  const contents = [];
+  const project = currentProject();
+  const chat = currentConversation();
+  if (project) contents.push(element('span', 'crumb-project', project.name), icon('chevron-right'));
+  const title = chat?.title || 'New chat';
+  const current = element('span', 'current-title', title);
+  current.title = title;
+  contents.push(current);
+  if (chat?.archived) {
+    contents.push(element('span', 'crumb-project', 'Archived'),
+      makeButton('Restore', 'tool-button compact', null, () => report(mutate('archiveConversation', { id: chat.id, archived: false }))));
+  }
+  if (chat && typeof api?.renameConversation === 'function') {
+    const menu = makeButton('Chat actions', 'icon-button compact', 'ellipsis', () => openContext(chat, menu), false);
+    menu.setAttribute('aria-expanded', 'false');
+    contents.push(menu);
+  }
+  byId('breadcrumbs').replaceChildren(...contents);
+}
+
+
+const chatContext = element('div', 'popover chat-context');
+chatContext.hidden = true;
+document.body.append(chatContext);
+
+function closeChatContext() {
+  if (openChatContext) openChatContext.trigger.setAttribute('aria-expanded', 'false');
+  openChatContext = null;
+  chatContext.hidden = true;
+}
+
+function showSidebarContext(id, trigger, entries, event) {
+  if (!event && openChatContext?.id === id && openChatContext.trigger === trigger) {
+    closeChatContext();
+    return;
+  }
+  closeMenu();
+  closeChatContext();
+  openChatContext = { id, trigger };
+  trigger.setAttribute('aria-expanded', 'true');
+  chatContext.replaceChildren(...entries);
+  chatContext.hidden = false;
+  chatContext.scrollTop = 0;
+  const anchor = trigger.getBoundingClientRect();
+  const point = event && (event.clientX || event.clientY) ? { x: event.clientX, y: event.clientY } : null;
+  const left = point?.x ?? anchor.left;
+  const bottom = point?.y ?? anchor.bottom;
+  const top = point?.y ?? anchor.top;
+  const width = chatContext.offsetWidth;
+  const height = chatContext.offsetHeight;
+  chatContext.style.left = Math.max(6, Math.min(left, window.innerWidth - width - 6)) + 'px';
+  chatContext.style.top = Math.max(6, bottom + height + 8 > window.innerHeight ? top - height - 2 : bottom + 2) + 'px';
+  chatContext.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+}
+
+function sidebarAction(label, glyph, command) {
+  return menuChoice(label, glyph, () => {
+    const trigger = openChatContext?.trigger;
+    closeChatContext();
+    trigger?.focus({ preventScroll: true });
+    report(Promise.resolve().then(command));
+  });
+}
+
+function copyConversation(chat) {
+  const sections = [[chat.title, chat.messages ?? []], ...(chat.agentChats ?? []).map(lane => [lane.label, lane.messages ?? []])];
+  return copyText(sections.filter(([, messages]) => messages.length).map(([title, messages]) =>
+    [title, ...messages.map(message => (message.participant?.name || (message.role === 'user' ? 'You' : 'Assistant')) + ':\n' + message.text)].join('\n\n')
+  ).join('\n\n'));
+}
+
+function openContext(chat, trigger, event) {
+  const entries = [element('div', 'popover-title', 'Chat')];
+  if (!chat.archived && window.convokeLiveRoom) entries.push(sidebarAction('Share live room…', 'agents',
+    () => window.convokeLiveRoom.share({ type: 'chat', id: chat.id, title: chat.title })));
+  if (api?.renameConversation) entries.push(sidebarAction('Rename chat…', 'pencil', () => openRenameDialog(chat.id)));
+  if (api?.setConversationPinned) entries.push(sidebarAction(chat.pinned ? 'Unpin chat' : 'Pin chat', 'pin',
+    () => mutate('setConversationPinned', { id: chat.id, pinned: !chat.pinned })));
+  if (api?.archiveConversation) entries.push(sidebarAction(chat.archived ? 'Restore chat' : 'Archive chat', 'archive',
+    () => mutate('archiveConversation', { id: chat.id, archived: !chat.archived })));
+  if (api?.deleteConversation) entries.push(sidebarAction('Delete chat…', 'trash', () => window.convokeLibrary.deleteConfirmation(chat.id)));
+  const latestReply = chat.messages?.findLast(message => message.role === 'assistant');
+  if (latestReply && api?.forkConversation) entries.push(sidebarAction('Fork from latest reply…', 'fork', async () => {
+    if (await window.convokeMessageActions.confirmFork()) {
+      await branchConversation('forkConversation', { id: chat.id, messageId: latestReply.id });
+    }
+  }));
+  if (chat.messages?.length || chat.agentChats?.some(lane => lane.messages?.length)) {
+    entries.push(sidebarAction('Copy transcript', 'copy', () => copyConversation(chat)));
+  }
+  if (api?.exportConversation) entries.push(sidebarAction('Export chat as JSON…', 'file', () => mutate('exportConversation', { id: chat.id })));
+  if (state.projects.length) {
+    entries.push(element('div', 'menu-separator'), element('div', 'popover-title', 'Move to project'));
+    entries.push(menuChoice('No Project', 'folder', () => report(moveChat(chat.id, null)), { checked: !chat.projectId }));
+    for (const project of state.projects) entries.push(menuChoice(project.name, 'folder', () => report(moveChat(chat.id, project.id)), { checked: project.id === chat.projectId }));
+  }
+  showSidebarContext('chat:' + chat.id, trigger, entries, event);
+}
+
+function openProjectContext(project, trigger, event) {
+  const entries = [element('div', 'popover-title', 'Project'),
+    sidebarAction('New chat in project', 'plus', () => newChat(project.id))];
+  if (window.convokeLiveRoom) entries.push(sidebarAction('Share live room…', 'agents',
+    () => window.convokeLiveRoom.share({ type: 'project', id: project.id, title: project.name })));
+  if (api?.renameProject) entries.push(sidebarAction('Rename project…', 'pencil', () => openRenameDialog(project.id, 'project')));
+  if (project.folder) entries.push(sidebarAction('Copy folder path', 'copy', () => copyText(project.folder)));
+  showSidebarContext('project:' + project.id, trigger, entries, event);
+}
+
+function openAgentContext(id, label, trigger, event, chat = currentConversation()) {
+  if (chat) chat = state.conversations.find(item => item.id === chat.id) ?? chat;
+  const tabs = window.convokeAgentTabs;
+  const inConversation = async action => {
+    if (chat?.id && chat.id !== state.activeConversationId && !await selectSidebarConversation(chat.id)) return;
+    action();
+  };
+  const entries = [element('div', 'popover-title', label),
+    sidebarAction('Open chat', 'chat', () => chat ? selectChat(chat.id, id) : tabs.openAgent(id))];
+  for (const position of ['left', 'middle', 'right']) {
+    entries.push(sidebarAction('Dock ' + position, 'columns', () => inConversation(() => tabs.dockAgent(id, position))));
+  }
+  const worker = (chat?.settings ?? currentSettings()).workers?.find(item => item.id === id);
+  if (worker) entries.push(sidebarAction('Edit sub-agent…', 'pencil', () => inConversation(() => openAgentDialog(worker))));
+  showSidebarContext('agent:' + (chat?.id ?? '') + ':' + id, trigger, entries, event);
+}
+
+function sidebarStatus(chat) {
+  if (state.pendingApprovals?.some(approval => approval.conversationId === chat.id)) return 'waiting_for_input';
+  const latest = [chat, ...(chat.agentChats ?? [])].map(lane => lane.runs?.at(-1)).filter(Boolean);
+  if (latest.some(run => run.status === 'waiting_for_input')) return 'waiting_for_input';
+  if (latest.some(run => run.status === 'running')) return '';
+  const last = latest.reduce((current, run) => !current ||
+    (run.finishedAt ?? run.createdAt) >= (current.finishedAt ?? current.createdAt) ? run : current, null);
+  if (last?.status === 'failed') return 'failed';
+  if (last?.status !== 'completed') return '';
+  const unread = chat.unreadCompletion ?? (!chat.readAt || (last.finishedAt ?? last.createdAt) > chat.readAt);
+  return unread ? 'completed' : '';
+}
+
+function sidebarAgents(chat) {
+  const agents = new Map();
+  const configured = new Map((chat.settings?.workers ?? []).map(worker => [worker.id, worker]));
+  for (const run of chat.runs ?? []) {
+    let dispatched;
+    for (const agent of run.agents ?? []) {
+      if (agent.role !== 'worker' || !agent.id || agent.id === 'main' || agent.id === 'lead') continue;
+      if (!agent.text && !['running', 'completed', 'failed', 'waiting_for_input'].includes(agent.status)) {
+        if (agent.status === 'queued' && run.status === 'running') continue;
+        dispatched ??= new Set((run.events ?? []).filter(event => event.type === 'agent_assignment' ||
+          event.type === 'provider_call_started').map(event => event.agentId));
+        if (!dispatched.has(agent.id)) continue;
+      }
+      agents.set(agent.id, configured.get(agent.id)?.label || agent.label || agent.id);
+    }
+  }
+  for (const lane of Array.isArray(chat.agentChats) ? chat.agentChats : Object.values(chat.agentChats ?? {})) {
+    const id = lane.agentId ?? lane.id;
+    if (!id || id === 'main' || id === 'lead' || lane.role === 'reviewer') continue;
+    agents.set(id, lane.label || configured.get(id)?.label || agents.get(id) || id);
+  }
+  return [...agents];
+}
+
+function syncSidebarSelection(conversationId, agentId) {
+  const rows = byId('sidebar').querySelectorAll('.sidebar-row[data-chat-id]');
+  const child = agentId && Array.from(rows).find(row => row.dataset.chatId === conversationId && row.dataset.agentId === agentId);
+  for (const row of rows) {
+    const active = child ? row === child : row.dataset.chatId === conversationId && !row.dataset.agentId;
+    if (row.classList.contains('active') === active) continue;
+    row.classList.toggle('active', active);
+    const button = row.firstElementChild;
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+}
+
+function makeSidebarAgentRow(chat, [id, label]) {
+  const row = element('div', 'sidebar-row sidebar-agent-row');
+  row.dataset.chatId = chat.id;
+  row.dataset.agentId = id;
+  const button = makeButton(label, 'row-main', 'agents', () => report(selectChat(chat.id, id)));
+  button.lastChild.className = 'row-label';
+  button.setAttribute('aria-label', label + ', sub-agent in ' + (chat.title || 'New chat'));
+  row.append(button);
+  const actions = element('div', 'row-actions chat-row-actions');
+  const context = makeButton('Sub-agent actions for ' + label, 'icon-button compact chat-row-menu', 'ellipsis',
+    () => openAgentContext(id, label, context, undefined, chat), false);
+  context.setAttribute('aria-expanded', 'false');
+  actions.append(context);
+  row.append(actions);
+  row.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    openAgentContext(id, label, context, event, chat);
+  });
+  return row;
+}
+
+function makeChatRow(chat, agents) {
+  const row = element('div', 'sidebar-row');
+  row.draggable = true;
+  row.dataset.chatId = chat.id;
+  const title = chat.title || 'New chat';
+  const button = makeButton(title, 'row-main', 'chat', () => report(selectChat(chat.id)));
+  button.lastChild.className = 'row-label';
+  row.append(button);
+  const actions = element('div', 'row-actions chat-row-actions');
+  const context = makeButton('Chat actions for ' + title, 'icon-button compact chat-row-menu', 'ellipsis', () => openContext(chat, context), false);
+  context.setAttribute('aria-expanded', 'false');
+  actions.append(context);
+  const status = sidebarStatus(chat);
+  if (status) {
+    const dot = element('span', 'chat-status-dot ' + status);
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('aria-label', turnStatuses[status]);
+    dot.title = turnStatuses[status];
+    actions.append(dot);
+  }
+  row.append(actions);
+  row.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    openContext(chat, context, event);
+  });
+  row.addEventListener('dragstart', event => {
+    draggedChat = chat.id;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData(dragType, chat.id);
+    row.classList.add('dragging');
+    closeChatContext();
+  });
+  row.addEventListener('dragend', () => {
+    draggedChat = '';
+    row.classList.remove('dragging');
+    document.querySelectorAll('.drop-target').forEach(node => node.classList.remove('drop-target'));
+  });
+  if (!agents.length) return row;
+  const group = element('div', 'sidebar-chat-group');
+  const children = element('div', 'sidebar-agent-chats');
+  children.setAttribute('role', 'group');
+  children.setAttribute('aria-label', 'Sub-agent chats in ' + title);
+  children.append(...agents.map(agent => makeSidebarAgentRow(chat, agent)));
+  group.append(row, children);
+  return group;
+}
+
+function configureChatDrop(node, projectId) {
+  node.ondragover = event => {
+    if (!draggedChat || !Array.from(event.dataTransfer.types).includes(dragType)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = 'move';
+    node.classList.add('drop-target');
+  };
+  node.ondragleave = event => {
+    if (!node.contains(event.relatedTarget)) node.classList.remove('drop-target');
+  };
+  node.ondrop = event => {
+    if (!draggedChat || !Array.from(event.dataTransfer.types).includes(dragType)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    node.classList.remove('drop-target');
+    const chatId = event.dataTransfer.getData(dragType);
+    if (chatId === draggedChat) report(moveChat(chatId, projectId));
+  };
+}
+
+function projectIsExpanded(id) {
+  return projectExpansion.get(id) !== false;
+}
+
+function renderSidebar(agentsByChat) {
+  const projectList = byId('project-list');
+  const chatList = byId('chat-list');
+  const sorted = state.conversations.filter(chat => !chat.archived).sort((a, b) => (new Date(b.updatedAt ?? b.createdAt).valueOf() || 0) - (new Date(a.updatedAt ?? a.createdAt).valueOf() || 0));
+  const pinned = sorted.filter(chat => chat.pinned);
+  const unpinned = sorted.filter(chat => !chat.pinned);
+  const loose = unpinned.filter(chat => !chat.projectId || !state.projects.some(project => project.id === chat.projectId));
+  const makeRow = chat => makeChatRow(chat, agentsByChat.get(chat.id));
+  const projectRows = [];
+  for (const project of state.projects) {
+    const group = element('div');
+    const row = element('div', 'sidebar-row');
+    const expanded = projectIsExpanded(project.id);
+    const button = makeButton(project.name, 'row-main', expanded ? 'chevron-down' : 'chevron-right', () => {
+      projectExpansion.set(project.id, !expanded);
+      render();
+      const groupButton = [...projectList.querySelectorAll('[data-project-id]')].find(candidate => candidate.dataset.projectId === project.id);
+      groupButton?.focus();
+    }, false);
+    button.firstChild.setAttribute('class', 'project-chevron');
+    button.setAttribute('aria-expanded', String(expanded));
+    button.dataset.projectId = project.id;
+    if (project.folder) button.title = project.folder;
+    button.append(icon('folder'), element('span', 'row-label', project.name));
+    const actions = element('div', 'row-actions');
+    actions.append(makeButton('New chat in ' + project.name, 'icon-button compact', 'plus', () => report(newChat(project.id)), false));
+    row.append(button, actions);
+    row.addEventListener('contextmenu', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      openProjectContext(project, button, event);
+    });
+    group.append(row);
+    configureChatDrop(group, project.id);
+    if (expanded) {
+      const chats = element('div', 'project-chats');
+      const associated = unpinned.filter(chat => chat.projectId === project.id);
+      chats.append(...(associated.length ? associated.map(makeRow) : [element('p', 'list-empty', 'No chats yet')]));
+      group.append(chats);
+    }
+    projectRows.push(group);
+  }
+  closeChatContext();
+  byId('pinned-section').hidden = !pinned.length;
+  byId('pinned-list').replaceChildren(...pinned.map(makeRow));
+  projectList.replaceChildren(...(projectRows.length ? projectRows : [element('p', 'list-empty', 'No projects yet')]));
+  chatList.replaceChildren(...(loose.length ? loose.map(makeRow) : [element('p', 'list-empty', 'No chats yet')]));
+  configureChatDrop(chatList, null);
+}
+
+async function newChat(projectId = null) {
+  if (!started) return;
+  window.convokeSettings.close();
+  showError('');
+  closeMenu();
+  closeChatContext();
+  const previous = currentConversation()?.settings;
+  if (previous) draftSettings = { ...defaultSettings(), lead: previous.lead, autoDelegate: previous.autoDelegate !== false };
+  draftProject = projectId;
+  if (projectId) projectExpansion.set(projectId, true);
+  if (state.activeConversationId === null) render();
+  else await mutate('selectConversation', { id: null });
+  if (window.matchMedia('(max-width: 720px)').matches) setSidebar(false);
+  prompt.focus();
+}
+
+async function selectSidebarConversation(id) {
+  window.convokeSettings.close();
+  if (!started) return false;
+  const chat = state.conversations.find(candidate => candidate.id === id);
+  if (!chat) return false;
+  if (chat.projectId) projectExpansion.set(chat.projectId, true);
+  if (state.activeConversationId !== id || sidebarStatus(chat) === 'completed') {
+    await mutate('selectConversation', { id, markRead: true });
+  }
+  return state.activeConversationId === id;
+}
+
+async function selectChat(id, agentId = 'main') {
+  if (!await selectSidebarConversation(id)) return;
+  window.convokeAgentTabs.openAgent(agentId);
+  if (window.matchMedia('(max-width: 720px)').matches) setSidebar(false);
+}
+
+async function moveChat(id, projectId) {
+  closeChatContext();
+  const chat = state.conversations.find(candidate => candidate.id === id);
+  if (!chat || (chat.projectId ?? null) === projectId) return;
+  if (projectId) projectExpansion.set(projectId, true);
+  await mutate('moveConversation', { id, projectId });
+}
+
+async function changeProject(id) {
+  closeMenu(true);
+  const chat = currentConversation();
+  if (chat) await moveChat(chat.id, id);
+  else {
+    draftProject = id;
+    render();
+  }
+}
+
+function openProjectDialog() {
+  closeMenu();
+  closeChatContext();
+  byId('project-form').reset();
+  byId('project-error').hidden = true;
+  projectFolder = '';
+  byId('project-folder-field').hidden = typeof api?.chooseFolder !== 'function';
+  byId('project-dialog').showModal();
+  byId('project-name').focus();
+}
+
+async function submitProject(event) {
+  event.preventDefault();
+  if (projectPending) return;
+  const name = byId('project-name').value.trim();
+  if (!name) return;
+  const button = event.submitter ?? byId('project-form').querySelector('[type=submit]');
+  const projectsBefore = new Set(state.projects.map(project => project.id));
+  const target = state.activeConversationId;
+  projectPending = true;
+  button.disabled = true;
+  byId('project-error').hidden = true;
+  try {
+    const result = await mutate('createProject', { name, folder: projectFolder || undefined });
+    const created = result?.projects?.find(project => !projectsBefore.has(project.id) && project.name === name) ?? state.projects.find(project => !projectsBefore.has(project.id) && project.name === name);
+    if (created && target === state.activeConversationId) await changeProject(created.id);
+    byId('project-dialog').close();
+    prompt.focus();
+  } catch (error) {
+    const target = byId('project-error');
+    target.textContent = errorMessage(error);
+    target.hidden = false;
+  } finally {
+    button.disabled = false;
+    projectPending = false;
+  }
+}
+
+function openRenameDialog(id, kind = 'chat') {
+  closeChatContext();
+  const project = kind === 'project';
+  const item = (project ? state.projects : state.conversations).find(candidate => candidate.id === id);
+  if (!item || !(project ? api?.renameProject : api?.renameConversation)) return;
+  renameTarget = { id, kind };
+  byId('rename-dialog-title').textContent = project ? 'Rename project' : 'Rename chat';
+  byId('rename-name-label').textContent = project ? 'Project name' : 'Chat name';
+  const input = byId('chat-name');
+  input.value = (project ? item.name : item.title) || '';
+  byId('rename-error').hidden = true;
+  byId('rename-dialog').showModal();
+  input.select();
+}
+
+async function submitRename(event) {
+  event.preventDefault();
+  if (renamePending || !renameTarget) return;
+  const title = byId('chat-name').value.trim();
+  if (!title) return;
+  const button = event.submitter ?? byId('rename-form').querySelector('[type=submit]');
+  renamePending = true;
+  button.disabled = true;
+  try {
+    const { id, kind } = renameTarget;
+    if (kind === 'project') await mutate('renameProject', { id, name: title });
+    else await mutate('renameConversation', { id, title });
+    byId('rename-dialog').close();
+  } catch (error) {
+    const target = byId('rename-error');
+    target.textContent = errorMessage(error);
+    target.hidden = false;
+  } finally {
+    button.disabled = false;
+    renamePending = false;
+  }
+}
+
+function renderAgentModelButton() {
+  const selection = agentSelection;
+  renderSpeedControl(byId('worker-speed'), selection, next => { agentSelection = next; renderAgentModelButton(); });
+  renderSelectionLabel(byId('agent-model-label'), selection, 'Choose model');
+  byId('agent-model-indicator').firstElementChild.setAttribute('href', '#i-' + providerIconName(selection?.provider));
+}
+
+function agentModelMenuOptions() {
+  return {
+    providers: state.providers,
+    selection: agentSelection,
+    onFindLocal: () => setAgentModelMenu(false, true),
+    onSelect(selection) {
+      agentSelection = selection;
+      renderAgentModelButton();
+      setAgentModelMenu(false, true);
+    },
+  };
+}
+
+function warmAgentModelMenu() {
+  const dialog = byId('agent-dialog');
+  const host = byId('agent-model-menu');
+  warmMenu(host, deadline => !dialog.open || window.convokePickers.prepare(host, agentModelMenuOptions(), deadline));
+}
+
+function setAgentModelMenu(open, focusButton = false) {
+  const host = byId('agent-model-menu');
+  const button = byId('agent-model-button');
+  button.setAttribute('aria-expanded', String(open));
+  host.hidden = !open;
+  if (open) {
+    stopWarmingMenu(host);
+    window.convokePickers.render(host, agentModelMenuOptions());
+  } else if (byId('agent-dialog').open) {
+    warmAgentModelMenu();
+  } else {
+    stopWarmingMenu(host);
+    window.convokePickers.cancelPreparation(host);
+  }
+  if (focusButton) button.focus();
+}
+
+function openAgentDialog(agent = null) {
+  closeMenu();
+  editingAgent = agent?.id ?? null;
+  agentSelection = agent
+    ? resolveSavedModel({ provider: agent.provider, model: agent.model, reasoningMode: agent.reasoningMode, serviceTier: agent.serviceTier })
+    : resolvedLead();
+  byId('agent-dialog-title').textContent = agent ? 'Edit sub-agent' : 'Add sub-agent';
+  byId('save-agent').textContent = agent ? 'Save agent' : 'Add agent';
+  byId('agent-label').value = agent?.label ?? '';
+  renderAgentModelButton();
+  setAgentModelMenu(false);
+  byId('agent-instructions').value = agent?.instructions ?? '';
+  byId('agent-error').hidden = true;
+  byId('agent-dialog').showModal();
+  byId('agent-label').focus();
+  warmAgentModelMenu();
+}
+
+async function submitAgent(event) {
+  event.preventDefault();
+  const label = byId('agent-label').value.trim();
+  if (!label) return;
+  const id = editingAgent ?? crypto.randomUUID();
+  if (!agentSelection?.model) {
+    const target = byId('agent-error');
+    target.textContent = 'Choose a model for this sub-agent.';
+    target.hidden = false;
+    setAgentModelMenu(true);
+    return;
+  }
+  const worker = { ...agentSelection, id, label, instructions: byId('agent-instructions').value.trim() };
+  const settings = currentSettings();
+  const workers = settings.workers ?? [];
+  const nextWorkers = editingAgent ? workers.map(agent => agent.id === editingAgent ? worker : agent) : [...workers, worker];
+  const button = byId('save-agent');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    await updateSettings({ workers: nextWorkers });
+    byId('agent-dialog').close();
+  } catch (error) {
+    const target = byId('agent-error');
+    target.textContent = errorMessage(error);
+    target.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderComposer() {
+  const project = currentProject();
+  const settings = currentSettings();
+  const lead = resolvedLead(settings);
+  const modelName = [modelLabel(lead), reasoningLabel(lead)].filter(Boolean).join(' · ');
+  byId('composer-project').textContent = project?.name || 'No Project';
+  byId('project-picker').title = project?.folder || project?.name || 'Choose project';
+  renderSelectionLabel(byId('composer-model'), lead, 'Choose model');
+  renderSpeedControl(byId('composer-speed'), lead, next => report(updateSettings({ lead: next })));
+  byId('model-picker').title = lead ? providerName(lead.provider) + ' · ' + modelName : 'Choose lead model';
+  byId('composer-provider-icon').setAttribute('class', 'provider-' + (lead?.provider ?? ''));
+  byId('composer-provider-icon').firstElementChild.setAttribute('href', '#i-' + providerIconName(lead?.provider));
+  byId('add-agent').setAttribute('aria-label', 'Add sub-agent');
+  byId('add-agent').title = 'Add sub-agent';
+  const chat = currentConversation();
+  renderAccessMenu();
+  prompt.placeholder = chat?.archived ? 'Restore this chat to reply'
+    : chat?.runs?.at(-1)?.status === 'waiting_for_input' ? 'Reply to the question…' : 'Message the lead agent…';
+  byId('send').hidden = Boolean(activeRun());
+  byId('stop').hidden = !activeRun();
+  adjustPrompt();
+  leadSlash?.refresh();
+
+  const container = byId('agent-chips');
+  const workers = settings.workers ?? [];
+  const chips = workers.map(agent => {
+    const chip = element('div', 'agent-chip');
+    const edit = makeButton(agent.label, 'tool-button', null, () => openAgentDialog(agent));
+    edit.title = agent.label + ' · ' + modelLabel(agent);
+    edit.prepend(providerIcon(agent.provider));
+    chip.append(edit, makeButton('Remove ' + agent.label, 'icon-button', 'close', () => report(updateSettings({ workers: (currentSettings().workers ?? []).filter(worker => worker.id !== agent.id) })), false));
+    return chip;
+  });
+  container.hidden = !chips.length;
+  container.replaceChildren(...chips);
+  if (currentMenu === 'project') renderProjectMenu();
+  if (started) {
+    warmMenu(modelMenu, deadline => window.convokePickers.prepare(modelMenu, leadModelMenuOptions(), deadline));
+    if (state.projects.length <= 24) warmMenu(projectMenu, () => {
+      if (state.projects.length <= 24) renderProjectMenu();
+    });
+  }
+}
+
+async function sendMessage() {
+  if (!started || currentConversation()?.archived || activeRun() || sending || transcribingToSend || leadAttachments?.busy) return;
+  if (dictation?.busy) {
+    transcribingToSend = true;
+    adjustPrompt();
+    try {
+      await dictation.finish();
+    } catch (error) {
+      if (error?.name !== 'AbortError') showError(errorMessage(error));
+      return;
+    } finally {
+      transcribingToSend = false;
+      adjustPrompt();
+    }
+    if (activeRun() || sending) return;
+  }
+  const text = prompt.value.trim();
+  const attachmentIds = leadAttachments?.ids() ?? [];
+  if (!text && !attachmentIds.length) return;
+  const settings = currentSettings();
+  const lead = resolvedLead(settings);
+  if (!lead || !providerReady(provider(lead.provider))) {
+    showError(lead ? providerName(lead.provider) + ' is unavailable. Check the provider status or choose another lead.' : 'Connect a provider, then choose a lead model.');
+    openMenu('model');
+    return;
+  }
+
+  const chat = currentConversation();
+  const draftKey = chat?.id ?? null;
+  const newChatSettings = chat ? {} : { accessMode: settings.accessMode, reviewCommands: settings.reviewCommands,
+    safetyReviewer: settings.safetyReviewer };
+  const originalDraft = prompt.value;
+  const originalProject = currentProjectId();
+  sending = true;
+  adjustPrompt();
+  showError('');
+  closeMenu();
+  try {
+    if (state.activeConversationId === draftKey) {
+      leadHistory.reset();
+      prompt.value = '';
+      adjustPrompt();
+      transcript.scrollTop = transcript.scrollHeight;
+    }
+    const workers = (settings.workers ?? []).map(worker => resolveSavedModel(worker) ?? worker);
+    await mutate('sendMessage', { id: draftKey, projectId: originalProject, text, attachmentIds, lead, workers, autoDelegate: settings.autoDelegate !== false, ...newChatSettings });
+    promptDrafts.delete(draftKey);
+    window.convokeAttachments.sent(leadAttachmentKey(draftKey), attachmentIds);
+  } catch (error) {
+    promptDrafts.set(draftKey, originalDraft);
+    if ((state.activeConversationId ?? null) === draftKey && !prompt.value) prompt.value = originalDraft;
+    showError(errorMessage(error));
+  } finally {
+    sending = false;
+    adjustPrompt();
+  }
+}
+
+
+const viewExternal = api?.openExternal ? url => {
+  const conversationId = currentConversation()?.id;
+  const request = conversationId && api.browserOpen
+    ? api.browserOpen({ conversationId, url })
+    : api.openExternal({ url });
+  report(request);
+} : null;
+
+function formatMarkup(text) {
+  return markdown.render(text, viewExternal);
+}
+
+async function copyText(text) {
+  if (typeof api?.copyText === 'function') {
+    await mutate('copyText', { text });
+    return;
+  }
+  await navigator.clipboard.writeText(text);
+}
+
+function copyButton(text) {
+  const button = makeButton('Copy response', 'icon-button compact', 'copy', () => report((async () => {
+    await copyText(text);
+    button.replaceChildren(icon('check'));
+    button.setAttribute('aria-label', 'Copied');
+    button.title = 'Copied';
+    window.setTimeout(() => {
+      button.replaceChildren(icon('copy'));
+      button.setAttribute('aria-label', 'Copy response');
+      button.title = 'Copy response';
+    }, 1500);
+  })()), false);
+  return button;
+}
+
+function leadAgent(run) {
+  return run?.agents?.find(agent => agent.role === 'lead' || agent.id === 'lead');
+}
+
+async function branchConversation(method, payload) {
+  const snapshot = await mutate(method, payload);
+  const branch = snapshot?.conversations?.find(chat => chat.id === snapshot.activeConversationId);
+  if (branch?.branchOf?.agentId) window.convokeAgentTabs.openAgent(branch.branchOf.agentId);
+}
+
+function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus) {
+  const participant = message?.participant;
+  const lead = leadAgent(run) ?? run?.model ?? participant;
+  const row = element('article', 'message assistant');
+  if (lead?.serviceTier) row.dataset.speed = lead.serviceTier;
+  if (message?.id) row.dataset.messageId = message.id;
+  if (run?.id) row.dataset.runId = run.id;
+  const agentId = leadAgent(run)?.id;
+  const activityKey = JSON.stringify([chatId, 'main', run?.id ?? message?.id]);
+  const heading = element('div', 'message-heading');
+  heading.append(providerIcon(lead?.provider), element('strong', '', participant?.name || appearance.name));
+  if (lead?.model) heading.append(element('span', 'message-model', [appearance.model, appearance.reasoning].filter(Boolean).join(' · ')));
+  const metadata = window.convokeResponseActivity.metadata({ run, agentId, text: message?.text, key: activityKey,
+    live: run?.status === 'running' });
+  if (metadata) heading.append(metadata);
+  row.append(heading);
+  if (needsInput) {
+    const notice = element('div', 'message-question-label');
+    notice.append(statusTag('waiting_for_input'), 'Needs your input');
+    row.append(notice);
+  }
+  const activity = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
+    text: message?.text, openSource: viewExternal, formatMarkup, allAgentChanges: true });
+  if (activity) row.append(activity);
+  if (message?.text && run?.status !== 'running') {
+    const messageId = message.id;
+    row.append(window.convokeMessageActions.assistant({
+      text: message.text,
+      createdAt: message.createdAt ?? run?.finishedAt ?? run?.createdAt,
+      key: [chatId, 'main', messageId ?? run?.id].join('/'),
+      onCopy: copyText,
+      onFork: messageId ? () => branchConversation('forkConversation', { id: chatId, messageId }) : undefined,
+    }));
+  }
+  if (run?.status === 'failed') row.append(element('p', 'message-failure', run.error || 'This turn failed.'));
+  if (run?.status === 'cancelled') row.append(element('p', 'message-failure', run.error || 'This turn was cancelled.'));
+  if (liveStatus) row.append(window.convokeResponseStatus.render(liveStatus, statusTag(
+    lead?.status === 'planning' ? 'planning' : 'running', lead?.serviceTier)));
+  return row;
+}
+
+function modelDivider(previous, next) {
+  if (!previous?.model || !next?.model || previous.provider === next.provider && previous.model === next.model) return null;
+  const divider = element('div', 'model-divider');
+  divider.setAttribute('role', 'separator');
+  divider.setAttribute('aria-label', 'Model changed from ' + modelLabel(previous) + ' to ' + modelLabel(next));
+  divider.append(providerIcon(previous.provider), modelLabel(previous), ' → ', providerIcon(next.provider), modelLabel(next));
+  return divider;
+}
+
+let transcriptRows = new Map();
+
+function assistantRowData(message, run, needsInput, lead, liveStatus) {
+  return [message, needsInput, run?.id, run?.model, run?.status, run?.error, run?.createdAt, run?.finishedAt, run?.usage,
+    lead?.id, lead?.provider, lead?.model, lead?.reasoningMode, lead?.serviceTier, lead?.status, lead?.usage,
+    liveStatus,
+    window.convokeResponseActivity.signature(run, lead?.id)];
+}
+
+function renderTranscript(chat) {
+  const target = byId('conversation-inner');
+  const chatId = chat?.id ?? '';
+  const sameChat = target.dataset.chatId === chatId;
+  const messages = chat?.messages ?? [];
+  if (!messages.length) {
+    if (sameChat && target.classList.contains('empty')) return;
+    transcriptRows.clear();
+    target.dataset.chatId = chatId;
+    target.classList.add('empty');
+    target.replaceChildren(element('h1', 'welcome-title', window.convokeWorkspace.welcomeHeading(chat?.id ?? null)));
+    return;
+  }
+  const previousRows = sameChat ? transcriptRows : new Map();
+  const previousOrder = previousRows.values();
+  const rows = new Map();
+  const modelAppearances = new Map();
+  let changed = !sameChat;
+  function addRow(key, data, draw) {
+    const signature = JSON.stringify(data);
+    const previous = previousRows.get(key);
+    const row = previous?.signature === signature ? previous : { signature, node: draw() };
+    rows.set(key, row);
+    if (row !== previousOrder.next().value) changed = true;
+  }
+  function describeModel(selection) {
+    const key = JSON.stringify([Boolean(selection), selection?.provider, selection?.model, selection?.reasoningMode]);
+    if (!modelAppearances.has(key)) {
+      modelAppearances.set(key, {
+        icon: providerIconName(selection?.provider),
+        name: selection ? providerName(selection.provider) : 'Lead agent',
+        model: selection?.model ? modelLabel(selection) : '',
+        reasoning: selection?.model ? reasoningLabel(selection, false) : '',
+      });
+    }
+    return modelAppearances.get(key);
+  }
+  function addAssistant(key, message, run, needsInput) {
+    const lead = leadAgent(run);
+    const appearance = describeModel(lead ?? run?.model ?? message?.participant);
+    const liveStatus = window.convokeResponseStatus.label(run, lead?.id);
+    addRow(key, [assistantRowData(message, run, needsInput, lead, liveStatus), appearance.icon, message?.participant?.name || appearance.name,
+      appearance.model, appearance.reasoning], () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus));
+  }
+
+  const runs = chat?.runs ?? [];
+  const runById = new Map(runs.map(run => [run.id, run]));
+  const hasAssistant = new Set(messages.filter(message => message.role === 'assistant').map(message => message.runId));
+  const lastRunId = runs.at(-1)?.id;
+  let priorModel;
+  for (const [index, message] of messages.entries()) {
+    const key = message.id == null ? 'index/' + index : 'id/' + message.id;
+    const run = runById.get(message.runId);
+    if (message.role === 'user') {
+      const model = run?.model || leadAgent(run);
+      if (priorModel?.model && model?.model && (priorModel.provider !== model.provider || priorModel.model !== model.model)) {
+        const previousModel = priorModel;
+        const before = describeModel(previousModel);
+        const after = describeModel(model);
+        addRow('divider/' + key, [previousModel.provider, before.icon, before.model, model.provider, after.icon, after.model],
+          () => modelDivider(previousModel, model));
+      }
+      if (model) priorModel = model;
+      addRow('user/' + key, message, () => window.convokeMessageActions.user({
+        message,
+        key: [chatId, 'main', message.id].join('/'),
+        onEdit: text => branchConversation('editMessage', { id: chatId, messageId: message.id, text }),
+      }));
+      if (run && !hasAssistant.has(run.id)) {
+        const pending = { text: leadAgent(run)?.text };
+        addAssistant('pending/' + key, pending, run, false);
+      }
+    } else {
+      const needsInput = Boolean(message.requiresInput && lastRunId === run?.id);
+      addAssistant('assistant/' + key, message, run, needsInput);
+    }
+  }
+  transcriptRows = rows;
+  if (!changed && rows.size === previousRows.size) return;
+
+  const bottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
+  target.dataset.chatId = chatId;
+  target.classList.remove('empty');
+  const wanted = new Set([...rows.values()].map(row => row.node));
+  for (const node of [...target.children]) {
+    if (!wanted.has(node)) node.remove();
+  }
+  let cursor = target.firstElementChild;
+  for (const { node } of rows.values()) {
+    if (node === cursor) cursor = cursor.nextElementSibling;
+    else target.insertBefore(node, cursor);
+  }
+  if (bottom || !sameChat) transcript.scrollTop = transcript.scrollHeight;
+}
+
+function statusTag(status, serviceTier) {
+  const label = turnStatuses[status] || humanize(status) || 'Unknown';
+  const mark = element('span', 'agent-state-mark ' + (status || 'unknown'));
+  if (serviceTier) mark.dataset.speed = serviceTier;
+  mark.setAttribute('role', 'img');
+  mark.setAttribute('aria-label', label);
+  mark.title = label;
+  if (status === 'completed') mark.append(icon('check'));
+  else if (status === 'failed') mark.append(icon('close'));
+  else if (status === 'cancelled') mark.append(icon('minus-circle'));
+  return mark;
+}
+
+function configuredAgents() {
+  const settings = currentSettings();
+  const lead = resolvedLead(settings);
+  return [
+    ...(lead ? [{ ...lead, id: 'lead', role: 'lead', label: 'Lead model', status: providerReady(provider(lead.provider)) ? 'ready' : 'unavailable' }] : []),
+    ...(settings.workers ?? []).map(agent => ({ ...agent, role: 'worker', status: providerReady(provider(agent.provider)) ? 'ready' : 'unavailable' }))
+  ];
+}
+
+function describeAgent(agent) {
+  return [providerName(agent.provider), agent.model ? modelLabel(agent) : null, reasoningLabel(agent)].filter(Boolean).join(' · ');
+}
+
+async function jumpFromLibrary({ id, agentId, messageId, runId, eventType }) {
+  window.convokeSettings.close();
+  await mutate('selectConversation', { id, markRead: true });
+  const tabId = agentId || 'main';
+  window.convokeAgentTabs.openAgent(tabId);
+  requestAnimationFrame(() => {
+    const tab = [...byId('agent-tabs').querySelectorAll('[data-agent-tab]')].find(node => node.dataset.agentTab === tabId);
+    const pane = byId(tab?.getAttribute('aria-controls')) ?? byId('chat-deck');
+    const messages = [...pane.querySelectorAll('[data-message-id], [data-run-id]')];
+    const target = (messageId && messages.find(node => node.dataset.messageId === messageId)) ||
+      (runId && messages.find(node => node.dataset.runId === runId && (!eventType || node.dataset.eventType === eventType)));
+    if (target) {
+      target.scrollIntoView({ block: 'center' });
+      target.classList.add('found-message');
+      window.setTimeout(() => target.classList.remove('found-message'), 1350);
+    }
+  });
+}
+
+function render() {
+  const chat = currentConversation();
+  const project = currentProject();
+  const running = activeRun();
+  window.convokeAccess.renderApprovals({
+    approvals: (state.pendingApprovals ?? []).filter(approval => approval.conversationId === chat?.id),
+    onDecision: payload => mutate('resolveActionApproval', payload), onError: error => showError(errorMessage(error)),
+  });
+  app.classList.toggle('empty-chat', !(chat?.messages?.length));
+  window.convokeLibrary.update(state, {
+    onArchive: payload => mutate('archiveConversation', payload),
+    onDelete: payload => mutate('deleteConversation', payload),
+    onJump: jumpFromLibrary,
+  });
+  renderOnce('breadcrumbs', [chat?.id, chat?.title, chat?.archived, project?.id, project?.name], renderBreadcrumbs);
+  renderNotifications();
+  const sidebarChats = state.conversations.filter(item => !item.archived);
+  const agentsByChat = new Map(sidebarChats.map(item => [item.id, sidebarAgents(item)]));
+  renderOnce('sidebar', [state.projects, sidebarChats.map(item => [item.id, item.title, item.projectId,
+    item.updatedAt, item.pinned, sidebarStatus(item), agentsByChat.get(item.id)]), [...projectExpansion]], () => {
+    renderSidebar(agentsByChat);
+    syncSidebarSelection(chat?.id, window.convokeAgentTabs.selectedAgent(chat?.id));
+  });
+  window.convokeUsage.render(state);
+  window.convokeSettings.refresh?.();
+  window.convokeProviderConnections.render(state, acceptState);
+  const catalog = state.providerRevision ?? state.providers;
+  renderOnce('picker-catalog', catalog, () => {
+    if (currentMenu === 'model') renderModelMenu();
+    if (byId('agent-dialog').open) {
+      renderAgentModelButton();
+      if (!byId('agent-model-menu').hidden) setAgentModelMenu(true);
+    }
+  });
+  renderOnce('composer', [chat?.id, project, state.projects, currentSettings(), catalog, Boolean(running), chat?.archived, chat?.runs?.at(-1)?.status], renderComposer);
+  renderTranscript(chat);
+  window.convokeAgentTabs.render({
+    state, conversation: chat, formatMarkup, copyButton, statusTag, modelDivider, openSource: viewExternal,
+    onSend: (agentId, text, attachmentIds) => mutate('sendAgentMessage', { id: chat?.id, agentId, text, attachmentIds }),
+    onCancel: (_agentId, runId) => mutate('cancelRun', { id: chat?.id, runId }),
+    onFork: (agentId, messageId, runId) => branchConversation('forkConversation', { id: chat?.id, agentId, messageId, runId }),
+    onEdit: (agentId, messageId, text) => branchConversation('editMessage', { id: chat?.id, agentId, messageId, text }),
+    onMainVisibility: visible => {
+      if (visible) return;
+      dictation?.cancel();
+      leadSlash?.reset();
+    },
+    onSelection: syncSidebarSelection,
+    slashCommands,
+    onSlashOpen: () => { closeMenu(); closeChatContext(); },
+    renderAgentSpeed(host, selection) {
+      const resolved = resolveSavedModel(selection);
+      renderSpeedControl(host, resolved, next => report(updateSettings({
+        workerSpeed: { id: selection.id, serviceTier: next.serviceTier },
+      })));
+    },
+    describeAgentModel: selection => [modelLabel(selection), reasoningLabel(selection)].filter(Boolean).join(' · '),
+    onContextMenu: openAgentContext,
+  });
+  window.convokeWorkspace.renderPanel({
+    state, conversation: chat, project, configuredAgents, formatMarkup, copyButton, describeAgent, statusTag,
+    onAddAgent: () => openAgentDialog(),
+    onOpenAgent: id => window.convokeAgentTabs.openAgent(id),
+    onAgentContext: openAgentContext,
+  });
+  adjustPrompt();
+}
+
+byId('new-chat').addEventListener('click', () => report(newChat()));
+byId('open-settings').addEventListener('click', () => window.convokeSettings.open());
+byId('search-chats').addEventListener('click', () => window.convokeLibrary.openSearch());
+byId('archived-chats').addEventListener('click', () => window.convokeLibrary.openArchive());
+byId('new-project').addEventListener('click', openProjectDialog);
+byId('hide-sidebar').addEventListener('click', () => setSidebar(false, true));
+byId('show-sidebar').addEventListener('click', () => setSidebar(!sidebarExpanded, true));
+byId('add-agent').addEventListener('click', () => openAgentDialog());
+byId('agent-model-button').addEventListener('click', () => setAgentModelMenu(byId('agent-model-menu').hidden));
+byId('agent-dialog').addEventListener('close', () => setAgentModelMenu(false));
+byId('agent-dialog').addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || byId('agent-model-menu').hidden || event.target.closest('select:open')) return;
+  event.preventDefault();
+  setAgentModelMenu(false, true);
+});
+byId('project-form').addEventListener('submit', event => report(submitProject(event)));
+byId('rename-form').addEventListener('submit', event => report(submitRename(event)));
+byId('agent-form').addEventListener('submit', event => report(submitAgent(event)));
+byId('browse-folder').addEventListener('click', () => report((async () => {
+  const result = await mutate('chooseFolder');
+  if (!result?.path) return;
+  projectFolder = result.path;
+  byId('project-folder').value = projectFolder;
+  byId('project-folder').title = projectFolder;
+})()));
+
+for (const [name, entry] of Object.entries(popovers)) {
+  entry.button.addEventListener('click', () => openMenu(name));
+}
+
+for (const dialogButton of document.querySelectorAll('[data-close]')) {
+  dialogButton.addEventListener('click', () => byId(dialogButton.dataset.close).close());
+}
+
+byId('composer').addEventListener('submit', event => {
+  event.preventDefault();
+  report(sendMessage());
+});
+
+byId('stop').addEventListener('click', () => {
+  const chat = currentConversation();
+  const run = activeRun();
+  if (!chat || !run) return;
+  report(mutate('cancelRun', { id: chat.id, runId: run.id }));
+});
+
+leadSlash = window.convokeSlashCommands.attach({
+  input: prompt, form: byId('composer'), commands: () => slashCommands(),
+  onOpen: () => { closeMenu(); closeChatContext(); },
+  onError: error => showError(errorMessage(error)),
+});
+prompt.addEventListener('input', adjustPrompt);
+leadAttachments = window.convokeAttachments.attach({ input: prompt, button: byId('add-attachment'), key: leadAttachmentKey,
+  onChange: adjustPrompt, onError: error => showError(errorMessage(error)) });
+prompt.addEventListener('keydown', event => {
+  if (matchesShortcut('send', event)) {
+    event.preventDefault();
+    report(sendMessage());
+  }
+});
+leadHistory = window.convokeComposerHistory.attach({
+  input: prompt,
+  messages: () => (currentConversation()?.messages ?? [])
+    .filter(message => message.role === 'user' && (!message.participant || ['host', 'remote-phone'].includes(message.participant.id)))
+    .map(message => message.text),
+  onChange() { adjustPrompt(); leadSlash.dismiss(); },
+});
+
+document.addEventListener('click', event => {
+  if (activeSpeedMenu && !activeSpeedMenu.trigger.parentElement?.contains(event.target)) activeSpeedMenu.close();
+  const agentMenu = byId('agent-model-menu');
+  if (!agentMenu.hidden && !agentMenu.contains(event.target) && !byId('agent-model-button').contains(event.target)) {
+    setAgentModelMenu(false);
+  }
+  if (currentMenu) {
+    const entry = popovers[currentMenu];
+    if (!entry.element.contains(event.target) && !entry.button.contains(event.target)) closeMenu();
+  }
+  if (openChatContext && !chatContext.contains(event.target) && !openChatContext.trigger.contains(event.target)) closeChatContext();
+});
+
+chatContext.addEventListener('keydown', event => {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  const choices = [...chatContext.querySelectorAll('button:not(:disabled)')];
+  if (!choices.length) return;
+  const current = choices.indexOf(document.activeElement);
+  const index = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1
+    : (current + (event.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length;
+  choices[index].focus();
+  event.preventDefault();
+});
+
+document.addEventListener('keydown', event => {
+  if (event.target.closest?.('.workbench-terminal-emulator')) return;
+  if (event.key === 'Escape' && activeSpeedMenu) {
+    activeSpeedMenu.close(true);
+    event.preventDefault();
+    return;
+  }
+  if (event.defaultPrevented || window.convokeSettings.isCapturingShortcut() || document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+    if (event.target.closest?.('select:open')) return;
+    if (currentMenu) closeMenu(true);
+    else if (openChatContext) {
+      const trigger = openChatContext.trigger;
+      closeChatContext();
+      trigger.focus();
+    }
+    else if (window.convokeSettings.isOpen()) window.convokeSettings.close();
+    return;
+  }
+  const actions = {
+    settings: () => window.convokeSettings.open(),
+    search: () => window.convokeLibrary.openSearch(),
+    newChat: () => report(newChat()),
+    sidebar: () => setSidebar(!sidebarExpanded, true),
+    usage: () => window.convokeSettings.open('usage'),
+  };
+  const action = Object.keys(actions).find(id => matchesShortcut(id, event));
+  if (action) {
+    event.preventDefault();
+    actions[action]();
+  }
+});
+
+window.addEventListener('resize', closeChatContext);
+document.addEventListener('visibilitychange', scheduleMenuWarmups);
+byId('sidebar').querySelector('.sidebar-scroll').addEventListener('scroll', closeChatContext);
+
+dictation = window.convokeDictation.attach({
+  input: prompt, button: byId('dictate'), onState: adjustPrompt,
+  onError: error => showError(errorMessage(error)),
+});
+window.addEventListener('beforeunload', () => dictation.dispose());
+
+const sidebarResize = window.convokeSidebarResize(app, byId('sidebar-resize'));
+setSidebar(sidebarExpanded);
+window.convokeAppearance.apply();
+window.convokeSettings.setup({
+  onOpen: () => showSettings(true), onClose: () => showSettings(false), onPreferences: applyPreferences,
+  renderUsage: (host, options) => window.convokeUsage.renderOverview(host, state, options),
+  renderAnalytics: host => window.convokeAnalytics.render(host, state), hideAnalytics: host => window.convokeAnalytics.hide(host),
+  shortcutActions, getProject: currentProject,
+});
+render();
+
+if (api) {
+  api.onProviderState?.(acceptProviderState);
+  api.onState(snapshot => {
+    updateSequence++;
+    started = true;
+    acceptState(snapshot);
+  });
+  report((async () => {
+    const sequence = updateSequence;
+    const snapshot = await api.getState();
+    if (sequence !== updateSequence) return;
+    started = true;
+    acceptState(snapshot, sequence);
+  })());
+} else {
+  render();
+  showError('Convoke’s desktop connection is unavailable.');
+}

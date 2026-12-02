@@ -1,0 +1,518 @@
+'use strict';
+
+const { collectAttachments } = require('../attachments');
+
+const { randomUUID } = require('node:crypto');
+const { agentUrl } = require('../providers/desktop-tools');
+const { parseVerdict } = require('../action-approvals');
+const { requestsComputerUse, requestsPointerOnly, isComputerAction } = require('./computer-turn');
+
+const usageFields = [
+  'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
+  'reasoningTokens', 'totalTokens', 'reportedCostUsd',
+];
+const maxNewWorkers = 4;
+const inputMarker = '[[CONVOKE_NEEDS_INPUT]]';
+const browserMarker = '[[CONVOKE_OPEN_BROWSER]]';
+const browserInstructions = 'When the user needs to see a specific public web page or localhost preview, you may put ' +
+  browserMarker + ' followed by a space and its absolute HTTP or HTTPS URL on the first line. ' +
+  'Convoke requests any required approval and opens the page in a visible browser tab. Continue with your normal reply. ' +
+  'Never use this marker for optional links or claim you inspected the opened page.';
+const replyInstructions = 'When you need a specific answer from the user before you can proceed, put ' +
+  inputMarker + ' alone on the first line, then ask for the missing information. Use plain text or Markdown for all other replies, including optional follow-up questions.';
+
+function readReply(text) {
+  const newline = text.indexOf('\n');
+  if (newline !== -1) {
+    const first = text.slice(0, newline).trim();
+    const body = text.slice(newline + 1).trimStart();
+    if (first === inputMarker) return { text: body, requiresInput: true };
+    if (first.startsWith(browserMarker + ' ')) {
+      return { text: body, browserUrl: first.slice(browserMarker.length).trim() };
+    }
+  }
+  return { text };
+}
+
+function addUsage(current, received) {
+  const next = { ...current };
+  for (const field of usageFields) {
+    const value = received?.[field];
+    if (Number.isFinite(value) && value >= 0) next[field] = (next[field] ?? 0) + value;
+  }
+  return next;
+}
+
+function abortError() {
+  const error = new Error('Run cancelled.');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
+}
+
+// Stop waiting even if a provider is still shutting down its child process.
+async function interruptible(signal, operation) {
+  if (!signal) return operation();
+  if (signal.aborted) throw abortError();
+  let onAbort;
+  const interrupted = new Promise((_, reject) => {
+    onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([interrupted, operation()]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+function nonempty(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function needsPlanning(text, workers, attachments) {
+  if (workers.length || attachments.length) return true;
+  const greeting = /^(?:hi|hello|hey)(?: there)?[.!?]*$/i;
+  const thanks = /^(?:thanks|thank you)(?: so much| very much| a lot)?[.!]*$/i;
+  return !greeting.test(text.trim()) && !thanks.test(text.trim());
+}
+
+function validateModel(catalog, selection) {
+  const provider = catalog.find(item => item.id === selection?.provider);
+  if (!provider) throw new Error(`Unknown provider '${selection?.provider ?? ''}'.`);
+  if (provider.installed === false) throw new Error(`Provider '${provider.id}' is not installed.`);
+  if (provider.authenticated === false) throw new Error(`Sign in to provider '${provider.id}'.`);
+  const model = provider.models?.find(item => item.id === selection.model && !item.creditOnly);
+  if (!model) {
+    throw new Error(`Model '${selection.model ?? ''}' is unavailable for provider '${provider.id}'.`);
+  }
+  if (selection.serviceTier && !model.serviceTiers?.some(tier => tier.id === selection.serviceTier)) {
+    throw new Error('The selected speed is unavailable for ' + model.id + '.');
+  }
+  if (selection.reasoningMode && !model.reasoningModes?.some(mode => mode.id === selection.reasoningMode)) {
+    throw new Error('The selected reasoning mode is unavailable for ' + model.id + '.');
+  }
+}
+
+function workerConfig(worker) {
+  const { id, label, provider, model, instructions, reasoningMode, serviceTier } = worker;
+  return { id, label, provider, model, instructions, ...(serviceTier && { serviceTier }), ...(reasoningMode ? { reasoningMode } : {}) };
+}
+
+function plannerPrompt(context, manual, reusable, catalog, requestTitle, desktopAllowed, previousComputerTurn) {
+  const models = catalog
+    .filter(item => item.installed !== false && item.authenticated !== false && item.models?.length)
+    .map(item => ({
+      provider: item.id,
+      models: item.models.filter(model => !model.creditOnly).map(model => ({
+        id: model.id, reasoningModes: (model.reasoningModes ?? []).map(mode => mode.id),
+      })),
+    }));
+  return [
+    'You are the lead agent in Convoke. Design the worker roster for this turn.',
+    'Your only task in this call is planning. Do not carry out the actual request or modify files.',
+    'Return one JSON object with an "agents" array. Each entry must contain label, instructions, provider, and model as strings.',
+    ...(requestTitle ? ['Also return a "title" string of two to six words naming the topic of this conversation.'] : []),
+    'Use a configured worker id to customize that worker. Omitted configured workers will still run. For a new worker omit id.',
+    ...(desktopAllowed ? [
+      'For a request to operate the local desktop, including a continuation, return "computerUse": true and "agents": []. The agent speaking with the user handles the entire operation itself, including inspecting the display, locating targets and choosing coordinates. Never assign any of that work to a worker.',
+      ...(previousComputerTurn ? ['The immediately preceding turn involved local desktop operation. Its private details are omitted from planning.'] : []),
+    ] : []),
+    ...(reusable.size ? [
+      'Use a previously dispatched worker id to assign that worker new work. Keep its existing name and model selection. Previously dispatched workers run again only if you select them. Reuse an earlier result directly when it already answers the request.',
+      'Previously dispatched workers available to reuse\n' + JSON.stringify([...reusable.values()].map(worker =>
+        workerConfig({ ...worker, label: excerpt(worker.label, 100), instructions: undefined }))),
+    ] : []),
+    `Select at most ${maxNewWorkers} previous or new workers in addition to configured workers. Use an empty array for a simple request that the lead can answer alone.`,
+    'Use only the provider/model pairs supplied below. Give distinct assignments grounded in the request. Assign non-overlapping file ownership if workers will edit files.',
+    'Respect the existing worker assignments and the user’s model preferences.',
+    'For a new worker you may give a reasoningMode from the corresponding list. Keep an existing worker’s explicitly selected model and reasoning mode.', 
+    'Available models\n' + JSON.stringify(models),
+    'Configured workers\n' + JSON.stringify(manual.map(workerConfig)),
+    context,
+  ].join('\n\n');
+}
+
+function applyPlan(raw, manual, reusable, catalog, desktopAllowed) {
+  let json = raw.trim();
+  const fenced = /^`{3}(?:json)?\s*\n([\s\S]*?)\n\s*`{3}$/i.exec(json);
+  if (fenced) json = fenced[1];
+  const plan = JSON.parse(json);
+  if (!Array.isArray(plan?.agents)) throw new Error('The plan must contain an agents array.');
+  if (desktopAllowed && plan.computerUse === true) return { workers: [], title: plan.title, computerUse: true };
+  const workers = new Map(manual.map(worker => [worker.id, worker]));
+  const seen = new Set();
+  let added = 0;
+  for (const entry of plan.agents) {
+    if (!nonempty(entry?.label) || !nonempty(entry.instructions)) {
+      throw new Error('Each planned worker needs a label and instructions.');
+    }
+    const existing = workers.get(entry.id);
+    const previous = reusable.get(entry.id);
+    if (entry.id != null && ((!existing && !previous) || seen.has(entry.id))) {
+      throw new Error('The plan contains an unknown or repeated worker id.');
+    }
+    const selection = previous || ((existing?.reasoningMode || existing?.serviceTier) ? existing : entry);
+    validateModel(catalog, selection);
+    if (!existing && ++added > maxNewWorkers) throw new Error('The plan exceeds the new worker limit.');
+    const id = existing?.id ?? previous?.id ?? randomUUID();
+    seen.add(id);
+    let instructions = entry.instructions.trim();
+    if (existing?.instructions && existing.instructions.trim() !== instructions) {
+      instructions = existing.instructions + '\n\nLead assignment for this turn\n' + instructions;
+    }
+    workers.set(id, workerConfig({ id, label: previous?.label ?? entry.label.trim(), provider: selection.provider,
+      model: selection.model, reasoningMode: selection.reasoningMode, serviceTier: previous?.serviceTier ?? existing?.serviceTier, instructions }));
+  }
+  return { workers: [...workers.values()], title: plan.title };
+}
+
+const { bytes, compactHistory, excerpt } = require('./context');
+const { isContextOverflow } = require('../providers/context-overflow');
+
+function createOrchestrator({ providers, openBrowser, getInstructions = () => '' }) {
+  const observedWindows = new Map();
+  async function run({ lead, workers = [], autoDelegate = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
+    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, safetyReviewer,
+    collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree }) {
+    if (!nonempty(text) && attachments.length) text = 'Review the attached files.';
+    if (!nonempty(text)) throw new Error('Enter a message to run.');
+    const turnAttachments = collectAttachments(attachments, history);
+    const personalInstructions = collaboration ? '' : getInstructions(text);
+    if (signal?.aborted) throw abortError();
+    const catalog = providerCatalog ?? await interruptible(signal, () => providers.list());
+    const localDesktop = desktopAllowed && !collaboration;
+    const previousComputerTurn = history.at(-1)?.computerUse === true;
+    const desktopPointerOnly = localDesktop && requestsPointerOnly(text);
+    let computerTurn = localDesktop && requestsComputerUse(text, previousComputerTurn);
+    const turnWorkers = computerTurn || directWorker ? [] : workers;
+    const planTurn = autoDelegate && !computerTurn && !directWorker && needsPlanning(text, turnWorkers, attachments);
+    validateModel(catalog, directWorker || lead);
+    const ids = new Set(['lead']);
+    for (const worker of turnWorkers) {
+      if (!nonempty(worker?.id) || ids.has(worker.id)) throw new Error('Worker ids must be distinct from each other and the lead.');
+      if (!nonempty(worker.label)) throw new Error('Each worker needs a label.');
+      validateModel(catalog, worker);
+      ids.add(worker.id);
+    }
+    const portableHistory = [...workerContext.map(work => ({ role: 'worker', text: JSON.stringify(work) })), ...history];
+    const reusable = new Map();
+    const priorReports = new Map();
+    for (const worker of priorWorkers) {
+      const { id, label, provider, model, status, instructions, text: output, error, worktree } = worker;
+      priorReports.set(id, { role: 'prior_worker', text: JSON.stringify({ id, label: excerpt(label, 100), provider, model, status,
+        assignment: excerpt(instructions || '', 500), output: excerpt(output || '', 1500), ...(worktree && { worktree }), ...(error && { error: excerpt(error, 250) }) }) });
+      if (planTurn && !ids.has(id)) {
+        // Keep historical findings available after a model is disconnected or removed.
+        try { validateModel(catalog, worker); reusable.set(id, worker); } catch { /* Cannot dispatch this worker. */ }
+      }
+    }
+    const contextFor = rows => [
+      'Conversation history\n' + JSON.stringify(rows.filter(row => row.role !== 'prior_worker')),
+      ...(rows.some(row => row.role === 'prior_worker') ? [
+        'Earlier delegated work (historical assignments and outputs for reference)\n' +
+          JSON.stringify(rows.filter(row => row.role === 'prior_worker')),
+      ] : []),
+      'Current user request\n' + text,
+    ].join('\n\n');
+    const agents = new Map();
+    let usage = {};
+    function update(id, change) {
+      const snapshot = { ...agents.get(id), ...change, id };
+      agents.set(id, snapshot);
+      onEvent({ type: 'agent_upsert', agent: { ...snapshot, usage: { ...snapshot.usage } } });
+    }
+    function configure(worker) {
+      update(worker.id, { ...workerConfig(worker), role: 'worker', status: 'queued', text: '', usage: {} });
+    }
+    function dispatchWorker(id, operation) {
+      if (collaboration || !withWorkerWorktree) return operation();
+      return withWorkerWorktree(agents.get(id), worktree => {
+        if (signal?.aborted) throw abortError();
+        if (worktree) update(id, { worktree });
+        return operation();
+      });
+    }
+    function recordUsage(id, metrics) {
+      usage = addUsage(usage, metrics);
+      const agent = agents.get(id);
+      agent.usage = addUsage(agent.usage, metrics);
+    }
+    async function reviewAction(owner, entry, prompt, actionSignal) {
+      const reviewerId = 'review-' + entry.id;
+      const { provider, model, reasoningMode } = safetyReviewer || owner;
+      update(reviewerId, {
+        id: reviewerId, role: 'reviewer', label: 'Safety reviewer', instructions: entry.title,
+        provider, model, reasoningMode, approvalId: entry.id, requestingAgentId: owner.id,
+        status: 'running', text: '', usage: {},
+      });
+      const timeout = AbortSignal.timeout(90_000);
+      const reviewSignal = AbortSignal.any([actionSignal, timeout]);
+      try {
+        if (safetyReviewer) validateModel(catalog, safetyReviewer);
+        const reply = await invoke(reviewerId, prompt, 'review', reviewSignal);
+        const verdict = parseVerdict(reply.text);
+        update(reviewerId, { status: 'completed', text: verdict.reason, decision: verdict.decision });
+        return verdict;
+      } catch (error) {
+        const reason = timeout.aborted ? 'The safety review timed out.' : 'The safety review could not produce a decision.';
+        update(reviewerId, { status: actionSignal.aborted ? 'cancelled' : 'failed', text: reason,
+          error: error.message, decision: 'ask' });
+        return { decision: 'ask', reason };
+      }
+    }
+    function approve(agent, action, actionSignal) {
+      if (actionSignal.aborted) return false;
+      if (!requestAction) return accessMode === 'full' && !action.requireUser;
+      if (isComputerAction(action.kind)) computerTurn = true;
+      return requestAction({ agent, action, signal: actionSignal,
+        review: (entry, prompt) => computerTurn
+          ? { decision: 'ask', reason: 'Review this action directly to keep the desktop task with your selected agent.' }
+          : reviewAction(agent, entry, prompt, actionSignal) });
+    }
+    async function invoke(id, prompt, phase, callSignal = signal) {
+      const agent = agents.get(id);
+      const callCwd = agent.worktree?.cwd || cwd;
+      const reviewing = phase === 'review';
+      const internal = reviewing || phase === 'planning';
+      const lifetime = new AbortController();
+      const actionSignal = callSignal ? AbortSignal.any([callSignal, lifetime.signal]) : lifetime.signal;
+      const modelKey = JSON.stringify([agent.provider, agent.model]);
+      const model = catalog.find(item => item.id === agent.provider)?.models?.find(item => item.id === agent.model);
+      const reasoningMode = phase === 'planning' && model?.reasoningModes?.some(mode => mode.id === 'low') ? 'low' : agent.reasoningMode;
+      const contextWindow = observedWindows.get(modelKey) || model?.contextWindow;
+      let canReplay = true;
+      const call = { callId: randomUUID(), provider: agent.provider, model: agent.model, phase };
+      if (agent.serviceTier) call.serviceTier = agent.serviceTier;
+      if (reasoningMode) call.reasoningMode = reasoningMode;
+      if (callSignal?.aborted) throw abortError();
+      onEvent({ type: 'agent_event', agentId: id, event: { type: 'provider_call_started', ...call, cwd: callCwd } });
+      let stream = '';
+      let open = true;
+      let readingPrefix = true;
+      const receive = event => {
+        if (!open || callSignal?.aborted || !event) return;
+        if (event.type === 'context_window' && Number.isSafeInteger(event.tokens) && event.tokens > 0) observedWindows.set(modelKey, event.tokens);
+        if (!['context_window', 'usage', 'status'].includes(event.type) || event.type === 'status' && !/^Connected to /.test(event.text || '')) canReplay = false;
+        if (event.type === 'text_delta' && typeof event.text === 'string') {
+          stream += event.text;
+          if (!internal) {
+            let visible = event.text;
+            if (readingPrefix) {
+              // A provider can split the protocol marker anywhere, including between CR and LF.
+              const pending = stream.trimStart();
+              if (!stream.includes('\n') && (inputMarker.startsWith(pending) || stream.trim() === inputMarker ||
+                browserMarker.startsWith(pending) || (pending.startsWith(browserMarker + ' ') && pending.length < 2100))) return;
+              readingPrefix = false;
+              visible = readReply(stream).text;
+            }
+            if (visible) {
+              agent.text += visible;
+              onEvent({ type: 'text_delta', agentId: id, text: visible });
+            }
+          }
+        } else {
+          onEvent({ type: 'agent_event', agentId: id, event: { ...event, ...call } });
+        }
+      };
+      let metrics;
+      let status = 'completed';
+      let message;
+      try {
+        const buildPrompt = rows => {
+          const body = typeof prompt === 'function' ? prompt(contextFor(rows)) : prompt;
+          return internal ? body : [replyInstructions, personalInstructions,
+            agent.worktree && 'Work only in your assigned Git worktree. It starts at the project’s committed HEAD on first use and retains your changes on later turns. Keep edits and commits on your assigned branch.\n' + JSON.stringify(agent.worktree),
+            openBrowser && !collaboration && phase !== 'worker' ? browserInstructions : '', body].filter(Boolean).join('\n\n');
+        };
+        const send = (preparedPrompt, files) => interruptible(callSignal, () => providers.run({
+          provider: agent.provider, model: agent.model, reasoningMode, serviceTier: agent.serviceTier,
+          prompt: preparedPrompt,
+          ...(!internal && phase !== 'worker' && files.length && { attachments: files }),
+          cwd: callCwd, signal: callSignal, onEvent: receive,
+          accessMode: internal || collaboration ? 'ask' : accessMode, toolsDisabled: reviewing || collaboration,
+          ...(!internal && !collaboration && { approveAction: (action, toolSignal) => {
+            canReplay = false;
+            return approve(agent, action, toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal);
+          } }),
+          sessionInfo: {
+            ...call, agentId: id, agentLabel: agent.label,
+            conversationId: sessionIdentity.conversationId, runId: sessionIdentity.runId,
+            desktopAllowed: localDesktop && !internal && phase !== 'worker',
+            ...(desktopPointerOnly && !internal && phase !== 'worker' && { desktopPointerOnly }),
+          },
+        }));
+        const earlier = phase === 'worker' ? [priorReports.get(id)].filter(Boolean)
+          : ['planning', 'direct', 'synthesis'].includes(phase) ? [...priorReports.values()].reverse() : [];
+        const permittedHistory = phase === 'planning' || phase === 'worker'
+          ? portableHistory.filter(row => !row.computerUse) : portableHistory;
+        const sourceRows = earlier.length ? [...permittedHistory, ...earlier] : permittedHistory;
+        let rows = sourceRows;
+        let prepared = buildPrompt(rows);
+        // Estimate text at three UTF-8 bytes per token, with room for tools and the reply.
+        let budget = bytes(JSON.stringify(rows));
+        const canCompact = typeof prompt === 'function' && rows.length > 0;
+        const compact = () => {
+          rows = compactHistory(sourceRows, budget);
+          prepared = buildPrompt(rows);
+          onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'status', text: 'Compacted earlier conversation history for this model.' } });
+        };
+        if (canCompact && contextWindow > 0 && bytes(prepared) > contextWindow * 2.4) {
+          budget = Math.max(0, Math.floor(contextWindow * 2.4) - bytes(buildPrompt([])));
+          compact();
+        }
+        let result;
+        for (;;) {
+          try {
+            const files = rows === sourceRows ? turnAttachments : collectAttachments(attachments, rows);
+            result = await send(prepared, files);
+            break;
+          }
+          catch (error) {
+            if (callSignal?.aborted || !canCompact || !rows.length || !canReplay || !isContextOverflow(error)) throw error;
+            recordUsage(id, error.usage);
+            onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'provider_call_finished',
+              status: 'failed', text: error.message, usage: addUsage({}, error.usage) } });
+            call.callId = randomUUID();
+            onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'provider_call_started', cwd: callCwd } });
+            budget = Math.floor(Math.min(budget, bytes(JSON.stringify(rows))) / 3);
+            compact();
+          }
+        }
+        metrics = result?.usage;
+        const answer = nonempty(result?.text) ? result.text : stream;
+        const reply = internal ? { text: answer } : readReply(answer);
+        if (!nonempty(reply.text) || reply.text.trim() === inputMarker) throw new Error(`Provider '${agent.provider}' returned an empty response.`);
+        return reply;
+      } catch (error) {
+        metrics ??= error?.usage;
+        status = callSignal?.aborted ? 'cancelled' : 'failed';
+        message = error?.message || String(error);
+        throw error;
+      } finally {
+        open = false;
+        lifetime.abort();
+        recordUsage(id, metrics);
+        const event = { type: 'provider_call_finished', ...call, status, usage: addUsage({}, metrics) };
+        if (message) event.text = message;
+        onEvent({ type: 'agent_event', agentId: id, event });
+      }
+    }
+
+    async function answerUser(id, prompt, phase) {
+      const { browserUrl, ...reply } = await invoke(id, prompt, phase);
+      if (browserUrl && openBrowser && !collaboration && !signal?.aborted) {
+        try {
+          const { loopback, href } = agentUrl(browserUrl);
+          const url = new URL(href);
+          const agent = agents.get(id);
+          const allowed = await approve(agent, { kind: 'browser', title: 'Open website', details: browserUrl, cwd: agent.worktree?.cwd || cwd,
+            requireUser: loopback, autoEligible: !loopback && url.protocol === 'https:' && !url.username && !url.password &&
+              !url.search && !url.hash && text.split(/\s+/).includes(browserUrl) }, signal || new AbortController().signal);
+          if (signal?.aborted) throw abortError();
+          if (allowed) {
+            await openBrowser({ conversationId: sessionIdentity.conversationId, url: browserUrl, signal });
+            onEvent({ type: 'browser_opened', agentId: id, url: browserUrl });
+          } else {
+            reply.text += '\n\nOpening the website was declined.';
+            onEvent({ type: 'browser_open_error', agentId: id, url: browserUrl, text: 'Opening this website was declined.' });
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          onEvent({ type: 'browser_open_error', agentId: id, url: browserUrl, text: error.message });
+        }
+      }
+      update(id, { status: reply.requiresInput ? 'waiting_for_input' : 'completed', ...reply });
+      return { ...reply, usage };
+    }
+
+    let roster = turnWorkers.map(workerConfig);
+    if (computerTurn) onEvent({ type: 'computer_use_turn' });
+    if (directWorker) update(directWorker.id, {
+      ...workerConfig(directWorker), role: 'worker', status: 'running', text: '', usage: {},
+    });
+    else update('lead', {
+      label: 'Lead', role: 'lead', provider: lead.provider, model: lead.model, reasoningMode: lead.reasoningMode, ...(lead.serviceTier && { serviceTier: lead.serviceTier }),
+      instructions: '', status: planTurn ? 'planning' : 'running', text: '', usage: {},
+    });
+    try {
+      if (directWorker) {
+        const prompt = context => [
+          'You are ' + JSON.stringify(directWorker.label) + ', speaking directly with the user in your own Convoke chat. Answer the current request yourself.',
+          'Your configured assignment\n' + (directWorker.instructions || ''),
+          context,
+        ].join('\n\n');
+        return await dispatchWorker(directWorker.id, () => answerUser(directWorker.id, prompt, 'agent_chat'));
+      }
+      if (planTurn) {
+        const { text: raw } = await invoke('lead', context => plannerPrompt(context, roster, reusable, catalog, requestTitle, localDesktop, previousComputerTurn), 'planning');
+        try {
+          const { workers: planned, title, computerUse } = applyPlan(raw, roster, reusable, catalog, localDesktop);
+          if (computerUse) {
+            computerTurn = true;
+            onEvent({ type: 'computer_use_turn' });
+          }
+          roster = planned;
+          if (requestTitle && nonempty(title)) onEvent({ type: 'chat_title', text: title });
+        } catch (error) {
+          onEvent({ type: 'agent_event', agentId: 'lead', event: {
+            type: 'warning', text: 'Using the existing roster because the proposed plan was invalid. ' + error.message,
+          } });
+        }
+        update('lead', { status: 'running' });
+      }
+      for (const worker of roster) configure(worker);
+      const reports = await Promise.all(roster.map(async worker => {
+        if (signal?.aborted) throw abortError();
+        update(worker.id, { status: 'running' });
+        const assignment = worker.instructions || 'Complete the part of the user request that applies to your role.';
+        onEvent({ type: 'agent_assignment', agentId: worker.id, senderAgentId: 'lead', text: assignment });
+        const reportSource = { ...workerConfig(worker), instructions: assignment };
+        const prompt = context => [
+          `Convoke has dispatched you as the worker named ${JSON.stringify(worker.label)}. Your response will be delivered to the lead.`,
+          'The quoted conversation below is background from the lead. The lead handles requests to ask workers, coordinate them, or combine their results. Other workers receive their own assignments.',
+          'Background conversation\n' + JSON.stringify(context),
+          'Worker assignment\n' + assignment,
+          'Perform only your own assignment now. Use relevant details from the background. Return your finding or work product directly. Mention a limitation only if it prevented your own assigned work.',
+        ].join('\n\n');
+        try {
+          const report = await dispatchWorker(worker.id, () => invoke(worker.id, prompt, 'worker'));
+          update(worker.id, { status: 'completed', text: report.text });
+          const { worktree } = agents.get(worker.id);
+          return { ...reportSource, status: 'completed', ...report, ...(worktree && { worktree }) };
+        } catch (error) {
+          if (signal?.aborted) throw abortError();
+          const message = error?.message || String(error);
+          update(worker.id, { status: 'failed', error: message });
+          const { worktree, text: partialText } = agents.get(worker.id);
+          return { ...reportSource, status: 'failed', error: message, partialText, ...(worktree && { worktree }) };
+        }
+      }));
+      const prompt = context => reports.length
+        ? [
+          'You are the lead in Convoke. The app has already dispatched the workers for this turn and collected the following results. Your remaining task is to deliver the final answer.',
+          'Conversation and original request\n' + JSON.stringify(context),
+          'Worker reports in roster order\n' + JSON.stringify(reports),
+          ...(reports.some(report => report.worktree) ? ['Worker changes stay in the reported branch and worktree. Identify the branch and path when reporting file changes. Distinguish uncommitted files from commits, and integrate changes only when the user asks.'] : []),
+          'Each entry records an actual worker call, its assignment and its outcome. For completed calls, read the returned text and use the concrete finding. A worker’s comments about whether it can dispatch other workers do not describe the outcome of these calls.',
+          'If a report has requiresInput set to true, check whether the conversation or the other reports already provide the answer. Ask the user only if you still need their input.',
+          'Answer the original request now. If the user asked you to consult the team, provide the answers already obtained, attributed as requested. Reconcile discrepancies and identify missing deliverables only when the reports show a gap.',
+        ].join('\n\n')
+        : 'You are the lead in Convoke. Respond directly to the current user request.\n\n' + context;
+      return await answerUser('lead', prompt, reports.length ? 'synthesis' : 'direct');
+    } catch (cause) {
+      const cancelled = signal?.aborted === true;
+      const error = cancelled ? abortError() : new Error(cause?.message || String(cause), { cause });
+      for (const agent of agents.values()) {
+        if (agent.status === 'completed' || agent.status === 'failed') continue;
+        const status = cancelled || (!directWorker && agent.role === 'worker') ? 'cancelled' : 'failed';
+        update(agent.id, { status, ...(status === 'failed' ? { error: error.message } : {}) });
+      }
+      error.usage = usage;
+      throw error;
+    }
+  }
+  return { run };
+}
+
+module.exports = { createOrchestrator };

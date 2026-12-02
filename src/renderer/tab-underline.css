@@ -1,0 +1,14 @@
+.tab-underline {
+  position: absolute;
+  bottom: 2px;
+  left: 0;
+  width: 1px;
+  height: 2px;
+  background: var(--ink);
+  pointer-events: none;
+  transform-origin: left center;
+}
+.docking-chat-tab .tab-underline { visibility: hidden; }
+@media (forced-colors: active) {
+  .tab-underline { forced-color-adjust: none; background: Highlight; }
+}

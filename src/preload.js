@@ -1,0 +1,45 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+const methods = [
+  'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'createProject', 'renameProject', 'setConversationPinned',
+  'moveConversation', 'renameConversation', 'updateSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'chooseFolder',
+  'listProviderConversations', 'importProviderConversations',
+  'exportConversation', 'openExternal', 'copyText', 'transcribeAudio', 'readAloud', 'stopReadAloud',
+  'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow',
+  'getComputerControlState', 'stopComputerControl',
+  'archiveConversation', 'deleteConversation', 'resolveActionApproval',
+  'siteIcon',
+  'stageAttachment', 'discardAttachment', 'attachmentPreview', 'activityScreenshot',
+  'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
+  'providerOptions', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
+  'gitStatus', 'gitDiff', 'createWorktree', 'pullRequest', 'mergeBranch', 'pushBranch', 'toolsState',
+  'terminalOpen', 'terminalRun', 'terminalStop', 'terminalClose', 'terminalRename', 'terminalRead', 'terminalInput', 'terminalResize',
+  'browserOpen', 'browserFocus', 'browserClose', 'browserNavigate', 'browserViewport',
+  'liveRoomState', 'liveRoomAddresses', 'liveRoomHost', 'liveRoomJoin', 'liveRoomLeave',
+  'liveRoomSend', 'liveRoomContribute', 'liveRoomRequestWorker', 'liveRoomTakeInvite',
+  'remoteControlState', 'remoteControlSetEnabled',
+];
+
+const api = Object.fromEntries(methods.map(method => [
+  method, payload => ipcRenderer.invoke('convoke:' + method, payload),
+]));
+
+function subscribe(channel, callback) {
+  if (typeof callback !== 'function') throw new TypeError('A state callback is required.');
+  const listener = (_event, state) => callback(state);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
+api.onState = callback => subscribe('convoke:state', callback);
+api.onProviderState = callback => subscribe('convoke:provider-state', callback);
+api.onWindowState = callback => subscribe('convoke:window-state', callback);
+api.onComputerControlState = callback => subscribe('convoke:computer-control-state', callback);
+api.onWorkbenchChange = callback => subscribe('convoke:workbench-change', callback);
+api.onLocalProgress = callback => subscribe('convoke:local-progress', callback);
+api.onLiveRoomState = callback => subscribe('convoke:live-room-state', callback);
+api.onLiveRoomInvite = callback => subscribe('convoke:live-room-invite', callback);
+api.onLiveRoomError = callback => subscribe('convoke:live-room-error', callback);
+api.onRemoteControlState = callback => subscribe('convoke:remote-control-state', callback);
+
+contextBridge.exposeInMainWorld('convoke', api);

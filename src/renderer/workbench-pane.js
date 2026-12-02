@@ -1,0 +1,1639 @@
+'use strict';
+
+window.convokeWorkbench = (() => {
+  const api = window.convoke;
+  const initialOrder = ['files', 'git', 'agents', 'terminals', 'browsers', 'remote-control'];
+  const tabNames = { files: 'Files', git: 'Git', agents: 'Agents', terminals: 'Terminals', browsers: 'Browser', 'remote-control': 'Remote Control' };
+  const tabIcons = { files: 'folder', git: 'branch', agents: 'agents', terminals: 'terminal', browsers: 'browser', 'remote-control': 'phone' };
+  const remoteStartupMessages = {
+    listening: 'Opening the phone connection…',
+    'starting-relay': 'Connecting to the Internet relay…',
+    'checking-route': 'Checking that the phone link is reachable…',
+  };
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const buttons = new Map();
+  const panels = new Map();
+  const animations = new Map();
+  const selectedTerminals = new Map();
+  const pending = new Set();
+  let order = storedOrder();
+  let selected = 'files';
+  let docked = new Set();
+  let layoutConversationId;
+  let host;
+  let strip;
+  let showUnderline;
+  let live;
+  let returnHint;
+  let returnSlot;
+  let returnIndex = null;
+  let terminalView;
+  let browserView;
+  let gitView;
+  let remoteView;
+  let detailsDialog;
+  let scope;
+  let tools;
+  let git;
+  let toolRequest = 0;
+  let gitRequest = 0;
+  let toolRefreshTimer;
+  let terminalRefreshFrame;
+  let drag;
+  let ignoredClick;
+  let viewportSignature;
+  let viewportRequest;
+
+  function storedOrder() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('convoke.workbenchOrder'));
+      if (Array.isArray(saved)) return [...new Set([...saved.filter(id => initialOrder.includes(id)), ...initialOrder])];
+    } catch { /* Preferences may be unavailable. */ }
+    return [...initialOrder];
+  }
+
+  function saveOrder() {
+    try { localStorage.setItem('convoke.workbenchOrder', JSON.stringify(order)); }
+    catch { /* Preferences may be unavailable. */ }
+  }
+
+  function node(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text != null) element.textContent = text;
+    return element;
+  }
+
+  function glyph(name) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('aria-hidden', 'true');
+    if (name === 'browser' || name === 'branch') {
+      svg.setAttribute('viewBox', '0 0 24 24');
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', name === 'browser'
+        ? 'M3.5 6.5h17v12h-17zM3.5 10.5h17M7 8.5h.01m3 0h.01'
+        : 'M6 8v8m0-3c.5-3 3.75-4 6.5-4H16M8 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm0 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM20 9a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z');
+      svg.append(path);
+    } else {
+      const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      use.setAttribute('href', '#i-' + name);
+      svg.append(use);
+    }
+    return svg;
+  }
+
+  function button(label, image, handler, className = 'icon-button compact', visibleLabel = false) {
+    const control = node('button', className);
+    control.type = 'button';
+    control.title = label;
+    control.setAttribute('aria-label', label);
+    if (image) control.append(glyph(image));
+    if (visibleLabel) control.append(node('span', '', label));
+    if (handler) control.addEventListener('click', handler);
+    return control;
+  }
+
+  function message(element, error) {
+    const text = error ? String(error.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : '';
+    element.textContent = text;
+    element.hidden = !text;
+  }
+
+  function errorNotice() {
+    const element = node('p', 'workbench-error');
+    element.hidden = true;
+    element.setAttribute('role', 'alert');
+    return element;
+  }
+
+  function request(method, payload = {}, conversationId = scope?.id) {
+    if (!conversationId) return Promise.reject(new Error('Start a chat to use workspace tools.'));
+    if (typeof api?.[method] !== 'function') return Promise.reject(new Error('This workspace tool is unavailable.'));
+    return api[method]({ conversationId, ...payload });
+  }
+
+  function guarded(key, notice, operation) {
+    if (pending.has(key)) return;
+    pending.add(key);
+    message(notice, null);
+    void Promise.resolve().then(operation).catch(error => message(notice, error)).finally(() => pending.delete(key));
+  }
+
+  function mount() {
+    host = document.getElementById('workspace-panel');
+    const filesSection = document.getElementById('workspace-files')?.closest('.workspace-panel-section');
+    const agentsSection = document.getElementById('workspace-agents')?.closest('.workspace-panel-section');
+    if (!host || !filesSection || !agentsSection) return false;
+    host.classList.add('workbench');
+    strip = node('div', 'workbench-tabs');
+    showUnderline = window.convokeTabUnderline(strip);
+    strip.setAttribute('role', 'tablist');
+    strip.setAttribute('aria-label', 'Workspace tools');
+    returnHint = node('span', 'workbench-return-hint', 'Move to sidebar');
+    returnHint.hidden = true;
+    returnHint.setAttribute('aria-hidden', 'true');
+    returnSlot = node('span', 'workbench-tab workbench-return-slot');
+    returnSlot.hidden = true;
+    returnSlot.setAttribute('aria-hidden', 'true');
+    live = node('p', 'sr-only');
+    live.setAttribute('role', 'status');
+    terminalView = makeTerminalView();
+    browserView = makeBrowserView();
+    gitView = makeGitView();
+    remoteView = makeRemoteControlView();
+    const children = {
+      files: filesSection, git: gitView.root, agents: agentsSection, terminals: terminalView.root,
+      browsers: browserView.root, 'remote-control': remoteView.root,
+    };
+    for (const id of initialOrder) {
+      const panel = node('div', 'workbench-tab-panel');
+      panel.id = 'workbench-panel-' + id;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', 'workbench-tab-' + id);
+      panel.append(children[id]);
+      panels.set(id, panel);
+      const tab = button(tabNames[id], tabIcons[id], event => {
+        if (ignoredClick === id && event.detail > 0) return;
+        selectTab(id);
+      }, 'workbench-tab', true);
+      tab.id = 'workbench-tab-' + id;
+      tab.dataset.tool = id;
+      tab.title = tabNames[id] + ' · Drag into the main tabs or a pane to dock. Ctrl+Alt+Left, Down or Right also docks.';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', panel.id);
+      tab.addEventListener('keydown', event => tabKey(event, id));
+      tab.addEventListener('pointerdown', event => startDrag(event, id));
+      tab.addEventListener('lostpointercapture', event => finishDrag(event, true));
+      tab.addEventListener('dragstart', event => event.preventDefault());
+      buttons.set(id, tab);
+    }
+    strip.append(...order.map(id => buttons.get(id)), returnHint, returnSlot);
+    host.replaceChildren(strip, ...panels.values(), live);
+    document.addEventListener('pointermove', moveDrag);
+    document.addEventListener('pointerup', event => finishDrag(event));
+    document.addEventListener('pointercancel', event => finishDrag(event, true));
+    window.addEventListener('blur', cancelDrag);
+    window.addEventListener('keydown', event => {
+      if (drag && event.key === 'Escape') {
+        cancelDrag();
+        event.preventDefault();
+      }
+    });
+    watchBrowserViewport();
+    api?.onRemoteControlState?.(remoteControlChanged);
+    api?.onWorkbenchChange?.(event => {
+      if (event?.conversationId !== scope?.id) return;
+      if (event.type === 'browser-open') {
+        selectTab('browsers');
+        void refreshTools();
+        return;
+      }
+      if (event.type === 'terminal') {
+        if (!terminalRefreshFrame) terminalRefreshFrame = requestAnimationFrame(() => {
+          terminalRefreshFrame = null;
+          void refreshTools();
+        });
+        return;
+      }
+      if (toolRefreshTimer) return;
+      toolRefreshTimer = setTimeout(() => {
+        toolRefreshTimer = null;
+        void refreshTools();
+      }, 45);
+    });
+    syncSidePanels();
+    return true;
+  }
+
+  function sideOrder() {
+    return order.filter(id => !docked.has(id));
+  }
+
+  function syncSidePanels() {
+    const ids = sideOrder();
+    if (!ids.includes(selected)) selected = ids[0];
+    host.classList.toggle('workbench-browser-open', selected === 'browsers');
+    host.classList.toggle('workbench-terminal-open', selected === 'terminals');
+    for (const [id, tab] of buttons) {
+      const panel = panels.get(id);
+      const isDocked = docked.has(id);
+      tab.hidden = isDocked;
+      tab.setAttribute('aria-selected', String(selected === id));
+      tab.tabIndex = selected === id ? 0 : -1;
+      panel.hidden = !isDocked && selected !== id;
+      if (isDocked) {
+        panel.removeAttribute('role');
+        panel.removeAttribute('aria-labelledby');
+      } else {
+        panel.setAttribute('role', 'tabpanel');
+        panel.setAttribute('aria-labelledby', tab.id);
+        if (panel.parentElement !== host) host.insertBefore(panel, live);
+      }
+    }
+    host.hidden = !ids.length && returnHint.hidden;
+    showUnderline(buttons.get(selected));
+  }
+
+  function setDockedTools(ids, conversationId) {
+    layoutConversationId = conversationId;
+    if (!strip || (docked.size === ids.size && [...docked].every(id => ids.has(id)))) return;
+    if (drag && ids.has(drag.id)) cancelDrag();
+    if (drag) drag.geometry = null;
+    const remoteWasVisible = remoteControlMayBeVisible();
+    docked = new Set(ids);
+    syncSidePanels();
+    if (scope?.id === conversationId && !tools && toolsMayBeVisible()) void refreshTools();
+    if (remoteView.id === conversationId && !remoteWasVisible && remoteControlMayBeVisible()) void refreshRemoteControl();
+  }
+
+  function getTool(id) {
+    const panel = panels.get(id);
+    if (panel) return { label: tabNames[id], panel, icon: () => glyph(tabIcons[id]) };
+  }
+
+  function selectTab(id, focus = false) {
+    if (!buttons.has(id)) return;
+    if (docked.has(id)) {
+      window.convokeAgentTabs?.openTool(id, focus);
+      return;
+    }
+    selected = id;
+    syncSidePanels();
+    if (focus) buttons.get(id).focus({ preventScroll: true });
+    void syncBrowserViewport();
+    if (scope?.id && id === 'git') void refreshGit();
+    if (scope?.id && (id === 'terminals' || id === 'browsers') && !tools) void refreshTools();
+    if (id === 'remote-control') void refreshRemoteControl();
+  }
+
+  function tabKey(event, id) {
+    const direction = { ArrowLeft: 0, ArrowDown: 1, ArrowRight: 2 }[event.key];
+    if (event.ctrlKey && event.altKey && direction !== undefined) {
+      event.preventDefault();
+      window.convokeAgentTabs?.dockTool(id, { pane: direction });
+      return;
+    }
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const ids = sideOrder();
+    const index = ids.indexOf(id);
+    const offset = event.key === 'ArrowLeft' ? -1 : 1;
+    if (event.altKey && event.key.startsWith('Arrow')) {
+      const target = Math.max(0, Math.min(ids.length - 1, index + offset));
+      if (index === target) return;
+      const left = tabPositions();
+      moveTab(id, target);
+      settleOrder(left);
+      return;
+    }
+    const next = event.key === 'Home' ? ids[0] : event.key === 'End' ? ids.at(-1) : ids[(index + offset + ids.length) % ids.length];
+    selectTab(next, true);
+  }
+
+  function tabPositions() {
+    return new Map(sideOrder().map(id => [id, buttons.get(id).getBoundingClientRect().left]));
+  }
+
+  function moveTab(id, target) {
+    const ids = sideOrder();
+    ids.splice(ids.indexOf(id), 1);
+    ids.splice(target, 0, id);
+    let index = 0;
+    order = order.map(name => docked.has(name) ? name : ids[index++]);
+  }
+
+  function placeReturnedTool(id, target) {
+    if (target === null || !docked.has(id)) return;
+    const ids = sideOrder();
+    const from = order.indexOf(id);
+    const previous = order.slice(0, from).filter(name => !docked.has(name)).length;
+    if (!ids.length || target === previous) return;
+    order.splice(from, 1);
+    const destination = target < ids.length ? order.indexOf(ids[target]) : order.indexOf(ids.at(-1)) + 1;
+    order.splice(destination, 0, id);
+    strip.append(...order.map(name => buttons.get(name)), returnHint, returnSlot);
+    saveOrder();
+  }
+
+  function animatePosition(id, delta) {
+    animations.get(id)?.cancel();
+    if (Math.abs(delta) < 1 || reducedMotion.matches) return;
+    const motion = buttons.get(id).animate(
+      [{ transform: 'translateX(' + delta + 'px)' }, { transform: 'translateX(0)' }],
+      { duration: 150, easing: 'cubic-bezier(.19,.63,.33,1)' }
+    );
+    animations.set(id, motion);
+  }
+
+  function settleOrder(position, reordered = true) {
+    const focused = strip.contains(document.activeElement) ? document.activeElement : null;
+    strip.classList.remove('reordering-workbench-tabs');
+    for (const [id, element] of buttons) {
+      animations.get(id)?.cancel();
+      element.style.translate = '';
+      element.classList.remove('dragging');
+    }
+    if (reordered) strip.append(...order.map(id => buttons.get(id)), returnHint, returnSlot);
+    for (const [id, left] of position) animatePosition(id, left - buttons.get(id).getBoundingClientRect().left);
+    if (focused) focused.focus({ preventScroll: true });
+    if (reordered) saveOrder();
+    showUnderline(buttons.get(selected));
+  }
+
+  function startDrag(event, id) {
+    if (event.button !== 0 || !event.isPrimary || drag) return;
+    const tab = buttons.get(id);
+    const bounds = tab.getBoundingClientRect();
+    drag = {
+      id, tab, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+      holdX: event.clientX - bounds.left, holdY: event.clientY - bounds.top,
+    };
+    tab.setPointerCapture(event.pointerId);
+  }
+
+  function onRail(x, y, bounds = strip.getBoundingClientRect()) {
+    return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
+  }
+
+  function previewReturn(active, x, y) {
+    if (!strip) return null;
+    const ids = sideOrder();
+    const hostHidden = !ids.length && !active;
+    if (host.hidden !== hostHidden) host.hidden = hostHidden;
+    const bounds = strip.getBoundingClientRect();
+    const target = active && onRail(x, y, bounds)
+      ? Math.floor((x - bounds.left) * (ids.length + 1) / bounds.width)
+      : null;
+    returnHint.hidden = !(active && !ids.length && target === null);
+    if (returnIndex !== target) {
+      const positions = active && !reducedMotion.matches ? tabPositions() : new Map();
+      for (const id of ids) animations.get(id)?.cancel();
+      returnIndex = target;
+      returnSlot.hidden = target === null;
+      strip.classList.toggle('workbench-return-target', target !== null);
+      if (target !== null) strip.insertBefore(returnSlot, buttons.get(ids[target]) ?? returnHint);
+      for (const [id, left] of positions) animatePosition(id, left - buttons.get(id).getBoundingClientRect().left);
+    }
+    return target;
+  }
+
+  function paintDrag(x, y, previewDock = true) {
+    const { tab, id } = drag;
+    if (!drag.started) {
+      drag.started = true;
+      for (const animation of animations.values()) animation.cancel();
+      strip.classList.add('reordering-workbench-tabs');
+      document.documentElement.classList.add('docking-chat-tab');
+      void syncBrowserViewport();
+    }
+    const bounds = strip.getBoundingClientRect();
+    const stayed = onRail(x, y, bounds);
+    if (!stayed) {
+      if (!drag.ghost) {
+        drag.ghost = node('div', 'chat-tab chat-tab-ghost');
+        drag.ghost.setAttribute('aria-hidden', 'true');
+        drag.ghost.append(glyph(tabIcons[id]), node('span', 'chat-tab-label', tabNames[id]));
+        document.body.append(drag.ghost);
+      }
+      if (drag.stayed !== false) {
+        drag.ghost.hidden = false;
+        tab.classList.add('chat-tab-source');
+      }
+      drag.stayed = false;
+      drag.ghost.style.transform = 'translate3d(' + (x - drag.holdX) + 'px,' + (y - drag.holdY) + 'px,0)';
+      if (previewDock) window.convokeAgentTabs?.previewToolDrop(x, y);
+      return false;
+    }
+
+    if (drag.geometry?.width !== bounds.width) {
+      const ids = sideOrder();
+      drag.geometry = { width: bounds.width, tabWidth: tab.offsetWidth, ids, lefts: ids.map(name => buttons.get(name).offsetLeft) };
+      drag.target = undefined;
+    }
+    const { ids, tabWidth, lefts } = drag.geometry;
+    const from = ids.indexOf(id);
+    const center = x - drag.holdX + tabWidth / 2;
+    const target = Math.max(0, Math.min(ids.length - 1, Math.floor((center - bounds.left) * ids.length / bounds.width)));
+    if (!drag.stayed) {
+      if (drag.ghost) drag.ghost.hidden = true;
+      window.convokeAgentTabs?.clearToolDrop();
+      tab.classList.remove('chat-tab-source');
+      tab.classList.add('dragging');
+    }
+    drag.stayed = true;
+    if (target !== drag.target) {
+      drag.target = target;
+      for (const [index, name] of ids.entries()) {
+        if (name === id) continue;
+        const slot = index > from && index <= target ? index - 1 : index < from && index >= target ? index + 1 : index;
+        buttons.get(name).style.translate = slot === index ? '' : (lefts[slot] - lefts[index]) + 'px';
+      }
+    }
+    const left = Math.max(bounds.left, Math.min(bounds.right - tabWidth, x - drag.holdX));
+    const offset = left - bounds.left - lefts[from];
+    if (offset !== drag.offset) {
+      drag.offset = offset;
+      tab.style.translate = offset + 'px';
+    }
+    return true;
+  }
+
+  function moveDrag(event) {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    if (event.pointerType === 'mouse' && !(event.buttons & 1)) {
+      finishDrag(event, true);
+      return;
+    }
+    const { clientX, clientY } = event;
+    if (!drag.moved && Math.hypot(clientX - drag.x, clientY - drag.y) < 6) return;
+    if (clientX === drag.moveX && clientY === drag.moveY) return;
+    drag.moved = true;
+    drag.moveX = clientX;
+    drag.moveY = clientY;
+    if (!drag.frame) drag.frame = requestAnimationFrame(() => {
+      drag.frame = undefined;
+      paintDrag(drag.moveX, drag.moveY);
+    });
+  }
+
+  function finishDrag(event, cancel = false) {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const item = drag;
+    cancelAnimationFrame(item.frame);
+    const stayed = item.moved && !cancel && paintDrag(event.clientX, event.clientY, false);
+    drag = null;
+    if (item.tab.hasPointerCapture(event.pointerId)) item.tab.releasePointerCapture(event.pointerId);
+    if (!item.moved) return;
+    ignoredClick = item.id;
+    setTimeout(() => { ignoredClick = null; }, 0);
+    if (!item.started) return;
+    const target = !cancel && !stayed ? window.convokeAgentTabs?.toolDropTarget(event.clientX, event.clientY) : null;
+    const left = tabPositions();
+    const reordered = stayed && item.target !== sideOrder().indexOf(item.id);
+    if (reordered) moveTab(item.id, item.target);
+    item.ghost?.remove();
+    item.tab.classList.remove('chat-tab-source');
+    window.convokeAgentTabs?.clearToolDrop();
+    document.documentElement.classList.remove('docking-chat-tab');
+    settleOrder(left, reordered);
+    if (target) window.convokeAgentTabs?.dockTool(item.id, target);
+    if (stayed) live.textContent = tabNames[item.id] + ' moved to position ' + (sideOrder().indexOf(item.id) + 1) + '.';
+    void syncBrowserViewport();
+  }
+
+  function cancelDrag() {
+    if (drag) finishDrag({ pointerId: drag.pointerId }, true);
+  }
+
+  function empty(text) {
+    return node('p', 'workspace-empty', text);
+  }
+
+  function field(placeholder, label) {
+    const input = node('input', 'workbench-input');
+    input.type = 'text';
+    input.placeholder = placeholder;
+    input.setAttribute('aria-label', label);
+    return input;
+  }
+
+  function patchList(host, signature, rows) {
+    if (host.signature === signature) return;
+    const focused = host.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
+    host.signature = signature;
+    host.replaceChildren(...rows());
+    if (focused) [...host.querySelectorAll('[data-focus-key]')].find(control => control.dataset.focusKey === focused)?.focus({ preventScroll: true });
+  }
+
+  function terminalForScope() {
+    const id = selectedTerminals.get(scope?.id);
+    return tools?.terminals?.find(terminal => terminal.id === id) ?? tools?.terminals?.[0];
+  }
+
+  function makeTerminalView() {
+    const root = node('section', 'workbench-terminals');
+    root.setAttribute('aria-label', 'Terminals');
+    const error = errorNotice();
+    const strip = node('div', 'workbench-terminal-strip');
+    const tabs = node('div', 'workbench-terminal-tabs');
+    tabs.setAttribute('role', 'group');
+    tabs.setAttribute('aria-label', 'Terminal tabs');
+    const add = button('Add terminal', 'plus', addTerminal, 'workbench-mini-button workbench-terminal-add', true);
+    strip.append(tabs, add);
+    strip.addEventListener('wheel', event => {
+      if (!event.deltaX && tabs.scrollWidth > tabs.clientWidth && !event.ctrlKey) {
+        tabs.scrollLeft += event.deltaY;
+        event.preventDefault();
+      }
+    }, { passive: false });
+
+    const toolbar = node('div', 'workbench-terminal-toolbar');
+    const cwd = node('span', 'workbench-terminal-cwd');
+    const status = node('span', 'workbench-terminal-status');
+    status.setAttribute('role', 'status');
+    const rename = button('Rename terminal', 'pencil', renameTerminal);
+    const interrupt = button('Interrupt command', 'stop', interruptTerminal);
+    toolbar.append(cwd, status, rename, interrupt);
+
+    const viewport = node('div', 'workbench-terminal-viewport');
+    const placeholder = node('div', 'workbench-terminal-placeholder');
+    const hint = node('p');
+    placeholder.setAttribute('role', 'status');
+    placeholder.append(glyph('terminal'), hint);
+    viewport.append(placeholder);
+    root.append(strip, toolbar, error, viewport);
+    new ResizeObserver(() => {
+      const terminal = terminalForScope();
+      const record = terminalView.sessions.get(terminal?.id);
+      if (record?.snapshot.interactive) prepareTerminal(record);
+    }).observe(viewport, { box: 'device-pixel-content-box' });
+    return { root, error, tabs, add, toolbar, cwd, status, interrupt, viewport, placeholder, hint, sessions: new Map() };
+  }
+
+  function addTerminal() {
+    const conversationId = scope?.id;
+    const { add, error, viewport } = terminalView;
+    guarded('terminalOpen:' + conversationId, error, async () => {
+      add.disabled = true;
+      try {
+        await window.convokeTerminal.load();
+        if (scope?.id !== conversationId) return;
+        const titles = new Set(tools?.terminals?.map(terminal => terminal.title));
+        let number = 1;
+        while (titles.has('Terminal ' + number)) number++;
+        const size = window.convokeTerminal.estimate(viewport);
+        const terminal = await request('terminalOpen', { title: 'Terminal ' + number, interactive: true, ...size }, conversationId);
+        selectedTerminals.set(conversationId, terminal.id);
+        if (scope?.id !== conversationId) return;
+        await refreshTools();
+        if (terminalForScope()?.id === terminal.id) focusTerminal();
+      } finally {
+        add.disabled = !scope?.id || (tools?.terminals?.length ?? 0) >= 32;
+      }
+    });
+  }
+
+  function chooseTerminal(id) {
+    selectedTerminals.set(scope.id, id);
+    message(terminalView.error, null);
+    drawTerminalView();
+    focusTerminal();
+  }
+
+  function closeTerminal(id) {
+    const conversationId = scope?.id;
+    const { add, error, tabs } = terminalView;
+    guarded('terminalClose:' + id, error, async () => {
+      const terminals = tools?.terminals ?? [];
+      const index = terminals.findIndex(terminal => terminal.id === id);
+      await request('terminalClose', { id }, conversationId);
+      if (scope?.id !== conversationId) return;
+      const moveFocus = tabs.contains(document.activeElement);
+      if (terminalForScope()?.id === id) {
+        const next = terminals[index + 1] ?? terminals[index - 1];
+        if (next) selectedTerminals.set(conversationId, next.id);
+        else selectedTerminals.delete(conversationId);
+      }
+      await refreshTools();
+      if (moveFocus && document.activeElement === document.body) {
+        if (terminalForScope()) focusTerminal();
+        else add.focus();
+      }
+    });
+  }
+
+  function renameTerminal() {
+    const terminal = terminalForScope();
+    if (!terminal) return;
+    const conversationId = scope?.id;
+    const view = dialogForm('Rename terminal', 'Rename');
+    const name = field('Enter a name', 'Terminal name');
+    name.value = terminal.title;
+    name.required = true;
+    name.maxLength = 80;
+    view.fields.append(fieldLabel('Name', name));
+    submitDialog(view, async () => {
+      await request('terminalRename', { id: terminal.id, title: name.value }, conversationId);
+      if (scope?.id === conversationId) await refreshTools();
+    });
+    view.dialog.showModal();
+    name.focus();
+    name.select();
+  }
+
+  function interruptTerminal() {
+    const terminal = terminalForScope();
+    if (!terminal) return;
+    const conversationId = scope?.id;
+    const record = terminalView.sessions.get(terminal.id);
+    if (terminal.interactive) {
+      queueTerminalInput(record, '\x03');
+      focusTerminal();
+      return;
+    }
+    guarded('terminalStop:' + terminal.id, terminalView.error, async () => {
+      await request('terminalStop', { id: terminal.id }, conversationId);
+      if (scope?.id === conversationId) await refreshTools();
+    });
+  }
+
+  function focusTerminal() {
+    const record = terminalView.sessions.get(terminalForScope()?.id);
+    if (record?.emulator) record.emulator.terminal.focus();
+    else if (record?.input) record.input.focus();
+    else if (record) {
+      record.requestFocus = true;
+      record.loadFailed = false;
+      prepareTerminal(record);
+    }
+  }
+
+  function terminalError(record, error) {
+    if (!record.disposed && terminalForScope()?.id === record.id) message(terminalView.error, error);
+  }
+
+  function prepareTerminal(record) {
+    if (record.disposed || record.frame.hidden || !record.frame.clientWidth || !record.frame.clientHeight) return;
+    if (record.emulator) {
+      resizeTerminal(record);
+      return;
+    }
+    if (record.loading || record.loadFailed) return;
+    record.loading = true;
+    void window.convokeTerminal.load().then(() => {
+      if (record.disposed || record.frame.hidden || !record.frame.clientHeight) return;
+      const size = window.convokeTerminal.estimate(record.frame);
+      record.emulator = window.convokeTerminal.create(record.frame, size, {
+        title: record.snapshot.title,
+        onInput: data => queueTerminalInput(record, data),
+        onError: error => terminalError(record, error),
+      });
+      updateTerminalSession(record, record.snapshot);
+      resizeTerminal(record);
+      if (record.requestFocus) {
+        record.requestFocus = false;
+        record.emulator.terminal.focus();
+      }
+    }).catch(error => {
+      record.loadFailed = true;
+      terminalError(record, error);
+    }).finally(() => { record.loading = false; });
+  }
+
+  function resizeTerminal(record) {
+    const size = record.emulator.measure();
+    if (!size) return;
+    const { terminal } = record.emulator;
+    if (terminal.cols !== size.cols || terminal.rows !== size.rows) terminal.resize(size.cols, size.rows);
+    const signature = size.cols + ':' + size.rows;
+    if (record.snapshot.status !== 'open' || record.size === signature) return;
+    record.size = signature;
+    void request('terminalResize', { id: record.id, ...size }, record.conversationId).catch(error => {
+      if (record.size === signature) record.size = null;
+      terminalError(record, error);
+    });
+  }
+
+  function queueTerminalInput(record, data) {
+    if (!record || record.disposed || record.snapshot.status !== 'open') return;
+    record.inputBuffer += data;
+    if (record.inputTimer) return;
+    record.inputTimer = setTimeout(async () => {
+      try {
+        while (!record.disposed && record.inputBuffer) {
+          let end = Math.min(65536, record.inputBuffer.length);
+          if (end < record.inputBuffer.length && /[\uD800-\uDBFF]/.test(record.inputBuffer[end - 1])) end--;
+          const pendingData = record.inputBuffer.slice(0, end);
+          record.inputBuffer = record.inputBuffer.slice(end);
+          await request('terminalInput', { id: record.id, data: pendingData }, record.conversationId);
+        }
+      } catch (error) {
+        record.inputBuffer = '';
+        terminalError(record, error);
+      } finally {
+        record.inputTimer = null;
+      }
+    }, 6);
+  }
+
+  async function readTerminal(record) {
+    if (!record.emulator || record.reading || record.offset >= record.snapshot.outputOffset) return;
+    record.reading = true;
+    try {
+      while (!record.disposed && record.offset < record.snapshot.outputOffset) {
+        const chunk = await request('terminalRead', { id: record.id, offset: record.offset }, record.conversationId);
+        if (record.disposed || chunk.nextOffset <= record.offset) return;
+        record.offset = chunk.nextOffset;
+        record.emulator.terminal.write((chunk.truncated ? '\x1bc' : '') + chunk.output);
+      }
+    } catch (error) {
+      terminalError(record, error);
+    } finally {
+      record.reading = false;
+    }
+  }
+
+  function makeTerminalSession(snapshot) {
+    const frame = node('div', snapshot.interactive ? 'workbench-terminal-emulator' : 'workbench-terminal-legacy');
+    const record = { id: snapshot.id, conversationId: scope.id, snapshot, frame, offset: 0, inputBuffer: '' };
+    if (!snapshot.interactive) {
+      const output = node('pre', 'workbench-terminal-output');
+      output.tabIndex = 0;
+      output.setAttribute('aria-label', 'Terminal output');
+      const form = node('form', 'workbench-inline-form');
+      const input = field('Enter a command…', 'Terminal command');
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      const run = button('Run command', 'arrow-up', null, 'workbench-run-button');
+      run.type = 'submit';
+      form.append(input, run);
+      frame.append(output, form);
+      input.addEventListener('input', () => { run.disabled = !input.value.trim(); });
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        const command = input.value.trim();
+        if (!command || record.snapshot.status === 'running') return;
+        guarded('terminalRun:' + record.id, terminalView.error, async () => {
+          await request('terminalRun', { id: record.id, command }, record.conversationId);
+          if (input.value.trim() === command) input.value = '';
+          if (!record.disposed) await refreshTools();
+        });
+      });
+      Object.assign(record, { output, input, run });
+    }
+    terminalView.viewport.append(frame);
+    terminalView.sessions.set(snapshot.id, record);
+    return record;
+  }
+
+  function updateTerminalSession(record, snapshot) {
+    record.snapshot = snapshot;
+    if (snapshot.interactive) {
+      const terminal = record.emulator?.terminal;
+      if (terminal) {
+        terminal.options.disableStdin = snapshot.status !== 'open';
+        terminal.textarea.setAttribute('aria-label', snapshot.title + ' terminal input');
+        void readTerminal(record);
+      }
+      return;
+    }
+    const logs = String(snapshot.output ?? '')
+      .replace(/\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g, '')
+      .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\x00-\x08\x0B-\x1A\x1C-\x1F]/g, '');
+    const { output, input, run } = record;
+    if (output.textContent !== logs) {
+      const following = output.scrollHeight - output.scrollTop - output.clientHeight < 25;
+      output.textContent = logs;
+      if (following) output.scrollTop = output.scrollHeight;
+    }
+    input.disabled = snapshot.status === 'running';
+    run.disabled = input.disabled || !input.value.trim();
+  }
+
+  function drawTerminalView() {
+    const { add, tabs, toolbar, cwd, status, interrupt, placeholder, hint, sessions } = terminalView;
+    const terminal = terminalForScope();
+    const terminals = tools?.terminals ?? [];
+    const selectedId = terminal?.id;
+    add.disabled = !scope?.id || terminals.length >= 32 || pending.has('terminalOpen:' + scope?.id);
+    patchList(tabs, JSON.stringify([scope?.id, selectedId, terminals.map(({ id, title }) => [id, title])]), () =>
+      terminals.map(item => {
+        const row = node('div', 'workbench-terminal-tab');
+        row.classList.toggle('active', item.id === selectedId);
+        const name = item.title || 'Terminal';
+        const choose = button(name, 'terminal', () => chooseTerminal(item.id), 'workbench-terminal-tab-title', true);
+        choose.dataset.focusKey = item.id;
+        choose.setAttribute('aria-pressed', String(item.id === selectedId));
+        const close = button('Close ' + name, 'close', () => closeTerminal(item.id));
+        close.dataset.focusKey = 'close-' + item.id;
+        row.append(choose, close);
+        return row;
+      })
+    );
+    if (terminalView.selectedId !== selectedId) {
+      terminalView.selectedId = selectedId;
+      tabs.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+
+    for (const [id, record] of sessions) {
+      const snapshot = terminals.find(item => item.id === id);
+      if (!snapshot) {
+        record.disposed = true;
+        clearTimeout(record.inputTimer);
+        record.emulator?.terminal.dispose();
+        record.frame.remove();
+        sessions.delete(id);
+        continue;
+      }
+      record.frame.hidden = id !== selectedId;
+      updateTerminalSession(record, snapshot);
+    }
+    toolbar.hidden = !terminal;
+    placeholder.hidden = Boolean(terminal);
+    if (!terminal) {
+      hint.textContent = scope?.id ? 'No open terminals' : 'Start a chat to open a terminal.';
+      return;
+    }
+    if (cwd.textContent !== terminal.cwd) {
+      cwd.textContent = terminal.cwd;
+      cwd.title = (terminal.interactive ? 'Starting folder · ' : '') + terminal.cwd;
+    }
+    const label = { open: '', idle: 'Ready', running: 'Running', stopping: 'Stopping', stopped: 'Stopped', exited: 'Exited' }[terminal.status] ?? terminal.status;
+    const detail = terminal.exitCode == null ? label : 'Exit ' + terminal.exitCode;
+    if (status.textContent !== detail) status.textContent = detail;
+    interrupt.disabled = !['open', 'running'].includes(terminal.status);
+    const record = sessions.get(selectedId) ?? makeTerminalSession(terminal);
+    if (terminal.interactive) prepareTerminal(record);
+    else updateTerminalSession(record, terminal);
+  }
+
+  function makeBrowserView() {
+    const error = errorNotice();
+    const root = node('section', 'workbench-browser');
+    root.setAttribute('aria-label', 'Browser');
+    const strip = node('div', 'workbench-browser-strip');
+    const tabs = node('div', 'workbench-browser-tabs');
+    tabs.setAttribute('role', 'group');
+    tabs.setAttribute('aria-label', 'Browser tabs');
+    const newTab = button('New browser tab', 'plus', () => {
+      browserView.draft = true;
+      input.value = '';
+      message(error, null);
+      drawBrowserView();
+      input.focus();
+    }, 'icon-button compact workbench-browser-new');
+    strip.append(tabs, newTab);
+
+    const navigation = node('div', 'workbench-browser-navigation');
+    const back = button('Back', 'chevron-right', () => navigateBrowser('back'), 'icon-button compact workbench-back');
+    const forward = button('Forward', 'chevron-right', () => navigateBrowser('forward'));
+    const reload = button('Reload page', 'refresh', () => navigateBrowser('reload'));
+    const form = node('form', 'workbench-browser-address');
+    const input = field('Enter an address', 'Browser address');
+    input.inputMode = 'url';
+    input.maxLength = 16384;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    const go = button('Go to address', 'chevron-right', null);
+    go.type = 'submit';
+    form.append(glyph('globe'), input, go);
+    navigation.append(back, forward, reload, form);
+
+    const viewport = node('div', 'workbench-browser-viewport');
+    const placeholder = node('div', 'workbench-browser-placeholder');
+    const stateTitle = node('strong');
+    const stateDetail = node('p');
+    placeholder.setAttribute('role', 'status');
+    placeholder.append(glyph('browser'), stateTitle, stateDetail);
+    viewport.append(placeholder);
+    root.append(strip, navigation, error, viewport);
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const url = input.value.trim();
+      if (!url) return;
+      const tab = browserView.draft ? null : browserView.active;
+      changeBrowser(tab ? 'browserNavigate' : 'browserOpen', { id: tab?.id, url }, () => input.blur());
+    });
+    input.addEventListener('input', () => { go.disabled = !input.value.trim(); });
+    input.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      browserView.draft = false;
+      input.value = browserView.active?.url ?? '';
+      input.blur();
+      message(error, null);
+      drawBrowserView();
+    });
+    strip.addEventListener('wheel', event => {
+      if (!event.deltaX && tabs.scrollWidth > tabs.clientWidth) {
+        tabs.scrollLeft += event.deltaY;
+        event.preventDefault();
+      }
+    }, { passive: false });
+    return { root, error, input, newTab, go, tabs, back, forward, reload, viewport, placeholder, stateTitle, stateDetail, draft: false };
+  }
+
+  function displayHost(url) {
+    try { return new URL(url).host || url; }
+    catch { return url || ''; }
+  }
+
+  function drawBrowserView() {
+    const { input, newTab, go, tabs, back, forward, reload, viewport, placeholder, stateTitle, stateDetail } = browserView;
+    input.disabled = !scope?.id;
+    const browsers = tools?.browserTabs ?? [];
+    const active = browsers.find(tab => tab.active);
+    const changed = active?.id !== browserView.active?.id;
+    if (changed) browserView.draft = false;
+    browserView.active = active;
+    const draft = browserView.draft;
+    if (changed || (!draft && document.activeElement !== input)) input.value = active?.url ?? '';
+    input.title = draft ? '' : active?.url ?? '';
+    newTab.disabled = !scope?.id || browsers.length >= 24;
+    go.disabled = input.disabled || !input.value.trim();
+    back.disabled = draft || !active?.canGoBack;
+    forward.disabled = draft || !active?.canGoForward;
+    reload.disabled = draft || !active;
+
+    patchList(tabs, JSON.stringify([scope?.id, draft, browsers.map(tab => [tab.id, tab.title, tab.url, tab.active])]), () => {
+      const rows = browsers.map(tab => {
+        const row = node('div', 'workbench-browser-tab');
+        row.classList.toggle('active', tab.active && !draft);
+        const title = tab.title || displayHost(tab.url) || 'Browser tab';
+        const focus = button(title, 'globe', () => changeBrowser('browserFocus', { id: tab.id }), 'workbench-browser-tab-title', true);
+        focus.title = tab.url || title;
+        focus.dataset.focusKey = tab.id;
+        focus.setAttribute('aria-pressed', String(tab.active && !draft));
+        const close = button('Close ' + title, 'close', () => changeBrowser('browserClose', { id: tab.id }));
+        close.dataset.focusKey = 'close-' + tab.id;
+        row.append(focus, close);
+        return row;
+      });
+      if (draft || !browsers.length) {
+        const row = node('div', 'workbench-browser-tab active workbench-browser-draft');
+        row.append(glyph('globe'), node('span', '', 'New tab'));
+        rows.push(row);
+      }
+      return rows;
+    });
+    if (changed || draft) tabs.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    viewport.setAttribute('aria-busy', String(!draft && Boolean(active?.loading)));
+    placeholder.hidden = Boolean(active && !draft && !active.error);
+    stateTitle.textContent = !draft && active?.error ? 'Page unavailable' : 'Open a website';
+    stateDetail.textContent = (!draft && active?.error) || (scope?.id ? 'Enter a URL in the address bar.' : 'Start a chat to open a browser tab.');
+    void syncBrowserViewport();
+  }
+
+  function changeBrowser(method, payload, afterChange) {
+    const conversationId = scope?.id;
+    guarded(method + ':' + conversationId + ':' + (payload.id || ''), browserView.error, async () => {
+      await request(method, payload, conversationId);
+      if (scope?.id !== conversationId) return;
+      browserView.draft = false;
+      afterChange?.();
+      await refreshTools();
+    });
+  }
+
+  function navigateBrowser(action) {
+    if (browserView.active && !browserView.draft) changeBrowser('browserNavigate', { id: browserView.active.id, action });
+  }
+
+  function syncBrowserViewport() {
+    if (!api?.browserViewport || !browserView) return;
+    let bounds = null;
+    let conversationId = null;
+    if (browserView.active && scope?.id && scope.id === layoutConversationId && !browserView.draft &&
+      !document.documentElement.classList.contains('docking-chat-tab') && browserView.viewport.checkVisibility()) {
+      const overlays = document.querySelectorAll('dialog[open], .popover:not([hidden]), select:open, [popover]:popover-open, [data-browser-overlay]:not([hidden])');
+      if (![...overlays].some(overlay => overlay.checkVisibility({ visibilityProperty: true }))) {
+        const viewport = browserView.viewport;
+        const rect = viewport.getBoundingClientRect();
+        const paneScroller = viewport.closest('.chat-panes');
+        const clip = paneScroller?.getBoundingClientRect();
+        const x = clip ? Math.max(rect.left, clip.left) : rect.left;
+        const y = clip ? Math.max(rect.top, clip.top) : rect.top;
+        const width = (clip ? Math.min(rect.right, clip.left + paneScroller.clientWidth) : rect.right) - x;
+        const height = (clip ? Math.min(rect.bottom, clip.top + paneScroller.clientHeight) : rect.bottom) - y;
+        if (width > 0 && height > 0) {
+          bounds = { x, y, width, height };
+          conversationId = scope.id;
+        }
+      }
+    }
+    const signature = JSON.stringify([conversationId, bounds]);
+    if (signature === viewportSignature) return viewportRequest;
+    viewportSignature = signature;
+    const updated = api.browserViewport({ conversationId, bounds }).catch(error => {
+      if (viewportRequest === updated) {
+        viewportSignature = undefined;
+        message(browserView.error, error);
+      }
+    });
+    viewportRequest = updated;
+    return updated;
+  }
+
+  function watchBrowserViewport() {
+    new ResizeObserver(syncBrowserViewport).observe(browserView.viewport);
+    new MutationObserver(syncBrowserViewport).observe(document.body, { subtree: true, attributeFilter: ['hidden', 'open'] });
+    window.addEventListener('resize', syncBrowserViewport);
+    let scrollFrame = 0;
+    document.addEventListener('scroll', () => {
+      if (!scrollFrame && browserView.active) scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
+        void syncBrowserViewport();
+      });
+    }, true);
+    document.addEventListener('toggle', syncBrowserViewport, true);
+    let pickerFrame = 0;
+    function checkPicker() {
+      pickerFrame = 0;
+      void syncBrowserViewport();
+      if (browserView.active && document.querySelector('select:open')) pickerFrame = requestAnimationFrame(checkPicker);
+    }
+    function trackPicker(event) {
+      if (browserView.active && !pickerFrame && event.target instanceof Element && event.target.closest('select')) pickerFrame = requestAnimationFrame(checkPicker);
+    }
+    document.addEventListener('pointerdown', trackPicker, true);
+    document.addEventListener('keydown', trackPicker, true);
+  }
+
+  async function refreshTools() {
+    const id = scope?.id;
+    if (!id || typeof api?.toolsState !== 'function') return;
+    const requestId = ++toolRequest;
+    try {
+      const snapshot = await request('toolsState', {}, id);
+      if (scope?.id !== id || requestId !== toolRequest) return;
+      const finished = tools?.terminals?.some(previous => ['running', 'open'].includes(previous.status) &&
+        snapshot.terminals?.some(terminal => terminal.id === previous.id && !['running', 'open'].includes(terminal.status)));
+      tools = snapshot;
+      drawTerminalView();
+      drawBrowserView();
+      if (finished) void refreshGit();
+    } catch (error) {
+      if (scope?.id === id && requestId === toolRequest) {
+        message(terminalView.error, error);
+        message(browserView.error, error);
+      }
+    }
+  }
+
+  function makeRemoteControlView() {
+    const root = node('section', 'workbench-remote');
+    const heading = node('div', 'workspace-panel-heading');
+    const title = node('h2', 'workbench-remote-title', 'Remote Control');
+    title.id = 'workbench-remote-title';
+    title.prepend(glyph('phone'));
+    heading.append(title);
+    root.setAttribute('aria-labelledby', title.id);
+
+    const status = node('p', 'workbench-remote-detail');
+    status.setAttribute('role', 'status');
+    const controls = node('div', 'workbench-remote-controls');
+    const toggle = node('input', 'settings-switch');
+    toggle.type = 'checkbox';
+    toggle.setAttribute('role', 'switch');
+    const toggleLabel = node('label', 'workbench-remote-toggle');
+    toggleLabel.append(node('span', '', 'Allow phone access'), toggle);
+    toggle.addEventListener('change', () => void updateRemoteControl(toggle.checked));
+
+    const mode = node('select', 'workbench-input');
+    mode.append(new Option('Local network', 'lan'), new Option('Internet', 'internet'));
+    const address = node('select', 'workbench-input');
+    const addressLabel = fieldLabel('Local network address', address);
+    const connection = node('p', 'workbench-remote-detail');
+    connection.id = 'workbench-remote-connection';
+    mode.setAttribute('aria-describedby', connection.id);
+    const accessNote = node('p', 'workbench-remote-detail', 'Anyone with the link can use enabled chats. Turn this chat off to revoke access.');
+    accessNote.id = 'workbench-remote-access-note';
+    toggle.setAttribute('aria-describedby', accessNote.id);
+    mode.addEventListener('change', () => changeRemoteConnection(mode.value, ''));
+    address.addEventListener('change', () => changeRemoteConnection(mode.value, address.value));
+    controls.append(toggleLabel, fieldLabel('Connection', mode), addressLabel, connection, accessNote);
+
+    const error = errorNotice();
+    const retry = button('Try again', 'refresh', () => {
+      if (remoteView.state?.enabled && remoteView.state.status === 'error') void updateRemoteControl(true);
+      else void refreshRemoteControl();
+    }, 'workbench-mini-button', true);
+    const qr = node('img', 'workbench-remote-qr');
+    qr.alt = 'Scan to open Remote Control on your phone';
+    qr.width = 156;
+    qr.height = 156;
+    const link = node('input', 'workbench-input workbench-remote-url');
+    link.type = 'text';
+    link.readOnly = true;
+    link.spellcheck = false;
+    link.setAttribute('aria-label', 'Phone access link');
+    const copy = button('Copy link', 'copy', () => void copyRemoteControlLink(), 'workbench-mini-button', true);
+    const linkRow = node('div', 'workbench-inline-form');
+    linkRow.append(link, copy);
+    const copied = node('p', 'workbench-remote-detail workbench-remote-copy-status');
+    copied.setAttribute('role', 'status');
+    const access = node('div', 'workbench-remote-access');
+    access.append(qr, linkRow, copied);
+    root.append(heading, controls, status, error, retry, access);
+    return {
+      root, controls, status, toggle, mode, address, addressLabel, connection, error, retry, access, qr, link, copied,
+      revision: 0, draftMode: 'lan', draftAddress: '',
+      available: typeof api?.remoteControlState === 'function' && typeof api?.remoteControlSetEnabled === 'function',
+    };
+  }
+
+  function remoteControlMayBeVisible() {
+    return selected === 'remote-control' || docked.has('remote-control');
+  }
+
+  function remoteControlChanged(change) {
+    const view = remoteView;
+    if (change?.revision <= Math.max(view.change?.revision ?? -1, view.state?.revision ?? -1)) return;
+    view.change = change;
+    if (remoteControlMayBeVisible() || view.state) {
+      drawRemoteControlView();
+      void refreshRemoteControl();
+    }
+  }
+
+  function renderRemoteControlScope(chat) {
+    const view = remoteView;
+    const id = chat?.id ?? null;
+    const archived = chat?.archived === true;
+    if (view.id === id && view.archived === archived) return;
+    Object.assign(view, {
+      id, archived, state: null, readError: null, actionError: null, draftMode: 'lan', draftAddress: '',
+    });
+    ++view.revision;
+    drawRemoteControlView();
+    if (remoteControlMayBeVisible()) void refreshRemoteControl();
+  }
+
+  function drawRemoteControlView() {
+    const view = remoteView;
+    const { id, archived, available, state, update } = view;
+    const usable = Boolean(id && !archived && available);
+    const busy = Boolean(update);
+    const currentUpdate = update?.id === id ? update : null;
+    const newerChange = view.change?.revision > (state?.revision ?? -1) ? view.change : null;
+    const progress = newerChange ?? state;
+    const enabled = state?.enabled === true;
+    const connected = state?.enabledCount > 0;
+    const editable = Boolean(state && progress?.status !== 'starting' && !busy && !newerChange && (!connected || enabled));
+    const failure = view.readError || view.actionError || state?.error;
+    view.controls.hidden = !usable || !state;
+    view.toggle.checked = currentUpdate?.enabled ?? enabled;
+    view.toggle.disabled = !usable || !state || (busy ? !currentUpdate?.enabled : Boolean(newerChange));
+    view.mode.disabled = !editable;
+    view.mode.value = (currentUpdate?.enabled ? currentUpdate.mode : null) ?? (connected ? state.mode : view.draftMode);
+
+    const addresses = Array.isArray(state?.addresses) ? state.addresses : [];
+    patchList(view.address, JSON.stringify(addresses), () => addresses.map(({ address, label }) =>
+      new Option(label && label !== address ? `${label} (${address})` : address, address)));
+    const selectedAddress = currentUpdate?.address ?? (connected ? state.address : view.draftAddress);
+    view.address.value = addresses.some(({ address }) => address === selectedAddress) ? selectedAddress : addresses[0]?.address ?? '';
+    view.addressLabel.hidden = view.mode.value !== 'lan' || addresses.length < 2;
+    view.address.disabled = !editable;
+    view.connection.textContent = view.mode.value === 'internet' ? 'Any network. Keep Convoke open.' : 'Same Wi-Fi or LAN.';
+
+    const url = usable && !busy && !newerChange && enabled && state.status === 'ready' && typeof state.url === 'string' ? state.url : '';
+    const qr = url && typeof state.qr === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(state.qr) ? state.qr : '';
+    let status;
+    if (!id) status = 'Select or start a chat to enable phone access.';
+    else if (archived) status = 'Restore this chat to enable phone access.';
+    else if (!available) status = 'Remote Control is unavailable.';
+    else if (currentUpdate) {
+      const change = view.change?.revision > currentUpdate.revision ? view.change : null;
+      if (!currentUpdate.enabled) status = 'Turning off phone access…';
+      else if (change?.status === 'ready') status = 'Preparing the QR code…';
+      else status = remoteStartupMessages[change?.stage] ?? 'Starting phone access…';
+    }
+    else if (!state) status = failure ? 'Phone access status is unavailable.' : 'Checking phone access…';
+    else if (!enabled) status = 'Phone access is off for this chat.';
+    else if (progress.status === 'starting') status = remoteStartupMessages[progress.stage] ?? 'Starting phone access…';
+    else if (url) status = qr ? 'Scan the code or open the link on your phone.' : 'Open the link on your phone.';
+    else status = 'Phone access is enabled. The connection is unavailable.';
+    if (view.status.textContent !== status) view.status.textContent = status;
+    message(view.error, usable && failure);
+    view.retry.hidden = !usable || busy || !(view.readError || enabled && state.status === 'error');
+
+    view.access.hidden = !url;
+    if (view.link.value !== url) {
+      view.link.value = url;
+      view.copied.textContent = '';
+    }
+    if (qr && view.qr.getAttribute('src') !== qr) view.qr.src = qr;
+    if (!qr) view.qr.removeAttribute('src');
+    view.qr.hidden = !qr;
+  }
+
+  async function refreshRemoteControl() {
+    const view = remoteView;
+    const { id, archived, available } = view;
+    if (!id || archived || !available || (view.update?.id === id && view.state)) return;
+    const revision = ++view.revision;
+    try {
+      const state = await api.remoteControlState({ id });
+      if (revision !== view.revision) return;
+      if (state?.id !== id) throw new Error('Could not read phone access for this chat.');
+      view.state = state;
+      view.readError = null;
+    } catch (error) {
+      if (revision !== view.revision) return;
+      view.state = null;
+      view.readError = error;
+    }
+    drawRemoteControlView();
+  }
+
+  function changeRemoteConnection(mode, address) {
+    const view = remoteView;
+    if (view.state?.enabled) {
+      void updateRemoteControl(true);
+    } else if (!view.state?.enabledCount) {
+      view.draftMode = mode;
+      view.draftAddress = address;
+      drawRemoteControlView();
+    }
+  }
+
+  async function updateRemoteControl(enabled) {
+    const view = remoteView;
+    const { id, mode, address, archived, state, update } = view;
+    if (!id || archived || !state || (update && (update.id !== id || enabled || !update.enabled))) return;
+    const payload = { id, enabled, mode: mode.value };
+    if (payload.mode === 'lan' && address.value) payload.address = address.value;
+    const operation = { ...payload, revision: Math.max(view.change?.revision ?? -1, state.revision ?? -1) };
+    view.update = operation;
+    view.actionError = null;
+    ++view.revision;
+    drawRemoteControlView();
+    let result, failure;
+    try {
+      result = await api.remoteControlSetEnabled(payload);
+      if (result?.id !== id) throw new Error('Could not update phone access for this chat.');
+    } catch (error) {
+      failure = error;
+    }
+    if (view.update !== operation) return;
+    view.update = null;
+    const sameChat = view.id === id && !view.archived;
+    let refresh = false;
+    if (sameChat) {
+      ++view.revision;
+      if (failure) view.actionError = failure;
+      refresh = Boolean(failure || result.revision < Math.max(view.change?.revision ?? -1, view.state?.revision ?? -1));
+      if (!refresh) {
+        view.state = result;
+        view.readError = null;
+      }
+    }
+    drawRemoteControlView();
+    if (refresh) void refreshRemoteControl();
+  }
+
+  async function copyRemoteControlLink() {
+    const { id, link, copied, access } = remoteView;
+    const url = link.value;
+    if (!url || access.hidden) return;
+    let status;
+    try {
+      if (api.copyText) await api.copyText({ text: url });
+      else await navigator.clipboard.writeText(url);
+      status = 'Link copied.';
+    } catch {
+      status = 'Could not copy. Select the link to copy it manually.';
+    }
+    if (remoteView.id === id && link.value === url && !access.hidden) copied.textContent = status;
+  }
+
+
+  function makeGitView() {
+    const root = node('section', 'workbench-git');
+    const heading = node('div', 'workspace-panel-heading');
+    const title = node('h2', 'workbench-git-title');
+    title.append(glyph('branch'), 'Git');
+    const refresh = button('Refresh Git status', 'refresh', () => void refreshGit());
+    heading.append(title, refresh);
+    const error = errorNotice();
+    const body = node('div', 'workbench-git-body');
+    root.append(heading, error, body);
+    return { root, refresh, error, body };
+  }
+
+  function gitFileStatus(file) {
+    const index = String(file.index ?? '').trim();
+    const worktree = String(file.worktree ?? '').trim();
+    return (index + worktree).replace(/\./g, '') || 'M';
+  }
+
+  function filePathName(path) {
+    return path?.split(/[\\/]/).filter(Boolean).at(-1) || path || '';
+  }
+
+  function fold(title, content) {
+    const details = node('details', 'workbench-fold');
+    details.dataset.fold = title;
+    const summary = node('summary', '', title);
+    summary.prepend(glyph('chevron-right'));
+    details.append(summary, content);
+    return details;
+  }
+
+  function drawGitView() {
+    const { refresh, body } = gitView;
+    refresh.disabled = !scope?.id || typeof api?.gitStatus !== 'function';
+    const folded = new Map([...body.querySelectorAll('details')].map(details => [details.dataset.fold, details.open]));
+    if (!scope?.id || !git?.isRepo) {
+      body.replaceChildren(empty(git?.message || (scope?.id ? 'No Git repository' : 'No repository selected')));
+      return;
+    }
+    const repository = node('div', 'workbench-repository');
+    const repositoryName = node('strong', '', filePathName(git.root) || 'Repository');
+    repositoryName.title = git.root || '';
+    const branch = node('div', 'workbench-git-branch');
+    const name = node('span', '', git.branch || 'Detached HEAD');
+    name.title = git.upstream ? 'Tracks ' + git.upstream : name.textContent;
+    branch.append(glyph('branch'), name);
+    if (git.ahead || git.behind) branch.append(node('span', 'workbench-git-sync', [git.ahead ? '↑' + git.ahead : '', git.behind ? '↓' + git.behind : ''].filter(Boolean).join(' ')));
+    repository.append(repositoryName, branch);
+
+    const actions = node('div', 'workbench-git-actions');
+    const diff = button('Diff', 'file', () => openDiff(), 'workbench-mini-button', true);
+    const pr = button('Pull request', null, openPullRequest, 'workbench-mini-button', true);
+    pr.disabled = !git.remoteUrl || typeof api?.pullRequest !== 'function';
+    if (!git.remoteUrl) pr.title = 'No Git remote configured';
+    actions.append(diff, pr);
+    const onBranch = (git.branches ?? []).some(item => item.current);
+    if (onBranch && typeof api?.mergeBranch === 'function' && (git.branches ?? []).some(item => !item.remote && !item.current)) {
+      actions.append(button('Merge branch', 'branch', openMerge, 'workbench-mini-button', true));
+    }
+    if (onBranch && git.remoteConfigured && typeof api?.pushBranch === 'function') {
+      actions.append(button('Push branch', 'arrow-up', openPush, 'workbench-mini-button', true));
+    }
+
+    const files = git.files ?? [];
+    const fileRows = node('div', 'workbench-git-list');
+    if (!files.length) fileRows.append(empty('Working tree clean'));
+    for (const file of files) {
+      const status = gitFileStatus(file);
+      const row = button(status + ' ' + file.path, null, () => openDiff(file), 'workbench-git-file');
+      row.title = file.originalPath ? file.originalPath + ' → ' + file.path : file.path;
+      row.append(node('span', 'workbench-git-code', status), node('span', 'workbench-truncate', file.path));
+      fileRows.append(row);
+    }
+    const changes = fold(files.length ? 'Changes (' + files.length + ')' : 'Changes', fileRows);
+    changes.dataset.fold = 'changes';
+    changes.open = folded.get('changes') ?? true;
+
+    const branchRows = node('div', 'workbench-git-list');
+    for (const item of git.branches ?? []) {
+      const row = node('div', 'workbench-git-entry');
+      row.title = item.name;
+      row.append(item.current ? glyph('check') : glyph('branch'), node('span', 'workbench-truncate', item.name));
+      branchRows.append(row);
+    }
+    if (!branchRows.childElementCount) branchRows.append(empty('No branches'));
+    const branches = fold('Branches', branchRows);
+    branches.open = folded.get('Branches') ?? false;
+
+    const worktreeRows = node('div', 'workbench-git-list');
+    for (const item of git.worktrees ?? []) {
+      const row = node('div', 'workbench-git-entry');
+      row.title = item.path;
+      row.append(glyph('folder'), node('span', 'workbench-truncate', item.branch || filePathName(item.path) || item.head));
+      worktreeRows.append(row);
+    }
+    if (typeof api?.createWorktree === 'function') {
+      worktreeRows.append(button('New worktree', 'plus', openWorktree, 'workbench-mini-button', true));
+    }
+    const worktrees = fold('Worktrees', worktreeRows);
+    worktrees.open = folded.get('Worktrees') ?? false;
+    body.replaceChildren(repository, actions, changes, branches, worktrees);
+  }
+
+  async function refreshGit() {
+    const id = scope?.id;
+    if (!id || typeof api?.gitStatus !== 'function') return;
+    const revision = ++gitRequest;
+    message(gitView.error, null);
+    try {
+      const status = await request('gitStatus', {}, id);
+      if (scope?.id !== id || revision !== gitRequest) return;
+      git = status;
+      drawGitView();
+    } catch (error) {
+      if (scope?.id === id && revision === gitRequest) message(gitView.error, error);
+    }
+  }
+
+  function openDialog(title, className = '') {
+    if (detailsDialog?.open) detailsDialog.close();
+    const dialog = node('dialog', 'workbench-dialog ' + className);
+    const heading = node('div', 'agent-work-heading');
+    const label = node('h2', '', title);
+    label.id = 'workbench-dialog-title';
+    dialog.setAttribute('aria-labelledby', label.id);
+    heading.append(label, button('Close', 'close', () => dialog.close()));
+    const content = node('div', 'workbench-dialog-content');
+    dialog.append(heading, content);
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      if (detailsDialog === dialog) detailsDialog = null;
+    }, { once: true });
+    document.body.append(dialog);
+    detailsDialog = dialog;
+    return { dialog, content };
+  }
+
+  function openDiff(file) {
+    const id = scope?.id;
+    const { dialog, content } = openDialog(file ? file.path : 'Working tree diff', 'workbench-diff-dialog');
+    const selector = node('select', 'workbench-input');
+    selector.setAttribute('aria-label', 'Diff source');
+    selector.append(new Option('Unstaged', 'unstaged'), new Option('Staged', 'staged'));
+    if (file && !/[^ .]/.test(file.worktree ?? '') && /[^ ?.\s]/.test(file.index ?? '')) selector.value = 'staged';
+    const error = errorNotice();
+    const output = node('pre', 'workbench-diff-output');
+    output.tabIndex = 0;
+    output.setAttribute('aria-label', 'Git diff');
+    content.append(selector, error, output);
+    let revision = 0;
+    const load = async () => {
+      const requestId = ++revision;
+      message(error, null);
+      output.textContent = 'Loading…';
+      try {
+        const diff = await request('gitDiff', { path: file?.path, staged: selector.value === 'staged' }, id);
+        if (!dialog.open || requestId !== revision) return;
+        const fragment = document.createDocumentFragment();
+        if (!diff.text) fragment.append('No tracked changes in this diff.');
+        for (const line of String(diff.text || '').split('\n')) {
+          const style = line.startsWith('@@') ? 'workbench-diff-hunk' : line.startsWith('+') ? 'workbench-diff-added' : line.startsWith('-') ? 'workbench-diff-removed' : '';
+          fragment.append(style ? node('span', style, line + '\n') : line + '\n');
+        }
+        if (diff.truncated) fragment.append('\nDiff output truncated.');
+        output.replaceChildren(fragment);
+        output.scrollTop = 0;
+      } catch (failure) {
+        if (dialog.open && requestId === revision) {
+          output.textContent = '';
+          message(error, failure);
+        }
+      }
+    };
+    selector.addEventListener('change', load);
+    dialog.showModal();
+    void load();
+  }
+
+  function fieldLabel(label, input) {
+    const field = node('label', 'workbench-dialog-field');
+    field.append(node('span', '', label), input);
+    return field;
+  }
+
+  function branchChoices(options, fallback, placeholder) {
+    const select = node('select', 'workbench-input');
+    if (placeholder) select.append(new Option(placeholder, ''));
+    const values = [...new Set(options.filter(Boolean))];
+    for (const value of values) select.append(new Option(value, value));
+    if (fallback && values.includes(fallback)) select.value = fallback;
+    return select;
+  }
+
+  function dialogForm(title, submitLabel) {
+    const { dialog, content } = openDialog(title);
+    const form = node('form', 'workbench-dialog-form');
+    const fields = node('div', 'workbench-dialog-fields');
+    const error = errorNotice();
+    const actions = node('div', 'dialog-actions');
+    const submit = button(submitLabel, null, null, 'primary-button', true);
+    submit.type = 'submit';
+    actions.append(button('Cancel', null, () => dialog.close(), 'outline-button', true), submit);
+    form.append(fields, error, actions);
+    content.append(form);
+    return { dialog, form, fields, error, submit };
+  }
+
+  function submitDialog(view, operation) {
+    view.form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (view.submit.disabled) return;
+      message(view.error, null);
+      view.submit.disabled = true;
+      try {
+        await operation();
+        if (view.dialog.open) view.dialog.close();
+      } catch (error) {
+        message(view.error, error);
+      } finally {
+        view.submit.disabled = false;
+      }
+    });
+  }
+
+  function openWorktree() {
+    const id = scope?.id;
+    const view = dialogForm('New worktree', 'Create worktree');
+    const branch = field('feature/name', 'Worktree branch');
+    branch.value = git.preferences?.branchPrefix || '';
+    branch.required = true;
+    const refs = (git.branches ?? []).map(item => item.name);
+    const preferred = git.preferences?.defaultBranch;
+    const defaultBase = preferred && [preferred, `${git.remoteName}/${preferred}`].find(ref => refs.includes(ref));
+    const base = branchChoices(refs, defaultBase, 'Current HEAD');
+    view.fields.append(fieldLabel('New branch', branch), fieldLabel('Base', base));
+    submitDialog(view, async () => {
+      await request('createWorktree', { branch: branch.value.trim(), base: base.value || undefined }, id);
+      if (scope?.id === id) await refreshGit();
+    });
+    view.dialog.showModal();
+    branch.focus();
+  }
+
+  function openMerge() {
+    const id = scope?.id;
+    const into = git.branch;
+    const method = git.preferences?.mergeMethod || 'merge';
+    const choices = (git.branches ?? []).filter(item => !item.remote && !item.current).map(item => item.name);
+    const branch = branchChoices(choices, '', 'Choose a branch');
+    branch.required = true;
+    const strategies = { merge: 'Create a merge commit', squash: 'Stage a squash merge for review', 'ff-only': 'Fast-forward only' };
+    const view = dialogForm('Merge into ' + into, 'Merge branch');
+    view.fields.append(fieldLabel('Source branch', branch), node('p', 'workspace-empty', strategies[method]));
+    submitDialog(view, async () => {
+      try { await request('mergeBranch', { branch: branch.value, into, method }, id); }
+      finally { if (scope?.id === id) await refreshGit(); }
+    });
+    view.dialog.showModal();
+  }
+
+  function openPush() {
+    const id = scope?.id;
+    const branch = git.branch;
+    const remote = git.remoteName;
+    const forceLease = git.preferences?.forcePush === true;
+    const expectedTip = (git.branches ?? []).find(item => item.remote && item.name === `${remote}/${branch}`)?.commit || '';
+    const view = dialogForm('Push ' + branch, 'Push branch');
+    view.fields.append(node('p', '', `Push this branch to ${remote}.`));
+    if (forceLease) view.fields.append(node('p', 'workspace-empty', expectedTip
+      ? `Force-with-lease protects the last known remote commit (${expectedTip.slice(0, 8)}).`
+      : 'Force-with-lease requires this branch to be new on the remote.'));
+    submitDialog(view, async () => {
+      await request('pushBranch', { branch, remote, expectedTip, forceLease }, id);
+      if (scope?.id === id) await refreshGit();
+    });
+    view.dialog.showModal();
+  }
+
+  function openPullRequest() {
+    const id = scope?.id;
+    const view = dialogForm('Pull request', 'Open in browser');
+    const local = (git.branches ?? []).filter(item => !item.remote).map(item => item.name);
+    const remote = (git.branches ?? []).filter(item => item.remote).map(item => item.name.replace(/^[^/]+\//, ''));
+    const base = branchChoices([git.defaultBranch, ...remote, ...local], git.defaultBranch, 'Default branch');
+    const head = branchChoices([git.branch, ...local], git.branch, '');
+    const title = field('Pull request title', 'Pull request title');
+    const body = node('textarea', 'workbench-input');
+    body.rows = 4;
+    body.setAttribute('aria-label', 'Pull request description');
+    view.fields.append(fieldLabel('Base branch', base), fieldLabel('Compare branch', head), fieldLabel('Title', title), fieldLabel('Description', body));
+    submitDialog(view, async () => {
+      const { url } = await request('pullRequest', {
+        base: base.value || undefined,
+        head: head.value || undefined,
+        title: title.value.trim() || undefined,
+        body: body.value.trim() || undefined,
+      }, id);
+      await request('browserOpen', { url }, id);
+      if (scope?.id === id) {
+        selectTab('browsers');
+        await refreshTools();
+      }
+    });
+    view.dialog.showModal();
+  }
+
+  function render(next) {
+    if (!strip && !mount()) return;
+    renderRemoteControlScope(next.conversation);
+    const nextScope = {
+      id: next.conversation?.id ?? null,
+      projectId: next.project?.id ?? null,
+      folder: next.project?.folder ?? null
+    };
+    if (JSON.stringify(scope) === JSON.stringify(nextScope)) return;
+    cancelDrag();
+    if (detailsDialog?.open) detailsDialog.close();
+    scope = nextScope;
+    git = null;
+    tools = null;
+    if (toolRefreshTimer) clearTimeout(toolRefreshTimer);
+    toolRefreshTimer = null;
+    if (terminalRefreshFrame) cancelAnimationFrame(terminalRefreshFrame);
+    terminalRefreshFrame = null;
+    message(gitView.error, null);
+    message(terminalView.error, null);
+    message(browserView.error, null);
+    browserView.draft = false;
+    browserView.input.value = '';
+    drawTerminalView();
+    drawBrowserView();
+    drawGitView();
+    void refreshGit();
+    if (toolsMayBeVisible()) void refreshTools();
+  }
+
+  function toolsMayBeVisible() {
+    return selected === 'terminals' || selected === 'browsers' || docked.has('terminals') || docked.has('browsers');
+  }
+
+  return {
+    render, syncBrowserViewport, getTool, setDockedTools, previewReturn, placeReturnedTool, selectTab,
+    refreshConfiguration: () => { if (gitView) void refreshGit(); }
+  };
+})();

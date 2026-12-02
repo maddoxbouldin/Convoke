@@ -1,0 +1,27 @@
+.workspace-agent-open { width: 100%; min-width: 0; border: 0; color: inherit; background: transparent; text-align: left; }
+.workspace-agent-open:hover { background: var(--hover); }
+.agent-state-mark { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: 0 0 14px; color: var(--muted); }
+.agent-state-mark::before { content: ''; width: 5px; height: 5px; border: 1px solid currentColor; border-radius: 50%; opacity: .55; }
+.agent-state-mark.running::before, .agent-state-mark.planning::before { width: 11px; height: 11px; border: 1.5px solid color-mix(in srgb, currentColor 26%, transparent); border-right-color: currentColor; opacity: 1; animation: agent-status-spin .9s linear infinite; }
+.agent-state-mark.completed { color: var(--green); }
+.agent-state-mark.failed { color: var(--red); }
+.agent-state-mark:has(svg)::before { display: none; }
+.agent-state-mark svg { grid-area: 1 / 1; width: 14px; height: 14px; stroke-width: 2; }
+@keyframes agent-status-spin { to { rotate: 360deg; } }
+@media (prefers-reduced-motion: reduce) {
+  .agent-state-mark::before { animation: none !important; }
+}
+.agent-state-mark.waiting_for_input { color: #a95c20; }
+.agent-state-mark.waiting_for_input::before { background: currentColor; opacity: 1; }
+.message-question-label { display: flex; align-items: center; gap: 3px; margin: 2px 0 8px; color: #a95c20; font-size: 12px; font-weight: 600; }
+
+
+.model-divider { display: flex; align-items: center; justify-content: center; gap: .45em; margin: 18px auto; width: 100%; color: var(--muted); font-size: 12px; }
+.model-divider::before, .model-divider::after { content: ''; flex: 1; height: 1px; background: var(--border); }
+.model-divider svg, .model-speed-control svg { width: 14px; height: 14px; flex: none; }
+.model-speed-control { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+.model-speed-control[hidden] { display: none; }
+.model-speed-control.model-fast .speed-dropdown { color: light-dark(#2363a6, #80baff); }
+.cvp-mode.model-ultra { color: light-dark(#7948ad, #cfa3fa); }
+.agent-state-mark:is([data-speed="priority"],[data-speed="fast"]):is(.running,.planning)::before { animation-duration: .6s; }
+.agent-state-mark[data-speed="ultrafast"]:is(.running,.planning)::before { animation-duration: .38s; }

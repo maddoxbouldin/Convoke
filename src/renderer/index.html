@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Convoke</title>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./workspace.css">
+  <link rel="stylesheet" href="./workbench-pane.css">
+  <link rel="stylesheet" href="./conversation-library.css">
+  <link rel="stylesheet" href="./controls.css">
+  <link rel="stylesheet" href="./provider-connections.css">
+  <link rel="stylesheet" href="./provider-import.css">
+  <link rel="stylesheet" href="./slash-commands.css">
+  <link rel="stylesheet" href="./chat-feedback.css">
+  <link rel="stylesheet" href="./dictation.css">
+  <link rel="stylesheet" href="./agent-tabs.css">
+  <link rel="stylesheet" href="./tab-underline.css">
+  <link rel="stylesheet" href="./message-actions.css">
+  <link rel="stylesheet" href="./window-chrome.css">
+  <link rel="stylesheet" href="./access-controls.css">
+  <link rel="stylesheet" href="./local-models.css">
+  <link rel="stylesheet" href="./appearance.css">
+  <link rel="stylesheet" href="./settings.css">
+  <link rel="stylesheet" href="./settings-fonts.css">
+  <link rel="stylesheet" href="./settings-analytics.css">
+  <link rel="stylesheet" href="./response-activity.css">
+  <link rel="stylesheet" href="./attachments.css">
+  <link rel="stylesheet" href="./image-viewer.css">
+  <link rel="stylesheet" href="./menu-controls.css">
+  <link rel="stylesheet" href="./live-room.css">
+  <link rel="stylesheet" href="./vanta-background.css">
+</head>
+<body>
+  <div id="vanta-background" aria-hidden="true" hidden></div>
+  <svg xmlns="http://www.w3.org/2000/svg" class="icon-library" aria-hidden="true">
+    <symbol id="i-speed-gauge" viewBox="0 0 24 24"><path d="M3 17a9 9 0 1 1 18 0M12 14l4-5M4 17h16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+                            <symbol id="i-speed-bolt" viewBox="0 0 24 24"><path d="m14 2-10 12h7l-1 8 10-13h-7z" fill="currentColor" stroke="none"/></symbol>
+                            <symbol id="i-mark" viewBox="0 0 24 24"><path d="M18.5 6.2 13.5 3.3a3 3 0 0 0-3 0L5 6.5A3 3 0 0 0 3.5 9v6A3 3 0 0 0 5 17.6l5.5 3.2a3 3 0 0 0 3 0l5.5-3.2a3 3 0 0 0 1.5-2.6v-3.1"/><path d="M8 9.4 12 7l4 2.4v4.8l-4 2.4-4-2.4V9.4Zm8 0 4.5-2.6M12 16.6V12m0 0-4-2.6m4 2.6 4-2.6"/></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="m15 5 4 4M5 19l4.5-1L20 7.5a1.5 1.5 0 0 0 0-2l-1.5-1.5a1.5 1.5 0 0 0-2 0L6 14.5 5 19Z"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="m15.5 3 5.5 5.5-3 1.5-1.4 4.8-2.3 2.3-3.7-3.7L5 19m5.6-5.6L7 9.7l2.3-2.3L14 6l1.5-3Z"/></symbol>
+    <symbol id="i-compose" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4m-6.5-5.5 4 4M10 16l3.5-.5 7-7a1.4 1.4 0 0 0 0-2l-2-2a1.4 1.4 0 0 0-2 0l-7 7L9 15.9l1 .1Z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7a2 2 0 0 1 2-2H10l2.2 2.5h6.3a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7Z"/></symbol>
+    <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3.5 7a2 2 0 0 1 2-2H10l2.2 2.5h6.3a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7ZM12 10.5v5m-2.5-2.5h5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="4" rx="1"/><path d="M5.5 8v11h13V8M10 12h4"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4h6v3M6.5 7l1 13h9l1-13M10 10v7m4-7v7"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5.5 4.5h13a2 2 0 0 1 2 2v8.3a2 2 0 0 1-2 2H10l-4.5 3v-3a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2Z"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 6.5-2 8h16c0-1.5-2-2-2-8Zm-8 12a2.3 2.3 0 0 0 4 0"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m10 7 5 5-5 5"/></symbol>
+    <symbol id="i-chevrons" viewBox="0 0 24 24"><path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/></symbol>
+    <symbol id="i-agents" viewBox="0 0 24 24"><path d="M15 20v-1a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v1m16 0v-1a3 3 0 0 0-2.25-2.9M13 5a3.2 3.2 0 1 1-7 3 3.2 3.2 0 0 1 7-3Zm2.5-.2a3 3 0 0 1 0 5.9"/></symbol>
+    <symbol id="i-agent-plus" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M15 20v-1.5a3 3 0 0 0-3-3H6a3 3 0 0 0-3 3V20m15-13v7m-3.5-3.5h7"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4zm12-.5a5 5 0 0 1 0 7m2.5-9.5a8.2 8.2 0 0 1 0 12"/></symbol>
+    <symbol id="i-fork" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><path d="M6 8v8m0-2c0-3 3-4 6-4s6-1 6-2"/></symbol>
+    <symbol id="i-microphone" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-minus-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M8.5 12h7"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Z"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M10 3h4l.5 2.5 1.5.9 2.4-.8 2 3.5-1.9 1.7v2.4l1.9 1.7-2 3.5-2.4-.8-1.5.9L14 21h-4l-.5-2.5-1.5-.9-2.4.8-2-3.5 1.9-1.7v-2.4L3.6 9.1l2-3.5 2.4.8 1.5-.9Z"/></symbol>
+    <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Zm-3-9 2 2 4-4"/></symbol>
+    <symbol id="i-reviewer" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Z"/><circle cx="12" cy="10" r="2"/><path d="M8.7 15.4c.5-1.2 1.6-1.8 3.3-1.8s2.8.6 3.3 1.8"/></symbol>
+    <symbol id="i-shield-alert" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Zm0-13v4m0 3h.01"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.5h6l5 5V19a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 2-1.5Zm6 0V9h5m-9 4h5m-5 3h5"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-computer" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="12" rx="2"/><path d="M12 16.5v3m-4 0h8"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="3.5" width="10" height="17" rx="2"/><path d="M11 17.5h2"/></symbol>
+    <symbol id="i-file-plus" viewBox="0 0 24 24"><path d="M7 3.5h6l5 5V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V5a1.5 1.5 0 0 1 1-1.5ZM13 4v5h5m-6 3v6m-3-3h6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5a13 13 0 0 1 0 17 13 13 0 0 1 0-17Z"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3.5v4m6-4v4M7 7.5h10V11a5 5 0 0 1-10 0V7.5Zm5 8.5v4.5"/></symbol>
+    <symbol id="i-columns" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h16M8.5 16v-4m4 4V8m4 8v-7"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 8a7.5 7.5 0 1 0 .3 7M19 4v4.5h-4.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16"/></symbol>
+    <symbol id="i-ellipsis" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18.5" cy="12" r="1"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.5 5a1.7 1.7 0 0 1 3 0l7 12.5A1.6 1.6 0 0 1 19 20H5a1.6 1.6 0 0 1-1.5-2.5L10.5 5ZM12 9v4m0 3h.01"/></symbol>
+    <symbol id="i-claude" viewBox="0 0 24 24"><path fill="#D97757" stroke="none" d="M11.376 24L10.776 23.544L10.44 22.8L10.776 21.312L11.16 19.392L11.472 17.856L11.76 15.96 L11.928 15.336L11.904 15.288L11.784 15.312L10.344 17.28L8.16 20.232L6.432 22.056 L6.024 22.224L5.304 21.864L5.376 21.192L5.784 20.616L8.16 17.568L9.6 15.672L10.536 14.592 L10.512 14.448H10.464L4.128 18.576L3 18.72L2.496 18.264L2.568 17.52L2.808 17.28L4.704 15.96 L9.432 13.32L9.504 13.08L9.432 12.96H9.192L8.4 12.912L5.712 12.84L3.384 12.744L1.104 12.624 L0.528 12.504L0 11.784L0.048 11.424L0.528 11.112L1.224 11.16L2.736 11.28L5.016 11.424 L6.672 11.52L9.12 11.784H9.504L9.552 11.616L9.432 11.52L9.336 11.424L6.96 9.84L4.416 8.16 L3.072 7.176L2.352 6.672L1.992 6.216L1.848 5.208L2.496 4.488L3.384 4.56L3.6 4.608 L4.488 5.304L6.384 6.768L8.88 8.616L9.24 8.904L9.408 8.808V8.736L9.24 8.472L7.896 6.024 L6.456 3.528L5.808 2.496L5.64 1.872C5.576 1.656 5.544 1.416 5.544 1.152L6.288 0.144001 L6.696 0L7.704 0.144001L8.112 0.504001L8.736 1.92L9.72 4.152L11.28 7.176L11.736 8.088 L11.976 8.904L12.072 9.168H12.24V9.024L12.36 7.296L12.6 5.208L12.84 2.52L12.912 1.752 L13.296 0.840001L14.04 0.360001L14.616 0.624001L15.096 1.32L15.024 1.752L14.76 3.6 L14.184 6.504L13.824 8.472H14.04L14.28 8.208L15.264 6.912L16.92 4.848L17.64 4.032 L18.504 3.12L19.056 2.688H20.088L20.832 3.816L20.496 4.992L19.44 6.336L18.552 7.464 L17.28 9.168L16.512 10.536L16.584 10.632H16.752L19.608 10.008L21.168 9.744L22.992 9.432 L23.832 9.816L23.928 10.2L23.592 11.016L21.624 11.496L19.32 11.952L15.888 12.768 L15.84 12.792L15.888 12.864L17.424 13.008L18.096 13.056H19.728L22.752 13.272L23.544 13.8 L24 14.424L23.928 14.928L22.704 15.528L21.072 15.144L17.232 14.232L15.936 13.92H15.744 V14.016L16.848 15.096L18.84 16.896L21.36 19.224L21.48 19.8L21.168 20.28L20.832 20.232 L18.624 18.552L17.76 17.808L15.84 16.2H15.72V16.368L16.152 17.016L18.504 20.544 L18.624 21.624L18.456 21.96L17.832 22.176L17.184 22.056L15.792 20.136L14.376 17.952 L13.224 16.008L13.104 16.104L12.408 23.352L12.096 23.712L11.376 24Z"/></symbol>
+    <symbol id="i-brand-aider" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/aider.png"/></symbol>
+    <symbol id="i-brand-amp" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/amp.png"/></symbol>
+    <symbol id="i-brand-anthropic" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/anthropic.png"/></symbol>
+    <symbol id="i-brand-azure" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/azure.png"/></symbol>
+    <symbol id="i-brand-bedrock" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/bedrock.png"/></symbol>
+    <symbol id="i-brand-cohere" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/cohere.png"/></symbol>
+    <symbol id="i-brand-copilot" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><path d="M23.922 16.992c-.861 1.495-5.859 5.023-11.922 5.023-6.063 0-11.061-3.528-11.922-5.023A.641.641 0 0 1 0 16.736v-2.869a.841.841 0 0 1 .053-.22c.372-.935 1.347-2.292 2.605-2.656.167-.429.414-1.055.644-1.517a10.195 10.195 0 0 1-.052-1.086c0-1.331.282-2.499 1.132-3.368.397-.406.89-.717 1.474-.952 1.399-1.136 3.392-2.093 6.122-2.093 2.731 0 4.767.957 6.166 2.093.584.235 1.077.546 1.474.952.85.869 1.132 2.037 1.132 3.368 0 .368-.014.733-.052 1.086.23.462.477 1.088.644 1.517 1.258.364 2.233 1.721 2.605 2.656a.832.832 0 0 1 .053.22v2.869a.641.641 0 0 1-.078.256ZM12.172 11h-.344a4.323 4.323 0 0 1-.355.508C10.703 12.455 9.555 13 7.965 13c-1.725 0-2.989-.359-3.782-1.259a2.005 2.005 0 0 1-.085-.104L4 11.741v6.585c1.435.779 4.514 2.179 8 2.179 3.486 0 6.565-1.4 8-2.179v-6.585l-.098-.104s-.033.045-.085.104c-.793.9-2.057 1.259-3.782 1.259-1.59 0-2.738-.545-3.508-1.492a4.323 4.323 0 0 1-.355-.508h-.016.016Zm.641-2.935c.136 1.057.403 1.913.878 2.497.442.544 1.134.938 2.344.938 1.573 0 2.292-.337 2.657-.751.384-.435.558-1.15.558-2.361 0-1.14-.243-1.847-.705-2.319-.477-.488-1.319-.862-2.824-1.025-1.487-.161-2.192.138-2.533.529-.269.307-.437.808-.438 1.578v.021c0 .265.021.562.063.893Zm-1.626 0c.042-.331.063-.628.063-.894v-.02c-.001-.77-.169-1.271-.438-1.578-.341-.391-1.046-.69-2.533-.529-1.505.163-2.347.537-2.824 1.025-.462.472-.705 1.179-.705 2.319 0 1.211.175 1.926.558 2.361.365.414 1.084.751 2.657.751 1.21 0 1.902-.394 2.344-.938.475-.584.742-1.44.878-2.497Z"/><path d="M14.5 14.25a1 1 0 0 1 1 1v2a1 1 0 0 1-2 0v-2a1 1 0 0 1 1-1Zm-5 0a1 1 0 0 1 1 1v2a1 1 0 0 1-2 0v-2a1 1 0 0 1 1-1Z"/></g></symbol>
+    <symbol id="i-brand-deepseek" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/deepseek.png"/></symbol>
+    <symbol id="i-brand-gemini" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/gemini.png"/></symbol>
+    <symbol id="i-brand-llamacpp" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/llamacpp.png"/></symbol>
+    <symbol id="i-brand-lmstudio" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/lmstudio.png"/></symbol>
+    <symbol id="i-brand-mistral" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/mistral.png"/></symbol>
+    <symbol id="i-brand-moonshot" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/moonshot.png"/></symbol>
+    <symbol id="i-brand-ollama" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/ollama.png"/></symbol>
+    <symbol id="i-brand-openai" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/openai.png"/></symbol>
+    <symbol id="i-brand-opencode" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/opencode.png"/></symbol>
+    <symbol id="i-brand-openrouter" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/openrouter.png"/></symbol>
+    <symbol id="i-brand-qwen" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/qwen.png"/></symbol>
+    <symbol id="i-brand-vertex" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/vertex.png"/></symbol>
+    <symbol id="i-brand-vllm" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/vllm.png"/></symbol>
+    <symbol id="i-brand-xai" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/xai.png"/></symbol>
+    <symbol id="i-brand-zhipu" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/zhipu.svg"/></symbol>
+    <symbol id="i-codex" viewBox="0 0 24 24"><image width="24" height="24" href="./brand/codex.png"/></symbol>
+    <symbol id="i-window-minimize" viewBox="0 0 16 16"><path d="M3 8h10"/></symbol>
+    <symbol id="i-window-maximize" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10"/></symbol>
+    <symbol id="i-window-restore" viewBox="0 0 16 16"><path d="M6 5V3h7v7h-2M3 6h7v7H3z"/></symbol>
+    <symbol id="i-window-close" viewBox="0 0 16 16"><path d="m3.5 3.5 9 9m0-9-9 9"/></symbol>
+  </svg>
+  <header class="window-chrome" id="window-chrome" aria-label="Convoke window" hidden>
+    <div class="window-caption"><svg aria-hidden="true"><use href="#i-mark"></use></svg><span>Convoke</span></div>
+    <div class="window-computer-use" id="window-computer-use" hidden>
+      <svg aria-hidden="true"><use href="#i-computer"></use></svg>
+      <span class="window-computer-status" id="window-computer-status" role="status"></span>
+      <button class="window-computer-stop" id="window-computer-stop" type="button" aria-label="Stop Computer Use">Stop</button>
+    </div>
+    <div class="window-controls" role="group" aria-label="Window controls">
+      <button class="window-control" id="window-minimize" type="button" title="Minimize window" aria-label="Minimize window"><svg aria-hidden="true"><use href="#i-window-minimize"></use></svg></button>
+      <button class="window-control" id="window-maximize" type="button" title="Maximize window" aria-label="Maximize window"><svg aria-hidden="true"><use href="#i-window-maximize"></use></svg></button>
+      <button class="window-control window-control-close" id="window-close" type="button" title="Close window" aria-label="Close window"><svg aria-hidden="true"><use href="#i-window-close"></use></svg></button>
+    </div>
+  </header>
+  <div class="app" id="app">
+    <header class="workspace-header">
+      <div class="workspace-heading">
+        <button class="icon-button show-sidebar" id="show-sidebar" type="button" title="Show sidebar" aria-label="Show sidebar"><svg><use href="#i-sidebar"></use></svg></button>
+        <div class="breadcrumbs" id="breadcrumbs"><span class="current-title">New chat</span></div>
+      </div>
+      <div class="workspace-header-actions">
+        <button class="outline-button live-room-button" id="live-room-button" type="button" aria-haspopup="dialog" aria-controls="live-room-dialog" hidden><svg aria-hidden="true"><use href="#i-agents"></use></svg><span>Live room</span></button>
+        <div class="notification-anchor">
+          <button class="icon-button notification-button" id="notification-button" type="button" title="Notifications" aria-label="Notifications" aria-expanded="false" aria-controls="notification-popover">
+            <svg aria-hidden="true"><use href="#i-bell"></use></svg><span class="notification-dot" aria-hidden="true" hidden></span>
+          </button>
+          <section class="popover notification-popover" id="notification-popover" aria-labelledby="notification-heading" hidden>
+            <h2 id="notification-heading">Notifications</h2>
+            <div id="notification-content"></div>
+          </section>
+        </div>
+      </div>
+    </header>
+    <aside class="sidebar" id="sidebar" aria-label="Workspace">
+      <div class="sidebar-heading">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"><svg><use href="#i-mark"></use></svg></span><span>Convoke</span></div>
+        <button class="icon-button sidebar-toggle" id="hide-sidebar" type="button" title="Hide sidebar" aria-label="Hide sidebar"><svg><use href="#i-sidebar"></use></svg></button>
+      </div>
+      <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
+      <div class="sidebar-scroll">
+        <section id="pinned-section" aria-labelledby="pinned-title" hidden>
+          <div class="sidebar-section-heading"><h2 id="pinned-title">Pinned chats</h2></div>
+          <div class="sidebar-list" id="pinned-list"></div>
+        </section>
+        <section aria-labelledby="projects-title">
+          <div class="sidebar-section-heading"><h2 id="projects-title">Projects</h2><button class="icon-button compact" id="new-project" type="button" title="Create project" aria-label="Create project"><svg><use href="#i-plus"></use></svg></button></div>
+          <div class="sidebar-list" id="project-list"></div>
+        </section>
+        <section aria-labelledby="chats-title">
+          <div class="sidebar-section-heading">
+            <h2 id="chats-title">Chats</h2>
+            <div class="sidebar-library-actions">
+              <button type="button" class="icon-button compact" id="search-chats" aria-label="Search chats" title="Search chats (Ctrl+Shift+F)"><svg><use href="#i-search"></use></svg></button>
+              <button type="button" class="icon-button compact" id="archived-chats" aria-label="Archived chats" title="Archived chats"><svg><use href="#i-archive"></use></svg></button>
+            </div>
+          </div>
+          <div class="sidebar-list" id="chat-list"></div>
+        </section>
+      </div>
+      <footer class="sidebar-footer" id="provider-usage-footer"></footer>
+      <div class="sidebar-settings"><button type="button" class="icon-button sidebar-settings-button" id="open-settings" aria-label="Settings" aria-pressed="false" title="Settings"><svg aria-hidden="true"><use href="#i-settings"></use></svg></button></div>
+      <div class="sidebar-resize-handle" id="sidebar-resize" role="separator" tabindex="0" aria-label="Sidebar width" aria-orientation="vertical" aria-controls="sidebar" title="Drag to resize sidebar. Double-click to reset."></div>
+    </aside>
+    <main class="main">
+      <section id="settings-view" aria-label="Settings" hidden></section>
+      <div class="workspace-body">
+        <div class="chat-deck" id="chat-deck" data-pane-count="1">
+          <div class="chat-tabs" id="agent-tabs" role="tablist" aria-label="Agent conversations" aria-multiselectable="true"></div>
+          <section id="action-approval-tray" class="action-approval-tray" aria-label="Action approvals" hidden></section>
+          <div class="chat-pane-area">
+            <div class="chat-panes" id="chat-panes">
+              <div class="chat-pane" id="chat-pane-0" role="tabpanel">
+                <div class="chat-pane-toolbar">
+                  <span class="chat-pane-title"></span>
+                  <button class="icon-button chat-pane-close" type="button" aria-label="Close pane" title="Close pane"><svg><use href="#i-close"></use></svg></button>
+                </div>
+                <div class="chat-pane-content">
+                  <section class="conversation" id="main-conversation" aria-label="Main conversation">
+                    <div class="conversation-scroll" id="conversation-scroll">
+                      <div class="conversation-inner" id="conversation-inner"></div>
+                    <div class="composer-area">
+                      <div class="composer-inner">
+                        <div id="error-banner" class="error-banner" role="alert" hidden></div>
+                        <div class="agent-chips" id="agent-chips" hidden></div>
+                        <form class="composer" id="composer">
+                          <div class="composer-project-row">
+                            <div class="menu-anchor">
+                              <button type="button" class="tool-button" id="project-picker" aria-expanded="false" aria-controls="project-menu"><svg><use href="#i-folder"></use></svg><span id="composer-project">No Project</span><svg class="caret"><use href="#i-chevron-down"></use></svg></button>
+                              <div class="popover composer-popover" id="project-menu" hidden></div>
+                            </div>
+                          </div>
+                          <label class="sr-only" for="prompt">Message</label>
+                          <textarea id="prompt" rows="2" placeholder="Message the lead agent…" spellcheck="true"></textarea>
+                          <div class="composer-toolbar">
+                            <div class="composer-tools">
+                              <button type="button" class="tool-button add-attachment" id="add-attachment" aria-label="Add files" title="Add files"><svg aria-hidden="true"><use href="#i-plus"></use></svg></button>
+                              <div class="menu-anchor">
+                                <button type="button" class="tool-button access-picker" id="access-picker" aria-label="Configure computer access" title="Configure computer access" aria-expanded="false" aria-controls="access-menu"><svg aria-hidden="true"><use href="#i-shield"></use></svg></button>
+                                <div class="popover composer-popover access-popover" id="access-menu" role="group" aria-label="Computer access" hidden></div>
+                              </div>
+                              <button type="button" class="tool-button add-agent" id="add-agent"><svg><use href="#i-agent-plus"></use></svg><span>Add agent</span></button>
+                            </div>
+                            <div class="composer-submit">
+                              <div class="menu-anchor">
+                                <button type="button" class="tool-button" id="model-picker" aria-expanded="false" aria-controls="model-menu"><svg id="composer-provider-icon"><use href="#i-codex"></use></svg><span id="composer-model">Lead model</span><svg class="caret"><use href="#i-chevron-down"></use></svg></button>
+                                <div class="popover composer-popover model-popover" id="model-menu" hidden></div>
+                              </div>
+                              <span id="composer-speed" class="model-speed-control tool-button" hidden></span>
+                              <button type="button" class="tool-button dictation-button" id="dictate" title="Start dictation" aria-label="Start dictation"><svg aria-hidden="true"><use href="#i-microphone"></use></svg></button>
+                              <button type="submit" class="send-button" id="send" title="Send message" aria-label="Send message" disabled><svg><use href="#i-arrow-up"></use></svg></button>
+                              <button type="button" class="send-button stop-button" id="stop" title="Stop current turn" aria-label="Stop current turn" hidden><svg><use href="#i-stop"></use></svg></button>
+                            </div>
+                          </div>
+                        </form>
+                      </div>
+                    </div>
+                    </div>
+                  </section>
+                </div>
+              </div>
+              <div class="chat-pane" id="chat-pane-1" role="tabpanel" hidden>
+                <div class="chat-pane-toolbar">
+                  <span class="chat-pane-title"></span>
+                  <button class="icon-button chat-pane-close" type="button" aria-label="Close pane" title="Close pane"><svg><use href="#i-close"></use></svg></button>
+                </div>
+                <div class="chat-pane-content"></div>
+              </div>
+              <div class="chat-pane" id="chat-pane-2" role="tabpanel" hidden>
+                <div class="chat-pane-toolbar">
+                  <span class="chat-pane-title"></span>
+                  <button class="icon-button chat-pane-close" type="button" aria-label="Close pane" title="Close pane"><svg><use href="#i-close"></use></svg></button>
+                </div>
+                <div class="chat-pane-content"></div>
+              </div>
+            </div>
+            <div class="chat-drop-zones" id="chat-drop-zones" aria-hidden="true" hidden>
+              <div class="chat-drop-zone" data-drop-index="0">Left pane</div>
+              <div class="chat-drop-zone" data-drop-index="1">Middle pane</div>
+              <div class="chat-drop-zone" data-drop-index="2">Right pane</div>
+            </div>
+          </div>
+          <div id="chat-pane-storage" hidden></div>
+          <div id="chat-layout-status" class="sr-only" role="status"></div>
+        </div>
+        <aside class="workspace-panel" id="workspace-panel" aria-label="Conversation details">
+          <section class="workspace-panel-section" aria-labelledby="workspace-files-heading">
+            <div class="workspace-panel-heading"><h2 id="workspace-files-heading">Files</h2></div>
+            <div class="workspace-panel-list" id="workspace-files"></div>
+          </section>
+          <section class="workspace-panel-section" aria-labelledby="workspace-agents-heading">
+            <div class="workspace-panel-heading"><h2 id="workspace-agents-heading">Sub-agents</h2><div id="workspace-agent-actions" class="workspace-panel-actions"></div></div>
+            <div class="workspace-panel-list" id="workspace-agents"></div>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </div>
+  <dialog id="project-dialog" aria-labelledby="project-dialog-title">
+    <form id="project-form" class="dialog-form">
+      <div class="dialog-heading">
+        <h2 id="project-dialog-title">Create project</h2>
+        <button type="button" class="icon-button" data-close="project-dialog" title="Close" aria-label="Close"><svg><use href="#i-close"></use></svg></button>
+      </div>
+      <div class="fields">
+        <label for="project-name">Project name</label><input type="text" id="project-name" maxlength="120" required placeholder="e.g. Desktop app" autocomplete="off">
+        <div class="project-folder-field" id="project-folder-field" hidden>
+          <label for="project-folder">Project folder <span class="optional">(optional)</span></label>
+          <div class="field-with-button"><input type="text" id="project-folder" readonly placeholder="Choose a local folder"><button type="button" class="outline-button" id="browse-folder">Browse</button></div>
+        </div>
+      </div>
+      <p class="dialog-error" id="project-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" class="outline-button" data-close="project-dialog">Cancel</button><button type="submit" class="primary-button">Create project</button></div>
+    </form>
+  </dialog>
+  <dialog id="agent-dialog" aria-labelledby="agent-dialog-title">
+    <form id="agent-form" class="dialog-form">
+      <div class="dialog-heading agent-dialog-heading">
+        <h2 id="agent-dialog-title">Add sub-agent</h2>
+        <button type="button" class="icon-button" data-close="agent-dialog" title="Close" aria-label="Close"><svg><use href="#i-close"></use></svg></button>
+      </div>
+      <div class="fields">
+        <label for="agent-label">Agent label</label><input type="text" id="agent-label" maxlength="100" required placeholder="e.g. Code reviewer" autocomplete="off">
+        <label id="agent-model-field-label" for="agent-model-button">Model</label>
+        <div class="agent-model-anchor">
+          <button type="button" class="outline-button agent-model-button" id="agent-model-button" aria-expanded="false" aria-controls="agent-model-menu"><svg id="agent-model-indicator" aria-hidden="true"><use href="#i-codex"></use></svg><span id="agent-model-label">Choose model</span><svg class="caret" aria-hidden="true"><use href="#i-chevron-down"></use></svg></button>
+          <span id="worker-speed" class="model-speed-control tool-button" hidden></span>
+          <div class="popover agent-model-popover" id="agent-model-menu" hidden></div>
+        </div>
+        <label for="agent-instructions">Instructions <span class="optional">(optional)</span></label>
+        <textarea id="agent-instructions" rows="4" maxlength="20000" placeholder="What should this agent focus on?"></textarea>
+      </div>
+      <p class="dialog-error" id="agent-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" class="outline-button" data-close="agent-dialog">Cancel</button><button type="submit" class="primary-button" id="save-agent">Add agent</button></div>
+    </form>
+  </dialog>
+  <dialog id="rename-dialog" aria-labelledby="rename-dialog-title">
+    <form id="rename-form" class="dialog-form">
+      <div class="dialog-heading"><span class="dialog-icon"><svg><use href="#i-compose"></use></svg></span><button type="button" class="icon-button" data-close="rename-dialog" title="Close" aria-label="Close"><svg><use href="#i-close"></use></svg></button></div>
+      <h2 id="rename-dialog-title">Rename chat</h2>
+      <div class="fields"><label id="rename-name-label" for="chat-name">Chat name</label><input type="text" id="chat-name" maxlength="120" required autocomplete="off"></div>
+      <p class="dialog-error" id="rename-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" class="outline-button" data-close="rename-dialog">Cancel</button><button type="submit" class="primary-button">Save name</button></div>
+    </form>
+  </dialog>
+  <dialog id="usage-dialog" aria-labelledby="usage-heading"></dialog>
+  <dialog id="provider-connections-dialog" aria-labelledby="provider-connections-heading"></dialog>
+  <dialog id="action-approval-dialog" class="action-approval-dialog" aria-labelledby="action-approval-title"></dialog>
+  <dialog class="agent-work-dialog" id="agent-compare-dialog" aria-labelledby="agent-work-heading"></dialog>
+  <script src="./menu-controls.js" defer></script>
+  <script src="./markdown.js" defer></script>
+  <script src="./pickers.js" defer></script>
+  <script src="./slash-commands.js" defer></script>
+  <script src="./composer-history.js" defer></script>
+  <script src="./provider-import.js" defer></script>
+  <script src="./usage.js" defer></script>
+  <script src="./provider-connections.js" defer></script>
+  <script src="./tab-underline.js" defer></script>
+  <script src="./terminal-emulator.js" defer></script>
+  <script src="./workbench-pane.js" defer></script>
+  <script src="./conversation-library.js" defer></script>
+  <script src="./workspace-view.js" defer></script>
+  <script src="./dictation.js" defer></script>
+  <script src="./message-actions.js" defer></script>
+  <script src="./agent-tabs.js" defer></script>
+  <script src="./window-chrome.js" defer></script>
+  <script src="./access-controls.js" defer></script>
+  <script src="./local-models.js" defer></script>
+  <script src="./appearance-palette.js" defer></script>
+  <script src="./vanta-background.js" defer></script>
+  <script src="./appearance.js" defer></script>
+  <script src="./shortcut-bindings.js" defer></script>
+  <script src="./settings-analytics-chart.js" defer></script>
+  <script src="./settings-analytics.js" defer></script>
+  <script src="./settings-fonts.js" defer></script>
+  <script src="./settings.js" defer></script>
+  <script src="./streaming-text.js" defer></script>
+  <script src="./response-activity.js" defer></script>
+  <script src="./response-status.js" defer></script>
+  <script src="./image-viewer.js" defer></script>
+  <script src="./attachments.js" defer></script>
+  <dialog class="live-room-dialog" id="live-room-dialog" aria-labelledby="live-room-heading">
+    <div class="live-room-shell">
+      <div class="live-room-header">
+        <h2 id="live-room-heading">Live room</h2>
+        <button type="button" class="icon-button live-room-close" title="Close" aria-label="Close"><svg aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </div>
+      <p class="live-room-notice" role="status" hidden></p>
+      <form class="live-room-connect" hidden>
+        <p class="live-room-scope-title" hidden></p>
+        <p class="live-room-intro"></p>
+        <div class="fields">
+          <div class="live-room-join-invite">
+            <label for="live-room-invite-input">Invite</label>
+            <input id="live-room-invite-input" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="Paste the Convoke invite">
+          </div>
+          <label for="live-room-name-input">Display name</label>
+          <input id="live-room-name-input" type="text" maxlength="80" autocomplete="off" required>
+          <div class="live-room-transport-field" hidden>
+            <label for="live-room-transport-picker">Connection</label>
+            <select id="live-room-transport-picker" aria-describedby="live-room-transport-help">
+              <option value="internet">Internet (recommended)</option>
+              <option value="lan">Local network</option>
+            </select>
+            <p class="live-room-help" id="live-room-transport-help"></p>
+          </div>
+          <div class="live-room-address-field" hidden>
+            <label for="live-room-address-picker">Network interface</label>
+            <select id="live-room-address-picker"></select>
+          </div>
+        </div>
+        <div class="dialog-actions"><button class="primary-button live-room-connect-button" type="submit">Join room</button></div>
+      </form>
+      <section class="live-room-view" aria-label="Room activity" hidden>
+        <div class="live-room-toolbar">
+          <p class="live-room-status"></p>
+          <button class="outline-button live-room-leave" type="button">Leave room</button>
+        </div>
+        <div class="fields live-room-invite" hidden>
+          <label for="live-room-invite-output">Invite</label>
+          <div class="field-with-button">
+            <input id="live-room-invite-output" type="text" readonly spellcheck="false">
+            <button class="outline-button live-room-copy" type="button"><svg aria-hidden="true"><use href="#i-copy"></use></svg>Copy invite</button>
+          </div>
+          <p class="live-room-help">Keep Convoke running while the room is open. End the room to revoke the invite.</p>
+        </div>
+        <section class="live-room-member-section" aria-labelledby="live-room-members-heading">
+          <h3 id="live-room-members-heading">Members</h3>
+          <ul class="live-room-members"></ul>
+        </section>
+        <div class="fields live-room-chat-field" hidden>
+          <label for="live-room-chat-picker">Conversation</label>
+          <select id="live-room-chat-picker"></select>
+        </div>
+        <div class="live-room-transcript" role="log" aria-label="Shared messages" tabindex="0"></div>
+        <form class="live-room-composer">
+          <div class="fields">
+            <label class="sr-only" for="live-room-prompt">Room message</label>
+            <textarea id="live-room-prompt" rows="2" maxlength="64000" placeholder="Message the room…"></textarea>
+            <div class="live-room-composer-actions">
+              <div class="live-room-worker-field" hidden>
+                <label class="sr-only" for="live-room-worker-picker">Send to</label>
+                <select id="live-room-worker-picker"></select>
+              </div>
+              <button class="primary-button live-room-send" type="submit" disabled>Send</button>
+            </div>
+            <p class="live-room-worker-progress" role="status" hidden>Waiting for the model owner to approve and run the request…</p>
+          </div>
+        </form>
+        <section class="live-room-offer" aria-labelledby="live-room-offer-heading" hidden>
+          <div class="live-room-toolbar">
+            <h3 id="live-room-offer-heading">Offer a model</h3>
+            <button class="outline-button live-room-scan" type="button">Find models</button>
+          </div>
+          <p class="live-room-offer-state"></p>
+          <div class="live-room-model-actions">
+            <div class="fields live-room-model-field" hidden>
+              <label class="sr-only" for="live-room-model-picker">Model to offer</label>
+              <select id="live-room-model-picker"></select>
+            </div>
+            <button class="primary-button live-room-offer-button" type="button" hidden>Offer model</button>
+            <button class="outline-button live-room-revoke" type="button" hidden>Stop offering</button>
+          </div>
+        </section>
+      </section>
+      <p class="live-room-feedback" role="status" hidden></p>
+    </div>
+  </dialog>
+  <script src="./live-room.js" defer></script>
+  <script src="./sidebar-resize.js" defer></script>
+  <script src="./notifications.js" defer></script>
+  <script src="./app.js" defer></script>
+</body>
+</html>

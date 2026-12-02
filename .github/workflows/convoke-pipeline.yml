@@ -1,0 +1,49 @@
+name: Convoke pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: Pipeline JSON in this repository
+        type: string
+        default: examples/convoke.pipeline.json
+      publish-pr:
+        description: Open a pull request with the completed report
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: ./
+        id: convoke
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CONVOKE_API_BASE_URL: ${{ vars.CONVOKE_API_BASE_URL }}
+          CONVOKE_API_KEY: ${{ secrets.CONVOKE_API_KEY }}
+        with:
+          config: ${{ inputs.config }}
+          publish-pr: ${{ inputs.publish-pr }}
+          github-token: ${{ inputs.publish-pr && github.token || '' }}
+      - if: ${{ !cancelled() && steps.convoke.outputs.report != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: convoke-report
+          path: ${{ steps.convoke.outputs.report }}
+          if-no-files-found: error

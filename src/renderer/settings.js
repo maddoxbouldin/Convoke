@@ -1,0 +1,1124 @@
+(() => {
+  'use strict';
+
+  const pages = [
+    ['usage', 'Usage', 'chart', 'Check provider limits, balances, and reported token usage.'],
+    ['analytics', 'Analytics', 'activity', 'Explore activity and costs across your saved conversations.'],
+    ['appearance', 'Appearance', 'appearance', 'Choose how Convoke looks on this device.'],
+    ['personalization', 'Personalization', 'personalization', 'Set your reply preferences and instructions for agents.'],
+    ['mcp', 'MCP servers', 'mcp', 'Manage Model Context Protocol connections for your agents.'],
+    ['git', 'Git', 'fork', 'Set defaults for worktrees, pull requests, merges, and pushes.'],
+    ['shortcuts', 'Keyboard shortcuts', 'keyboard', 'Assign shortcuts and choose which ones are active.'],
+    ['skills', 'Skills', 'skills', 'Manage reusable instructions that agents can load when needed.'],
+  ];
+
+  const icons = {
+    activity: 'M3 19.5h18M4 15l5-5 4 3 7-8m-4 0h4v4',
+    appearance: 'M12 3.5a8.5 8.5 0 0 0 0 17h1a1.8 1.8 0 0 0 1.3-3.1 1.1 1.1 0 0 1 .8-1.9h2.2a3 3 0 0 0 3.2-3.1A8.5 8.5 0 0 0 12 3.5ZM7 12h.1m3-4h.1m4.2.2h.1m3.1 3h.1',
+    personalization: 'M5 6h14M5 12h14M5 18h14M9 4v4m6 2v4m-5 2v4',
+    mcp: 'M9 3.5v4m6-4v4M7 7.5h10V11a5 5 0 0 1-10 0V7.5Zm5 8.5v4.5',
+    keyboard: 'M4 6h16a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 20 18H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 6Zm2.5 4h.1m3.6 0h.1m3.6 0h.1m3.6 0h.1M7 14h.1m2.8 0h4.2m2.8 0h.1',
+    skills: 'M12 3.5 3.5 8l8.5 4.4 8.5-4.4L12 3.5ZM3.5 12l8.5 4.4 8.5-4.4m-17 4 8.5 4.4 8.5-4.4',
+    back: 'm13 6-6 6 6 6m-6-6h13',
+    gear: 'M10 3.5h4l.5 2a7 7 0 0 1 1.6.9l2-.6 2 3.4-1.4 1.5a7 7 0 0 1 0 1.8l1.4 1.5-2 3.4-2-.6a7 7 0 0 1-1.6.9l-.5 2.3h-4l-.5-2.3a7 7 0 0 1-1.6-.9l-2 .6-2-3.4 1.4-1.5a7 7 0 0 1 0-1.8L3.9 9.2l2-3.4 2 .6a7 7 0 0 1 1.6-.9l.5-2ZM15 11.8a3 3 0 1 0-6 0 3 3 0 0 0 6 0Z',
+  };
+
+  const panels = new Map();
+  const tabButtons = new Map();
+  let container;
+  let scroller;
+  let options = {};
+  let preferences = null;
+  let loadingPreferences = null;
+  let pendingUpdate = Promise.resolve();
+  let activeTab = 'usage';
+  let previousFocus;
+  let capture = null;
+  let refreshColors;
+  let closeFontPicker;
+
+  function element(tag, className, content) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (content != null) node.textContent = content;
+    return node;
+  }
+
+  function icon(name) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('aria-hidden', 'true');
+    if (Object.hasOwn(icons, name)) {
+      const path = document.createElementNS(ns, 'path');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      path.setAttribute('d', icons[name]);
+      svg.append(path);
+    } else {
+      const use = document.createElementNS(ns, 'use');
+      use.setAttribute('href', '#i-' + name);
+      svg.append(use);
+    }
+    return svg;
+  }
+
+  function button(label, callback, className = 'outline-button') {
+    const node = element('button', className, label);
+    node.type = 'button';
+    if (callback) node.addEventListener('click', callback);
+    return node;
+  }
+
+  function status() {
+    const line = element('p', 'settings-status');
+    line.setAttribute('role', 'status');
+    line.hidden = true;
+    return line;
+  }
+
+  function message(line, text = '', error = false) {
+    line.textContent = text;
+    line.hidden = !text;
+    line.classList.toggle('settings-error', error);
+  }
+
+  function errorText(error) {
+    return (error?.message || String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+  }
+
+  function request(method, payload) {
+    if (typeof window.convoke?.[method] !== 'function') throw new Error('Convoke’s settings connection is unavailable.');
+    return window.convoke[method](payload);
+  }
+
+  function adoptPreferences(next) {
+    preferences = next;
+    options.onPreferences?.(next);
+  }
+
+  function loadPreferences() {
+    if (preferences) return Promise.resolve(preferences);
+    if (!loadingPreferences) {
+      loadingPreferences = Promise.resolve().then(async () => {
+        try {
+          adoptPreferences(await request('getPreferences'));
+          return preferences;
+        } finally {
+          loadingPreferences = null;
+        }
+      });
+    }
+    return loadingPreferences;
+  }
+
+  function savePreferences(section, values, line) {
+    message(line, 'Saving…');
+    const operation = pendingUpdate.then(async () => {
+      try {
+        adoptPreferences(await request('updatePreferences', { section, values: typeof values === 'function' ? values() : values }));
+        message(line, 'Saved.');
+        return true;
+      } catch (error) {
+        message(line, errorText(error), true);
+        return false;
+      }
+    });
+    pendingUpdate = operation;
+    return operation;
+  }
+
+  function group(parent, title, detail = '') {
+    const box = element('section', 'settings-group');
+    const heading = element('div', 'settings-group-heading');
+    heading.append(element('h3', '', title));
+    if (detail) heading.append(element('p', 'settings-muted', detail));
+    box.append(heading);
+    parent.append(box);
+    return box;
+  }
+
+  let fieldSequence = 0;
+  function field(label, control, help) {
+    const wrap = element('label', 'settings-field');
+    const name = element('span', 'settings-label', label);
+    name.id = 'settings-field-' + ++fieldSequence;
+    control.setAttribute('aria-labelledby', name.id);
+    wrap.append(name, control);
+    if (help) {
+      const description = element('span', 'settings-muted', help);
+      description.id = name.id + '-help';
+      control.setAttribute('aria-describedby', description.id);
+      wrap.append(description);
+    }
+    return wrap;
+  }
+
+  function row(title, detail, control) {
+    const entry = element('div', 'settings-row');
+    const description = element('div', 'settings-row-description');
+    description.append(element('strong', '', title));
+    if (detail) description.append(element('p', 'settings-muted', detail));
+    entry.append(description, control);
+    return entry;
+  }
+
+  function input(value = '', properties = {}) {
+    return Object.assign(element('input', 'settings-input'), { value, autocomplete: 'off', ...properties });
+  }
+
+  function textarea(value = '', properties = {}) {
+    return Object.assign(element('textarea', 'settings-input'), { value, ...properties });
+  }
+
+  function select(items, value) {
+    const control = element('select', 'settings-input');
+    control.append(...items.map(([id, name]) => new Option(name, id)));
+    control.value = value;
+    return control;
+  }
+
+  function actions(...children) {
+    const bar = element('div', 'settings-actions');
+    bar.append(...children);
+    return bar;
+  }
+
+  function saveButton(label) {
+    const control = button(label, null, 'settings-primary');
+    control.type = 'submit';
+    return control;
+  }
+
+  function onSubmit(form, callback) {
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void callback();
+    });
+  }
+
+  function switchControl(enabled, label) {
+    const toggle = input('', { type: 'checkbox', checked: enabled });
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', label);
+    toggle.className = 'settings-switch';
+    return toggle;
+  }
+
+  async function perform(control, line, progress, operation) {
+    control.disabled = true;
+    message(line, progress);
+    try {
+      await operation();
+    } catch (error) {
+      message(line, errorText(error), true);
+    } finally {
+      control.disabled = false;
+    }
+  }
+
+  function appearanceColor(key, title, detail, update, descriptionId) {
+    const text = input(preferences.appearance?.[key] || '', { size: 7, maxLength: 7, spellcheck: false });
+    text.classList.add('settings-hex');
+    text.setAttribute('aria-label', title + ' hex value');
+    text.setAttribute('aria-describedby', descriptionId);
+    const picker = input('', { type: 'color' });
+    picker.className = 'settings-color-picker';
+    picker.setAttribute('aria-label', 'Choose ' + title.toLowerCase());
+    const reset = button('Use theme default', () => setValue(''));
+    reset.setAttribute('aria-label', 'Use theme default for ' + title.toLowerCase());
+    const control = actions(picker, text, reset);
+    control.classList.add('settings-color-controls');
+
+    function setValue(value) {
+      text.value = value;
+      update();
+    }
+
+    function refresh(fallback, invalid, saving) {
+      const value = text.value.trim();
+      text.placeholder = fallback;
+      const swatch = window.convokePalette.isHexColor(value) ? value.toLowerCase() : fallback;
+      if (picker.value !== swatch) picker.value = swatch;
+      text.setAttribute('aria-invalid', String(invalid));
+      text.disabled = picker.disabled = saving;
+      reset.disabled = saving || !value;
+    }
+
+    text.addEventListener('input', update);
+    picker.addEventListener('input', () => setValue(picker.value));
+    return { key, node: row(title, detail, control), getValue: () => text.value.trim(), clear: () => { text.value = ''; }, refresh };
+  }
+
+  function appearancePalette(host, getMode) {
+    const palette = window.convokePalette;
+    const groupBox = group(host, 'Colors', 'Customize the app background and the main text color.');
+    const form = element('form', 'settings-color-form');
+    const contrast = status();
+    contrast.id = 'settings-palette-contrast';
+    const line = status();
+    const apply = saveButton('Apply colors');
+    const reset = button('Restore theme defaults', () => {
+      colors.forEach(color => color.clear());
+      void applyColors();
+    });
+    const colors = [
+      appearanceColor('backgroundColor', 'Background color', 'The main Convoke window and related surfaces.', edit, contrast.id),
+      appearanceColor('foregroundColor', 'Foreground color', 'The primary text and icons.', edit, contrast.id),
+    ];
+    let saving = false;
+
+    function edit() {
+      message(line);
+      refresh();
+    }
+
+    function refresh() {
+      const saved = preferences.appearance || {};
+      const mode = getMode();
+      const defaults = palette.presetFor(saved, mode);
+      const draft = Object.fromEntries(colors.map(color => [color.key, color.getValue()]));
+      const changed = colors.some(color => draft[color.key] !== (saved[color.key] || ''));
+      const invalid = colors.filter(color => draft[color.key] && !palette.isHexColor(draft[color.key]));
+      const checks = palette.checks({ ...saved, ...draft });
+      const readable = checks.some(pair => pair.readable);
+      const fallback = checks.find(pair => !pair.readable);
+      for (const color of colors) {
+        color.refresh(defaults[color.key], invalid.includes(color) || (!invalid.length && !readable), saving);
+      }
+      apply.disabled = saving || !changed || invalid.length > 0 || !readable;
+      reset.disabled = saving || !colors.some(color => saved[color.key] || draft[color.key]);
+
+      if (invalid.length) message(contrast, 'Enter a six-digit hex color such as #fcfbf9.', true);
+      else if (!readable) {
+        const guidance = `Choose colors with at least ${palette.minimumContrast}:1 contrast.`;
+        message(contrast, changed ? guidance : `Convoke is using theme defaults for readability. ${guidance}`, true);
+      } else if (fallback) {
+        const name = fallback.mode === 'dark' ? 'Dark' : 'Light';
+        message(contrast, `Convoke uses theme defaults in ${name} mode to keep text readable.`);
+      } else message(contrast);
+
+      return apply.disabled ? null : draft;
+    }
+
+    async function applyColors() {
+      const draft = refresh();
+      if (!draft) return;
+      saving = true;
+      refresh();
+      await savePreferences('appearance', draft, line);
+      saving = false;
+      refresh();
+    }
+
+    form.append(...colors.map(color => color.node), contrast, actions(apply, reset), line);
+    onSubmit(form, applyColors);
+    groupBox.append(form);
+    return refresh;
+  }
+
+  function appearanceVanta(host, getMode) {
+    const groupBox = group(host, 'Animated background');
+    const form = element('form', 'settings-color-form');
+    const { animationStyles, defaultAnimation, defaultAnimationOpacity } = window.convokePalette;
+    const animation = select([['off', 'Off'], ...Object.entries(animationStyles)], defaultAnimation);
+    animation.setAttribute('aria-label', 'Background animation');
+    const opacity = Object.assign(element('input', 'settings-animation-opacity-slider'), {
+      type: 'range', min: '0', max: '100', step: '1',
+    });
+    opacity.setAttribute('aria-label', 'Effect opacity');
+    const opacityLabel = element('span', 'settings-muted');
+    opacityLabel.setAttribute('aria-hidden', 'true');
+    const opacityControl = element('div', 'settings-animation-opacity');
+    opacityControl.append(opacity, opacityLabel);
+    const validation = status();
+    validation.id = 'settings-vanta-color-validation';
+    const line = status();
+    const apply = saveButton('Apply animation colors');
+    const reset = button('Restore animation defaults', () => {
+      colors.forEach(color => color.clear());
+      void applyColors();
+    });
+    const colors = [
+      appearanceColor('vantaColor', 'Effect color', 'The animated lines, dots, or shapes.', edit, validation.id),
+      appearanceColor('vantaBackgroundColor', 'Animation background color', '', edit, validation.id),
+    ];
+    let saving = false;
+    let opacityDraft;
+
+    function edit() {
+      message(line);
+      refresh();
+    }
+
+    function labelOpacity() {
+      const percent = opacity.value + '%';
+      opacityLabel.textContent = percent;
+      opacity.setAttribute('aria-valuetext', percent);
+    }
+
+    function refresh() {
+      const saved = preferences.appearance || {};
+      const defaults = window.convokeAppearance.vantaDefaults(saved, getMode());
+      const draft = Object.fromEntries(colors.map(color => [color.key, color.getValue()]));
+      const changed = colors.some(color => draft[color.key] !== (saved[color.key] || ''));
+      const invalid = colors.filter(color => draft[color.key] && !window.convokePalette.isHexColor(draft[color.key]));
+      for (const color of colors) color.refresh(defaults[color.key], invalid.includes(color), saving);
+      if (!saving) animation.value = saved.vantaEnabled === false ? 'off' : saved.backgroundAnimation || defaultAnimation;
+      animation.disabled = saving;
+      if (!opacityDraft) opacity.value = String(saved.backgroundAnimationOpacity ?? defaultAnimationOpacity);
+      opacity.disabled = animation.value === 'off';
+      labelOpacity();
+      apply.disabled = saving || !changed || invalid.length > 0;
+      reset.disabled = saving || !colors.some(color => saved[color.key] || draft[color.key]);
+      message(validation, invalid.length ? 'Enter a six-digit hex color such as #fcfbf9.' : '', invalid.length > 0);
+      return apply.disabled ? null : draft;
+    }
+
+    async function save(values) {
+      saving = true;
+      refresh();
+      await savePreferences('appearance', values, line);
+      saving = false;
+      refresh();
+    }
+
+    function applyColors() {
+      const draft = refresh();
+      if (draft) return save(draft);
+    }
+
+    animation.addEventListener('change', () => {
+      const style = animation.value;
+      return save(style === 'off' ? { vantaEnabled: false } : { vantaEnabled: true, backgroundAnimation: style });
+    });
+    opacity.addEventListener('input', () => {
+      opacityDraft = { value: opacity.valueAsNumber };
+      labelOpacity();
+      window.convokeVanta.previewOpacity(opacityDraft.value);
+    });
+    opacity.addEventListener('change', async () => {
+      const draft = opacityDraft;
+      if (!draft) return;
+      await savePreferences('appearance', { backgroundAnimationOpacity: draft.value }, line);
+      if (opacityDraft === draft) {
+        opacityDraft = undefined;
+        window.convokeVanta.previewOpacity();
+      }
+      refresh();
+    });
+    form.append(row('Background animation', '', animation),
+      row('Effect opacity', '', opacityControl),
+      ...colors.map(color => color.node), validation, actions(apply, reset), line);
+    onSubmit(form, applyColors);
+    groupBox.append(form);
+    return refresh;
+  }
+
+  function appearance(host) {
+    const system = window.matchMedia('(prefers-color-scheme: dark)');
+    const palette = window.convokePalette;
+    function getMode() {
+      const theme = preferences.appearance?.theme || 'system';
+      return theme === 'system' ? (system.matches ? 'dark' : 'light') : theme;
+    }
+
+    const visual = group(host, 'Theme');
+    const line = status();
+    const picker = element('div', 'settings-segmented');
+    picker.setAttribute('role', 'group');
+    picker.setAttribute('aria-label', 'Theme');
+    const themeButtons = ['System', 'Light', 'Dark'].map(label => {
+      const key = label.toLowerCase();
+      const control = button(label, async () => {
+        await savePreferences('appearance', { theme: key }, line);
+        updateTheme();
+        refreshColors();
+      }, 'settings-segment');
+      control.dataset.theme = key;
+      return control;
+    });
+    function updateTheme() {
+      for (const control of themeButtons) control.setAttribute('aria-pressed', String(control.dataset.theme === (preferences.appearance?.theme || 'system')));
+    }
+    picker.append(...themeButtons);
+    updateTheme();
+    const preset = select(Object.entries(palette.presets).map(([key, theme]) => [key, theme.label]), preferences.appearance?.themePreset || 'default');
+    preset.setAttribute('aria-label', 'Theme preset');
+    const preview = element('span', 'settings-theme-preview', 'Aa');
+    preview.setAttribute('aria-hidden', 'true');
+    const presetControl = element('div', 'settings-theme-selector');
+    presetControl.append(preview, preset);
+    preset.addEventListener('change', async () => {
+      await savePreferences('appearance', { themePreset: preset.value }, line);
+      refreshColors();
+    });
+    visual.append(row('Color mode', 'System follows your device’s appearance.', picker),
+      row('Theme preset', 'Custom colors take priority when they meet the contrast requirement.', presetControl));
+    const refreshPalette = appearancePalette(host, getMode);
+    const refreshVanta = appearanceVanta(host, getMode);
+    refreshColors = () => {
+      const saved = preferences.appearance || {};
+      preset.value = saved.themePreset || 'default';
+      const colors = palette.presetFor(saved, getMode());
+      preview.style.backgroundColor = colors.backgroundColor;
+      preview.style.color = colors.foregroundColor;
+      refreshPalette();
+      refreshVanta();
+    };
+    system.addEventListener('change', refreshColors);
+    refreshColors();
+
+    const typography = group(host, 'Typography');
+    const custom = input('', { placeholder: 'Installed font name', maxLength: 60, required: true, spellcheck: false });
+    const customForm = element('form', 'settings-custom-font');
+    const apply = saveButton('Apply font');
+    const font = window.convokeFontPicker.create({
+      title: 'Interface font',
+      detail: 'Choose a font installed on this device.',
+      value: preferences.appearance?.fontFamily || '',
+      async onSelect(family) {
+        customForm.hidden = true;
+        if (await savePreferences('appearance', { fontFamily: family }, line)) font.setValue(family);
+      },
+      onCustom(family) {
+        custom.value = family;
+        customForm.hidden = false;
+        custom.focus();
+      },
+    });
+    closeFontPicker = font.close;
+    customForm.hidden = true;
+    customForm.append(field('Installed font family', custom), apply);
+    onSubmit(customForm, async () => {
+      const family = custom.value.trim();
+      if (!family) return;
+      apply.disabled = true;
+      if (await savePreferences('appearance', { fontFamily: family }, line)) font.setValue(family);
+      apply.disabled = false;
+    });
+    typography.append(font.element, customForm);
+    host.append(line);
+  }
+
+  function git(host) {
+    const box = group(host, 'Branch defaults');
+    const form = element('form', 'settings-form');
+    const defaults = preferences.git || {};
+    const baseBranch = input(defaults.defaultBranch || '', { placeholder: 'Repository default', spellcheck: false, maxLength: 128 });
+    const branchPrefix = input(defaults.branchPrefix || '', { placeholder: 'feature/', spellcheck: false, maxLength: 128 });
+    const remote = input(defaults.remote || 'origin', { placeholder: 'origin', spellcheck: false, maxLength: 128 });
+    const mergeMethod = select([['merge', 'Merge commit'], ['squash', 'Squash'], ['ff-only', 'Fast-forward only']], defaults.mergeMethod || 'merge');
+    const forcePush = switchControl(defaults.forcePush === true, 'Use force-with-lease on pushes');
+    const line = status();
+    const save = saveButton('Save Git settings');
+    form.append(
+      field('Default base branch', baseBranch, 'Preselects the base for pull requests and new worktrees when available.'),
+      field('Worktree branch prefix', branchPrefix, 'Prefills the name of a new worktree branch.'),
+      field('Preferred remote', remote, 'Preselects the remote when pushing a branch.'),
+      field('Merge strategy', mergeMethod, 'Sets how Git combines the source branch with the current branch.'),
+      row('Use force-with-lease on pushes', 'A force-with-lease push checks that the remote branch still matches the expected commit.', forcePush),
+      actions(save, line),
+    );
+    onSubmit(form, async () => {
+      save.disabled = true;
+      await savePreferences('git', {
+        defaultBranch: baseBranch.value.trim(), branchPrefix: branchPrefix.value.trim(), remote: remote.value.trim(),
+        mergeMethod: mergeMethod.value, forcePush: forcePush.checked,
+      }, line);
+      save.disabled = false;
+    });
+    box.append(form);
+  }
+
+  function markdownEditor(label, placeholder, maxLength, rows) {
+    const control = textarea('', { placeholder, maxLength, rows, spellcheck: false });
+    control.classList.add('settings-markdown-source');
+    const editor = element('div', 'settings-markdown-editor');
+    const preview = element('div', 'markdown settings-markdown-preview');
+    preview.hidden = true;
+    preview.tabIndex = 0;
+    preview.setAttribute('aria-label', label + ' preview');
+    const source = field(label, control);
+    const toggle = button('Preview Markdown', () => {
+      const showPreview = preview.hidden;
+      if (showPreview) {
+        preview.replaceChildren(control.value.trim() ? markdown.render(control.value) : element('p', 'settings-muted', 'No content to preview.'));
+      }
+      source.hidden = showPreview;
+      preview.hidden = !showPreview;
+      toggle.textContent = showPreview ? 'Edit Markdown' : 'Preview Markdown';
+    });
+    editor.append(actions(toggle), source, preview);
+    return { editor, control };
+  }
+
+  function personalization(host) {
+    const reply = group(host, 'Reply preferences');
+    const form = element('form', 'settings-form');
+    const saved = preferences.personalization || {};
+    const style = select([['default', 'Default'], ['concise', 'Concise'], ['detailed', 'Detailed']], saved.replyStyle || 'default');
+    const tone = select([['default', 'Default'], ['direct', 'Direct'], ['friendly', 'Friendly'], ['technical', 'Technical']], saved.tone || 'default');
+    const notes = textarea(saved.instructions || '', { rows: 4, maxLength: 12000, placeholder: 'For example, put the answer first and use metric units.' });
+    const save = saveButton('Save reply preferences');
+    const line = status();
+    const pair = element('div', 'settings-field-grid');
+    pair.append(field('Length and detail', style), field('Tone', tone));
+    form.append(pair, field('Additional preferences', notes), actions(save, line));
+    reply.append(form);
+    onSubmit(form, async () => {
+      save.disabled = true;
+      await savePreferences('personalization', { replyStyle: style.value, tone: tone.value, instructions: notes.value }, line);
+      save.disabled = false;
+    });
+
+    const instructions = group(host, 'AGENTS.md', 'Convoke uses this Markdown file as instructions across your conversations.');
+    const instructionsForm = element('form', 'settings-form');
+    const { editor, control } = markdownEditor('Agent instructions', '# Agent instructions', 40000, 10);
+    const path = element('p', 'settings-path');
+    const notice = status();
+    const saveInstructions = saveButton('Save AGENTS.md');
+    const reload = button('Load instructions', () => void load());
+    reload.hidden = true;
+    instructionsForm.hidden = true;
+    instructionsForm.id = 'settings-agent-instructions-editor';
+    let instructionsLoaded = false;
+    let instructionsLoading;
+    const editInstructions = button('Edit AGENTS.md', async () => {
+      const show = instructionsForm.hidden;
+      instructionsForm.hidden = !show;
+      editInstructions.textContent = show ? 'Hide editor' : 'Edit AGENTS.md';
+      editInstructions.setAttribute('aria-expanded', String(show));
+      if (show) {
+        if (!instructionsLoaded) await load();
+        if (!instructionsForm.hidden && !control.disabled) control.focus();
+      }
+    });
+    editInstructions.setAttribute('aria-controls', instructionsForm.id);
+    editInstructions.setAttribute('aria-expanded', 'false');
+    function load() {
+      if (instructionsLoading) return instructionsLoading;
+      control.disabled = saveInstructions.disabled = true;
+      reload.hidden = true;
+      instructionsLoading = perform(reload, notice, 'Loading AGENTS.md…', async () => {
+        try {
+          const result = await request('getAgentInstructions');
+          control.value = result.text;
+          path.textContent = result.path;
+          instructionsLoaded = true;
+          control.disabled = saveInstructions.disabled = false;
+          message(notice);
+        } catch (error) {
+          reload.hidden = false;
+          throw error;
+        }
+      }).finally(() => {
+        instructionsLoading = null;
+      });
+      return instructionsLoading;
+    }
+    instructionsForm.append(path, editor, actions(saveInstructions, reload, notice));
+    const editorToolbar = actions(editInstructions);
+    editorToolbar.classList.add('settings-editor-toolbar');
+    instructions.append(editorToolbar, instructionsForm);
+    onSubmit(instructionsForm, () => perform(saveInstructions, notice, 'Saving…', async () => {
+      const result = await request('saveAgentInstructions', { text: control.value });
+      path.textContent = result.path;
+      message(notice, 'Saved AGENTS.md.');
+    }));
+  }
+
+  function managementList(host, title, addLabel, edit, add) {
+    const box = group(host, title);
+    const top = actions();
+    const addButton = button(addLabel, add);
+    addButton.prepend(icon('plus'));
+    top.append(addButton);
+    const list = element('div', 'settings-records');
+    const editor = element('div', 'settings-record-editor');
+    const notice = status();
+    box.append(top, list, notice);
+    host.append(editor);
+    function draw(entries, empty, description) {
+      list.replaceChildren();
+      if (!entries.length) list.append(element('p', 'settings-muted settings-empty', empty));
+      for (const item of entries) {
+        const label = button('Edit', () => edit(item));
+        label.setAttribute('aria-label', 'Edit ' + item.name);
+        const detail = description(item);
+        list.append(row(item.name, item.enabled ? detail : ['Disabled', detail].filter(Boolean).join(' · '), label));
+      }
+    }
+    return { top, list, editor, notice, draw };
+  }
+
+  function confirmRemove(container, itemName, callback) {
+    container.replaceChildren();
+    const line = element('p', '', 'Remove ' + itemName + '?');
+    const confirm = button('Remove', () => void callback(confirm), 'outline-button settings-danger');
+    const cancel = button('Keep', () => { container.hidden = true; });
+    container.append(line, actions(cancel, confirm));
+    container.hidden = false;
+    confirm.focus();
+  }
+
+  function mcp(host) {
+    let editorVersion = 0;
+    const view = managementList(host, 'Configured servers', 'Add MCP server', edit, () => edit());
+    function entries() { return preferences.mcpServers || []; }
+    function draw() {
+      view.draw(entries(), 'No MCP servers configured.', item => item.transport === 'stdio' ? item.command : item.url);
+    }
+
+    function edit(server) {
+      const version = ++editorVersion;
+      view.editor.replaceChildren();
+      message(view.notice);
+      const box = group(view.editor, server ? 'Edit MCP server' : 'Add MCP server');
+      const form = element('form', 'settings-form');
+      const name = input(server?.name || '', { required: true, maxLength: 100, placeholder: 'Documentation server' });
+      const transport = select([['stdio', 'Local process (stdio)'], ['http', 'Streamable HTTP']], server?.transport || 'stdio');
+      const enabled = switchControl(server?.enabled !== false, 'Enable MCP server');
+      const command = input(server?.command || '', { maxLength: 4096, placeholder: 'node', spellcheck: false });
+      const args = textarea(JSON.stringify(server?.args || []), { rows: 3, spellcheck: false });
+      args.classList.add('settings-markdown-source');
+      const envVars = textarea((server?.envVars || []).join('\n'), { maxLength: 8320, rows: 2, placeholder: 'MCP_API_TOKEN\nMCP_ORG', spellcheck: false });
+      envVars.classList.add('settings-markdown-source');
+      const url = input(server?.url || '', { type: 'url', maxLength: 4096, placeholder: 'http://localhost:3000/mcp', spellcheck: false });
+      const bearer = input(server?.bearerTokenEnv || '', { maxLength: 128, placeholder: 'MCP_API_TOKEN', spellcheck: false });
+      const local = element('div', 'settings-form');
+      const remote = element('div', 'settings-form');
+      local.append(
+        field('Executable', command, 'Enter the executable name or full path.'),
+        field('Arguments', args, 'Enter a JSON array of strings, such as ["server.js"].'),
+        field('Environment variable names', envVars, 'Optional. Enter one name per line. Values come from Convoke’s environment.'),
+      );
+      remote.append(field('Endpoint URL', url), field('Bearer token environment variable', bearer, 'Optional. Enter the name of the environment variable containing the token.'));
+      const line = status();
+      const confirm = element('div', 'settings-confirm');
+      confirm.hidden = true;
+      const save = saveButton('Save server');
+      const cancel = button('Cancel', () => closeEditor());
+      const test = button('Test connection', () => void testConnection());
+      const controls = actions(save, test, cancel);
+      const itemId = server?.id || crypto.randomUUID();
+
+      function closeEditor() {
+        if (version !== editorVersion) return;
+        ++editorVersion;
+        view.editor.replaceChildren();
+        view.top.querySelector('button')?.focus();
+      }
+
+      function updateTransport() {
+        const stdio = transport.value === 'stdio';
+        local.hidden = !stdio;
+        remote.hidden = stdio;
+        command.disabled = args.disabled = envVars.disabled = !stdio;
+        url.disabled = bearer.disabled = stdio;
+        command.required = stdio;
+        url.required = !stdio;
+        message(line);
+      }
+
+      function payload() {
+        const stdio = transport.value === 'stdio';
+        let parsed = [];
+        if (stdio && args.value.trim()) {
+          try { parsed = JSON.parse(args.value); } catch { throw new Error('Enter arguments as a JSON array of strings.'); }
+          if (!Array.isArray(parsed) || parsed.some(value => typeof value !== 'string')) throw new Error('Enter arguments as a JSON array of strings.');
+        }
+        return {
+          id: itemId, name: name.value.trim(), enabled: enabled.checked, transport: transport.value,
+          command: stdio ? command.value.trim() : '', args: parsed, url: stdio ? '' : url.value.trim(),
+          envVars: stdio ? envVars.value.split('\n').map(value => value.trim()).filter(Boolean) : [],
+          bearerTokenEnv: stdio ? '' : bearer.value.trim(),
+        };
+      }
+
+      async function testConnection() {
+        if (!form.reportValidity()) return;
+        await perform(test, line, 'Connecting…', async () => {
+          const result = await request('testMcpServer', payload());
+          message(line, 'Connected to ' + (result.name || name.value) + '. ' + result.toolCount + (result.toolCount === 1 ? ' tool' : ' tools') + ' available.');
+          if (result.tools?.length) line.title = result.tools.join(', ');
+        });
+      }
+
+      if (server) {
+        const remove = button('Remove server', () => confirmRemove(confirm, server.name, async control => {
+          control.disabled = true;
+          if (await savePreferences('mcpServers', () => entries().filter(item => item.id !== server.id), line)) {
+            draw();
+            closeEditor();
+            message(view.notice, 'Removed ' + server.name + '.');
+          }
+          control.disabled = false;
+        }), 'outline-button settings-danger');
+        controls.append(remove);
+      }
+      transport.addEventListener('change', updateTransport);
+      updateTransport();
+      form.append(field('Name', name), field('Transport', transport), local, remote, row('Enabled', '', enabled), controls, confirm, line);
+      onSubmit(form, () => perform(save, line, 'Saving…', async () => {
+        const entry = payload();
+        const next = () => server ? entries().map(item => item.id === entry.id ? entry : item) : [...entries(), entry];
+        if (await savePreferences('mcpServers', next, line)) {
+          draw();
+          closeEditor();
+          message(view.notice, 'Saved ' + entry.name + '.');
+        }
+      }));
+      box.append(form);
+      name.focus();
+      box.scrollIntoView({ block: 'nearest' });
+    }
+    draw();
+  }
+
+  function skills(host) {
+    let entries = [];
+    let editorVersion = 0;
+    const view = managementList(host, 'Installed skills', 'Create skill', edit, () => edit());
+    const add = view.top.firstElementChild;
+    const importButton = button('Import SKILL.md', () => void perform(importButton, view.notice, 'Opening file picker…', async () => {
+      const result = await request('importSkill');
+      if (result) {
+        entries = result;
+        draw();
+      }
+      message(view.notice, result ? 'Skill imported.' : '');
+    }));
+    const retry = button('Reload skills', () => void load());
+    retry.hidden = true;
+    view.top.append(importButton, retry);
+
+    function draw() {
+      view.draw(entries, 'No skills installed.', item => ['$' + item.id, item.description].filter(Boolean).join(' · '));
+    }
+
+    async function load() {
+      add.disabled = importButton.disabled = true;
+      retry.hidden = true;
+      await perform(retry, view.notice, 'Loading skills…', async () => {
+        try {
+          entries = await request('listSkills');
+          draw();
+          message(view.notice);
+        } catch (error) {
+          retry.hidden = false;
+          throw error;
+        }
+      });
+      add.disabled = importButton.disabled = false;
+    }
+
+    function edit(skill) {
+      const version = ++editorVersion;
+      view.editor.replaceChildren();
+      message(view.notice);
+      const box = group(view.editor, skill ? 'Edit skill' : 'Create skill');
+      const form = element('form', 'settings-form');
+      const name = input(skill?.name || '', { required: true, maxLength: 100, placeholder: 'Code review' });
+      const description = input(skill?.description || '', { maxLength: 400, placeholder: 'Review a change for regressions and missing validation.' });
+      const enabled = switchControl(skill?.enabled !== false, 'Enable skill');
+      const { editor, control } = markdownEditor('Skill instructions', '# Instructions', 20000, 10);
+      control.value = skill?.body || '';
+      const line = status();
+      const confirm = element('div', 'settings-confirm');
+      confirm.hidden = true;
+      const save = saveButton('Save skill');
+      const controls = actions(save, button('Cancel', () => closeEditor()));
+
+      function closeEditor() {
+        if (version !== editorVersion) return;
+        ++editorVersion;
+        view.editor.replaceChildren();
+        add.focus();
+      }
+
+      if (skill) {
+        const remove = button('Remove skill', () => confirmRemove(confirm, skill.name, control => perform(control, line, 'Removing…', async () => {
+          entries = await request('removeSkill', { id: skill.id });
+          draw();
+          closeEditor();
+          message(view.notice, 'Removed ' + skill.name + '.');
+        })), 'outline-button settings-danger');
+        controls.append(remove);
+        form.append(element('p', 'settings-path', skill.path));
+      }
+      form.append(field('Name', name), field('Description', description), editor, row('Enabled', 'Type ' + (skill ? '$' + skill.id : '$skill-name') + ' in a message to use this skill.', enabled), controls, confirm, line);
+      onSubmit(form, () => perform(save, line, 'Saving…', async () => {
+        entries = await request('saveSkill', { id: skill?.id, name: name.value.trim(), description: description.value.trim(), body: control.value, enabled: enabled.checked });
+        draw();
+        closeEditor();
+        message(view.notice, 'Saved ' + name.value.trim() + '.');
+      }));
+      box.append(form);
+      name.focus();
+      box.scrollIntoView({ block: 'nearest' });
+    }
+    void load();
+  }
+
+  const namedKeys = new Map([
+    [' ', 'Space'], ['ArrowUp', 'Up'], ['ArrowDown', 'Down'], ['ArrowLeft', 'Left'], ['ArrowRight', 'Right'],
+    ['Escape', 'Escape'], ['Tab', 'Tab'], ['Enter', 'Enter'], ['Backspace', 'Backspace'], ['Delete', 'Delete'],
+    ['Insert', 'Insert'], ['Home', 'Home'], ['End', 'End'], ['PageUp', 'PageUp'], ['PageDown', 'PageDown'],
+  ]);
+
+  const punctuation = new Map([
+    ['Backquote', '`'], ['Minus', '-'], ['Equal', '='], ['BracketLeft', '['], ['BracketRight', ']'], ['Backslash', '\\'],
+    ['Semicolon', ';'], ['Quote', "'"], ['Comma', ','], ['Period', '.'], ['Slash', '/'],
+  ]);
+
+  function shortcutAccelerator(event) {
+    if (event.isComposing || event.getModifierState?.('AltGraph')) return '';
+    const functionKey = /^F(?:[1-9]|1\d|2[0-4])$/.test(event.key);
+    if (!functionKey && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) return event.key === 'Enter' ? 'Enter' : '';
+    let key = functionKey ? event.key : namedKeys.get(event.key);
+    if (!key && (event.ctrlKey || event.altKey || event.metaKey)) {
+      const code = event.code || '';
+      if (/^Numpad[0-9]$/.test(code)) key = code;
+      else if (/^Key[A-Z]$|^Digit[0-9]$/.test(code)) key = code.at(-1);
+      else key = punctuation.get(code);
+      if (!key && /^[\p{L}\p{N}\p{P}\p{S}]$/u.test(event.key)) key = event.key.toUpperCase();
+    }
+    if (!key) return '';
+    return [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Win', key].filter(Boolean).join('+');
+  }
+
+  function stopCapture() {
+    if (!capture) return;
+    const active = capture;
+    capture = null;
+    active.button.removeAttribute('data-capturing');
+    active.draw();
+  }
+
+  function shortcuts(host) {
+    const definitions = options.shortcutActions || [];
+    const box = group(host, 'Application shortcuts', 'Select a shortcut to record a new key combination. Press Esc to cancel.');
+    const line = status();
+    const shortcutValue = ({ id, accelerator }) => ({ enabled: true, accelerator, ...preferences.shortcuts?.[id] });
+    const list = element('div', 'settings-shortcuts');
+    for (const action of definitions) {
+      const setting = shortcutValue(action);
+      const edit = button('', startCapture, 'outline-button settings-shortcut-key');
+      edit.title = 'Record shortcut for ' + action.label;
+      const toggle = switchControl(setting.enabled, 'Enable shortcut for ' + action.label);
+      const reset = button('Reset', () => void save({ enabled: true, accelerator: action.accelerator }));
+      reset.setAttribute('aria-label', 'Reset shortcut for ' + action.label);
+
+      function draw() {
+        const current = shortcutValue(action);
+        const keys = current.accelerator?.split('+');
+        if (keys?.at(-1) === '' && keys.at(-2) === '') keys.splice(-2, 2, '+');
+        edit.replaceChildren(...(keys?.length ? keys.map(key => element('kbd', '', key)) : ['Set shortcut']));
+        edit.setAttribute('aria-label', 'Record shortcut for ' + action.label + (current.accelerator ? ', currently ' + current.accelerator : ''));
+        toggle.checked = current.enabled;
+        reset.disabled = current.enabled && current.accelerator === action.accelerator;
+      }
+
+      function startCapture() {
+        if (capture?.button === edit) {
+          stopCapture();
+          return;
+        }
+        stopCapture();
+        capture = { button: edit, draw, keydown };
+        edit.textContent = 'Press keys…';
+        edit.dataset.capturing = '';
+        edit.setAttribute('aria-label', 'Press keys for ' + action.label + ' or Escape to cancel');
+        edit.focus();
+        message(line);
+      }
+
+      function keydown(event) {
+        if (event.key === 'Escape' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+          stopCapture();
+          return;
+        }
+        if (['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(event.key) || event.repeat) return;
+        const accelerator = shortcutAccelerator(event);
+        if (!accelerator || (accelerator === 'Enter' && action.id !== 'send')) {
+          message(line, 'Use a modifier with another key, or press a function key.', true);
+          return;
+        }
+        stopCapture();
+        void save({ ...shortcutValue(action), accelerator });
+      }
+
+      async function save(value) {
+        const duplicate = definitions.find(other => other.id !== action.id && value.enabled && shortcutValue(other).enabled &&
+          shortcutValue(other).accelerator?.toLowerCase() === value.accelerator?.toLowerCase());
+        if (duplicate) {
+          message(line, value.accelerator + ' is already assigned to ' + duplicate.label + '.', true);
+          draw();
+          return;
+        }
+        edit.disabled = toggle.disabled = reset.disabled = true;
+        await savePreferences('shortcuts', { [action.id]: value }, line);
+        edit.disabled = toggle.disabled = false;
+        draw();
+      }
+
+      edit.addEventListener('blur', () => {
+        if (capture?.button === edit) stopCapture();
+      });
+      toggle.addEventListener('change', () => void save({ ...shortcutValue(action), enabled: toggle.checked }));
+      draw();
+      const controls = actions(edit, reset, toggle);
+      controls.classList.add('settings-shortcut-controls');
+      list.append(row(action.label, action.description, controls));
+    }
+    if (!definitions.length) list.append(element('p', 'settings-muted settings-empty', 'No application shortcuts are available.'));
+    box.append(list, line);
+  }
+
+  function setup(configuration = {}) {
+    options = configuration;
+    if (container) return loadPreferences().catch(() => null);
+    container = document.getElementById('settings-view');
+    if (!container) return Promise.resolve();
+    container.classList.add('settings-view');
+    container.setAttribute('aria-labelledby', 'settings-heading');
+    const nav = element('aside', 'settings-nav');
+    const back = button('Back to workspace', () => close(), 'settings-back');
+    back.prepend(icon('back'));
+    const title = element('h1', 'settings-nav-heading', 'Settings');
+    title.prepend(icon('gear'));
+    title.id = 'settings-heading';
+    const tabs = element('div', 'settings-tabs');
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', 'Settings categories');
+    const updateOrientation = () => tabs.setAttribute('aria-orientation', container.clientWidth > 665 ? 'vertical' : 'horizontal');
+    new ResizeObserver(updateOrientation).observe(container);
+    nav.append(back, title, tabs);
+    scroller = element('div', 'settings-scroller');
+    container.append(nav, scroller);
+    for (const [id, label, glyph, detail] of pages) {
+      const tab = button(label, () => selectPage(id), 'settings-tab');
+      tab.prepend(icon(glyph));
+      tab.id = 'settings-tab-' + id;
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', 'settings-panel-' + id);
+      tabButtons.set(id, tab);
+      tabs.append(tab);
+
+      const panel = element('section', 'settings-panel');
+      panel.id = 'settings-panel-' + id;
+      panel.hidden = true;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tab.id);
+      panel.tabIndex = 0;
+      const heading = element('header', 'settings-page-heading');
+      heading.append(element('h2', '', label), element('p', 'settings-muted', detail));
+      const host = element('div', 'settings-page-body');
+      host.id = 'settings-' + id + '-body';
+      panel.append(heading, host);
+      scroller.append(panel);
+      panels.set(id, { panel, host, scroll: 0, built: false });
+    }
+    tabs.addEventListener('keydown', event => {
+      if (event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+      if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      const current = pages.findIndex(([id]) => id === activeTab);
+      const forward = event.key === 'ArrowDown' || event.key === 'ArrowRight';
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? pages.length - 1 : (current + (forward ? 1 : -1) + pages.length) % pages.length;
+      event.preventDefault();
+      const id = pages[next][0];
+      selectPage(id);
+      tabButtons.get(id).focus();
+    });
+    document.addEventListener('keydown', event => {
+      if (capture) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        capture.keydown(event);
+      }
+    }, true);
+    return loadPreferences().catch(() => null);
+  }
+
+  async function populate(id, view, pageOptions) {
+    if (id === 'usage' || id === 'analytics') {
+      const render = id === 'usage' ? options.renderUsage : options.renderAnalytics;
+      render?.(view.host, pageOptions);
+      return;
+    }
+    if (view.built) {
+      if (id === 'appearance') refreshColors?.();
+      return;
+    }
+    if (view.loading) return;
+    view.loading = true;
+    view.host.replaceChildren(element('p', 'settings-muted', 'Loading settings…'));
+    try {
+      await loadPreferences();
+      view.host.replaceChildren();
+      const render = { appearance, personalization, mcp, git, shortcuts, skills }[id];
+      render(view.host);
+      view.built = true;
+    } catch (error) {
+      const line = status();
+      message(line, errorText(error), true);
+      view.host.replaceChildren(line, button('Try again', () => void populate(id, view, pageOptions)));
+    } finally {
+      view.loading = false;
+    }
+  }
+
+  function selectPage(id, pageOptions = {}) {
+    const view = panels.get(id);
+    if (!view) return;
+    if (activeTab !== id) rememberPage();
+    stopCapture();
+    for (const [key, entry] of panels) {
+      const selected = key === id;
+      entry.panel.hidden = !selected;
+      const tab = tabButtons.get(key);
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    activeTab = id;
+    void populate(id, view, pageOptions);
+    scroller.scrollTop = view.scroll;
+  }
+
+  function isOpen() {
+    return !!container && !container.hidden;
+  }
+
+  function rememberPage() {
+    const view = panels.get(activeTab);
+    view.scroll = scroller.scrollTop;
+    if (activeTab === 'analytics') options.hideAnalytics?.(view.host);
+    if (activeTab === 'appearance') closeFontPicker?.();
+  }
+
+  function open(id = 'usage', pageOptions = {}) {
+    if (!container) return;
+    if (!isOpen()) {
+      previousFocus = document.activeElement;
+      options.onOpen?.();
+    }
+    container.hidden = false;
+    selectPage(panels.has(id) ? id : 'usage', pageOptions);
+    tabButtons.get(activeTab).focus();
+  }
+
+  function close() {
+    if (!isOpen()) return;
+    stopCapture();
+    rememberPage();
+    container.hidden = true;
+    options.onClose?.();
+    if (previousFocus?.isConnected) previousFocus.focus();
+    previousFocus = null;
+  }
+
+  function refresh() {
+    if (isOpen() && activeTab === 'analytics') void populate(activeTab, panels.get(activeTab), {});
+  }
+
+  window.convokeSettings = { setup, open, close, refresh, isOpen, isCapturingShortcut: () => !!capture, shortcutAccelerator };
+})();

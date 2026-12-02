@@ -1,0 +1,24 @@
+.cl-dialog { width: min(540px, calc(100vw - 32px)); max-height: calc(100vh - 40px); padding: 0; }
+.cl-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 20px 12px; }
+.cl-heading h2 { font-size: 19px; letter-spacing: -.025em; }
+.cl-heading button, .cl-archive-row button { min-height: 29px; font-size: 12px; }
+.cl-body { display: grid; gap: 12px; padding: 0 20px 18px; }
+.cl-query { width: 100%; min-height: 37px; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 7px; color: var(--ink); background: var(--surface); }
+.cl-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 13px; }
+.cl-check { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); font-size: 12px; cursor: pointer; }
+.cl-check input { margin: 0; accent-color: var(--ink); }
+.cl-list { min-height: 0; max-height: min(52vh, 440px); overflow-y: auto; scrollbar-width: thin; }
+.cl-result { display: grid; width: 100%; gap: 2px; padding: 8px 7px; border: 0; border-radius: 6px; color: var(--ink); background: transparent; text-align: left; }
+.cl-result:hover, .cl-open-title:hover { background: var(--hover); }
+.cl-result-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.cl-result-head strong, .cl-chat-name { font-size: 13px; font-weight: 620; overflow-wrap: anywhere; }
+.cl-result-head small { flex-shrink: 0; color: var(--muted); font-size: 10.5px; }
+.cl-snippet, .cl-caption, .cl-empty { color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
+.cl-empty { padding: 10px 0; }
+.cl-archive-row { display: flex; align-items: center; gap: 6px; padding: 5px 0; border-bottom: 1px solid var(--border); }
+.cl-open-title { flex: 1; min-width: 0; padding: 4px 6px; border: 0; border-radius: 5px; background: transparent; text-align: left; overflow-wrap: anywhere; }
+.cl-actions { display: flex; justify-content: flex-end; gap: 7px; }
+.cl-actions .primary-button.cl-danger { color: light-dark(#fff, #211412); background: var(--red); border-color: var(--red); }
+.cl-actions .primary-button.cl-danger:hover { background: color-mix(in srgb, var(--red) 86%, var(--ink)); }
+.cl-error { margin: 0 20px 15px; }
+.cl-more { margin: 8px 0 2px; }

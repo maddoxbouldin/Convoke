@@ -1,0 +1,347 @@
+'use strict';
+
+(() => {
+  const hosts = new WeakMap();
+  const availableModels = new WeakMap();
+  const empty = [];
+  const names = { claude: 'Claude', codex: 'Codex' };
+  const providerBrands = new Set(['aider', 'amp', 'anthropic', 'azure', 'bedrock', 'cohere', 'copilot', 'deepseek', 'gemini', 'llamacpp', 'lmstudio', 'mistral', 'moonshot', 'ollama', 'openai', 'opencode', 'openrouter', 'qwen', 'vertex', 'vllm', 'xai', 'zhipu']);
+  const nativeRank = new Map([['claude', 0], ['codex', 1]]);
+  const localKinds = new Set(['ollama', 'lmstudio', 'llamacpp', 'vllm']);
+  const unavailableStatuses = new Set(['unavailable', 'error', 'missing', 'not_installed', 'not_authenticated', 'signed_out']);
+  let nextPanel = 0;
+
+  function node(tag, className, text) {
+    const item = document.createElement(tag);
+    item.className = className;
+    if (text != null) item.textContent = text;
+    return item;
+  }
+
+  function button(className, text) {
+    const item = node('button', className, text);
+    item.type = 'button';
+    return item;
+  }
+
+  function isDefaultAlias(model) {
+    const alias = /^(?:(?:provider|model)\s+)?(?:default|recommended)(?:[\s()\[\]-]+(?:recommended|default)[)\]]*)?$/i;
+    return [model?.id, model?.label].some(value => typeof value === 'string' && alias.test(value.trim()));
+  }
+
+  function isSelectableModel(model) {
+    if (!model?.id || isDefaultAlias(model) || model.creditOnly || model.requiresCredits || model.requiresUsageCredits || model.requiresExtraUsage) return false;
+    return !/fable|credit[s]?[ -]only|requires (?:extra usage|(?:usage )?credits)/i.test(
+      [model.id, model.label, model.resolvedModel, model.description].filter(Boolean).join(' ')
+    );
+  }
+
+  function isLocalProvider(provider) {
+    return provider?.local === true || [provider?.kind, provider?.id].some(id => localKinds.has(id));
+  }
+
+  function providerReady(provider) {
+    return Boolean(provider?.installed && provider.authenticated !== false &&
+      !unavailableStatuses.has(String(provider.status || '').toLowerCase()));
+  }
+
+  function modelOptions(provider) {
+    if (!provider) return empty;
+    const known = availableModels.get(provider);
+    if (known) return known;
+    const local = isLocalProvider(provider);
+    const result = local && !providerReady(provider) ? empty :
+      (provider.models || []).filter(model => isSelectableModel(model) && (!local || model.installed !== false));
+    availableModels.set(provider, result);
+    return result;
+  }
+
+  function providerIcon(provider) {
+    const kind = provider?.kind || provider?.id;
+    if (kind === 'claude' || kind === 'codex') return kind;
+    const brand = kind?.replace(/-cli$/, '');
+    if (providerBrands.has(brand)) return 'brand-' + brand;
+    return isLocalProvider(provider) ? 'terminal' : 'mark';
+  }
+
+  function providerGroups(providers = []) {
+    const hosted = providers.filter(provider => !isLocalProvider(provider));
+    hosted.sort((first, second) => (nativeRank.get(first.id) ?? 2) - (nativeRank.get(second.id) ?? 2));
+    const groups = hosted.map(provider => ({
+      id: provider.id,
+      label: provider.label || names[provider.id] || provider.id,
+      icon: providerIcon(provider),
+      providers: [provider],
+    }));
+    groups.push({
+      id: 'local-models', label: 'Local models', icon: 'terminal', local: true,
+      providers: providers.filter(provider => isLocalProvider(provider) && modelOptions(provider).length),
+    });
+    return groups;
+  }
+
+  function reasoningModes(model) {
+    const modes = [];
+    for (const entry of model.reasoningModes || []) {
+      const value = typeof entry === 'string' ? entry : entry?.id;
+      if (value && !isDefaultAlias({ id: value, label: entry.label }) && !modes.some(mode => mode.id === value)) {
+        modes.push({ id: value, label: entry.label || value.charAt(0).toUpperCase() + value.slice(1) });
+      }
+    }
+    return modes;
+  }
+
+  function effectiveReasoningMode(selection, model) {
+    const chosen = selection?.reasoningMode;
+    if (chosen && chosen !== 'default') return chosen;
+    const fallback = model?.defaultReasoningMode;
+    return fallback && reasoningModes(model).some(mode => mode.id === fallback) ? fallback : '';
+  }
+
+  function featuredModels(providerId, options) {
+    let featured = options.filter(model => model.featured === true);
+    if (!featured.length && providerId === 'claude') {
+      for (const family of ['opus', 'sonnet', 'haiku']) {
+        const pattern = new RegExp(family + '[\\s._-]*5[\\s._-]+5(?:[^0-9]|$)', 'i');
+        const matches = options.filter(model => pattern.test([model.label, model.id, model.resolvedModel].join(' ')));
+        const match = matches[0];
+        if (match) featured.push(match);
+      }
+    }
+    if (providerId === 'codex') {
+      const generations = options.map(model => Number(/\bgpt[- ](\d+)\b/i.exec(model.id)?.[1]) || 0);
+      const newest = Math.max(0, ...generations);
+      if (newest) featured = options.filter((model, index) => generations[index] === newest || model.featured === true);
+      else if (!featured.length) featured = options.slice(0, 3);
+    }
+    if (!featured.length && options.length) featured = [options.find(model => model.isDefault) || options[0]];
+    return featured;
+  }
+
+  function expandable(control, build, expanded, onToggle, initialWork) {
+    const panel = node('div', 'cvp-reveal');
+    const clip = node('div', 'cvp-clip');
+    panel.append(clip);
+    panel.id = 'cvp-section-' + ++nextPanel;
+    control.setAttribute('aria-controls', panel.id);
+    function setOpen(value) {
+      if (value && !clip.firstChild) clip.append(build());
+      control.setAttribute('aria-expanded', String(value));
+      panel.classList.toggle('expanded', value);
+      panel.inert = !value;
+      panel.setAttribute('aria-hidden', String(!value));
+    }
+    if (expanded && initialWork) initialWork.push(() => setOpen(true));
+    else setOpen(expanded);
+    control.addEventListener('click', () => {
+      const open = control.getAttribute('aria-expanded') !== 'true';
+      setOpen(open);
+      onToggle(open);
+    });
+    return panel;
+  }
+
+  function modelList(items, build, draft) {
+    const list = node('div', 'cvp-model-list');
+    let index = 0;
+    function append(deadline) {
+      const fragment = document.createDocumentFragment();
+      const end = Math.min(items.length, index + 24);
+      do {
+        fragment.append(build(items[index++]));
+      } while (index < end && performance.now() < deadline);
+      list.append(fragment);
+      return index < items.length;
+    }
+    function scheduleNext() {
+      requestAnimationFrame(() => {
+        if (list.isConnected) appendBatch();
+      });
+    }
+    function appendBatch() {
+      if (append(performance.now() + 4)) scheduleNext();
+    }
+    if (items.length) {
+      if (draft?.preparing) {
+        draft.work.push(deadline => {
+          if (append(deadline)) draft.afterMount.push(scheduleNext);
+        });
+      } else appendBatch();
+    }
+    return list;
+  }
+
+  function modelRow(providerId, model, options, local, source) {
+    const id = providerId + '/' + model.id;
+    const label = model.label || model.id;
+    const selected = options.selection?.provider === providerId && options.selection.model === model.id;
+    const wrap = node('div', 'cvp-model');
+    const line = button('cvp-model-line');
+    if (selected) line.classList.add('selected');
+    const pick = mode => local.onSelect({ provider: providerId, model: model.id, reasoningMode: mode,
+      ...(selected && options.selection.serviceTier && { serviceTier: options.selection.serviceTier }) });
+    const name = node('span', 'cvp-name', label);
+    if (source) name.append(node('small', 'cvp-model-source', source));
+    line.append(name);
+    const modes = reasoningModes(model);
+    if (!modes.length) {
+      line.setAttribute('aria-pressed', String(selected));
+      line.addEventListener('click', () => pick(''));
+      wrap.append(line);
+      return wrap;
+    }
+    line.setAttribute('aria-label', 'Options for ' + label);
+    line.append(node('span', 'cvp-chevron'));
+    const buildModes = () => {
+      const list = node('div', 'cvp-modes');
+      list.setAttribute('role', 'group');
+      list.setAttribute('aria-label', label + ' reasoning');
+      for (const mode of modes) {
+        const choice = button('cvp-mode', mode.label);
+        if (providerId === 'codex' && mode.id.toLowerCase() === 'ultra') choice.classList.add('model-ultra');
+        choice.setAttribute('aria-pressed', String(selected && effectiveReasoningMode(options.selection, model) === mode.id));
+        choice.addEventListener('click', () => pick(mode.id));
+        list.append(choice);
+      }
+      return list;
+    };
+    wrap.append(line, expandable(line, buildModes, local.expanded.has(id), open => {
+      if (open) local.expanded.add(id);
+      else local.expanded.delete(id);
+    }));
+    return wrap;
+  }
+
+  function providerSection(group, options, local, draft) {
+    const { id, label: name, providers } = group;
+    const provider = providers[0];
+    const section = node('section', 'cvp-provider');
+    section.setAttribute('aria-label', name);
+    const toggleGroup = button('cvp-provider-toggle');
+    const identity = node('span', 'cvp-provider-identity');
+    const logo = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS(logo.namespaceURI, 'use');
+    logo.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-' + group.icon);
+    logo.append(use);
+    identity.append(logo, node('span', '', name));
+    toggleGroup.append(identity, node('span', 'cvp-chevron'));
+    section.append(toggleGroup);
+    const build = () => {
+      const contents = node('div', 'cvp-provider-models');
+      const models = modelOptions(provider);
+      if (group.local) {
+        const installed = providers.flatMap(source => modelOptions(source).map(model => ({ source, model })));
+        if (installed.length) contents.append(modelList(installed,
+          ({ source, model }) => modelRow(source.id, model, options, local, source.label || source.id), draft));
+        else contents.append(node('p', 'cvp-empty', 'No local models found.'));
+        const find = button('cvp-more cvp-find-local', 'Find local models');
+        find.addEventListener('click', () => {
+          local.onFindLocal?.();
+          window.ConvokeLocalModels?.open();
+        });
+        contents.append(find);
+      } else if (!models.length || !providerReady(provider)) {
+        const message = provider?.status === 'checking' ? 'Checking models…' : provider?.message || 'No models available.';
+        contents.append(node('p', 'cvp-empty', message));
+      } else {
+        const featured = featuredModels(id, models);
+        const featuredSet = new Set(featured);
+        const make = model => modelRow(id, model, options, local);
+        contents.append(modelList(featured, make, draft));
+        if (models.some(model => !featuredSet.has(model))) {
+          const key = id + '/older';
+          const toggle = button('cvp-more', 'More Models');
+          toggle.append(node('span', 'cvp-chevron'));
+          contents.append(toggle, expandable(toggle, () => {
+            const older = models.filter(model => !featuredSet.has(model));
+            const more = modelList(older, make);
+            more.classList.add('cvp-older');
+            return more;
+          }, local.expanded.has(key), open => {
+            if (open) local.expanded.add(key);
+            else local.expanded.delete(key);
+          }, draft?.preparing ? draft.afterMount : null));
+        }
+      }
+      return contents;
+    };
+    const open = local.groups.get(id) ?? (group.local
+      ? providers.some(entry => entry.id === options.selection?.provider)
+      : options.selection?.provider === id || !options.selection?.provider && id === options.providers?.[0]?.id);
+    section.append(expandable(toggleGroup, build, open, expanded => local.groups.set(id, expanded),
+      draft?.preparing ? draft.work : null));
+    return section;
+  }
+
+  function hostState(host) {
+    let local = hosts.get(host);
+    if (!local) {
+      local = { expanded: new Set(), groups: new Map() };
+      hosts.set(host, local);
+    }
+    return local;
+  }
+
+  function matches(state, options, selectionKey) {
+    return state?.providers === options.providers && state?.selectionKey === selectionKey;
+  }
+
+  function prepare(host, options, deadline) {
+    if (!host?.isConnected || !host.hidden) return true;
+    const end = performance.now() + Math.min(4, deadline?.timeRemaining() ?? 4);
+    const local = hostState(host);
+    const selectionKey = JSON.stringify(options.selection);
+    if (matches(local, options, selectionKey) && host.firstChild) {
+      local.draft = null;
+      return true;
+    }
+    // Reuse one detached draft for the current catalog and selection.
+    let draft = local.draft;
+    if (!draft || !matches(draft, options, selectionKey)) {
+      draft = { providers: options.providers, selectionKey, root: document.createDocumentFragment(),
+        work: [], afterMount: [], preparing: true };
+      draft.work.push(() => {
+        for (const group of providerGroups(options.providers)) {
+          draft.work.push(() => draft.root.append(providerSection(group, options, local, draft)));
+        }
+      });
+      local.draft = draft;
+    }
+    while (draft.work.length && performance.now() < end) draft.work.shift()(end);
+    return !draft.work.length;
+  }
+
+  function cancelPreparation(host) {
+    const local = hosts.get(host);
+    if (local) local.draft = null;
+  }
+
+  function render(host, options) {
+    if (!host) return;
+    const local = hostState(host);
+    local.onSelect = options.onSelect;
+    local.onFindLocal = options.onFindLocal;
+    const selectionKey = JSON.stringify(options.selection);
+    const draft = local.draft;
+    local.draft = null;
+    if (matches(local, options, selectionKey) && host.firstChild) return;
+    local.providers = options.providers;
+    local.selectionKey = selectionKey;
+    host.classList.add('cvp-picker');
+    if (draft && matches(draft, options, selectionKey)) {
+      draft.preparing = false;
+      while (draft.work.length) draft.work.shift()(performance.now() + 4);
+      host.replaceChildren(draft.root);
+      for (const start of draft.afterMount.splice(0)) start();
+      return;
+    }
+    const root = document.createDocumentFragment();
+    for (const group of providerGroups(options.providers)) {
+      root.append(providerSection(group, options, local));
+    }
+    host.replaceChildren(root);
+  }
+
+  window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, providerReady, modelOptions, providerIcon, providerGroups };
+})();

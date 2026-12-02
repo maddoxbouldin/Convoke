@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Convoke computer control</title>
+  <link rel="stylesheet" href="pc-overlay.css">
+  <script src="pc-overlay.js" defer></script>
+</head>
+<body>
+  <div class="effects" id="effects" aria-hidden="true" hidden>
+    <div class="display-border">
+      <span class="edge-glow edge-top"></span>
+      <span class="edge-glow edge-right"></span>
+      <span class="edge-glow edge-bottom"></span>
+      <span class="edge-glow edge-left"></span>
+    </div>
+    <div class="agent-cursor" id="cursor" hidden>
+      <span class="cursor-point" id="cursor-point"></span>
+      <img id="cursor-art" src="pc-agent-cursor.svg" alt="" hidden>
+    </div>
+  </div>
+  <div class="control-banner" id="banner" role="status" aria-atomic="true" hidden>
+    <span class="control-indicator" aria-hidden="true"></span>
+    <div class="control-copy">
+      <strong class="control-status"><span class="model-name" id="model-name"></span> <span>is controlling your PC</span></strong>
+      <div class="control-details">
+        <span class="agent-name" id="agent-name" hidden></span>
+        <span class="display-name" id="display-name" hidden></span>
+      </div>
+    </div>
+  </div>
+  <button class="stop-button" id="stop" type="button" aria-label="Stop computer control" hidden>
+    <span class="stop-label"><span class="stop-icon" aria-hidden="true"></span>Stop</span>
+    <kbd class="stop-shortcut" id="stop-shortcut" aria-hidden="true" hidden></kbd>
+  </button>
+</body>
+</html>

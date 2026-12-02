@@ -1,0 +1,67 @@
+'use strict';
+
+const { spawn } = require('node:child_process');
+const os = require('node:os');
+const { ensureRuntime } = require('./runtime');
+const { readWav } = require('./wav');
+
+function recognize(runtime, audio, signal) {
+  return new Promise((resolve, reject) => {
+    const threads = String(Math.max(1, Math.min(8, os.availableParallelism())));
+    // 768 encoder frames cover 15.36 seconds, leaving at least five seconds
+    // of padding on short dictation. Longer audio retains the full window.
+    const context = audio.seconds <= 10 ? '768' : '0';
+    const args = ['-m', runtime.model, '-l', 'en', '-t', threads, '-ac', context, '-ng', '-nf', '-bs', '1', '-bo', '1',
+      '-sns', '-nt', '-np', '-otxt', '-of', '-', '-f', '-'];
+    const child = spawn(runtime.executable, args, { cwd: runtime.dir, signal, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    let text = '';
+    let details = '';
+    let failure;
+    const timeout = setTimeout(() => {
+      failure = new Error('Local voice transcription timed out.');
+      child.kill();
+    }, Math.max(30000, (audio.seconds * 2 + 15) * 1000));
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      if (text.length > 131072) {
+        failure = new Error('The transcriber returned an unexpectedly large response.');
+        child.kill();
+      } else text += chunk;
+    });
+    child.stderr.setEncoding('utf8').on('data', chunk => { details = (details + chunk).slice(-3000); });
+    child.on('error', err => { failure = err; });
+    child.stdin.on('error', err => { if (err.code !== 'EPIPE') { failure = err; child.kill(); } });
+    child.on('close', code => {
+      clearTimeout(timeout);
+      if (failure) return reject(failure);
+      if (code !== 0 || /^error:/im.test(details)) {
+        return reject(new Error('Local voice transcription failed. ' + details.trim().slice(-350)));
+      }
+      resolve({ text: text.trim().replace(/\s+/g, ' ') });
+    });
+    child.stdin.end(audio.bytes);
+  });
+}
+
+function createTranscriber() {
+  let preparing;
+  function prepare() {
+    if (!preparing) {
+      preparing = ensureRuntime().catch(err => {
+        preparing = undefined;
+        throw err;
+      });
+    }
+    return preparing;
+  }
+  async function transcribe(wav, { signal } = {}) {
+    signal?.throwIfAborted();
+    const audio = readWav(wav);
+    if (!audio.bytes) return { text: '' };
+    const runtime = await prepare();
+    signal?.throwIfAborted();
+    return recognize(runtime, audio, signal);
+  }
+  return { transcribe, prepare };
+}
+
+module.exports = { createTranscriber };

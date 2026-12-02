@@ -1,0 +1,14 @@
+{
+  "prompt": "Review the supplied files. Report the most important findings and suggested changes with file references.",
+  "lead": { "provider": "openai", "model": "default" },
+  "workers": [
+    {
+      "label": "Verification",
+      "provider": "openai",
+      "model": "default",
+      "instructions": "Check what can be verified from the supplied files and identify missing evidence."
+    }
+  ],
+  "autoDelegate": false,
+  "files": ["package.json"]
+}

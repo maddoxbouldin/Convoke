@@ -1,0 +1,122 @@
+name: Convoke installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified installers as a GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Install the Windows installer compiler
+        shell: pwsh
+        run: |
+          $compilerInstaller = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $compilerInstaller
+          if ((Get-FileHash $compilerInstaller).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'The installer compiler checksum did not match.'
+          }
+          $run = Start-Process $compilerInstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/NOICONS' -WindowStyle Hidden -PassThru -Wait
+          if ($run.ExitCode -ne 0) { throw "Inno Setup exited with $($run.ExitCode)." }
+      - name: Build and check the Windows installer
+        shell: pwsh
+        run: |
+          ./scripts/package-windows-installer.ps1
+          $setup = Get-ChildItem release/installers -Filter '*-Windows-x64-Setup.exe'
+          $staged = Join-Path $env:RUNNER_TEMP 'Convoke install check'
+          $run = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$staged`"" -WindowStyle Hidden -PassThru -Wait
+          if ($run.ExitCode -ne 0) { throw "Convoke Setup exited with $($run.ExitCode)." }
+          $program = Join-Path $staged 'Convoke.exe'
+          if (!(Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath (Join-Path $staged '.convoke-portable'))) {
+            throw 'The Windows install does not contain the expected app.'
+          }
+          node scripts/verify-installed-app.cjs $program
+      - uses: actions/upload-artifact@v7
+        with:
+          name: convoke-windows-x64
+          path: release/installers/*-Windows-x64-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Build and check the Mac installer
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(node -p process.arch)" = "$EXPECTED_ARCH"
+          node scripts/package-macos-installer.cjs
+          volume=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" release/installers/Convoke-*-macOS-"$EXPECTED_ARCH".dmg
+          trap 'hdiutil detach "$volume"' EXIT
+          test "$(readlink "$volume/Applications")" = /Applications
+          app="$volume/Convoke.app"
+          codesign --verify --deep --strict "$app"
+          node scripts/verify-installed-app.cjs "$app/Contents/MacOS/Convoke"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: convoke-macos-${{ matrix.arch }}
+          path: release/installers/*-macOS-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: inputs.publish
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: convoke-*
+          path: installers
+          merge-multiple: true
+      - name: Publish all verified installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(node -p "require('./package.json').version")"
+          windows="installers/Convoke-${tag#v}-Windows-x64-Setup.exe"
+          apple_silicon="installers/Convoke-${tag#v}-macOS-arm64.dmg"
+          intel="installers/Convoke-${tag#v}-macOS-x64.dmg"
+          sha256sum "$windows" "$apple_silicon" "$intel" | sed 's@  installers/@  @' > installers/SHA256SUMS.txt
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Convoke $tag" \
+            --notes 'Download Windows Setup, or open the Mac disk image for your processor and drag Convoke into Applications. This release uses ad hoc signing on macOS and has no Windows publisher signature.' \
+            "$windows#Windows Setup (x64)" "$apple_silicon#Mac Installer (Apple Silicon)" \
+            "$intel#Mac Installer (Intel)" 'installers/SHA256SUMS.txt#SHA-256 checksums'

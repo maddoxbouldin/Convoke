@@ -1,0 +1,63 @@
+:root {
+  --default-window: #fcfbf9;
+  --default-ink: #232321;
+  --on-ink: var(--window);
+  --default-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --ui: var(--custom-font, var(--default-ui));
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --default-window: #171818;
+  --default-ink: #ececea;
+  --window: var(--default-window);
+  --ink: var(--default-ink);
+  --sidebar: #1b1c1c;
+  --panel: #1e2020;
+  --surface: #232525;
+  --dim: #b6b8b6;
+  --muted: #a0a3a0;
+  --border: #343737;
+  --border-strong: #424746;
+  --hover: #292c2c;
+  --active: #313535;
+  --green: #85bda0;
+  --green-soft: #273b30;
+  --orange: #d7a47f;
+  --red: #ec9e99;
+  --red-soft: #432b2b;
+  --shadow: 0 8px 24px #0005, 0 2px 6px #0004;
+}
+:root[data-custom-palette] {
+  --window: var(--custom-window, var(--default-window));
+  --ink: var(--custom-ink, var(--default-ink));
+  --sidebar: color-mix(in srgb, var(--window), var(--ink) calc(4% * var(--palette-blend, 1)));
+  --panel: color-mix(in srgb, var(--window), var(--ink) calc(6% * var(--palette-blend, 1)));
+  --surface: color-mix(in srgb, var(--window), var(--ink) calc(3% * var(--palette-blend, 1)));
+  --dim: color-mix(in srgb, var(--ink), var(--window) calc(28% * var(--palette-blend, 1)));
+  --muted: color-mix(in srgb, var(--ink), var(--window) calc(38% * var(--palette-blend, 1)));
+  --border: color-mix(in srgb, var(--window), var(--ink) 13%);
+  --border-strong: color-mix(in srgb, var(--window), var(--ink) 21%);
+  --hover: color-mix(in srgb, var(--window), var(--ink) calc(9% * var(--palette-blend, 1)));
+  --active: color-mix(in srgb, var(--window), var(--ink) calc(13% * var(--palette-blend, 1)));
+}
+
+.new-chat:hover { background: var(--surface); border-color: var(--border-strong); }
+.user-bubble { background: var(--hover); }
+.drop-target { background: var(--hover); outline-color: var(--muted); }
+.chat-drop-zones { background: color-mix(in srgb, var(--window) 86%, transparent); }
+.window-control { color: var(--dim); }
+.send-button:not(.stop-button), .primary-button, .brand-mark { background: var(--ink); color: var(--on-ink); }
+.send-button:not(.stop-button):hover, .primary-button:hover { background: color-mix(in srgb, var(--ink), var(--window) calc(16% * var(--palette-blend, 1))); }
+.send-button:not(.stop-button):disabled { background: var(--active); color: var(--muted); }
+.send-button.stop-button { background: var(--active); color: var(--ink); border: 1px solid var(--border); }
+.send-button.stop-button:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
+.send-button.stop-button:disabled { background: var(--panel); color: var(--muted); }
+.message-question-label, .agent-state-mark.waiting_for_input { color: var(--orange); }
+:root[data-theme="dark"] use[href="#i-codex"] { filter: invert(1); }
+:root[data-theme="dark"] .workbench-diff-hunk { color: #8bbce2; }
+:root[data-theme="dark"] dialog::backdrop { background: #0006; }
+
+.app.showing-settings .workspace-header, .app.showing-settings .workspace-body { display: none; }
+.sidebar-settings { display: flex; padding: 0 0 9px; }
+.sidebar-settings-button[aria-pressed="true"] { background: var(--active); color: var(--ink); }
+.sidebar-settings-button svg { width: 17px; height: 17px; }

@@ -1,0 +1,72 @@
+.settings-font-trigger {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.settings-font-trigger .settings-muted { display: block; margin-top: 2px; }
+.settings-font-field {
+  anchor-name: --settings-interface-font;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: min(230px, 100%);
+  font-family: var(--default-ui);
+}
+.settings-font-trigger:hover .settings-font-field { background: var(--hover); }
+.settings-font-field svg { width: 15px; height: 15px; color: var(--dim); }
+.settings-font-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-font-popup {
+  inset: auto;
+  position-anchor: --settings-interface-font;
+  position-area: bottom span-left;
+  position-try-fallbacks: flip-block;
+  align-self: start;
+  justify-self: end;
+  width: min(285px, calc(100vw - 24px));
+  max-height: min(390px, 62dvh);
+  margin: 6px 0;
+  padding: 6px;
+  gap: 6px;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 13px/1.4 var(--default-ui);
+}
+.settings-font-popup:popover-open { display: flex; }
+.settings-font-search { flex: none; padding-inline: 8px; font-size: 12px; }
+.settings-font-search:focus-visible { outline-offset: -2px; }
+.settings-font-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.settings-font-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.settings-font-option[aria-selected='true'] { background: var(--active); }
+.settings-font-option:hover, .settings-font-option[data-active] { background: var(--hover); }
+.settings-font-option svg { visibility: hidden; width: 14px; height: 14px; }
+.settings-font-option[aria-selected='true'] svg { visibility: visible; }
+.settings-font-empty { padding: 4px 8px; }
+.settings-font-custom {
+  min-height: 33px;
+  padding: 5px 8px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 5px 5px;
+  background: transparent;
+  text-align: left;
+}
+.settings-font-custom:hover { background: var(--hover); }
+
+@media (forced-colors: active) {
+  .settings-font-option:hover, .settings-font-option[data-active] { outline: 1px solid Highlight; outline-offset: -1px; }
+}

@@ -1,0 +1,44 @@
+name: Convoke pipeline
+description: Run a Convoke agent pipeline headlessly and optionally publish its report as a pull request.
+inputs:
+  config:
+    description: Workspace-relative path to the Convoke pipeline JSON.
+    default: convoke.json
+  publish-pr:
+    description: Open a pull request when the pipeline completes successfully.
+    default: 'false'
+  base:
+    description: Base branch for the report PR. Defaults to the repository default branch.
+    default: ''
+  github-token:
+    description: Token with contents and pull request write access used only for PR publication.
+    default: ''
+outputs:
+  report:
+    description: Absolute path to the generated Markdown report.
+    value: ${{ steps.pipeline.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - id: pipeline
+      shell: bash
+      env:
+        CONVOKE_CONFIG: ${{ inputs.config }}
+        CONVOKE_PUBLISH_PR: ${{ inputs.publish-pr }}
+        CONVOKE_PR_BASE: ${{ inputs.base }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        report_dir="$(mktemp -d "$RUNNER_TEMP/convoke-report.XXXXXXXX")"
+        report="$report_dir/convoke-report.md"
+        args=(run --ci --cwd "$GITHUB_WORKSPACE" --config "$CONVOKE_CONFIG" --output "$report")
+        if [[ "$CONVOKE_PUBLISH_PR" == 'true' ]]; then
+          args+=(--pr)
+          if [[ -n "$CONVOKE_PR_BASE" ]]; then args+=(--base "$CONVOKE_PR_BASE"); fi
+        elif [[ "$CONVOKE_PUBLISH_PR" != 'false' ]]; then
+          echo 'publish-pr must be true or false.' >&2
+          exit 1
+        fi
+        status=0
+        node "$GITHUB_ACTION_PATH/src/headless.js" "${args[@]}" || status=$?
+        if [[ -f "$report" ]]; then printf 'report=%s\n' "$report" >> "$GITHUB_OUTPUT"; fi
+        exit "$status"

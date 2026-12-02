@@ -1,0 +1,27 @@
+#vanta-background {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.animated-background-canvas { display: block; width: 100%; height: 100%; }
+#vanta-background > :is(.animated-background-canvas, .vanta-canvas) {
+  opacity: var(--vanta-preview-opacity, var(--vanta-effect-opacity));
+}
+
+:root[data-vanta-background] {
+  --vanta-window-tint: calc(100% - 24% * var(--palette-blend, 1));
+  --vanta-panel-tint: calc(100% - 22% * var(--palette-blend, 1));
+  --vanta-window-surface: color-mix(in srgb, var(--window) var(--vanta-window-tint), transparent);
+  --sidebar-surface: color-mix(in srgb, var(--sidebar) var(--vanta-panel-tint), transparent);
+}
+
+:root[data-vanta-background] body { isolation: isolate; }
+:root[data-vanta-background] :is(.chat-pane:not(.chat-pane-tool) > .chat-pane-content, .settings-view) {
+  background-color: var(--vanta-window-surface);
+}
+:root[data-vanta-background] .settings-nav {
+  background-color: color-mix(in srgb, var(--window) 52%, transparent);
+}

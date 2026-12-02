@@ -1,0 +1,1014 @@
+'use strict';
+
+window.convokeAgentTabs = (() => {
+  const mainId = 'main';
+  const tabList = document.getElementById('agent-tabs');
+  const showUnderline = window.convokeTabUnderline(tabList);
+  const panes = document.getElementById('chat-panes');
+  const deck = document.getElementById('chat-deck');
+  const dropZones = document.getElementById('chat-drop-zones');
+  const paneArea = dropZones.parentElement;
+  const storage = document.getElementById('chat-pane-storage');
+  const mainContent = document.getElementById('main-conversation');
+  const announcement = document.getElementById('chat-layout-status');
+  const positions = ['left', 'middle', 'right'];
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const slots = [...panes.querySelectorAll('.chat-pane')].map(element => ({
+    element,
+    content: element.querySelector('.chat-pane-content'),
+    title: element.querySelector('.chat-pane-title'),
+    close: element.querySelector('.chat-pane-close'),
+    returnTool: null,
+  }));
+  const working = new Set(['planning', 'queued', 'running']);
+  const finished = new Set(['completed', 'failed', 'cancelled', 'waiting_for_input']);
+  const drafts = new Map();
+  const tabElements = new Map();
+  const conversations = new Map();
+  const agentPanes = new Map();
+
+  let context;
+  let chatKey;
+  let layout;
+  let tabs = new Map();
+  let drag = null;
+  let tabTrack;
+  let dropIndexPreview = -1;
+  let incomingMarker;
+  let incomingToolFrame;
+  let suppressClick = null;
+  let mainVisible = true;
+  let selectedChat;
+  let selectedTab;
+
+  function make(tag, className, label) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (label != null) element.textContent = label;
+    return element;
+  }
+
+  function glyph(id) {
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-' + id);
+    icon.append(use);
+    return icon;
+  }
+
+  function tabId(id) {
+    return 'chat-tab-' + encodeURIComponent(id);
+  }
+
+  function action(label, icon, className) {
+    const button = make('button', className);
+    button.type = 'button';
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.append(glyph(icon));
+    return button;
+  }
+
+  function laneList(conversation) {
+    if (Array.isArray(conversation?.agentChats)) return conversation.agentChats;
+    return Object.values(conversation?.agentChats ?? {});
+  }
+
+  function activeRun(lane) {
+    return lane?.runs?.findLast(run => working.has(run.status));
+  }
+
+  function buildTabs(conversation) {
+    const mainRun = activeRun(conversation) ?? conversation?.runs?.at(-1);
+    const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainRun?.status }]]);
+    const update = (id, data) => {
+      if (!id || id === mainId || id === 'lead') return;
+      entries.set(id, { ...entries.get(id), ...data, id });
+    };
+    for (const config of conversation?.settings?.workers ?? []) update(config.id, config);
+    for (const run of conversation?.runs ?? []) {
+      for (const agent of run.agents ?? []) {
+        if (agent.role === 'lead') continue;
+        const reports = entries.get(agent.id)?.reports ?? [];
+        reports.push({ agent, run });
+        update(agent.id, { ...agent, reports });
+      }
+    }
+    for (const lane of laneList(conversation)) {
+      for (const run of lane.runs ?? []) {
+        for (const agent of run.agents ?? []) {
+          if (agent.role === 'reviewer') update(agent.id, { ...agent, reports: [{ agent, run }] });
+        }
+      }
+    }
+    for (const config of conversation?.settings?.workers ?? []) update(config.id, config);
+    for (const lane of laneList(conversation)) {
+      const id = lane.agentId ?? lane.id;
+      const running = activeRun(lane);
+      const status = (running ?? lane.runs?.at(-1))?.status;
+      const tab = entries.get(id);
+      const report = tab?.reports?.at(-1);
+      const lastDirect = lane.runs?.at(-1);
+      const mainIsNewer = report && (!lastDirect || report.run.createdAt > lastDirect.createdAt);
+      update(id, { ...lane, lane, status: running?.status ?? (working.has(tab?.status) || mainIsNewer ? tab.status : status ?? tab?.status) });
+    }
+    for (const tool of layout.tools) {
+      const entry = workbenchTab(tool);
+      if (entry) entries.set(entry.id, entry);
+    }
+    return entries;
+  }
+
+  function workbenchTab(tool) {
+    const descriptor = window.convokeWorkbench?.getTool(tool);
+    if (descriptor) return { ...descriptor, id: 'tool/' + tool, tool };
+  }
+
+  function syncLayout() {
+    if (!layout) return;
+    for (let index = 0; index < layout.ids.length; index++) {
+      if (!tabs.has(layout.ids[index])) layout.ids[index] = null;
+    }
+    if (!layout.ids.some(Boolean)) layout.ids[0] = mainId;
+    if (!layout.ids.includes(layout.selected)) layout.selected = layout.ids.find(Boolean);
+  }
+
+  function selectTab(id, focus = false) {
+    if (!layout || !tabs.has(id)) return;
+    if (!layout.ids.includes(id)) {
+      const index = layout.ids.indexOf(layout.selected);
+      layout.ids[index < 0 ? 0 : index] = id;
+    }
+    layout.selected = id;
+    paint();
+    focusCurrentPane();
+    if (focus) tabElements.get(id)?.button.focus({ preventScroll: true });
+  }
+
+  function dockTab(id, target) {
+    if (!layout || !tabs.has(id)) return;
+    const source = layout.ids.indexOf(id);
+    if (source >= 0) {
+      [layout.ids[source], layout.ids[target]] = [layout.ids[target], layout.ids[source]];
+    } else if (layout.ids[target]) {
+      const free = positions.map((_, index) => index).find(index => index !== target && !layout.ids[index]);
+      if (free !== undefined) layout.ids[free] = layout.ids[target];
+      layout.ids[target] = id;
+    } else {
+      layout.ids[target] = id;
+    }
+    layout.selected = id;
+    paint();
+    focusCurrentPane();
+    announcement.textContent = tabs.get(id).label + ' docked in the ' + positions[target] + ' pane.';
+  }
+
+  function dockTool(tool, target) {
+    const tab = workbenchTab(tool);
+    if (!layout || !tab || layout.tools.has(tool)) return;
+    layout.tools.add(tool);
+    tabs.set(tab.id, tab);
+    layout.order.splice(target.rail ?? layout.order.length, 0, tab.id);
+    if (target.pane !== undefined) dockTab(tab.id, target.pane);
+    else {
+      selectTab(tab.id);
+      announcement.textContent = tab.label + ' moved to the main tab bar.';
+    }
+    tabElements.get(tab.id).button.focus({ preventScroll: true });
+    tabElements.get(tab.id).button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function returnTool(id, position = null) {
+    const tab = tabs.get(id);
+    if (!tab?.tool) return;
+    const workbench = window.convokeWorkbench;
+    workbench?.placeReturnedTool(tab.tool, position);
+    layout.tools.delete(tab.tool);
+    layout.order.splice(layout.order.indexOf(id), 1);
+    tabs.delete(id);
+    syncLayout();
+    paint();
+    workbench?.selectTab(tab.tool, true);
+    announcement.textContent = tab.label + ' moved to the workspace sidebar.';
+  }
+
+  function closePane(index) {
+    if (layout.ids.filter(Boolean).length < 2) return;
+    const id = layout.ids[index];
+    layout.ids[index] = null;
+    syncLayout();
+    paint();
+    if (id) announcement.textContent = tabs.get(id).label + ' pane closed.';
+    tabElements.get(layout.selected)?.button.focus({ preventScroll: true });
+  }
+
+  function focusCurrentPane() {
+    const slot = slots[layout.ids.indexOf(layout.selected)];
+    if (slot && panes.scrollWidth > panes.clientWidth) slot.element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function updateDragTarget(index) {
+    if (index === dropIndexPreview) return;
+    dropIndexPreview = index;
+    dropZones.hidden = index < 0;
+    for (const zone of dropZones.children) zone.classList.toggle('hovered', Number(zone.dataset.dropIndex) === index);
+  }
+
+  function stopTabSettling() {
+    for (const record of tabElements.values()) {
+      record.settle?.cancel();
+      record.settle = null;
+    }
+  }
+
+  function endDrag() {
+    const pending = drag;
+    if (!pending) return;
+    drag = null;
+    cancelAnimationFrame(pending.frame);
+    if (pending.button.hasPointerCapture(pending.pointerId)) pending.button.releasePointerCapture(pending.pointerId);
+    if (pending.active) suppressClick = pending.id;
+    if (!pending.ghost) return;
+    cancelAnimationFrame(pending.scrollFrame);
+    pending.ghost.remove();
+    pending.button.classList.remove('chat-tab-source');
+    tabList.classList.remove('reordering-chat-tabs');
+    for (const { button } of tabElements.values()) button.style.translate = '';
+    document.documentElement.classList.remove('docking-chat-tab');
+    updateDragTarget(-1);
+    if (tabs.get(pending.id)?.tool) window.convokeWorkbench?.previewReturn(false);
+    queueMicrotask(() => window.convokeWorkbench?.syncBrowserViewport());
+  }
+
+  function containsPoint(rect, x, y) {
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+  }
+
+  function dropIndex(x, y) {
+    const area = paneArea.getBoundingClientRect();
+    if (!containsPoint(area, x, y)) return -1;
+    return Math.floor((x - area.left) * positions.length / area.width);
+  }
+
+  function getTabTrack(rail) {
+    if (tabTrack?.width === rail.width) return tabTrack;
+    return tabTrack = {
+      width: rail.width,
+      gap: parseFloat(getComputedStyle(tabList).columnGap) || 0,
+      entries: layout.order.map(id => {
+        const { button } = tabElements.get(id);
+        return { id, center: button.offsetLeft + button.offsetWidth / 2 };
+      }),
+    };
+  }
+
+  function tabIndexAt(x, rail, excluded) {
+    const tabX = x - rail.left + tabList.scrollLeft;
+    let target = 0;
+    for (const { id, center } of getTabTrack(rail).entries) {
+      if (id === excluded) continue;
+      if (tabX < center) break;
+      target++;
+    }
+    return target;
+  }
+
+  function toolDropTarget(x, y, rail = tabList.getBoundingClientRect()) {
+    if (containsPoint(rail, x, y)) return { rail: tabIndexAt(x, rail) };
+    const pane = dropIndex(x, y);
+    return pane >= 0 ? { pane } : null;
+  }
+
+  function clearToolDrop() {
+    cancelAnimationFrame(incomingToolFrame);
+    incomingToolFrame = undefined;
+    setToolMarker();
+    updateDragTarget(-1);
+  }
+
+  function setToolMarker(button, placement) {
+    if (incomingMarker === button && incomingMarker?.dataset.toolDrop === placement) return;
+    if (incomingMarker !== button) incomingMarker?.removeAttribute('data-tool-drop');
+    incomingMarker = button;
+    tabList.classList.toggle('incoming-tool', Boolean(button));
+    if (button) button.dataset.toolDrop = placement;
+  }
+
+  function previewToolDrop(x, y) {
+    cancelAnimationFrame(incomingToolFrame);
+    const rail = tabList.getBoundingClientRect();
+    const target = toolDropTarget(x, y, rail);
+    updateDragTarget(target?.pane ?? -1);
+    if (target?.rail === undefined) {
+      setToolMarker();
+      return;
+    }
+    const atEnd = target.rail === layout.order.length;
+    const marker = tabElements.get(atEnd ? layout.order.at(-1) : layout.order[target.rail]);
+    setToolMarker(marker?.button, atEnd ? 'after' : 'before');
+    const edge = Math.min(32, rail.width / 4);
+    const step = x < rail.left + edge ? -12 : x > rail.right - edge ? 12 : 0;
+    if (step && tabList.scrollWidth > tabList.clientWidth) {
+      incomingToolFrame = requestAnimationFrame(() => {
+        const before = tabList.scrollLeft;
+        tabList.scrollLeft += step;
+        if (tabList.scrollLeft !== before) previewToolDrop(x, y);
+      });
+    }
+  }
+
+  function previewTabOrder(target, track) {
+    if (drag.previewIndex === target && drag.track === track) return;
+    drag.previewIndex = target;
+    drag.track = track;
+    const from = layout.order.indexOf(drag.id);
+    const distance = drag.width + (track?.gap ?? 0);
+    for (const [index, id] of layout.order.entries()) {
+      const { button } = tabElements.get(id);
+      if (index > from && index <= target) button.style.translate = -distance + 'px';
+      else if (target >= 0 && index < from && index >= target) button.style.translate = distance + 'px';
+      else button.style.translate = '';
+    }
+  }
+
+  function showDrag(x, y, scroll = true) {
+    const returnIndex = tabs.get(drag.id)?.tool ? window.convokeWorkbench?.previewReturn(true, x, y) ?? null : null;
+    const rail = tabList.getBoundingClientRect();
+    const onRail = returnIndex === null && containsPoint(rail, x, y);
+    const target = onRail || returnIndex !== null ? -1 : dropIndex(x, y);
+    const left = onRail ? rail.left : 0;
+    const right = onRail ? rail.right : window.innerWidth;
+    const ghostX = Math.max(left, Math.min(x - drag.offsetX, right - drag.width));
+    const ghostY = onRail ? rail.top + drag.railOffsetY : y - drag.offsetY;
+    const orderIndex = onRail ? tabIndexAt(x, rail, drag.id) : -1;
+    if (ghostX !== drag.ghostX || ghostY !== drag.ghostY) {
+      drag.ghostX = ghostX;
+      drag.ghostY = ghostY;
+      drag.ghost.style.transform = 'translate3d(' + ghostX + 'px, ' + ghostY + 'px, 0)';
+    }
+    previewTabOrder(orderIndex, onRail ? tabTrack : null);
+    updateDragTarget(target);
+
+    cancelAnimationFrame(drag.scrollFrame);
+    const edge = Math.min(32, rail.width / 4);
+    const step = x < rail.left + edge ? -12 : x > rail.right - edge ? 12 : 0;
+    if (scroll && onRail && step && tabList.scrollWidth > tabList.clientWidth) {
+      drag.scrollFrame = requestAnimationFrame(() => {
+        if (drag.moveX !== x || drag.moveY !== y) return;
+        const before = tabList.scrollLeft;
+        tabList.scrollLeft += step;
+        if (tabList.scrollLeft !== before) showDrag(x, y);
+      });
+    }
+    return { returnIndex, orderIndex, target };
+  }
+
+  function paintDrag(x, y, scroll) {
+    if (!drag.ghost) {
+      stopTabSettling();
+      const bounds = drag.button.getBoundingClientRect();
+      drag.width = bounds.width;
+      drag.offsetX = Math.max(0, Math.min(bounds.width, drag.x - bounds.left));
+      drag.offsetY = drag.y - bounds.top;
+      drag.railOffsetY = bounds.top - tabList.getBoundingClientRect().top;
+      drag.ghost = make('div', drag.button.className + ' chat-tab-ghost');
+      drag.ghost.style.width = bounds.width + 'px';
+      drag.ghost.append(...[...drag.button.children].map(child => child.cloneNode(true)));
+      drag.ghost.setAttribute('aria-hidden', 'true');
+      document.body.append(drag.ghost);
+      drag.button.classList.add('chat-tab-source');
+      tabList.classList.add('reordering-chat-tabs');
+      document.documentElement.classList.add('docking-chat-tab');
+      void window.convokeWorkbench?.syncBrowserViewport();
+    }
+    return showDrag(x, y, scroll);
+  }
+
+  function moveDrag(event) {
+    if (drag?.pointerId !== event.pointerId) return;
+    if (event.pointerType === 'mouse' && !(event.buttons & 1)) {
+      endDrag();
+      return;
+    }
+    const { clientX, clientY } = event;
+    if (!drag.active && Math.hypot(clientX - drag.x, clientY - drag.y) < 6) return;
+    if (clientX === drag.moveX && clientY === drag.moveY) return;
+    drag.active = true;
+    drag.moveX = clientX;
+    drag.moveY = clientY;
+    if (!drag.frame) drag.frame = requestAnimationFrame(() => {
+      drag.frame = undefined;
+      paintDrag(drag.moveX, drag.moveY);
+    });
+  }
+
+  function releaseDrag(event) {
+    if (drag?.pointerId !== event.pointerId) return;
+    if (!drag.active) {
+      endDrag();
+      return;
+    }
+    const { returnIndex, orderIndex, target } = paintDrag(event.clientX, event.clientY, false);
+    const { id, button, ghost } = drag;
+    if (returnIndex !== null) {
+      endDrag();
+      returnTool(id, returnIndex);
+      return;
+    }
+    if (orderIndex >= 0) {
+      const previous = new Map();
+      if (!reducedMotion.matches) {
+        for (const [tab, record] of tabElements) {
+          previous.set(tab, (tab === id ? ghost : record.button).getBoundingClientRect().left);
+        }
+      }
+      endDrag();
+      const from = layout.order.indexOf(id);
+      if (orderIndex !== from) {
+        const focused = document.activeElement === button;
+        layout.order.splice(from, 1);
+        layout.order.splice(orderIndex, 0, id);
+        paintTabBar();
+        if (focused) button.focus({ preventScroll: true });
+        announcement.textContent = tabElements.get(id).name.textContent + ' moved to tab ' + (orderIndex + 1) + '.';
+      }
+      for (const [tab, left] of previous) {
+        const record = tabElements.get(tab);
+        const offset = left - record.button.getBoundingClientRect().left;
+        if (Math.abs(offset) > 1) {
+          record.settle = record.button.animate({ translate: [offset + 'px', '0px'] }, { duration: 150, easing: 'ease-out' });
+        }
+      }
+      return;
+    }
+    endDrag();
+    if (target >= 0) dockTab(id, target);
+  }
+
+  function createTab(id) {
+    const button = make('button', 'chat-tab');
+    button.type = 'button';
+    button.id = tabId(id);
+    button.setAttribute('role', 'tab');
+    button.dataset.agentTab = id;
+    const icon = make('span', 'chat-tab-icon');
+    const name = make('span', 'chat-tab-label');
+    const status = make('span', 'chat-tab-status');
+    button.append(icon, name, status);
+    button.addEventListener('click', event => {
+      if (suppressClick !== id || event.detail === 0) selectTab(id);
+      suppressClick = null;
+    });
+    button.addEventListener('dragstart', event => event.preventDefault());
+    button.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0 || drag) return;
+      suppressClick = null;
+      drag = { id, button, pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+      button.setPointerCapture(event.pointerId);
+    });
+    button.addEventListener('contextmenu', event => {
+      if (!context.onContextMenu || tabs.get(id)?.tool) return;
+      event.preventDefault();
+      event.stopPropagation();
+      endDrag();
+      context.onContextMenu(id, tabs.get(id)?.label, button, event);
+    });
+    button.addEventListener('keydown', event => handleTabKey(event, id));
+    return { button, icon, name, status, sign: '' };
+  }
+
+  function handleTabKey(event, id) {
+    if (event.ctrlKey && event.altKey && event.key === 'Backspace' && tabs.get(id)?.tool) {
+      event.preventDefault();
+      returnTool(id);
+      return;
+    }
+    const direction = { ArrowLeft: 0, ArrowDown: 1, ArrowRight: 2 }[event.key];
+    if (event.ctrlKey && event.altKey && direction !== undefined) {
+      event.preventDefault();
+      dockTab(id, direction);
+      return;
+    }
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const ids = layout.order;
+    const index = ids.indexOf(id);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? ids.length - 1 :
+      (index + (event.key === 'ArrowLeft' ? -1 : 1) + ids.length) % ids.length;
+    selectTab(ids[next], true);
+  }
+
+  function paintTabBar() {
+    for (const [id, record] of tabElements) {
+      if (!tabs.has(id)) {
+        tabTrack = undefined;
+        if (drag?.id === id) endDrag();
+        record.button.remove();
+        tabElements.delete(id);
+      }
+    }
+    let index = 0;
+    for (const id of layout.order) {
+      const tab = tabs.get(id);
+      let record = tabElements.get(id);
+      if (!record) {
+        record = createTab(id);
+        tabElements.set(id, record);
+      }
+      if (tabList.children[index] !== record.button) {
+        tabTrack = undefined;
+        tabList.insertBefore(record.button, tabList.children[index] || null);
+      }
+      index++;
+      const visible = layout.ids.indexOf(id);
+      const focused = layout.selected === id;
+      record.button.setAttribute('aria-selected', String(visible >= 0));
+      record.button.tabIndex = focused ? 0 : -1;
+      record.button.classList.toggle('selected', focused);
+      if (visible >= 0) record.button.setAttribute('aria-controls', slots[visible].element.id);
+      else record.button.removeAttribute('aria-controls');
+      const sign = JSON.stringify([tab.label, tab.provider, tab.status, tab.serviceTier, tab.tool]);
+      if (sign === record.sign) continue;
+      tabTrack = undefined;
+      record.sign = sign;
+      record.name.textContent = tab.label || 'Sub-agent';
+      record.button.title = record.name.textContent + (tab.tool
+        ? ' · Drag to reorder, dock in a pane, or move to the workspace sidebar. Ctrl+Alt+Backspace moves to the sidebar.'
+        : ' · Drag along the tabs to reorder, or into the chat to dock. Ctrl+Alt+Left, Down or Right also docks.');
+      record.button.dataset.status = tab.status ?? '';
+      record.icon.replaceChildren(tab.tool ? tab.icon() :
+        glyph(id === mainId ? 'chat' : tab.role === 'reviewer' ? 'shield-check' : ['claude', 'codex'].includes(tab.provider) ? tab.provider : 'agents'));
+      record.status.replaceChildren();
+      if (working.has(tab.status) || finished.has(tab.status)) {
+        const status = context.statusTag?.(tab.status, tab.serviceTier);
+        if (status) record.status.append(status);
+      }
+    }
+    showUnderline(tabElements.get(layout.selected)?.button);
+  }
+
+  function createAgentPane(id) {
+    const section = make('section', 'agent-conversation');
+    const transcript = make('div', 'agent-conversation-scroll');
+    const messages = make('div', 'agent-conversation-messages');
+    transcript.append(messages);
+
+    const composerArea = make('div', 'agent-composer-area');
+    const error = make('div', 'error-banner');
+    error.hidden = true;
+    error.setAttribute('role', 'alert');
+    const form = make('form', 'composer agent-composer');
+    const input = make('textarea');
+    input.rows = 2;
+    input.spellcheck = true;
+    const toolbar = make('div', 'composer-toolbar');
+    const description = make('span', 'agent-composer-model');
+    const send = action('Send message', 'arrow-up', 'send-button');
+    send.type = 'submit';
+    const stop = action('Stop current turn', 'stop', 'send-button stop-button');
+    stop.hidden = true;
+    const mic = make('button', 'dictation-button');
+    mic.type = 'button';
+    mic.hidden = true;
+    const actions = make('div', 'composer-submit agent-composer-actions');
+    const tools = make('div', 'composer-tools');
+    const addAttachment = action('Add files', 'plus', 'tool-button add-attachment');
+    const speed = make('span', 'model-speed-control tool-button');
+    speed.hidden = true;
+    tools.append(addAttachment);
+    actions.append(description, speed, mic, send, stop);
+    toolbar.append(tools, actions);
+    form.append(input, toolbar);
+    composerArea.append(error, form);
+    transcript.append(composerArea);
+    section.append(transcript);
+
+    const key = JSON.stringify([chatKey, id]);
+    input.value = drafts.get(key) ?? '';
+    const record = { id, key, section, transcript, messages, input, description, speed, send, stop, mic, error, dictation: null, pending: false, cancelling: false, signature: '' };
+    record.attachments = window.convokeAttachments.attach({ input, button: addAttachment, key: () => key,
+      onChange: () => syncComposer(record), onError: error => showPaneError(record, error) });
+    record.slash = window.convokeSlashCommands.attach({
+      input, form, commands: () => context.slashCommands(id),
+      onOpen: () => context.onSlashOpen(),
+      onError: error => showPaneError(record, error),
+    });
+    input.addEventListener('input', () => {
+      drafts.set(key, input.value);
+      syncComposer(record);
+    });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void sendMessage(record);
+    });
+    input.addEventListener('keydown', event => {
+      if (window.convokeAppShortcuts?.matches('send', event)) {
+        event.preventDefault();
+        void sendMessage(record);
+      }
+    });
+    record.history = window.convokeComposerHistory.attach({
+      input,
+      messages: () => {
+        const lane = tabs.get(id)?.lane;
+        if (!lane) return [];
+        // A fork of a lead assignment copies its prompt into the worker lane.
+        const parentRuns = new Set(lane.runs?.filter(run => run.sourceRunId).map(run => run.id));
+        return (lane.messages ?? [])
+          .filter(message => message.role === 'user' && !message.participant && !parentRuns.has(message.runId))
+          .map(message => message.text);
+      },
+      onChange: () => {
+        record.slash.dismiss();
+        syncComposer(record);
+      },
+    });
+    stop.addEventListener('click', () => void cancelMessage(record));
+    return record;
+  }
+
+  function syncComposer(record) {
+    const tab = tabs.get(record.id);
+    const run = activeRun(tab?.lane);
+    const hasDraft = Boolean(record.input.value.trim()) || record.attachments.ids().length > 0 || record.dictation?.recording;
+    const archived = context.conversation?.archived === true;
+    record.attachments.enabled(!archived && !record.pending);
+    record.send.disabled = archived || !hasDraft || record.attachments.busy || record.pending || !context.onSend;
+    record.mic.disabled = archived || !!run || record.pending;
+    record.send.hidden = Boolean(run);
+    record.stop.hidden = !run;
+    record.stop.disabled = record.cancelling || !context.onCancel;
+  }
+
+  function enableDictation(record) {
+    if (record.dictation || !window.convokeDictation) return;
+    record.dictation = window.convokeDictation.attach({
+      input: record.input,
+      button: record.mic,
+      onState: () => syncComposer(record),
+      onError: error => showPaneError(record, error),
+    });
+    record.mic.hidden = false;
+  }
+
+  function disposeDictation(record) {
+    record.dictation?.dispose();
+    record.dictation = null;
+    record.mic.hidden = true;
+  }
+
+  function showPaneError(record, error) {
+    record.error.hidden = !error;
+    record.error.textContent = error?.message || (error ? String(error) : '');
+  }
+
+  async function sendMessage(record) {
+    const voice = record.dictation;
+    const send = context.onSend;
+    if ((!record.input.value.trim() && !voice?.recording && !record.attachments.ids().length) || record.attachments.busy || record.pending || activeRun(tabs.get(record.id)?.lane) || !send) return;
+    record.pending = true;
+    showPaneError(record, null);
+    syncComposer(record);
+    let sentDraft = '';
+    try {
+      if (voice?.busy) {
+        try { await voice.finish(); }
+        catch { return; } // The dictation controller displays active capture errors.
+      }
+      if (agentPanes.get(record.id) !== record || (voice && record.dictation !== voice)) return;
+      sentDraft = record.input.value;
+      const text = sentDraft.trim();
+      const attachmentIds = record.attachments.ids();
+      if (!text && !attachmentIds.length) return;
+      record.history.reset();
+      record.input.value = '';
+      drafts.set(record.key, '');
+      await send(record.id, text, attachmentIds);
+      window.convokeAttachments.sent(record.key, attachmentIds);
+    } catch (error) {
+      if (!record.input.value) {
+        record.input.value = sentDraft;
+        drafts.set(record.key, sentDraft);
+      }
+      showPaneError(record, error);
+    } finally {
+      record.pending = false;
+      if (agentPanes.get(record.id) === record) syncComposer(record);
+    }
+  }
+
+  async function cancelMessage(record) {
+    const run = activeRun(tabs.get(record.id)?.lane);
+    if (!run || record.cancelling || !context.onCancel) return;
+    record.cancelling = true;
+    syncComposer(record);
+    try {
+      await context.onCancel(record.id, run.id);
+    } catch (error) {
+      showPaneError(record, error);
+    } finally {
+      record.cancelling = false;
+      if (agentPanes.get(record.id) === record) syncComposer(record);
+    }
+  }
+
+  function makeResponse(tab, text, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt) {
+    const agent = reportAgent ?? run?.agents?.find(item => item.id === tab.id) ?? run?.agents?.[0];
+    const status = reportAgent?.status ?? run?.status;
+    const article = make('article', 'message assistant');
+    if (agent?.serviceTier || run?.model?.serviceTier) article.dataset.speed = agent?.serviceTier || run.model.serviceTier;
+    article.dataset.messageKey = (reportAgent ? 'report/' : 'reply/') + (run?.id || sourceMessage?.id || '');
+    if (sourceMessage?.id) article.dataset.messageId = sourceMessage.id;
+    if (run?.id) article.dataset.runId = run.id;
+    const activityKey = JSON.stringify([chatKey, tab.id, run?.id ?? sourceMessage?.id]);
+    const heading = make('div', 'message-heading');
+    const provider = agent?.provider ?? tab.provider;
+    const reviewing = agent?.role === 'reviewer';
+    heading.append(glyph(reviewing ? 'shield-check' : ['claude', 'codex'].includes(provider) ? provider : 'agents'), make('strong', '', agent?.label || tab.label));
+    const selection = agent?.model ? agent : run?.model;
+    if (selection?.model) heading.append(make('span', 'message-model', context.describeAgentModel(selection)));
+    const metadata = window.convokeResponseActivity.metadata({ run, agentId: tab.id, text, key: activityKey,
+      live: working.has(status) });
+    if (metadata) heading.append(metadata);
+    if (reportAgent) heading.append(make('span', 'agent-report-label', reviewing ? 'Action review' : 'Report to lead'));
+    const statusIcon = context.statusTag?.(status, agent?.serviceTier || run?.model?.serviceTier);
+    const liveStatus = window.convokeResponseStatus.label(run, tab.id, status);
+    const awaitingReply = !reportAgent && status === 'waiting_for_input' && tab.lane?.runs?.at(-1)?.id === run?.id;
+    if (!liveStatus && !awaitingReply && statusIcon && (working.has(status) || finished.has(status))) heading.append(statusIcon);
+    article.append(heading);
+    if (reviewing) {
+      const approval = run.approvals?.find(item => item.id === agent.approvalId);
+      if (approval) {
+        const reviewed = make('div', 'reviewed-action');
+        reviewed.append(make('span', '', [approval.agentLabel, approval.title].filter(Boolean).join(' · ')),
+          make('pre', '', approval.command || approval.details));
+        article.append(reviewed);
+      }
+    }
+    if (awaitingReply) {
+      const prompt = make('div', 'message-question-label', 'Needs your input');
+      if (statusIcon) prompt.prepend(statusIcon);
+      article.append(prompt);
+    }
+
+    const activity = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
+      text, openSource: context.openSource, formatMarkup: context.formatMarkup });
+    if (activity) article.append(activity);
+    const error = agent?.error ?? (reviewing ? undefined : run?.error);
+    if (error) article.append(make('p', 'message-failure', error));
+    if (liveStatus && !error) article.append(window.convokeResponseStatus.render(liveStatus, statusIcon));
+    if (!text && !error && status === 'cancelled') article.append(make('p', 'thinking', 'Cancelled.'));
+    if (text && !working.has(status) && (sourceMessage || reportAgent && finished.has(status))) {
+      const fork = reviewing ? null : context.onFork;
+      const sourceRunId = reportAgent ? run?.id : undefined;
+      article.append(window.convokeMessageActions.assistant({
+        text, createdAt: createdAt ?? run?.finishedAt ?? run?.createdAt,
+        key: JSON.stringify([chatKey, tab.id, sourceRunId, sourceMessage?.id]),
+        onFork: fork ? () => fork(tab.id, sourceMessage?.id, sourceRunId) : null,
+      }));
+    }
+    return article;
+  }
+
+  function makeAssignment(run, event) {
+    const lead = run.agents?.find(agent => agent.id === 'lead' || agent.role === 'lead');
+    const article = make('article', 'message user agent-assignment');
+    article.dataset.runId = run.id;
+    article.dataset.eventType = 'agent_assignment';
+    const line = make('div', 'user-message-line');
+    const body = make('div', 'agent-assignment-body');
+    body.append(make('div', 'user-bubble', event.text),
+      make('p', 'agent-assignment-sender', 'Sent by ' + (lead?.label || 'Lead')));
+    line.append(body);
+    const controls = make('div', 'user-message-controls');
+    const time = window.convokeMessageActions.timestamp(event.at ?? run.createdAt);
+    if (time) controls.append(time);
+    line.append(controls);
+    article.append(line);
+    return article;
+  }
+
+  function reportRows(tab, report) {
+    const { run, agent } = report;
+    const events = (run.events ?? []).filter(event => event.agentId === agent.id);
+    const assignments = events.filter(event => event.type === 'agent_assignment' && event.senderAgentId === 'lead' && event.text?.trim());
+    // Older saves contain only the dispatched worker's instructions and status.
+    const instructions = agent.instructions?.trim();
+    const dispatched = Boolean(agent.text?.trim()) || events.some(event => event.type === 'provider_call_started') ||
+      agent.status === 'completed' || agent.status === 'waiting_for_input';
+    if (agent.role !== 'reviewer' && !assignments.length && instructions && dispatched &&
+      instructions !== 'Complete the part of the user request that applies to your role.') {
+      assignments.push({ text: instructions, at: run.createdAt });
+    }
+    const rows = assignments.map(event => ({ at: event.at ?? run.createdAt, model: agent, node: makeAssignment(run, event) }));
+    const lastActivity = events.findLast(event => event.type === 'provider_call_finished' || event.type === 'text_delta' ||
+      event.type === 'agent_status' && finished.has(event.status));
+    const at = lastActivity?.updatedAt ?? lastActivity?.at ?? run.finishedAt ?? assignments.at(-1)?.at ?? run.createdAt;
+    rows.push({ at, model: agent, node: makeResponse(tab, agent.text, run, agent, null, at) });
+    return rows;
+  }
+
+  function paintAgentPane(record, tab) {
+    const { lane, reports = [] } = tab;
+    const messages = lane?.messages ?? [];
+    const runs = lane?.runs ?? [];
+    const awaitingReply = runs.at(-1)?.status === 'waiting_for_input';
+    record.section.querySelector('.agent-composer-area').hidden = tab.role === 'reviewer';
+    record.input.placeholder = awaitingReply ? 'Reply to the question…' : 'Message ' + tab.label + '…';
+    record.input.setAttribute('aria-label', awaitingReply ? 'Reply to ' + tab.label + '’s question' : 'Message ' + tab.label);
+    const settings = context.conversation?.settings;
+    const configured = settings?.workers?.find(worker => worker.id === tab.id);
+    const latestReport = reports.at(-1)?.agent;
+    const model = configured ?? latestReport ?? tab;
+    const speedOverride = settings?.workerSpeeds?.[tab.id];
+    const selection = !configured && speedOverride && speedOverride.provider === model.provider && speedOverride.model === model.model
+      ? { ...model, serviceTier: speedOverride.serviceTier } : model;
+    const modelDescription = context.describeAgentModel(selection);
+    if (record.description.textContent !== modelDescription) {
+      record.description.textContent = modelDescription;
+      record.description.title = modelDescription;
+    }
+    context.renderAgentSpeed?.(record.speed, selection);
+    syncComposer(record);
+    record.slash.refresh();
+    const signature = JSON.stringify([tab.label, tab.provider, messages, runs,
+      reports.map(({ agent, run }) => [agent.status, agent.text, agent.label, agent.provider, agent.model, agent.reasoningMode, agent.usage, agent.instructions, agent.error,
+        run.id, run.status, run.error, run.createdAt, run.finishedAt, window.convokeResponseStatus.label(run, tab.id, agent.status),
+        run.events?.filter(event => event.agentId === tab.id)])]);
+    if (signature === record.signature) return;
+    record.signature = signature;
+
+    const byRun = new Map(runs.map(run => [run.id, run]));
+    const replied = new Set(messages.filter(message => message.role === 'assistant').map(message => message.runId));
+    const shouldFollow = record.transcript.scrollHeight - record.transcript.scrollTop - record.transcript.clientHeight < 85;
+    const rows = reports.flatMap(report => reportRows(tab, report));
+    for (const message of messages) {
+      const run = byRun.get(message.runId);
+      if (message.role === 'user') {
+        const model = run?.model || run?.agents?.find(agent => agent.id === tab.id);
+        const edit = context.onEdit;
+        rows.push({ at: message.createdAt, model, node: window.convokeMessageActions.user({
+          message,
+          key: JSON.stringify([chatKey, tab.id, message.id]),
+          onEdit: edit ? text => edit(tab.id, message.id, text) : null,
+        }) });
+        if (run && !replied.has(run.id)) {
+          const agent = run.agents?.find(item => item.id === tab.id) ?? run.agents?.[0];
+          rows.push({ at: run.finishedAt ?? message.createdAt, model, node: makeResponse(tab, agent?.text, run) });
+        }
+      } else if (message.role === 'assistant') {
+        rows.push({ at: message.createdAt, model: run?.model, node: makeResponse(tab, message.text, run, null, message) });
+      }
+    }
+    const children = [];
+    let priorModel;
+    for (const row of rows.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0))) {
+      const divider = context.modelDivider?.(priorModel, row.model);
+      if (divider) children.push(divider);
+      if (row.model) priorModel = row.model;
+      children.push(row.node);
+    }
+    if (!children.length) {
+      const empty = make('div', 'agent-conversation-empty');
+      empty.append(make('h2', '', tab.label));
+      children.push(empty);
+    }
+    record.messages.classList.toggle('empty', !rows.length);
+    record.messages.replaceChildren(...children);
+    if (shouldFollow) record.transcript.scrollTop = record.transcript.scrollHeight;
+  }
+
+  function paint() {
+    const workbench = window.convokeWorkbench;
+    workbench?.setDockedTools(layout.tools, chatKey);
+    paintTabBar();
+    deck.dataset.paneCount = String(layout.ids.filter(Boolean).length);
+    for (const [index, slot] of slots.entries()) {
+      const id = layout.ids[index];
+      slot.element.hidden = !id;
+      if (!id) continue;
+      const tab = tabs.get(id);
+      slot.title.textContent = tab.label;
+      slot.element.setAttribute('aria-labelledby', tabId(id));
+      slot.element.classList.toggle('focused', id === layout.selected);
+      slot.element.classList.toggle('chat-pane-tool', Boolean(tab.tool));
+      slot.returnTool.hidden = !tab.tool;
+      if (tab.tool) {
+        const label = 'Move ' + tab.label + ' to sidebar';
+        slot.returnTool.setAttribute('aria-label', label);
+        slot.returnTool.title = label;
+      }
+      let wanted = mainContent;
+      if (tab.tool) {
+        wanted = tab.panel;
+      } else if (id !== mainId) {
+        if (!agentPanes.has(id)) agentPanes.set(id, createAgentPane(id));
+        const record = agentPanes.get(id);
+        if (tab.role !== 'reviewer') enableDictation(record);
+        paintAgentPane(record, tab);
+        wanted = record.section;
+      }
+      if (slot.content.firstElementChild !== wanted) slot.content.replaceChildren(wanted);
+    }
+    for (const [id, tab] of tabs) {
+      if (tab.tool && !layout.ids.includes(id) && tab.panel.parentElement !== storage) storage.append(tab.panel);
+    }
+    const showMain = layout.ids.includes(mainId);
+    if (!showMain && mainContent.parentElement !== storage) storage.append(mainContent);
+    if (mainVisible !== showMain) {
+      mainVisible = showMain;
+      context.onMainVisibility?.(showMain);
+    }
+    if (selectedChat !== chatKey || selectedTab !== layout.selected) {
+      selectedChat = chatKey;
+      selectedTab = layout.selected;
+      context.onSelection?.(chatKey, selectedTab);
+    }
+    for (const [id, record] of agentPanes) {
+      if (!layout.ids.includes(id) && record.dictation) disposeDictation(record);
+    }
+    void workbench?.syncBrowserViewport();
+  }
+
+  for (const [index, slot] of slots.entries()) {
+    const moveBack = action('Move to sidebar', 'sidebar', 'chat-pane-return');
+    moveBack.append(make('span', '', 'Move to sidebar'));
+    moveBack.hidden = true;
+    moveBack.addEventListener('click', () => returnTool(layout?.ids[index]));
+    slot.close.before(moveBack);
+    slot.returnTool = moveBack;
+    slot.close.addEventListener('click', () => closePane(index));
+    slot.element.addEventListener('focusin', () => {
+      if (!layout?.ids[index] || layout.selected === layout.ids[index]) return;
+      layout.selected = layout.ids[index];
+      paint();
+    });
+  }
+
+  function cancelPointer(event) {
+    if (drag?.pointerId === event.pointerId) endDrag();
+  }
+
+  window.addEventListener('pointermove', moveDrag, true);
+  new ResizeObserver(() => { tabTrack = undefined; }).observe(tabList);
+  window.addEventListener('pointerup', releaseDrag, true);
+  window.addEventListener('pointercancel', cancelPointer, true);
+  window.addEventListener('lostpointercapture', event => {
+    if (!event.buttons) cancelPointer(event);
+  }, true);
+  window.addEventListener('blur', endDrag);
+  window.addEventListener('keydown', event => {
+    if (drag && event.key === 'Escape') {
+      suppressClick = drag.id;
+      endDrag();
+      event.preventDefault();
+    }
+  });
+
+  function render(next) {
+    context = next;
+    const nextKey = next.conversation?.id ?? null;
+    const changedChat = !layout || chatKey !== nextKey;
+    if (changedChat) {
+      for (const record of agentPanes.values()) {
+        disposeDictation(record);
+        record.section.remove();
+      }
+      agentPanes.clear();
+      chatKey = nextKey;
+      endDrag();
+      clearToolDrop();
+      stopTabSettling();
+      if (!conversations.has(chatKey)) conversations.set(chatKey, { ids: [mainId, null, null], selected: mainId, order: [], tools: new Set() });
+      layout = conversations.get(chatKey);
+    }
+    tabs = buildTabs(context.conversation);
+    layout.order = [...new Set([...layout.order, ...tabs.keys()])].filter(id => tabs.has(id));
+    syncLayout();
+    paint();
+    if (changedChat) {
+      const button = tabElements.get(layout.selected).button;
+      tabList.scrollLeft = Math.max(0, button.offsetLeft + button.offsetWidth - tabList.clientWidth);
+    }
+  }
+
+  function openAgent(id) {
+    selectTab(id);
+  }
+
+  function selectedAgent(id) {
+    return chatKey === id ? layout?.selected : undefined;
+  }
+
+  function dockAgent(id, position) {
+    const index = positions.indexOf(position);
+    if (index >= 0) dockTab(id, index);
+  }
+
+  function openTool(tool, focus) {
+    selectTab('tool/' + tool, focus);
+  }
+
+  return { render, openAgent, selectedAgent, dockAgent, dockTool, openTool, toolDropTarget, previewToolDrop, clearToolDrop };
+})();

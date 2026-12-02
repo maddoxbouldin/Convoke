@@ -1,0 +1,84 @@
+body { display: flex; flex-direction: column; }
+body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
+
+.window-chrome {
+  height: 32px;
+  flex: 0 0 32px;
+  display: flex;
+  justify-content: space-between;
+  align-items: stretch;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar-surface);
+  color: var(--ink);
+  -webkit-app-region: drag;
+  app-region: drag;
+  user-select: none;
+}
+.window-caption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 12px;
+  font-size: 11px;
+  font-weight: 620;
+  letter-spacing: .005em;
+}
+.window-caption svg { width: 15px; height: 15px; stroke-width: 1.55; }
+.window-computer-use {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  gap: 7px;
+  min-width: 0;
+  margin-inline: auto;
+  padding-inline: 8px 3px;
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 11px;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.window-computer-use svg { width: 14px; height: 14px; flex: none; color: var(--dim); }
+.window-computer-status { padding-block: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.window-computer-stop {
+  min-height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--hover);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 650;
+}
+.window-computer-stop:hover { background: var(--active); }
+.window-controls {
+  display: flex;
+  align-items: stretch;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.window-control {
+  width: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #514d46;
+  cursor: default;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.window-control svg { width: 14px; height: 14px; stroke-width: 1.2; }
+.window-control:hover { color: var(--ink); background: var(--border); }
+.window-control:active { background: var(--border-strong); }
+.window-control:focus-visible { outline-offset: -4px; }
+.window-control-close:hover { background: #c42535; color: white; }
+.window-control-close:active { background: #a51827; color: white; }
+@media (prefers-reduced-motion: reduce) { .window-control { transition: none; } }
+@media (forced-colors: active) {
+  .window-control:hover, .window-control:active { background: Highlight; color: HighlightText; }
+}

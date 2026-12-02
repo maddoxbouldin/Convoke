@@ -1,0 +1,291 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createOrchestrator } = require('./index');
+
+const lead = { provider: 'one', model: 'large' };
+const other = { provider: 'two', model: 'small' };
+const worker = { ...other, id: 'editor', label: 'Editor', instructions: 'Review the wording.' };
+const catalog = [
+  { id: 'one', installed: true, authenticated: true, models: [{ id: 'large', label: 'Large' }] },
+  { id: 'two', installed: true, authenticated: true, models: [{ id: 'small', label: 'Small' }] },
+];
+
+function setup(respond, list = async () => catalog) {
+  const events = [];
+  const calls = [];
+  const orchestrator = createOrchestrator({ providers: {
+    list,
+    async run(input) {
+      calls.push(input);
+      return respond(input, calls.length);
+    },
+  } });
+  const run = options => orchestrator.run({
+    lead, text: 'Assess this draft.', cwd: 'D:/sample', onEvent: event => events.push(event), ...options,
+  });
+  const snapshots = () => events.filter(event => event.type === 'agent_upsert').map(event => event.agent);
+  return { calls, events, snapshots, run };
+}
+
+test('direct turns use the selected model once and stream the lead response', async () => {
+  const { calls, events, snapshots, run } = setup(({ onEvent }) => {
+    onEvent({ type: 'text_delta', text: 'The draft reads well.' });
+    onEvent({ type: 'status', text: 'Review finished' });
+    return { usage: { inputTokens: 11, outputTokens: 5, cachedInputTokens: 0, totalTokens: 16 } };
+  });
+  const result = await run({ history: [{ role: 'user', text: 'Draft from prior turn' }] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].provider, 'one');
+  assert.equal(calls[0].model, 'large');
+  assert.equal(calls[0].cwd, 'D:/sample');
+  assert.match(calls[0].prompt, /Draft from prior turn/);
+  assert.match(calls[0].prompt, /Assess this draft/);
+  assert.equal(result.text, 'The draft reads well.');
+  assert.equal(result.usage.totalTokens, 16);
+  assert.equal(result.usage.cachedInputTokens, 0);
+  assert.deepEqual(snapshots().map(agent => agent.status), ['running', 'completed']);
+  assert.equal(snapshots()[1].text, result.text);
+  assert.deepEqual(events.find(event => event.type === 'text_delta'), { type: 'text_delta', agentId: 'lead', text: result.text });
+  const start = events.find(event => event.event?.type === 'provider_call_started').event;
+  assert.equal(start.phase, 'direct');
+  assert.equal(events.find(event => event.event?.type === 'status').event.callId, start.callId);
+  const finish = events.find(event => event.event?.type === 'provider_call_finished').event;
+  assert.equal(finish.callId, start.callId);
+  assert.deepEqual(finish.usage, result.usage);
+});
+
+test('text-only collaboration skips worker worktree allocation in delegated and direct chats', async () => {
+  const { calls, run } = setup(() => ({ text: 'Done' }));
+  let allocations = 0;
+  const options = { collaboration: true, withWorkerWorktree() { allocations++; throw new Error('Unexpected checkout'); } };
+  await run({ ...options, workers: [worker] });
+  await run({ ...options, directWorker: worker });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['worker', 'synthesis', 'agent_chat']);
+  assert.equal(allocations, 0);
+  assert.ok(calls.every(call => call.toolsDisabled && call.approveAction === undefined));
+});
+
+test('a loaded catalog starts greetings directly and uses less reasoning only for delegation planning', async () => {
+  const available = structuredClone(catalog);
+  available[0].models[0].reasoningModes = [{ id: 'low' }, { id: 'high' }];
+  const options = { lead: { ...lead, reasoningMode: 'high' }, autoDelegate: true, providerCatalog: available };
+  const { calls, run } = setup(({ sessionInfo }) => ({
+    text: sessionInfo.phase === 'planning' ? '{"agents":[]}' : 'Reply',
+  }), () => { throw new Error('Global provider discovery should not run when sending a message.'); });
+  await run({ ...options, text: 'Hello there!' });
+  await run({ ...options, text: 'Thanks. Please continue the earlier delegated work.' });
+  assert.deepEqual(calls.map(call => [call.sessionInfo.phase, call.reasoningMode]), [
+    ['direct', 'high'], ['planning', 'low'], ['direct', 'high'],
+  ]);
+});
+
+test('a planner recognizing an implicit desktop task assigns it to the lead even with a configured roster', async () => {
+  const { run, calls, snapshots } = setup(({ sessionInfo, prompt }) => {
+    if (sessionInfo.phase === 'planning') {
+      assert.match(prompt, /"computerUse": true/);
+      return { text: JSON.stringify({ computerUse: true, agents: [worker] }) };
+    }
+    return { text: 'Finished' };
+  });
+  await run({ text: 'Bring the spreadsheet I have open to the foreground.', desktopAllowed: true, autoDelegate: true, workers: [worker] });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'direct']);
+  assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead']);
+});
+
+test('local approvals derive movement-only scope from the current user request and keep control with the selected agent', async () => {
+  const { calls, run } = setup(() => ({ text: 'Done' }));
+  const options = { desktopAllowed: true, autoDelegate: true, workers: [worker] };
+  for (const [text, pointerOnly] of [
+    ['Use PC Control.', false],
+    ['Use PC Control to move the pointer to (60, 70) and click.', false],
+    ['Use PC Control to move the pointer onto the Settings button.', false],
+    ['Use PC Control to move the pointer to (60, 70), no clicks or screenshots.', true],
+    ['Please wiggle my mouse around a few times.', true],
+    ['Show me a pointer movement demo.', true],
+    ['Use PC Control in pointer-only mode.', true],
+  ]) {
+    const before = calls.length;
+    await run({ ...options, text });
+    assert.equal(calls.length, before + 1, text);
+    assert.equal(calls.at(-1).sessionInfo.phase, 'direct', text);
+    assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly === true, pointerOnly, text);
+  }
+  await run({ ...options, directWorker: worker, text: 'Move the pointer to (21, 28).' });
+  assert.equal(calls.at(-1).sessionInfo.phase, 'agent_chat');
+  assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly, true);
+  await run({ text: 'Move the pointer to (21, 28).', desktopAllowed: true, collaboration: true });
+  assert.equal(calls.at(-1).sessionInfo.desktopAllowed, false);
+  assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly, undefined);
+});
+
+test('a plan can customize and add workers, preserve manual work, overlap execution and aggregate usage', { timeout: 3000 }, async () => {
+  const third = { ...worker, id: 'proof', label: 'Proofreader', instructions: 'Check spelling.' };
+  const planned = {
+    agents: [
+      { ...worker, label: 'Style editor', instructions: 'Check clarity.' },
+      { ...lead, label: 'Researcher', instructions: 'Check evidence.' },
+    ],
+  };
+  let active = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { calls, events, snapshots, run } = setup(async ({ prompt, onEvent }, index) => {
+    if (index === 1) {
+      assert.match(prompt, /"provider":"two","models":\[\{"id":"small","reasoningModes":\[\]\}\]/);
+      const plan = '```json\n' + JSON.stringify(planned) + '\n```';
+      onEvent({ type: 'text_delta', text: plan });
+      return { text: plan, usage: { inputTokens: 8, totalTokens: 20, cacheCreationInputTokens: 5 } };
+    }
+    if (prompt.includes('Worker assignment')) {
+      if (++active === 3) release();
+      await gate;
+      return { text: `Report ${index}`, usage: { inputTokens: 2, totalTokens: 10, reportedCostUsd: 0.25 } };
+    }
+    assert.match(prompt, /Report 2.*Report 3.*Report 4/);
+    const reportJson = prompt.split('Worker reports in roster order\n')[1].split('\n\n')[0];
+    const reports = JSON.parse(reportJson);
+    assert.deepEqual(reports.map(report => [report.label, report.provider, report.status]), [
+      ['Style editor', 'two', 'completed'], ['Proofreader', 'two', 'completed'], ['Researcher', 'one', 'completed'],
+    ]);
+    assert.match(reports[0].instructions, /Check clarity/);
+    assert.equal(reports[2].text, 'Report 4');
+    onEvent({ type: 'text_delta', text: 'Final' });
+    return { text: 'Final', usage: { inputTokens: 6, totalTokens: 9, reasoningTokens: 1 } };
+  });
+  const result = await run({ workers: [worker, third], autoDelegate: true });
+  assert.equal(calls.length, 5);
+  assert.match(calls[1].prompt, /Review the wording\.[\s\S]*Check clarity\./);
+  assert.match(calls[2].prompt, /Check spelling/);
+  assert.equal(calls[3].model, 'large');
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(event => event.text), ['Final']);
+  assert.equal(snapshots().filter(agent => agent.status === 'completed' && agent.role === 'worker').length, 3);
+  assert.deepEqual(snapshots().at(-1).usage, {
+    inputTokens: 14, totalTokens: 29, cacheCreationInputTokens: 5, reasoningTokens: 1,
+  });
+  assert.deepEqual(result.usage, {
+    inputTokens: 20, totalTokens: 59, cacheCreationInputTokens: 5, reportedCostUsd: 0.75, reasoningTokens: 1,
+  });
+});
+
+test('invalid planner output falls back to explicit workers without dispatching any part of the proposal', async () => {
+  const { calls, events, run } = setup((_, index) => {
+    if (index === 1) return { text: JSON.stringify({ agents: [
+      { ...other, label: 'Valid', instructions: 'Review.' },
+      { ...other, model: 'made-up', label: 'Invalid', instructions: 'Edit.' },
+    ] }) };
+    return { text: `Response ${index}` };
+  });
+  const result = await run({ autoDelegate: true, workers: [worker] });
+  assert.deepEqual(calls.map(item => item.model), ['large', 'small', 'large']);
+  assert.equal(events.some(event => event.event?.type === 'warning'), true);
+  assert.deepEqual(result, { text: 'Response 3', usage: {} });
+});
+
+test('manual worker failure retains partial output and usage and allows synthesis', async () => {
+  const { calls, snapshots, run } = setup(({ prompt, onEvent }, index) => {
+    if (index === 1) {
+      onEvent({ type: 'text_delta', text: 'Draft finding' });
+      throw Object.assign(new Error('Interrupted worker'), { usage: { totalTokens: 6 } });
+    }
+    assert.match(prompt, /"status":"failed"/);
+    assert.match(prompt, /Draft finding/);
+    assert.match(prompt, /Interrupted worker/);
+    return { text: 'Incomplete review', usage: { totalTokens: 3 } };
+  });
+  const result = await run({ workers: [worker] });
+  assert.equal(calls.length, 2);
+  assert.equal(snapshots().find(agent => agent.status === 'failed').text, 'Draft finding');
+  assert.equal(result.usage.totalTokens, 9);
+});
+
+test('cancelling settles the run, closes open agents, and drops late provider events', async () => {
+  const controller = new AbortController();
+  let workerStarted;
+  const started = new Promise(resolve => { workerStarted = resolve; });
+  let emit;
+  const { calls, events, snapshots, run } = setup(({ onEvent, signal }) => {
+    assert.equal(signal, controller.signal);
+    emit = onEvent;
+    onEvent({ type: 'text_delta', text: 'Partial' });
+    workerStarted();
+    return new Promise(() => {});
+  });
+  const pending = run({ workers: [worker], signal: controller.signal });
+  await started;
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError', code: 'ABORT_ERR' });
+  const count = events.length;
+  emit({ type: 'text_delta', text: 'Too late' });
+  assert.equal(events.length, count);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(snapshots().filter(agent => agent.status === 'cancelled').map(agent => agent.id), ['lead', 'editor']);
+  assert.equal(snapshots().at(-1).text, 'Partial');
+});
+
+test('bad manual selections and duplicate ids fail validation before any provider run', async () => {
+  const { calls, run } = setup(() => { throw new Error('Unexpected call'); });
+  await assert.rejects(run({ workers: [{ ...worker, model: 'large' }] }), /unavailable/);
+  await assert.rejects(run({ workers: [worker, worker] }), /distinct/);
+  const missing = setup(() => {}, async () => [{ ...catalog[0], authenticated: false }]);
+  await assert.rejects(missing.run({}), /Sign in/);
+  assert.equal(calls.length + missing.calls.length, 0);
+});
+
+test('a lead failure reports terminal state and includes the usage from prior calls', async () => {
+  const { snapshots, run } = setup((_, index) => {
+    if (index === 1) return { text: '{"agents":[]}', usage: { totalTokens: 4 } };
+    throw Object.assign(new Error('Provider unavailable'), { usage: { totalTokens: 1 } });
+  });
+  await assert.rejects(run({ autoDelegate: true }), error => {
+    assert.equal(error.usage.totalTokens, 5);
+    assert.equal(error.message, 'Provider unavailable');
+    return true;
+  });
+  assert.equal(snapshots().at(-1).status, 'failed');
+  assert.equal(snapshots().at(-1).usage.totalTokens, 5);
+});
+
+test('model context budgets compact the prompt without altering the saved conversation or losing the latest turn', async () => {
+  const rows = [
+    { role: 'user', text: 'Original request ' + 'A'.repeat(5000) },
+    { role: 'assistant', text: 'B'.repeat(5000) },
+    { role: 'user', text: 'Match the latest revision', attachments: [{ id: 'drawing', name: 'revision.png', size: 9 }] },
+  ];
+  const original = structuredClone(rows);
+  const available = structuredClone(catalog);
+  available[1].models[0].contextWindow = 1400;
+  available[1].models[0].serviceTiers = [{ id: 'priority', label: 'Fast' }];
+  const { calls, events, run } = setup(() => ({ text: 'Done' }), async () => available);
+  await run({ lead: { ...other, serviceTier: 'priority' }, history: rows });
+  assert.equal(calls[0].serviceTier, 'priority');
+  assert.match(calls[0].prompt, /Original request/);
+  assert.match(calls[0].prompt, /Match the latest revision/);
+  assert.match(calls[0].prompt, /revision\.png/);
+  assert.match(calls[0].prompt, /Assess this draft/);
+  assert.ok(calls[0].prompt.length < 3400);
+  assert.deepEqual(rows, original);
+  assert.ok(events.some(event => event.event?.text?.includes('Compacted earlier')));
+  await assert.rejects(run({ lead: { ...other, serviceTier: 'ultrafast' }, history: rows }), /speed is unavailable/);
+  assert.equal(calls.length, 1);
+});
+
+test('context overflow retries input rejection and preserves partial turns after output begins', async () => {
+  const history = [{ role: 'assistant', text: 'earlier context '.repeat(700) }];
+  const tooLong = Object.assign(new Error('Request rejected'), { code: 'context_length_exceeded' });
+  const { run, calls } = setup((_options, attempt) => {
+    if (attempt === 1) throw tooLong;
+    return { text: 'Completed' };
+  });
+  await run({ history });
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].prompt.length < calls[0].prompt.length);
+  assert.notEqual(calls[0].sessionInfo.callId, calls[1].sessionInfo.callId);
+  const inProgress = setup(({ onEvent }) => {
+    onEvent({ type: 'text_delta', text: 'Partial result' });
+    throw tooLong;
+  });
+  await assert.rejects(inProgress.run({ history }), /Request rejected/);
+  assert.equal(inProgress.calls.length, 1);
+});

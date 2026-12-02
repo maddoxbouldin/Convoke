@@ -1,0 +1,88 @@
+:root { scrollbar-color: var(--border-strong) transparent; }
+
+.conversation-scroll, .agent-conversation-scroll { display: flex; flex-direction: column; scrollbar-gutter: stable; }
+.conversation-inner, .agent-conversation-messages { flex: 1 0 auto; min-height: 0; width: 100%; }
+.conversation-scroll > .composer-area, .agent-conversation-scroll > .agent-composer-area {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+}
+.app:not(.empty-chat) .conversation-scroll > .composer-area::before,
+.agent-conversation-scroll:has(> .agent-conversation-messages:not(.empty)) > .agent-composer-area::before {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  height: var(--composer-bottom-space);
+  background: var(--composer-bottom-surface, var(--window));
+  pointer-events: none;
+}
+@supports (backdrop-filter: blur(1px)) {
+  @media (prefers-reduced-transparency: no-preference) {
+    :is(.composer-area, .agent-composer-area) .composer {
+      background: linear-gradient(180deg, color-mix(in srgb, var(--surface) 87%, transparent),
+        color-mix(in srgb, var(--surface) 96%, transparent));
+      backdrop-filter: blur(12px);
+    }
+    :root[data-vanta-background] {
+      --composer-bottom-surface: color-mix(in srgb, var(--window) 92%, transparent);
+    }
+    :root[data-vanta-background] :is(.composer-area, .agent-composer-area)::before {
+      backdrop-filter: blur(12px);
+    }
+  }
+}
+.app.empty-chat .conversation-scroll { max-height: 100%; scrollbar-gutter: auto; }
+.app.empty-chat .conversation-scroll > .composer-area { position: relative; }
+.cvpc-options, .cvpc-configuration { scrollbar-color: var(--border-strong) transparent; }
+
+.add-attachment { flex: 0 0 30px; justify-content: center; padding: 0; }
+.add-attachment svg { width: 17px; height: 17px; }
+.composer-attachments:has(.attachment-strip[hidden]) { display: none; }
+.attachment-strip {
+  display: flex;
+  gap: 7px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: auto hidden;
+  padding: 3px 2px 5px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.attachment-tile { flex: 0 0 78px; height: 58px; position: relative; min-width: 0; }
+.attachment-frame {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 2px;
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  color: var(--dim);
+  background: var(--panel);
+}
+.attachment-frame > svg { width: 16px; height: 16px; }
+.attachment-frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: var(--panel); }
+.attachment-preview { width: 100%; cursor: zoom-in; }
+.attachment-preview:focus-visible { outline-offset: -2px; }
+.attachment-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.attachment-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--ink);
+  background: var(--surface);
+}
+.attachment-remove:hover { background: var(--hover); }
+.attachment-remove svg { width: 11px; height: 11px; }
+.user-bubble .attachment-strip { margin-bottom: 4px; }
+.user-message-line .attachment-strip { overscroll-behavior: contain; }

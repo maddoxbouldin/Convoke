@@ -1,0 +1,233 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const SHORTCUTS = require('./renderer/shortcut-bindings');
+const palette = require('./renderer/appearance-palette');
+
+const defaults = {
+  appearance: { theme: 'system', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
+    vantaEnabled: true, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
+    vantaColor: '', vantaBackgroundColor: '' },
+  personalization: { replyStyle: 'default', tone: 'default', instructions: '' },
+  git: { defaultBranch: '', branchPrefix: '', remote: 'origin', mergeMethod: 'merge', forcePush: false },
+  shortcuts: Object.fromEntries(Object.entries(SHORTCUTS).map(([id, item]) => [id, { enabled: true, accelerator: item.accelerator }])),
+  mcpServers: [],
+};
+
+const skillIdPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const fontPattern = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,59}$/u;
+const shortcutPattern = /^(?:Ctrl\+)?(?:Alt\+)?(?:Shift\+)?(?:Win\+|Meta\+)?(?:[\p{L}\p{N}\p{P}\p{S}]|[A-Za-z][A-Za-z0-9]{1,20})$/u;
+const instructionTemplate = '# Convoke agent instructions\n';
+
+function replaceFile(file, text) {
+  const temporary = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temporary, text, { encoding: 'utf8', flag: 'wx', flush: true });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function bounded(value, max, label) {
+  if (typeof value !== 'string' || value.length > max || value.includes('\0')) throw new Error(`${label} must be text up to ${max.toLocaleString()} characters.`);
+  return value;
+}
+
+function option(value, choices, label) {
+  if (!choices.includes(value)) throw new Error(`Choose a valid ${label}.`);
+  return value;
+}
+
+function gitRef(value, label, suffix = '') {
+  const clean = bounded(value, 128, label).trim();
+  const ref = clean + suffix;
+  if (clean && (!/^[a-z0-9][a-z0-9._/-]*$/i.test(ref) || ref.includes('..') || ref.includes('//') ||
+    ref.endsWith('.') || ref.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock')))) {
+    throw new Error(`${label} contains characters Git cannot use in a branch name.`);
+  }
+  return clean;
+}
+
+function normalize(section, values, current, normalizeMcpServers) {
+  if (section === 'mcpServers') return normalizeMcpServers(values);
+  if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('Choose a settings section and enter its values.');
+  const result = { ...current, ...values };
+  switch (section) {
+    case 'appearance': {
+      const { theme, themePreset, backgroundColor, foregroundColor, fontFamily,
+        vantaEnabled, backgroundAnimation, backgroundAnimationOpacity, vantaColor, vantaBackgroundColor } = result;
+      if ([backgroundColor, foregroundColor, vantaColor, vantaBackgroundColor].some(color => color !== '' && !palette.isHexColor(color))) {
+        throw new Error('Enter colors as six-digit hexadecimal values.');
+      }
+      if (fontFamily !== '' && (typeof fontFamily !== 'string' || !fontPattern.test(fontFamily))) throw new Error('Enter one font family.');
+      if (typeof vantaEnabled !== 'boolean') throw new Error('Choose whether to show the Vanta animation.');
+      if (!Number.isInteger(backgroundAnimationOpacity) || backgroundAnimationOpacity < 0 || backgroundAnimationOpacity > 100) {
+        throw new Error('Choose an animation opacity from 0% to 100%.');
+      }
+      return { theme: option(theme, ['system', 'light', 'dark'], 'color mode'),
+        themePreset: option(themePreset, Object.keys(palette.presets), 'theme preset'), backgroundColor, foregroundColor, fontFamily,
+        vantaEnabled, backgroundAnimation: option(backgroundAnimation, Object.keys(palette.animationStyles), 'background animation'),
+        backgroundAnimationOpacity, vantaColor, vantaBackgroundColor };
+    }
+    case 'personalization':
+      return { replyStyle: option(result.replyStyle, ['default', 'concise', 'detailed'], 'reply length'),
+        tone: option(result.tone, ['default', 'direct', 'friendly', 'technical'], 'tone'),
+        instructions: bounded(result.instructions, 12000, 'Reply instructions') };
+    case 'git':
+      return { defaultBranch: gitRef(result.defaultBranch, 'Default branch'), branchPrefix: gitRef(result.branchPrefix, 'Branch prefix', 'branch'),
+        remote: gitRef(result.remote, 'Git remote') || 'origin', mergeMethod: option(result.mergeMethod, ['merge', 'squash', 'ff-only'], 'merge method'),
+        forcePush: result.forcePush === true };
+    case 'shortcuts': {
+      const configured = {};
+      const seen = new Set();
+      for (const id of Object.keys(SHORTCUTS)) {
+        const binding = { ...current[id], ...values[id] };
+        const accelerator = binding.accelerator;
+        if (typeof accelerator !== 'string' || !shortcutPattern.test(accelerator) || /^(?:Escape|Tab)$/i.test(accelerator) || /(?:^|\+)(?:Control|Alt|Shift|Meta|Win)$/i.test(accelerator)) {
+          throw new Error('Choose a shortcut with a key or modifier combination.');
+        }
+        if (id !== 'send' && !/\+|^F\d{1,2}$/iu.test(accelerator)) throw new Error('App-wide shortcuts need a modifier or a function key.');
+        const normalized = accelerator.toLowerCase().replace('meta+', 'win+');
+        if (binding.enabled === true && seen.has(normalized)) throw new Error('That shortcut is already in use.');
+        configured[id] = { enabled: binding.enabled === true, accelerator };
+        if (binding.enabled === true) seen.add(normalized);
+      }
+      return configured;
+    }
+    default:
+      throw new Error('Unknown settings section.');
+  }
+}
+
+function readText(file, limit) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.isSymbolicLink()) return '';
+  if (stat.size > limit * 4) throw new Error('The Markdown file is too large.');
+  return bounded(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''), limit, 'Markdown');
+}
+
+function readSkill(markdown) {
+  const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
+  const data = {};
+  if (header) for (const line of header[1].split(/\r?\n/)) {
+    const pair = /^(name|description|enabled):\s*(.*)$/.exec(line);
+    if (!pair) continue;
+    try { data[pair[1]] = JSON.parse(pair[2]); } catch { data[pair[1]] = pair[2].replace(/^'|'$/g, ''); }
+  }
+  return { ...data, body: markdown.slice(header?.[0].length ?? 0).trim(), enabled: data.enabled !== false };
+}
+
+function createPreferences({ dataDir, normalizeMcpServers = values => values, reportError = console.error }) {
+  const file = path.join(dataDir, 'preferences.json');
+  const markdownFile = path.join(dataDir, 'AGENTS.md');
+  const skillsDir = path.join(dataDir, 'skills');
+  let current = structuredClone(defaults);
+  fs.mkdirSync(dataDir, { recursive: true });
+  try {
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const section of Object.keys(defaults)) {
+      let values = stored[section];
+      if (values == null) continue;
+      if (section === 'appearance' && values.backgroundAnimation === 'ripples') {
+        values = { ...values, backgroundAnimation: defaults.appearance.backgroundAnimation };
+      }
+      try { current[section] = normalize(section, values, current[section], normalizeMcpServers); }
+      catch (error) { reportError(error); }
+    }
+  } catch (error) { if (error.code !== 'ENOENT') reportError(error); }
+  if (!fs.lstatSync(markdownFile, { throwIfNoEntry: false })) fs.writeFileSync(markdownFile, instructionTemplate, { encoding: 'utf8', flag: 'wx' });
+
+  function get() { return structuredClone(current); }
+
+  function update({ section, values } = {}) {
+    if (!Object.hasOwn(defaults, section)) throw new Error('Unknown settings section.');
+    const next = normalize(section, values, current[section], normalizeMcpServers);
+    if (section === 'appearance' && (Object.hasOwn(values, 'backgroundColor') || Object.hasOwn(values, 'foregroundColor')) &&
+      !palette.checks(next).some(pair => pair.readable)) {
+      throw new Error(`Choose colors with at least ${palette.minimumContrast}:1 contrast.`);
+    }
+    const after = { ...current, [section]: next };
+    replaceFile(file, JSON.stringify({ version: 1, ...after }, null, 2));
+    current = after;
+    return get();
+  }
+
+  function getAgentInstructions() { return { text: readText(markdownFile, 40000), path: markdownFile }; }
+
+  function saveAgentInstructions({ text } = {}) {
+    replaceFile(markdownFile, bounded(text, 40000, 'AGENTS.md'));
+    return getAgentInstructions();
+  }
+
+  function skillFolder(id) {
+    if (typeof id !== 'string' || id.length > 64 || !skillIdPattern.test(id)) throw new Error('Choose a valid skill name.');
+    const folder = path.join(skillsDir, id);
+    const existing = fs.lstatSync(folder, { throwIfNoEntry: false });
+    if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) throw new Error('This skill directory is unavailable.');
+    return folder;
+  }
+
+  function listSkills() {
+    const directory = fs.lstatSync(skillsDir, { throwIfNoEntry: false });
+    if (!directory?.isDirectory() || directory.isSymbolicLink()) return [];
+    return fs.readdirSync(skillsDir, { withFileTypes: true }).filter(item => item.isDirectory() && item.name.length <= 64 && skillIdPattern.test(item.name))
+      .map(item => {
+        const file = path.join(skillFolder(item.name), 'SKILL.md');
+        const markdown = readText(file, 22000);
+        if (!markdown) return null;
+        const data = readSkill(markdown);
+        return { id: item.name, ...data, name: typeof data.name === 'string' ? data.name : item.name,
+          description: typeof data.description === 'string' ? data.description : '', path: file };
+      }).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  function saveSkill({ id, name, description, body, enabled = true } = {}) {
+    const title = bounded(name, 100, 'Skill name').trim();
+    const overview = bounded(description ?? '', 400, 'Description').trim();
+    const content = bounded(body, 20000, 'Skill instructions').trim();
+    if (!title || !content) throw new Error('Enter a skill name and instructions.');
+    const key = id ?? title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 64).replace(/-$/, '');
+    const directory = fs.lstatSync(skillsDir, { throwIfNoEntry: false });
+    if (directory && (!directory.isDirectory() || directory.isSymbolicLink())) throw new Error('The skills directory is unavailable.');
+    const folder = skillFolder(key);
+    const file = path.join(folder, 'SKILL.md');
+    if (!id && fs.existsSync(file)) throw new Error('A skill with this name already exists. Edit it from the list.');
+    fs.mkdirSync(folder, { recursive: true });
+    replaceFile(file, `---\nname: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(overview)}\nenabled: ${enabled === true}\n---\n\n${content}\n`);
+    return listSkills();
+  }
+
+  function removeSkill({ id } = {}) {
+    const folder = skillFolder(id);
+    const file = path.join(folder, 'SKILL.md');
+    if (fs.lstatSync(skillsDir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('The skills directory is unavailable.');
+    fs.rmSync(file, { force: true });
+    try { fs.rmdirSync(folder); } catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+    return listSkills();
+  }
+
+  function importSkill(file) {
+    const data = readSkill(readText(file, 22000));
+    const fallback = path.basename(file, path.extname(file)).toLowerCase() === 'skill' ? path.basename(path.dirname(file)) : path.basename(file, path.extname(file));
+    return saveSkill({ ...data, name: typeof data.name === 'string' ? data.name : fallback });
+  }
+
+  function promptInstructions(request) {
+    const { tone, replyStyle, instructions } = current.personalization;
+    const text = getAgentInstructions().text.trim();
+    const references = new Set([...request.matchAll(/(?:^|[^\w$])\$([a-z0-9]+(?:-[a-z0-9]+)*)(?![\w-])/gi)].map(match => match[1].toLowerCase()));
+    const skills = references.size ? listSkills().filter(skill => skill.enabled && references.has(skill.id)) : [];
+    const tones = { direct: 'Use plain, direct language.', friendly: 'Use a warm and conversational tone.', technical: 'Use precise terminology suited to a technical reader.' };
+    const lengths = { concise: 'Keep replies concise and focused on the requested result.', detailed: 'Include relevant reasoning, examples, and implementation details.' };
+    const parts = [tones[tone], lengths[replyStyle], instructions.trim(), text && text !== instructionTemplate.trim() && text,
+      ...skills.map(skill => `Skill $${skill.id}\n${skill.body}`)].filter(Boolean);
+    return parts.length ? 'Convoke user instructions:\n' + parts.join('\n\n').slice(0, 60000) : '';
+  }
+
+  return { get, update, getAgentInstructions, saveAgentInstructions, listSkills, saveSkill, removeSkill, importSkill, promptInstructions };
+}
+
+module.exports = { createPreferences, SHORTCUTS };

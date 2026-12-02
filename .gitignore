@@ -1,0 +1,8 @@
+node_modules/
+release/
+Data/
+*.lnk
+*.log
+Windows/
+Desktop/
+/Convoke.exe

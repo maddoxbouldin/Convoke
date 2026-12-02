@@ -1,0 +1,172 @@
+'use strict';
+
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { canceled, endProcess, environment } = require('./process');
+const { readWorkspace } = require('./workspace');
+const { observeFiles } = require('./command-files');
+
+const windows = process.platform === 'win32';
+const shell = windows ? 'PowerShell' : 'sh';
+const hostInspections = new WeakSet();
+const commandTool = {
+  type: 'function', name: 'run_command',
+  description: `Run one local ${shell} command from the working folder. Use this for development work, file edits and network requests. Provide the exact command and its purpose. Wait for the result before assuming it ran.`,
+  inputSchema: { type: 'object', properties: { command: { type: 'string' }, reason: { type: 'string' },
+    filePaths: { type: 'array', items: { type: 'string' }, maxItems: 96,
+      description: 'Optional workspace paths you expect to create, edit, move or delete. Include both ends of moves. Convoke checks their actual changes.' } },
+    required: ['command', 'reason'], additionalProperties: false }
+};
+
+function commandAvailable({ toolsDisabled, accessMode, approveAction }) {
+  return !toolsDisabled && (accessMode === 'full' || typeof approveAction === 'function');
+}
+
+// These exact operations have host implementations. Shell lookup, aliases,
+// startup scripts and workspace executables cannot change what they do.
+function inspection(command, cwd) {
+  const name = windows ? command.trim().toLowerCase() : command.trim();
+  if (name === 'pwd' || (windows && name === 'get-location')) return () => cwd;
+  if (windows && name === 'get-date') return () => new Date().toString();
+  if (name === 'ls' || (windows && name === 'get-childitem -name')) {
+    return () => readWorkspace(cwd, 'list_directory', { path: '.' });
+  }
+  return null;
+}
+
+// Keep the last nonblank stdout line independently of the model's output
+// budget. Newline and UTF-8 boundaries need not line up with pipe chunks.
+function outputSummary() {
+  let line = '';
+  let lastLine = '';
+  let diagnostic = '';
+  function clean(text) {
+    return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim();
+  }
+  function finishLine() {
+    const text = clean(line);
+    if (text) lastLine = text.length > 360 ? text.slice(0, 359) + '…' : text;
+    line = '';
+  }
+  return {
+    stdout(chunk) {
+      const parts = chunk.split(/[\r\n]/);
+      for (let i = 0; i < parts.length; i++) {
+        line += (line ? parts[i] : parts[i].trimStart()).slice(0, 512 - line.length);
+        if (i < parts.length - 1) finishLine();
+      }
+    },
+    stderr(chunk) { diagnostic += chunk.slice(0, 900 - diagnostic.length); },
+    read() {
+      finishLine();
+      return { lastLine, diagnostic: clean(diagnostic).split(/\r?\n/).map(row => row.trim()).filter(Boolean).slice(0, 4).join('\n').slice(0, 600) };
+    }
+  };
+}
+
+function execute(command, cwd, signal, summary) {
+  const file = windows ? path.join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe') : '/bin/sh';
+  const env = environment({});
+  // Pass the original text as data, including quotes and newlines. A
+  // separate script block also preserves leading param/using declarations.
+  const bootstrap = [
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$ProgressPreference = "SilentlyContinue"',
+    "$epilogue = 'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'",
+    '$script = [ScriptBlock]::Create($env:CONVOKE_RUN_COMMAND + [Environment]::NewLine + $epilogue)',
+    'Remove-Item Env:CONVOKE_RUN_COMMAND',
+    '& $script'
+  ].join('\n');
+  if (windows) env.CONVOKE_RUN_COMMAND = command;
+  const args = windows ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-Command', bootstrap] : ['-c', command];
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { cwd, env, windowsHide: true, detached: !windows, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    let truncated = false;
+    let stopped;
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding('utf8').on('data', chunk => {
+        if (stream === child.stdout) summary.stdout(chunk);
+        else summary.stderr(chunk);
+        const remaining = 48000 - output.length;
+        if (chunk.length > remaining) truncated = true;
+        output += chunk.slice(0, remaining);
+      });
+    }
+    function stop(error) {
+      if (stopped) return;
+      stopped = error;
+      endProcess(child).catch(() => child.kill()).finally(() => {
+        // A program may have already exited while a descendant holds a pipe.
+        // A timed-out command must release the transport in that case too.
+        child.stdout.destroy();
+        child.stderr.destroy();
+        clean();
+        reject(error);
+      });
+    }
+    const abort = () => stop(canceled());
+    const timer = setTimeout(() => stop(new Error('Command reached its 120-second time limit.')), 120000);
+    function clean() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    }
+    child.once('error', err => { clean(); reject(err); });
+    child.once('close', (code, termSignal) => {
+      clean();
+      if (stopped) reject(stopped);
+      else resolve({ code, termSignal, text: `Exit code: ${code}\n${output}${truncated ? '\n[Output truncated.]' : ''}` });
+    });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
+async function runCommand(input, { cwd, accessMode, approveAction, signal, onEvent, toolsDisabled }) {
+  if (toolsDisabled || !['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Commands are unavailable for this run.');
+  const command = input?.command;
+  const reason = input?.reason;
+  if (typeof command !== 'string' || !command.trim() || command.length > 10000 ||
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|\r(?!\n)/u.test(command)) {
+    throw new Error('Provide a command of up to 10,000 characters without control characters.');
+  }
+  if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) throw new Error('Provide a short purpose for this command.');
+  if (signal?.aborted) throw canceled();
+  const read = inspection(command, cwd);
+  const action = { kind: 'command', title: `Run ${shell} command`, command, details: command, cwd, reason, autoEligible: !!read };
+  if (read) hostInspections.add(action);
+  // The orchestrator also records decisions in Full access. Missing handlers
+  // fail closed in every mode that requires a decision.
+  const approved = approveAction ? await approveAction(action, signal) : accessMode === 'full';
+  if (signal?.aborted) throw canceled();
+  if (approved !== true) throw new Error('Command declined. It did not run.');
+  const activity = { type: 'command_activity', commandId: randomUUID(), command };
+  onEvent?.({ ...activity, status: 'running' });
+  const summary = outputSummary();
+  const changes = onEvent && !read ? await observeFiles(cwd, command, input.filePaths) : async () => [];
+  let result;
+  let failure;
+  try {
+    if (signal?.aborted) throw canceled();
+    if (read) {
+      const text = await read();
+      summary.stdout(text);
+      result = { code: 0, text };
+    } else result = await execute(command, cwd, signal, summary);
+    return result.text;
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    const files = await changes();
+    const { lastLine, diagnostic } = summary.read();
+    const status = failure?.name === 'AbortError' ? 'canceled' : result?.code === 0 ? 'succeeded' : 'failed';
+    const error = failure?.message || diagnostic || (result?.termSignal ? 'Stopped by ' + result.termSignal :
+      Number.isInteger(result?.code) ? `Command exited with code ${result.code}.` : 'Command ended without an exit code.');
+    onEvent?.({ ...activity, status, exitCode: result?.code ?? null, lastLine,
+      error: status === 'succeeded' ? '' : error.slice(0, 600), files });
+  }
+}
+
+module.exports = { commandAvailable, commandTool, runCommand, isHostInspection: action => hostInspections.has(action) };

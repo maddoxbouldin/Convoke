@@ -1,0 +1,221 @@
+'use strict';
+
+const { chatImageContent } = require('../attachments');
+const { imageInputCapability } = require('./capabilities');
+
+const { createCatalog, remoteTag } = require('./local-catalog');
+const { createHubCatalog } = require('./huggingface-catalog');
+const { createHardware, estimateFit } = require('./local-hardware');
+const { lmStudioInventory } = require('./lmstudio-inventory');
+const { canceled } = require('./process');
+
+const runtimes = [
+  { id: 'ollama', name: 'Ollama', port: 11434 },
+  { id: 'lmstudio', name: 'LM Studio', port: 1234 },
+  { id: 'llamacpp', name: 'llama.cpp', port: 8080 },
+  { id: 'vllm', name: 'vLLM', port: 8000 }
+];
+
+function isLocalChat(model) {
+  const id = model.id || model.model || model.key || model.name;
+  return typeof id === 'string' && id.length > 0 && !remoteTag.test(id) && !model.remote_host && !model.remote_model &&
+    !model.remoteHost && !model.remoteModel && !/embed|rerank/i.test(id) &&
+    (!model.type || ['model', 'llm'].includes(model.type)) &&
+    (!Array.isArray(model.capabilities) || model.capabilities.includes('completion'));
+}
+
+async function* lines(body) {
+  const decoder = new TextDecoder();
+  let pending = '';
+  for await (const chunk of body) {
+    pending += decoder.decode(chunk, { stream: true });
+    const records = pending.split('\n');
+    pending = records.pop();
+    if (pending.length > 4 * 1024 * 1024) throw new Error('The runtime returned an oversized record.');
+    for (const line of records) if (line.trim()) yield line.trim();
+  }
+  pending += decoder.decode();
+  if (pending.trim()) yield pending.trim();
+}
+
+function createLocalModels({ onProgress = () => {}, localFetch = fetch, catalogFetch = fetch, hardware = createHardware(),
+  lmInventory = lmStudioInventory } = {}) {
+  const catalog = createCatalog(catalogFetch);
+  const hubCatalog = createHubCatalog(catalogFetch);
+  const jobs = new Map();
+  async function request(runtime, path, { body, signal } = {}) {
+    const res = await localFetch('http://127.0.0.1:' + runtime.port + path, {
+      method: body ? 'POST' : 'GET', redirect: 'error', signal,
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {})
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({}));
+      throw new Error(detail.error?.message || (typeof detail.error === 'string' && detail.error) || runtime.name + ' returned HTTP ' + res.status + '.');
+    }
+    return res;
+  }
+  async function inspect(runtime) {
+    const base = { id: runtime.id, name: runtime.name, baseUrl: 'http://127.0.0.1:' + runtime.port + '/v1' };
+    const get = async path => (await request(runtime, path, { signal: AbortSignal.timeout(2200) })).json();
+    try {
+      let rows;
+      if (runtime.id === 'ollama') {
+        rows = (await get('/api/tags')).models;
+      } else if (runtime.id === 'lmstudio') {
+        try { rows = (await get('/api/v1/models')).models; } catch { /* Older versions use the compatibility API. */ }
+        if (!Array.isArray(rows)) rows = (await get('/v1/models')).data;
+        if (Array.isArray(rows) && rows.length) {
+          try {
+            const installed = await lmInventory();
+            rows = rows.filter(m => installed.has(m.key || m.id));
+          } catch (err) {
+            return { ...base, available: true, models: [], message: err.message };
+          }
+        }
+      } else {
+        rows = (await get('/v1/models')).data;
+      }
+      if (!Array.isArray(rows)) throw new Error(runtime.name + ' did not return a model list.');
+      const models = rows.filter(isLocalChat).map(m => {
+        const id = m.id || m.model || m.key || m.name;
+        const contextWindow = m.loaded_instances?.[0]?.config?.context_length || m.max_model_len;
+        return { id, name: m.display_name || id, supportsImageInput: imageInputCapability(m),
+          ...(Number.isSafeInteger(contextWindow) && contextWindow > 0 && { contextWindow }) };
+      });
+      return { ...base, available: true, models };
+    } catch (err) {
+      return { ...base, available: false, models: [], message: err.message };
+    }
+  }
+  const discover = () => Promise.all(runtimes.map(inspect));
+  function publicRow(r) {
+    return {
+      id: r.id, label: r.name, local: true, installed: r.available, authenticated: r.available,
+      status: r.available && r.models.length ? 'ready' : 'unavailable',
+      message: r.available ? (r.message || (r.models.length ? 'Listening locally.' : 'No local chat models found.')) : 'Start ' + r.name + ' on ' + r.baseUrl + '.',
+      models: r.models.map((m, index) => ({ id: m.id, label: m.name, supportsImageInput: m.supportsImageInput,
+        ...(m.contextWindow && { contextWindow: m.contextWindow }), reasoningModes: [], isDefault: index === 0 }))
+    };
+  }
+  async function list() {
+    return (await discover()).map(publicRow);
+  }
+  async function get(provider) {
+    const runtime = runtimes.find(r => r.id === provider);
+    return runtime ? publicRow(await inspect(runtime)) : undefined;
+  }
+  async function supportsImageInput(provider, model, signal) {
+    // Ollama exposes modalities in /api/show, separately from installed tags.
+    if (provider !== 'ollama') return false;
+    const runtime = runtimes.find(item => item.id === provider);
+    try {
+      const timeout = AbortSignal.timeout(3000);
+      const res = await request(runtime, '/api/show', { body: { model }, signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
+      return imageInputCapability(await res.json()) === true;
+    } catch {
+      signal?.throwIfAborted();
+      return false;
+    }
+  }
+  async function browse({ query = '', detail, source = 'ollama' } = {}) {
+    const library = source === 'huggingface' ? hubCatalog : catalog;
+    if (detail) return { model: await library.detail(detail) };
+    const [result, hw] = await Promise.all([library.browse(query), hardware()]);
+    const models = result.models.map(m => ({ ...m, fit: estimateFit(m, hw) }));
+    const byFit = [...models].sort((a,b) => a.fit.rank - b.fit.rank || b.bytes - a.bytes);
+    const recommendations = [];
+    const seen = new Set();
+    for (const m of byFit) {
+      if (m.fit.rank > 1 || recommendations.length >= 3) break;
+      if (!seen.has(m.family)) { recommendations.push(m.id); seen.add(m.family); }
+    }
+    return { models, hardware: hw, source: result.source, recommendations, active: [...jobs.values()].map(job => job.progress) };
+  }
+  async function pull({ id, model } = {}) {
+    id ||= model;
+    if ((!catalog.has(id) && !hubCatalog.has(id)) || remoteTag.test(id)) throw new Error('Choose a downloadable local model from the catalog.');
+    if (jobs.has(id)) throw new Error('This model is already downloading.');
+    const controller = new AbortController();
+    const job = { controller };
+    jobs.set(id, job);
+    function update(stage, status, completed = 0, total = 0) {
+      job.progress = { id, stage, status, completed, total };
+      onProgress(job.progress);
+    }
+    try {
+      update('running', 'Connecting to Ollama');
+      const res = await request(runtimes[0], '/api/pull', { body: { model: id, stream: true }, signal: controller.signal });
+      let done = false;
+      for await (const line of lines(res.body)) {
+        const record = JSON.parse(line);
+        if (record.error) throw new Error(record.error);
+        if (record.status === 'success') done = true;
+        else update('running', record.status || 'Downloading', Number(record.completed) || 0, Number(record.total) || 0);
+      }
+      if (!done) throw new Error('Ollama disconnected before confirming the download. Retry to continue.');
+      const installed = await inspect(runtimes[0]);
+      if (!installed.models.some(m => m.id === id || (id.endsWith(':latest') && m.id === id.slice(0,-7))
+        || (hubCatalog.has(id) && m.id.toLowerCase() === id.toLowerCase()))) {
+        throw new Error('Ollama finished the transfer, but the model is missing from its local inventory. Refresh and try again.');
+      }
+      update('done', 'Installed');
+      return { id };
+    } catch (err) {
+      const wasCancelled = controller.signal.aborted;
+      const status = wasCancelled ? 'Download cancelled.' : (err.message === 'fetch failed' ? 'Start Ollama and retry the download.' : err.message);
+      update(wasCancelled ? 'cancelled' : 'error', status);
+      throw new Error(status);
+    } finally { jobs.delete(id); }
+  }
+  function cancel({ id, model } = {}) {
+    const job = jobs.get(id || model);
+    if (job) job.controller.abort();
+    return !!job;
+  }
+  async function run({ provider, model, prompt, media = [], signal, onEvent = () => {} }) {
+    if (signal?.aborted) throw canceled();
+    const runtime = runtimes.find(r => r.id === provider);
+    if (!runtime || typeof prompt !== 'string' || !prompt.trim()) throw new Error('Choose a local runtime and enter a message.');
+    const available = await inspect(runtime);
+    const selected = !model || model === 'default' ? available.models[0] : available.models.find(m => m.id === model);
+    if (!selected) throw new Error('This local model is unavailable. Refresh the model picker.');
+    const native = runtime.id === 'ollama';
+    const message = native ? { role: 'user', content: prompt, ...(media.length && { images: media.map(item => item.base64) }) }
+      : { role: 'user', content: chatImageContent(prompt, media) };
+    const body = { model: selected.id, messages: [message], stream: true };
+    const result = { text: '', usage: {} };
+    let complete = false;
+    try {
+      const res = await request(runtime, native ? '/api/chat' : '/v1/chat/completions', { body, signal });
+      for await (const line of lines(res.body)) {
+        if (!native && !line.startsWith('data:')) continue;
+        const data = native ? line : line.slice(5).trim();
+        if (data === '[DONE]') { complete = true; break; }
+        const event = JSON.parse(data);
+        if (event.error) throw new Error(event.error.message || event.error);
+        const message = native ? event.message : event.choices?.[0]?.delta;
+        const reasoning = message?.thinking || message?.reasoning_content;
+        if (typeof reasoning === 'string' && reasoning) onEvent({ type: 'reasoning_delta', text: reasoning });
+        if (typeof message?.content === 'string' && message.content) {
+          result.text += message.content;
+          onEvent({ type: 'text_delta', text: message.content });
+        }
+        if (event.done || event.choices?.[0]?.finish_reason) complete = true;
+        const input = native ? event.prompt_eval_count : event.usage?.prompt_tokens;
+        const output = native ? event.eval_count : event.usage?.completion_tokens;
+        if (Number.isFinite(input) && Number.isFinite(output)) {
+          result.usage = { inputTokens: input, outputTokens: output, totalTokens: input + output };
+          onEvent({ type: 'usage', usage: result.usage });
+        }
+      }
+      if (!complete || !result.text.trim()) throw new Error('The local runtime ended without a completed response.');
+      return result;
+    } catch (err) {
+      if (signal?.aborted) throw canceled();
+      throw err;
+    }
+  }
+  return { discover, list, get, supportsImageInput, browse, pull, install: pull, cancel, run };
+}
+
+module.exports = { createLocalModels };

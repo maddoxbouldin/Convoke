@@ -1,0 +1,33 @@
+#provider-import-dialog {
+  width: min(530px, calc(100vw - 28px));
+  box-shadow: none;
+}
+
+#provider-import-dialog h2 { margin-top: 0; }
+.provider-import-description, .provider-import-status { margin-top: 8px; color: var(--dim); font-size: 13px; }
+.provider-import-list {
+  max-height: min(380px, 48vh);
+  margin-top: 14px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  scrollbar-width: thin;
+}
+
+.provider-import-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.provider-import-row + .provider-import-row { border-top: 1px solid var(--border); }
+.provider-import-row:has(input:enabled) { cursor: pointer; }
+.provider-import-row:has(input:enabled):hover { background: var(--hover); }
+.provider-import-row input { flex: 0 0 auto; margin: 0; accent-color: var(--ink); }
+.provider-import-row-details { display: grid; flex: 1; gap: 3px; min-width: 0; }
+.provider-import-title { font-weight: 600; overflow-wrap: anywhere; }
+.provider-import-row time, .provider-import-marker { color: var(--dim); font-size: 12px; }
+.provider-import-dialog .dialog-error { color: var(--red); }

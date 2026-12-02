@@ -1,0 +1,24 @@
+.slash-anchor { position: relative; }
+.slash-palette {
+  left: 0;
+  bottom: calc(100% + 7px);
+  width: min(100%, 365px);
+  max-height: min(345px, 42vh);
+  display: flex;
+  flex-direction: column;
+  color: var(--ink);
+}
+.slash-heading { display: flex; align-items: center; gap: 4px; min-height: 30px; padding: 0 6px; }
+.slash-title { font-size: 11px; font-weight: 650; color: var(--muted); }
+.slash-back { width: 22px; height: 22px; margin-left: -2px; }
+.slash-back svg { width: 14px; height: 14px; rotate: 180deg; }
+.slash-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.slash-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 35px; padding: 4px 7px; border-radius: 6px; cursor: pointer; }
+.slash-row[aria-selected="true"] { background: var(--hover); }
+.slash-row > svg { flex: 0 0 15px; width: 15px; height: 15px; color: var(--muted); }
+.slash-text { display: flex; align-items: baseline; flex: 1; min-width: 0; gap: 4px 8px; flex-wrap: wrap; }
+.slash-label { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.slash-detail { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.slash-row .slash-next, .slash-row .slash-current { flex-basis: 13px; width: 13px; height: 13px; }
+.slash-row .slash-current { color: var(--green); }
+.slash-empty { padding: 6px 7px 8px; color: var(--muted); font-size: 12px; }

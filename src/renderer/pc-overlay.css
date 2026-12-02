@@ -1,0 +1,247 @@
+:root {
+  color-scheme: dark;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  --control-surface: #171818;
+  --control-ink: #ececea;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --control-surface: #fcfbf9;
+  --control-ink: #232321;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; overflow: hidden; background: transparent; }
+
+.effects, .display-border { position: absolute; inset: 0; pointer-events: none; }
+.display-border { opacity: .65; }
+.edge-glow { position: absolute; }
+
+.edge-top {
+  inset: 0 0 auto;
+  height: 30px;
+  background:
+    radial-gradient(ellipse 42% 19px at 21% -2px, #ffe6a79c, #ffbf7251 44%, transparent),
+    radial-gradient(ellipse 41% 15px at 80% 0, #ffd08f9e, #f8b27547 44%, transparent),
+    linear-gradient(to bottom, #ffd49663, #ffc27e29 6px, #f5b77918 12px, transparent);
+}
+
+.edge-right {
+  inset: 0 0 0 auto;
+  width: 27px;
+  background:
+    radial-gradient(ellipse 17px 36% at 101% 27%, #ffd38b91, #ffb07148 42%, transparent),
+    radial-gradient(ellipse 23px 46% at 103% 79%, #ff9ebeae, #f587b222 60%, transparent),
+    linear-gradient(to left, #ffae9159, #ffb09e22 6px, transparent);
+}
+
+.edge-bottom {
+  inset: auto 0 0;
+  height: 30px;
+  background:
+    radial-gradient(ellipse 38% 16px at 16% 100%, #9de3edaa, #85bfdc3a 50%, transparent),
+    radial-gradient(ellipse 55% 26px at 77% 108%, #dfb4ff9e, #cda2f04a 46%, transparent),
+    linear-gradient(to top, #bdbaff69, #aeb2ff21 7px, transparent);
+}
+
+.edge-left {
+  inset: 0 auto 0 0;
+  width: 28px;
+  background:
+    radial-gradient(ellipse 21px 35% at -3% 15%, #fbe6a7a6, #ffd49b37 54%, transparent),
+    radial-gradient(ellipse 22px 50% at -7% 79%, #a2e3cd9a, #9cdac344 47%, transparent),
+    linear-gradient(to right, #bcebd659, #bde8d026 6px, transparent);
+}
+
+.agent-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transition: transform 70ms ease-out;
+  will-change: transform;
+}
+
+.cursor-point {
+  --point-x: 1;
+  --point-y: 1;
+  position: absolute;
+  top: -4px;
+  left: -5px;
+  width: 30px;
+  height: 34px;
+  transform: scale(var(--point-x), var(--point-y));
+  transform-origin: 5px 4px;
+}
+
+.cursor-point::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: url('./pc-agent-cursor.svg') center / contain no-repeat;
+}
+
+.point-left .cursor-point { --point-x: -1; }
+.point-above .cursor-point { --point-y: -1; }
+
+.control-banner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 100%;
+  padding: 0 112px 0 10px;
+  color: var(--control-ink);
+  background:
+    radial-gradient(ellipse at 13% -65%, #ffd49638, transparent 68%),
+    radial-gradient(ellipse at 92% -65%, #bdbaff33, transparent 64%),
+    color-mix(in srgb, var(--control-surface) 95%, transparent);
+  border: 1px solid transparent;
+  border-radius: 26px;
+  background-clip: padding-box;
+}
+
+.control-banner::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(113deg, #ffe1a9ab, #ffd49648 31%, #ffae9166 64%, #bdbaff9e);
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.control-banner.passive-banner { padding-right: 16px; }
+
+.control-indicator {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, #ffd496 34%, var(--control-surface));
+  background: radial-gradient(circle at 24% 14%, #ffd49636, transparent 86%),
+    color-mix(in srgb, var(--control-surface) 88%, var(--control-ink));
+}
+
+.control-indicator::before {
+  content: '';
+  width: 18px;
+  height: 20px;
+  background: url('./pc-agent-cursor.svg') center / contain no-repeat;
+}
+
+.control-indicator::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #ffd496;
+  box-shadow: 0 0 7px #ffca7f8c;
+}
+
+.control-copy { min-width: 0; }
+
+.control-status {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: clamp(12px, 3.2vw, 14px);
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.control-status > span:last-child { flex: none; font-size: .92em; font-weight: 500; opacity: .88; }
+
+.model-name, .control-details > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.control-details { display: flex; gap: 8px; margin-top: 2px; font-size: 10.5px; line-height: 1.2; opacity: .78; }
+.control-details:has(> span[hidden] + span[hidden]) { display: none; }
+
+.stop-button {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 19px;
+  color: var(--control-ink);
+  background: transparent;
+  font: 650 12px/1.1 'Segoe UI', system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.stop-button::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 2px 1px;
+  border: 1px solid color-mix(in srgb, #ffae91 41%, var(--control-surface));
+  border-radius: inherit;
+  background: radial-gradient(ellipse at 50% 125%, #ffae912e, transparent 88%),
+    color-mix(in srgb, var(--control-surface) 90%, var(--control-ink));
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.stop-button:hover::before {
+  border-color: color-mix(in srgb, #ffae91 65%, var(--control-ink));
+  background-color: color-mix(in srgb, var(--control-surface) 76%, var(--control-ink));
+}
+
+.stop-button:active::before { background-color: color-mix(in srgb, var(--control-surface) 67%, var(--control-ink)); }
+.stop-button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.stop-label { display: flex; align-items: center; gap: 6px; }
+.stop-icon { width: 7px; height: 7px; border-radius: 1.5px; background: currentColor; }
+.stop-shortcut { font: 500 clamp(7px, 11vw, 9px)/1.1 'Segoe UI', system-ui, sans-serif; opacity: .75; white-space: nowrap; }
+
+@media (max-width: 350px) {
+  .control-banner { gap: 7px; padding-inline: 8px min(112px, calc(27% + 17px)); }
+  .control-indicator { width: 23px; height: 23px; }
+  .control-indicator::before { width: 14px; height: 16px; }
+  .control-indicator::after { top: 1px; right: 1px; width: 4px; height: 4px; }
+}
+
+@media (max-width: 285px) {
+  .control-status { display: grid; gap: 0; }
+  .control-details { margin-top: 1px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-cursor { transition: none; }
+  .stop-button::before { transition: none; }
+}
+
+@media (forced-colors: active) {
+  .display-border { border: 3px solid Highlight; opacity: 1; }
+  .edge-glow { display: none; }
+  .cursor-point::before, .control-indicator::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+    mask: url('./pc-agent-cursor.svg') center / contain no-repeat;
+  }
+  .control-banner, .control-indicator { border-color: CanvasText; }
+  .control-banner::before { display: none; }
+  .control-indicator::after { forced-color-adjust: none; background: CanvasText; }
+  .stop-button { color: ButtonText; }
+  .stop-button::before { border-color: ButtonText; background: ButtonFace; }
+}
