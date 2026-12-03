@@ -66,7 +66,7 @@ function handoffRow(row, budget, latestExchange) {
     if (typeof item?.id !== 'string' || typeof item.name !== 'string' || typeof item.mime !== 'string' ||
         !Number.isSafeInteger(item.size)) continue;
     const { id, name, mime, size } = item;
-    const next = [...attachments, { id, name, mime, size }];
+    const next = [...attachments, { id, name, mime, size, ...(item.kind === 'selection' && { kind: 'selection' }) }];
     if (bytes(JSON.stringify({ ...entry, attachments: next })) <= budget - 400) attachments.push(next.at(-1));
   }
   if (attachments.length) entry.attachments = attachments;

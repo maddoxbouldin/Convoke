@@ -252,6 +252,7 @@ function registerIpc() {
     return remoteControlSnapshot(payload.id, await remoteControl.setEnabled(payload));
   };
   actions.stageAttachment = payload => attachmentStore.stage(payload);
+  actions.stageSelection = payload => attachmentStore.stageSelection(payload);
   actions.discardAttachment = payload => attachmentStore.discard(payload);
   actions.attachmentPreview = payload => attachmentStore.preview(payload);
   actions.activityScreenshot = payload => activityScreenshots.preview(payload);

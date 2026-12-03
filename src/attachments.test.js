@@ -32,6 +32,31 @@ test('attachments persist as separate files, survive reopening, and return typed
   assert.deepEqual(former.missing, [file.name]);
 });
 
+test('selected excerpts validate UTF-8 size and persist as ordered text attachments', async t => {
+  const data = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-selections-'));
+  t.after(() => fs.rm(data, { recursive: true, force: true }));
+  const store = createAttachmentStore(data);
+  for (const text of [null, '   ', 'abc\0def']) {
+    assert.throws(() => store.stageSelection({ text }), /Choose some text/);
+  }
+  assert.throws(() => store.stageSelection({ text: '🌲'.repeat(8193) }), /32 KB/);
+
+  const excerpts = ['  Keep the indentation.\n', 'Use the earlier 🌲 example.'];
+  const staged = excerpts.map(text => store.stageSelection({ text }));
+  for (const [index, selection] of staged.entries()) {
+    const { id, ...metadata } = selection;
+    assert.ok(id);
+    assert.deepEqual(metadata, { name: 'Selection', mime: 'text/plain', size: Buffer.byteLength(excerpts[index]), kind: 'selection' });
+  }
+  const ids = staged.map(item => item.id);
+  const saved = await store.persist(ids);
+  store.sent(ids);
+  const reopened = createAttachmentStore(data);
+  assert.deepEqual(await reopened.forProvider(saved), { media: [], textFiles: [], selections: excerpts, missing: [] });
+  await reopened.remove([ids[0]]);
+  assert.deepEqual((await reopened.forProvider(saved)).selections, excerpts.slice(1));
+});
+
 test('context prioritizes current files, deduplicates history and finds shared fork references', () => {
   const attachment = id => ({ id, name: `${id}.png`, size: 5 * 1024 * 1024, mime: 'image/png' });
   const first = attachment('first'), second = attachment('second'), third = attachment('third'), fourth = attachment('fourth');

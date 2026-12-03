@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { createAttachmentStore } = require('../attachments');
 const { createProviders } = require('./index');
 const codex = require('./codex');
 const claude = require('./claude');
@@ -274,6 +275,29 @@ test('turns wait for their selected catalog, reject removed models and cancel du
   await refresh;
   assert.equal((await providers.run({ ...turn, model: 'default' })).text, 'replacement');
   assert.equal(dispatch.mock.callCount(), 2);
+});
+
+test('both selected excerpts reach the model after file attachments consume their text budget', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-selection-provider-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const attachmentStore = createAttachmentStore(dataDir);
+  const files = ['a', 'b', 'c'].map(letter => attachmentStore.stage({ name: letter + '.txt', bytes: Buffer.from(letter.repeat(32_000)) }));
+  const excerpts = ['The first 🌲 example.', 'The second example.\n  Keep this indentation.'];
+  const selections = excerpts.map(text => attachmentStore.stageSelection({ text }));
+  const ids = [...files, ...selections].map(item => item.id);
+  const attachments = (await attachmentStore.persist(ids)).map(item => ({ ...item, current: true }));
+  attachmentStore.sent(ids);
+  let received;
+  const providers = createProviders({ dataDir, attachmentStore, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [{ id: 'model' }] }),
+    run: async ({ prompt }) => { received = prompt; return { text: 'Done.' }; },
+  } });
+  await providers.run({ provider: 'fixture', model: 'model', prompt: 'Explain the selected text.', attachments });
+  const context = received.split('User-selected excerpts from the conversation.')[1].split('\n')[1];
+  assert.deepEqual(JSON.parse(context), excerpts);
+  const textFiles = JSON.parse(received.split('User-supplied files.')[1].split('\n')[1]);
+  assert.equal(textFiles[2].content.length, 8_000);
+  assert.equal(textFiles[2].truncated, true);
 });
 
 test('managed HTTP vision turns deliver the current screenshot once alongside original attachments', async t => {

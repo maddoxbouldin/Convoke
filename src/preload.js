@@ -10,7 +10,7 @@ const methods = [
   'getComputerControlState', 'stopComputerControl',
   'archiveConversation', 'deleteConversation', 'resolveActionApproval',
   'siteIcon',
-  'stageAttachment', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia',
+  'stageAttachment', 'stageSelection', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia',
   'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
   'providerOptions', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
   'gitStatus', 'gitDiff', 'createWorktree', 'pullRequest', 'mergeBranch', 'pushBranch', 'toolsState',

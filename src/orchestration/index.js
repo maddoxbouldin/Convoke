@@ -196,7 +196,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, safetyReviewer, registerSteer,
     getAccessPolicy = () => ({ accessMode, safetyReviewer }), collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree, nativeSession,
     providerHandoff }) {
-    if (!nonempty(text) && attachments.length) text = 'Review the attached files.';
+    if (!nonempty(text) && attachments.length) {
+      text = attachments.every(item => item.kind === 'selection') ? 'Review the selected text.' : 'Review the attached files.';
+    }
     if (!nonempty(text)) throw new Error('Enter a message to run.');
     const turnAttachments = collectAttachments(attachments, history);
     const personalInstructions = collaboration ? '' : getInstructions(text);

@@ -89,5 +89,37 @@
 }
 .attachment-remove:hover { background: var(--hover); }
 .attachment-remove svg { width: 11px; height: 11px; }
+.attachment-selection-badge {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--panel);
+  font-size: 12px;
+  font-weight: 600;
+}
+.attachment-selection-badge > svg { width: 14px; height: 14px; color: var(--muted); }
+button.attachment-selection-badge:hover, button.attachment-selection-badge[aria-expanded="true"] { background: var(--hover); }
+.attachment-selection-review {
+  max-height: 155px;
+  margin: 0 2px 5px;
+  overflow: auto;
+  scrollbar-width: thin;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.attachment-selection-list { margin: 0; padding: 0; list-style: none; }
+.attachment-selection-item { padding: 6px 8px; }
+.attachment-selection-item + .attachment-selection-item { border-top: 1px solid var(--border); }
+.attachment-selection-heading { display: flex; justify-content: space-between; align-items: center; gap: 4px; color: var(--dim); font-size: 11px; font-weight: 600; }
+.attachment-selection-remove { position: static; flex: 0 0 auto; }
+.attachment-selection-text { margin: 3px 0 0; font: inherit; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .user-bubble .attachment-strip { margin-bottom: 4px; }
 .user-message-line .attachment-strip { overscroll-behavior: contain; }

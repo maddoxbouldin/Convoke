@@ -9,6 +9,7 @@ const maxTotalBytes = 16 * 1024 * 1024;
 const maxFiles = 8;
 const draftLimit = 48 * 1024 * 1024;
 const maxTextBytes = 512 * 1024;
+const maxSelectionBytes = 32 * 1024;
 const idFormat = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const textExtensions = new Set('txt md markdown csv tsv json jsonl yaml yml toml xml html htm css js ts jsx tsx c cpp h hpp cs go rs py rb php java kt swift sh ps1 sql log ini cfg env rst vue svelte diff patch'.split(' '));
 
@@ -58,15 +59,31 @@ function createAttachmentStore(dataDir) {
     draftBytes -= entry.bytes.length;
   }
 
-  function stage({ name, bytes } = {}) {
-    if (!ArrayBuffer.isView(bytes) || !bytes.byteLength || bytes.byteLength > maxFileBytes) throw new Error('Attachments can be up to 5 MB each.');
-    const displayName = String(name || 'Attachment').replace(/.*[\\/]/, '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 180) || 'Attachment';
-    if (staged.size >= 96 || draftBytes + bytes.byteLength > draftLimit) throw new Error('Too many open attachments. Remove an attachment from a draft and try again.');
-    const content = Buffer.from(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-    const metadata = { id: randomUUID(), name: displayName, mime: attachmentType(displayName, content), size: content.length };
+  function checkDraftRoom(size) {
+    if (staged.size >= 96 || draftBytes + size > draftLimit) throw new Error('Too many open attachments. Remove an attachment from a draft and try again.');
+  }
+
+  function storeDraft(content, name, mime, kind) {
+    const metadata = { id: randomUUID(), name, mime, size: content.length, ...(kind && { kind }) };
     staged.set(metadata.id, { metadata, bytes: content });
     draftBytes += content.length;
     return metadata;
+  }
+
+  function stage({ name, bytes } = {}) {
+    if (!ArrayBuffer.isView(bytes) || !bytes.byteLength || bytes.byteLength > maxFileBytes) throw new Error('Attachments can be up to 5 MB each.');
+    const displayName = String(name || 'Attachment').replace(/.*[\\/]/, '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 180) || 'Attachment';
+    checkDraftRoom(bytes.byteLength);
+    const content = Buffer.from(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    return storeDraft(content, displayName, attachmentType(displayName, content));
+  }
+
+  function stageSelection({ text } = {}) {
+    if (typeof text !== 'string' || !text.trim() || text.includes('\0')) throw new Error('Choose some text to add to chat.');
+    const size = Buffer.byteLength(text);
+    if (size > maxSelectionBytes) throw new Error('Select up to 32 KB of text at a time.');
+    checkDraftRoom(size);
+    return storeDraft(Buffer.from(text), 'Selection', 'text/plain', 'selection');
   }
 
   async function persist(ids = []) {
@@ -120,19 +137,28 @@ function createAttachmentStore(dataDir) {
 
   async function forProvider(attachments = []) {
     const textFiles = [];
+    const selections = [];
     const media = [];
     const missing = [];
     let textBudget = 72_000;
     for (const item of attachments.slice(0, maxFiles)) {
       let bytes;
-      try { bytes = await read(item.id); }
-      catch (error) {
+      try {
+        bytes = await read(item.id);
+        if (item.kind === 'selection' && bytes.length > maxSelectionBytes) {
+          throw new Error('The selection changed on disk. Add it again and retry.');
+        }
+      } catch (error) {
         if (item.current) throw error;
         missing.push(item.name);
         continue;
       }
       if (item.mime === 'text/plain') {
         const text = new TextDecoder().decode(bytes);
+        if (item.kind === 'selection') {
+          selections.push(text);
+          continue;
+        }
         const size = Math.min(textBudget, 32_000);
         textBudget -= Math.min(text.length, size);
         textFiles.push({ file: item.name, content: text.slice(0, size), ...(text.length > size && { truncated: true }) });
@@ -142,7 +168,7 @@ function createAttachmentStore(dataDir) {
         media.push({ name: item.name, mime, base64: bytes.toString('base64') });
       }
     }
-    return { media, textFiles, missing };
+    return { media, textFiles, selections, missing };
   }
 
   async function remove(ids) {
@@ -152,7 +178,7 @@ function createAttachmentStore(dataDir) {
     await Promise.all(ids.filter(id => idFormat.test(id)).map(id => fs.rm(file(id), { force: true })));
   }
 
-  return { stage, persist, discard, sent, preview, forProvider, remove };
+  return { stage, stageSelection, persist, discard, sent, preview, forProvider, remove };
 }
 
 function anthropicContent(prompt, media = []) {

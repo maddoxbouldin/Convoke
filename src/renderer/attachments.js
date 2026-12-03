@@ -4,8 +4,10 @@ window.convokeAttachments = (() => {
   const drafts = new Map();
   const previews = new Map();
   const imageGroups = new WeakMap();
+  const composers = new WeakMap();
   const maxFiles = 8;
   const maxBytes = 16 * 1024 * 1024;
+  let nextReviewId = 0;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -61,13 +63,30 @@ window.convokeAttachments = (() => {
     });
   }
 
-  function gallery(entries, onRemove) {
+  function selectionBadge(count, review) {
+    const badge = element(review ? 'button' : 'span', 'attachment-selection-badge');
+    badge.append(icon('chat'), element('span', '', count === 1 ? '1 selection' : `${count} selections`));
+    if (review) {
+      badge.type = 'button';
+      badge.setAttribute('aria-controls', review.id);
+      badge.setAttribute('aria-expanded', String(review.open));
+      badge.addEventListener('click', review.toggle);
+    }
+    return badge;
+  }
+
+  function gallery(entries, onRemove, review) {
     const strip = element('div', 'attachment-strip');
     strip.setAttribute('role', 'group');
     strip.setAttribute('aria-label', 'Attachments');
     strip.hidden = !entries?.length;
     const images = [];
+    let selectionCount = 0;
     for (const entry of entries || []) {
+      if (entry.kind === 'selection') {
+        selectionCount++;
+        continue;
+      }
       const tile = element('div', 'attachment-tile');
       tile.title = entry.name;
       const isImage = entry.mime?.startsWith('image/') && window.convoke?.attachmentPreview && window.convokeImageViewer;
@@ -100,6 +119,7 @@ window.convokeAttachments = (() => {
       }
       strip.append(tile);
     }
+    if (selectionCount) strip.prepend(selectionBadge(selectionCount, review));
     if (images.length) imageGroups.set(strip, { images });
     return strip;
   }
@@ -113,61 +133,132 @@ window.convokeAttachments = (() => {
     input.before(filePicker);
     const host = element('div', 'composer-attachments');
     input.before(host);
+    const review = element('section', 'attachment-selection-review');
+    review.id = 'attachment-selection-review-' + ++nextReviewId;
+    review.setAttribute('aria-label', 'Text selections');
+    review.hidden = true;
     let enabled = true;
     let visible;
     let importing = false;
     let signature;
+    let visibleKey;
+    let reviewing = false;
 
     function items(draftKey = key()) { return drafts.get(draftKey) ?? []; }
-    function update() {
-      const entries = items();
-      const next = JSON.stringify(entries.map(entry => entry.id));
-      if (signature !== next) {
-        signature = next;
-        const left = visible?.scrollLeft ?? 0;
-        const selected = key();
-        visible = gallery(entries, entry => {
-          drafts.set(selected, items(selected).filter(file => file.id !== entry.id));
-          previews.delete(entry.id);
-          void window.convoke.discardAttachment({ id: entry.id }).catch(() => {});
-          update();
-          onChange();
+    function remove(entry, selected) {
+      drafts.set(selected, items(selected).filter(file => file.id !== entry.id));
+      previews.delete(entry.id);
+      void window.convoke.discardAttachment({ id: entry.id }).catch(() => {});
+      update();
+      onChange();
+    }
+
+    function renderReview(selections, selected) {
+      review.hidden = !reviewing;
+      if (!reviewing) {
+        review.replaceChildren();
+        return;
+      }
+      const list = element('ol', 'attachment-selection-list');
+      selections.forEach((entry, index) => {
+        const row = element('li', 'attachment-selection-item');
+        const heading = element('div', 'attachment-selection-heading');
+        const label = `Selection ${index + 1}`;
+        const discard = element('button', 'attachment-remove attachment-selection-remove');
+        discard.type = 'button';
+        discard.disabled = !enabled || importing;
+        discard.title = 'Remove ' + label.toLowerCase();
+        discard.setAttribute('aria-label', discard.title);
+        discard.append(icon('close'));
+        discard.addEventListener('click', () => {
+          remove(entry, selected);
+          const buttons = review.querySelectorAll('.attachment-selection-remove');
+          (buttons[Math.min(index, buttons.length - 1)] || input).focus({ preventScroll: true });
         });
-        host.replaceChildren(visible);
+        heading.append(element('span', '', label), discard);
+        row.append(heading, element('pre', 'attachment-selection-text', entry.selectionText));
+        list.append(row);
+      });
+      review.replaceChildren(list);
+    }
+
+    function update() {
+      const selected = key();
+      if (visibleKey !== selected) reviewing = false;
+      const entries = items(selected);
+      const selections = entries.filter(entry => entry.kind === 'selection');
+      if (!selections.length) reviewing = false;
+      const next = JSON.stringify(entries.map(entry => entry.id));
+      if (signature !== next || visibleKey !== selected) {
+        signature = next;
+        visibleKey = selected;
+        const left = visible?.scrollLeft ?? 0;
+        visible = gallery(entries, entry => remove(entry, selected), {
+          id: review.id, open: reviewing,
+          toggle(event) {
+            reviewing = !reviewing;
+            event.currentTarget.setAttribute('aria-expanded', String(reviewing));
+            renderReview(selections, selected);
+          },
+        });
+        renderReview(selections, selected);
+        host.replaceChildren(visible, review);
         visible.scrollLeft = left;
       }
       button.disabled = !enabled || importing || entries.length >= maxFiles;
       button.setAttribute('aria-busy', String(importing));
-      for (const remove of visible.querySelectorAll('.attachment-remove')) remove.disabled = !enabled || importing;
+      for (const remove of host.querySelectorAll('.attachment-remove')) remove.disabled = !enabled || importing;
     }
 
-    async function add(files) {
-      if (!enabled || importing) return;
+    async function addToDraft(entries, load, size) {
+      if (!enabled || importing) return false;
       const usedKey = key();
-      const api = window.convoke;
-      if (!api?.stageAttachment) return;
       importing = true;
       update();
       onChange();
       try {
-        for (const file of files) {
-          const entries = items(usedKey);
-          if (entries.length >= maxFiles || entries.reduce((sum, item) => sum + item.size, 0) + file.size > maxBytes) {
+        for (const value of entries) {
+          const current = items(usedKey);
+          if (current.length >= maxFiles || current.reduce((sum, item) => sum + item.size, 0) + size(value) > maxBytes) {
             throw new Error('Attach up to eight files totaling 16 MB per message.');
           }
-          if (!file.size || file.size > 5 * 1024 * 1024) throw new Error('Attachments can be up to 5 MB each.');
-          const name = file.name || 'Pasted image';
-          const entry = await api.stageAttachment({ name, bytes: new Uint8Array(await file.arrayBuffer()) });
+          const entry = await load(value);
           drafts.set(usedKey, [...items(usedKey), entry]);
           update();
         }
-      } catch (error) { onError(error); }
+        return true;
+      } catch (error) {
+        onError(error);
+        return false;
+      }
       finally {
         importing = false;
         update();
         onChange();
       }
     }
+
+    function add(files) {
+      const api = window.convoke;
+      if (!api?.stageAttachment) return;
+      return addToDraft(files, async file => {
+        if (!file.size || file.size > 5 * 1024 * 1024) throw new Error('Attachments can be up to 5 MB each.');
+        const name = file.name || 'Pasted image';
+        return api.stageAttachment({ name, bytes: new Uint8Array(await file.arrayBuffer()) });
+      }, file => file.size);
+    }
+
+    function canAddSelection() {
+      return enabled && !importing && items().length < maxFiles && typeof window.convoke?.stageSelection === 'function';
+    }
+
+    async function addSelection(text) {
+      if (!canAddSelection() || typeof text !== 'string' || !text.trim()) return false;
+      return addToDraft([text], async selectionText => ({ ...await window.convoke.stageSelection({ text: selectionText }), selectionText }),
+        value => new TextEncoder().encode(value).length);
+    }
+
+    if (input.form) composers.set(input.form, { canAddSelection, addSelection });
 
     button.addEventListener('click', () => filePicker.click());
     filePicker.addEventListener('change', () => {
@@ -187,11 +278,14 @@ window.convokeAttachments = (() => {
       enabled(value) { enabled = value; update(); } };
   }
 
+  function canAddSelection(form) { return composers.get(form)?.canAddSelection() ?? false; }
+  function addSelection(form, text) { return composers.get(form)?.addSelection(text) ?? Promise.resolve(false); }
+
   function sent(key, ids) {
     const remaining = drafts.get(key)?.filter(item => !ids.includes(item.id));
     if (remaining?.length) drafts.set(key, remaining);
     else drafts.delete(key);
   }
 
-  return { attach, gallery, sent };
+  return { attach, gallery, sent, canAddSelection, addSelection };
 })();
