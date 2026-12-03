@@ -14,11 +14,11 @@
 .dictation-button > svg { width: 17px; height: 17px; }
 .dictation-button[data-dictation-state="recording"] { color: var(--red); background: var(--red-soft); }
 .dictation-button[data-dictation-state="recording"] > svg { fill: currentColor; }
-.dictation-button[aria-busy="true"] { cursor: progress; }
-.dictation-button[aria-busy="true"] > svg { display: none; }
-.dictation-button[aria-busy="true"]::after {
+:is(.dictation-button, .send-button)[aria-busy="true"] { cursor: progress; }
+:is(.dictation-button, .send-button)[aria-busy="true"] > svg { display: none; }
+:is(.dictation-button, .send-button)[aria-busy="true"]::after {
   content: ''; width: 15px; height: 15px; border: 1.5px solid color-mix(in srgb, currentColor 25%, transparent);
   border-right-color: currentColor; border-radius: 50%; animation: dictate-spin .8s linear infinite;
 }
 @keyframes dictate-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .dictation-button[aria-busy="true"]::after { animation: none; } }
+@media (prefers-reduced-motion: reduce) { :is(.dictation-button, .send-button)[aria-busy="true"]::after { animation: none; } }

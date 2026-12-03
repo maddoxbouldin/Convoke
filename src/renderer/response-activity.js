@@ -269,15 +269,19 @@ window.convokeResponseActivity = (() => {
   }
 
   function recordFileChanges(changed, files) {
-    for (const file of files) {
+    for (const [order, file] of files.entries()) {
       if (!observedFile(file) || file.kind === 'directory' || file.action === 'read') continue;
-      const change = changed.get(file.path) ?? { path: file.path, added: 0, removed: 0, counted: true };
+      const change = changed.get(file.path) ?? { path: file.path, added: 0, removed: 0, counted: true, patches: [] };
       if (file.action === 'renamed' && file.from !== file.path) {
         const earlier = changed.get(file.from);
+        change.from = earlier?.from || file.from;
         if (earlier) {
           change.added += earlier.added;
           change.removed += earlier.removed;
           change.counted &&= earlier.counted;
+          change.truncated ||= earlier.truncated;
+          change.patches.push(...earlier.patches);
+          change.patches.sort((a, b) => a.order - b.order);
           changed.delete(file.from);
         }
       }
@@ -286,8 +290,18 @@ window.convokeResponseActivity = (() => {
         change.removed += file.removed;
         change.counted &&= Number.isSafeInteger(change.added + change.removed);
       } else change.counted = false;
+      if (file.truncated === true) change.truncated = true;
+      change.patches.push({ patch: file.patch, truncated: file.truncated === true, order });
       changed.set(file.path, change);
     }
+  }
+
+  function fileCounts(added, removed) {
+    const counts = node('span', 'response-file-counts');
+    counts.title = `${integer.format(added)} lines added, ${integer.format(removed)} lines removed`;
+    counts.append(node('span', 'response-file-count-added', '+' + integer.format(added)),
+      node('span', 'response-file-count-removed', '-' + integer.format(removed)));
+    return counts;
   }
 
   function fileSummary(key, run, agentId, allAgentChanges) {
@@ -297,29 +311,46 @@ window.convokeResponseActivity = (() => {
       commands.set(id, event);
     }
     const changed = new Map();
-    for (const event of commands.values()) {
-      if (Array.isArray(event.files)) recordFileChanges(changed, event.files);
-    }
+    recordFileChanges(changed, [...commands.values()].flatMap(event => Array.isArray(event.files) ? event.files : []));
     if (!changed.size) return null;
-    const footer = node('section', 'response-file-summary');
-    footer.setAttribute('aria-label', 'Changed files');
-    footer.append(node('p', 'response-file-summary-heading', changed.size === 1 ? '1 file changed' : `${integer.format(changed.size)} files changed`));
     const churn = file => file.counted ? file.added + file.removed : -1;
     const files = [...changed.values()].sort((a, b) => churn(b) - churn(a) || a.path.localeCompare(b.path));
+    const openChanges = selectedPath => window.convokeTurnChanges?.open({ key, files, selectedPath });
+    const footer = node('section', 'response-file-summary');
+    footer.setAttribute('aria-label', 'Changed files');
+    const header = node('div', 'response-file-summary-header');
+    const mark = node('span', 'response-file-summary-mark');
+    mark.append(icon('file'));
+    const overview = node('div', 'response-file-summary-overview');
+    overview.append(node('p', 'response-file-summary-heading', changed.size === 1 ? '1 file changed' : `${integer.format(changed.size)} files changed`));
+    const known = files.filter(file => file.counted);
+    if (known.length) {
+      const totals = fileCounts(known.reduce((sum, file) => sum + file.added, 0), known.reduce((sum, file) => sum + file.removed, 0));
+      if (known.length !== files.length) totals.title += ' across files with recorded counts';
+      overview.append(totals);
+    }
+    const view = node('button', 'outline-button response-file-summary-view', 'View changes');
+    view.type = 'button';
+    view.addEventListener('click', () => openChanges());
+    header.append(mark, overview, view);
+    footer.append(header);
     function list(entries) {
       const items = node('ul', 'response-file-summary-list');
       for (const file of entries) {
         const item = node('li', 'response-file-summary-item');
-        const name = node('span', 'response-file-summary-name', fileName(file.path));
-        name.title = file.path;
-        item.append(icon('file'), name);
+        const row = node('button', 'response-file-summary-row');
+        row.type = 'button';
+        row.title = file.from ? `${file.from} → ${file.path}` : file.path;
+        row.addEventListener('click', () => openChanges(file.path));
+        const basename = fileName(file.path);
+        const display = node('span', 'response-file-summary-path');
+        display.append(node('span', 'response-file-summary-directory', file.path.slice(0, -basename.length)),
+          node('span', 'response-file-summary-name', basename));
+        row.append(display);
         if (file.counted) {
-          const counts = node('span', 'response-file-counts');
-          counts.title = `${integer.format(file.added)} lines added, ${integer.format(file.removed)} lines removed`;
-          counts.append(node('span', 'response-file-count-added', '+' + integer.format(file.added)),
-            node('span', 'response-file-count-removed', '-' + integer.format(file.removed)));
-          item.append(counts);
-        } else item.append(node('span', 'response-file-counts response-file-counts-unknown', 'Counts unavailable'));
+          row.append(fileCounts(file.added, file.removed));
+        } else row.append(node('span', 'response-file-counts response-file-counts-unknown', 'Counts unavailable'));
+        item.append(row);
         items.append(item);
       }
       return items;
@@ -327,8 +358,11 @@ window.convokeResponseActivity = (() => {
     footer.append(list(files.slice(0, 3)));
     if (files.length > 3) {
       const more = list(files.slice(3));
-      const toggle = activityToggle({ key: key + '/changed-files', label: 'View more', expandedLabel: 'Show less',
+      const count = files.length - 3;
+      const toggle = activityToggle({ key: key + '/changed-files', label: `Show ${integer.format(count)} more ${count === 1 ? 'file' : 'files'}`,
+        expandedLabel: 'Show fewer files',
         live: false, defaultOpen: false, body: more });
+      toggle.classList.add('response-file-summary-more');
       footer.append(more, toggle);
     }
     return footer;
@@ -530,10 +564,26 @@ window.convokeResponseActivity = (() => {
     return toggle;
   }
 
+  function reasoningText(row) {
+    for (const value of [row.text, row.status]) {
+      const text = value?.trim();
+      if (text && !/^[*_\x60\s]*(?:thinking|reasoning)[.*_\x60…\s]*$/i.test(text)) return text;
+    }
+    return '';
+  }
+
   function reasoningRow(key, row, live, finishedCalls, formatMarkup) {
     const thinking = live && !row.section.finished && !finishedCalls.has(row.section.callId);
-    const body = formatMarkup(row.text.trim() ? row.text : row.status || 'The provider reported thinking activity.');
-    const { details } = disclosure({ key, label: thinking ? 'Reasoning…' : 'Reasoned', glyph: 'chart', body });
+    const text = reasoningText(row);
+    if (!text) {
+      const label = node('p', 'response-thinking-label', 'Thinking');
+      if (thinking) {
+        label.dataset.active = '';
+        label.setAttribute('role', 'status');
+      }
+      return label;
+    }
+    const { details } = disclosure({ key, label: thinking ? 'Reasoning' : 'Reasoned', glyph: 'brain', body: formatMarkup(text) });
     details.classList.add('response-reasoning');
     if (thinking) details.dataset.thinking = 'true';
     return details;
@@ -620,7 +670,7 @@ window.convokeResponseActivity = (() => {
   }
 
   function drawRows(box, rows, options) {
-    const { key, live, formatMarkup, reveal } = options;
+    const { key, live, finishedCalls, formatMarkup, reveal } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
     const visible = rows.filter(row => row.type !== 'reply' && row.type !== 'commentary' || row.text.trim());
@@ -636,6 +686,13 @@ window.convokeResponseActivity = (() => {
       box.append(details);
     }
     for (const [index, row] of visible.entries()) {
+      if (row.type === 'reasoning' && !reasoningText(row)) {
+        flushActivity(index);
+        box.append(reasoningRow(key + '/' + row.key, row, live, finishedCalls, formatMarkup));
+        start = index + 1;
+        after = row.key;
+        continue;
+      }
       if (row.type !== 'reply' && row.type !== 'commentary') continue;
       flushActivity(index);
       const markup = reveal(row.key, formatMarkup(row.text));

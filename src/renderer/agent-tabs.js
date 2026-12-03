@@ -611,7 +611,7 @@ window.convokeAgentTabs = (() => {
     const speed = make('span', 'model-speed-control tool-button');
     speed.hidden = true;
     tools.append(addAttachment);
-    actions.append(description, speed, mic, send, stop);
+    actions.append(description, speed, mic, stop, send);
     toolbar.append(tools, actions);
     form.append(editBanner, input, toolbar);
     composerArea.append(error, form);
@@ -698,7 +698,8 @@ window.convokeAgentTabs = (() => {
     const edit = record.queueEdit;
     const awaitingReply = tab?.lane?.runs?.at(-1)?.status === 'waiting_for_input';
     const label = tab?.label || 'sub-agent';
-    const hasDraft = Boolean(record.input.value.trim()) || record.attachments.ids().length > 0 || record.dictation?.recording;
+    const speechReady = record.dictation?.recording || record.dictation?.state === 'transcribing';
+    const hasDraft = Boolean(record.input.value.trim()) || record.attachments.ids().length > 0 || speechReady;
     const archived = context.conversation?.archived === true;
     record.editBanner.hidden = !edit;
     record.cancelEdit.disabled = Boolean(edit?.saving);
@@ -712,10 +713,13 @@ window.convokeAgentTabs = (() => {
     record.addAttachment.hidden = Boolean(edit);
     record.send.disabled = edit
       ? archived || edit.claiming || edit.saving || (!record.input.value.trim() && !edit.hasAttachments) || !context.onEditQueue
-      : archived || !hasDraft || record.attachments.busy || record.pending || !context.onSend;
+      : archived || !hasDraft || record.attachments.busy || record.pending || record.dictation?.state === 'requesting' || !context.onSend;
     record.mic.disabled = Boolean(edit) || archived || busy || record.pending;
-    record.send.title = edit ? 'Save queued message' : context.composerSendLabel(busy);
+    const pendingLabel = record.dictation?.busy ? 'Transcribing and sending…' : 'Sending…';
+    const readyLabel = edit ? (edit.saving ? 'Saving queued message…' : 'Save queued message') : context.composerSendLabel(busy);
+    record.send.title = record.pending ? pendingLabel : readyLabel;
     record.send.setAttribute('aria-label', record.send.title);
+    record.send.setAttribute('aria-busy', String(record.pending || edit?.saving === true));
     record.stop.hidden = !run;
     record.stop.disabled = record.cancelling || !context.onCancel;
   }
@@ -859,7 +863,8 @@ window.convokeAgentTabs = (() => {
     if (record.queueEdit) return saveQueueEdit(record);
     const voice = record.dictation;
     const send = context.onSend;
-    if (context.conversation?.archived || (!record.input.value.trim() && !voice?.recording && !record.attachments.ids().length) ||
+    const speechReady = voice?.recording || voice?.state === 'transcribing';
+    if (context.conversation?.archived || (!record.input.value.trim() && !speechReady && !record.attachments.ids().length) ||
         record.attachments.busy || record.pending || !send) return;
     record.pending = true;
     showPaneError(record, null);
@@ -974,7 +979,9 @@ window.convokeAgentTabs = (() => {
     if (checklist) article.append(checklist);
     const error = agent?.error ?? (reviewing ? undefined : run?.error);
     if (error) article.append(make('p', 'message-failure', error));
-    if (liveStatus && !error) article.append(window.convokeResponseStatus.render(liveStatus, statusIcon));
+    if (liveStatus && !error && !(liveStatus === 'Reasoning…' && activity?.querySelector('.response-thinking-label[data-active]'))) {
+      article.append(window.convokeResponseStatus.render(liveStatus, statusIcon));
+    }
     if (!text && !error && status === 'cancelled') article.append(make('p', 'thinking', 'Cancelled.'));
     if (text && !working.has(status) && (sourceMessage || reportAgent && finished.has(status))) {
       const fork = reviewing ? null : context.onFork;

@@ -327,6 +327,7 @@ function adjustPrompt() {
   const edit = leadQueueEdit;
   prompt.readOnly = archived || Boolean(edit?.pending);
   const recording = dictation?.recording === true;
+  const speechReady = recording || dictation?.state === 'transcribing';
   leadAttachments?.enabled(!edit && !archived && !sending && started);
   byId('composer').classList.toggle('composer-queue-editing', Boolean(edit));
   leadQueueEditBar.hidden = !edit || edit.pending === 'starting';
@@ -336,12 +337,15 @@ function adjustPrompt() {
     : running ? followUpBehavior === 'queue' ? 'Queue a follow-up…' : 'Steer the lead agent…'
     : chat?.runs?.at(-1)?.status === 'waiting_for_input' ? 'Reply to the question…' : 'Message the lead agent…';
   const send = byId('send');
-  const sendLabel = edit ? 'Save queued message' : composerSendLabel(running);
+  const sendBusy = transcribingToSend || sending || edit?.pending === 'saving';
+  const pendingLabel = transcribingToSend ? 'Transcribing and sending…' : sending ? 'Sending…' : '';
+  const sendLabel = pendingLabel || (edit ? (sendBusy ? 'Saving queued message…' : 'Save queued message') : composerSendLabel(running));
   send.title = sendLabel;
   send.setAttribute('aria-label', sendLabel);
+  send.setAttribute('aria-busy', String(sendBusy));
   const attachments = edit ? edit.hasAttachments : leadAttachments?.ids().length;
-  send.disabled = archived || (!recording && !prompt.value.trim() && !attachments) || Boolean(edit?.pending) ||
-    leadAttachments?.busy || transcribingToSend || (dictation?.busy && !recording) || sending || !started;
+  send.disabled = archived || (!speechReady && !prompt.value.trim() && !attachments) || Boolean(edit?.pending) ||
+    leadAttachments?.busy || sendBusy || dictation?.state === 'requesting' || !started;
   byId('dictate').disabled = Boolean(edit) || archived || !started || running || sending || Boolean(dictation?.busy && !recording);
 }
 
@@ -1569,7 +1573,7 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   }
   if (run?.status === 'failed') row.append(element('p', 'message-failure', run.error || 'This turn failed.'));
   if (run?.status === 'cancelled') row.append(element('p', 'message-failure', run.error || 'This turn was cancelled.'));
-  if (liveStatus) row.append(window.convokeResponseStatus.render(liveStatus, statusTag(
+  if (liveStatus && !(liveStatus === 'Reasoning…' && activity?.querySelector('.response-thinking-label[data-active]'))) row.append(window.convokeResponseStatus.render(liveStatus, statusTag(
     lead?.status === 'planning' ? 'planning' : 'running', lead?.serviceTier)));
   if (needsInput && message?.question && !currentConversation()?.archived) {
     const choices = window.convokeAgentQuestion.render({
@@ -1744,6 +1748,7 @@ async function jumpFromLibrary({ id, agentId, messageId, runId, eventType }) {
 
 function render() {
   const chat = currentConversation();
+  window.convokeTurnChanges?.setConversation(chat?.id);
   const project = currentProject();
   const running = activeRun();
   window.convokeAccess.renderApprovals({

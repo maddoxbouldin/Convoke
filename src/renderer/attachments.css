@@ -3,8 +3,11 @@
 .conversation-scroll, .agent-conversation-scroll { display: flex; flex-direction: column; scrollbar-gutter: stable; }
 .conversation-inner, .agent-conversation-messages { flex: 1 0 auto; min-height: 0; width: 100%; }
 .conversation-scroll > .composer-area, .agent-conversation-scroll > .agent-composer-area {
+  /* Keep the composer sticky even when Chromium rounds the final scroll offset. */
+  --composer-sticky-inset: 2px;
   position: sticky;
-  bottom: 0;
+  bottom: var(--composer-sticky-inset);
+  padding-bottom: calc(var(--composer-bottom-space) - var(--composer-sticky-inset));
   z-index: 2;
 }
 .app:not(.empty-chat) .conversation-scroll > .composer-area::before,
@@ -12,8 +15,10 @@
   content: '';
   position: absolute;
   inset: auto 0 0;
-  height: var(--composer-bottom-space);
+  height: calc(var(--composer-bottom-space) - var(--composer-sticky-inset));
   background: var(--composer-bottom-surface, var(--window));
+  /* Paint the inset without extending the scrollable area. */
+  box-shadow: 0 var(--composer-sticky-inset) 0 var(--composer-bottom-surface, var(--window));
   pointer-events: none;
 }
 @supports (backdrop-filter: blur(1px)) {
@@ -32,7 +37,7 @@
   }
 }
 .app.empty-chat .conversation-scroll { max-height: 100%; scrollbar-gutter: auto; }
-.app.empty-chat .conversation-scroll > .composer-area { position: relative; }
+.app.empty-chat .conversation-scroll > .composer-area { position: relative; bottom: auto; }
 .cvpc-options, .cvpc-configuration { scrollbar-color: var(--border-strong) transparent; }
 
 .add-attachment { flex: 0 0 30px; justify-content: center; padding: 0; }
