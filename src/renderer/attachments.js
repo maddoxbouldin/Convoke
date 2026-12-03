@@ -66,13 +66,21 @@ window.convokeAttachments = (() => {
   function selectionBadge(count, review) {
     const badge = element(review ? 'button' : 'span', 'attachment-selection-badge');
     badge.append(icon('chat'), element('span', '', count === 1 ? '1 selection' : `${count} selections`));
-    if (review) {
-      badge.type = 'button';
-      badge.setAttribute('aria-controls', review.id);
-      badge.setAttribute('aria-expanded', String(review.open));
-      badge.addEventListener('click', review.toggle);
-    }
-    return badge;
+    if (!review) return badge;
+    badge.type = 'button';
+    badge.setAttribute('aria-controls', review.id);
+    badge.setAttribute('aria-expanded', String(review.open));
+    badge.addEventListener('click', review.toggle);
+
+    const clear = element('button', 'attachment-selection-clear');
+    clear.type = 'button';
+    clear.title = 'Clear all selections';
+    clear.setAttribute('aria-label', clear.title);
+    clear.append(icon('close'));
+    clear.addEventListener('click', review.clear);
+    const chip = element('div', 'attachment-selection-chip');
+    chip.append(badge, clear);
+    return chip;
   }
 
   function gallery(entries, onRemove, review) {
@@ -145,15 +153,20 @@ window.convokeAttachments = (() => {
     let reviewing = false;
 
     function items(draftKey = key()) { return drafts.get(draftKey) ?? []; }
-    function remove(entry, selected) {
-      drafts.set(selected, items(selected).filter(file => file.id !== entry.id));
-      previews.delete(entry.id);
-      void window.convoke.discardAttachment({ id: entry.id }).catch(() => {});
+    function remove(entries, selected) {
+      const ids = new Set(entries.map(entry => entry.id));
+      const remaining = items(selected).filter(file => !ids.has(file.id));
+      if (remaining.length) drafts.set(selected, remaining);
+      else drafts.delete(selected);
+      for (const id of ids) {
+        previews.delete(id);
+        void window.convoke.discardAttachment({ id }).catch(() => {});
+      }
       update();
       onChange();
     }
 
-    function renderReview(selections, selected) {
+    function renderReview(selections) {
       review.hidden = !reviewing;
       if (!reviewing) {
         review.replaceChildren();
@@ -162,20 +175,7 @@ window.convokeAttachments = (() => {
       const list = element('ol', 'attachment-selection-list');
       selections.forEach((entry, index) => {
         const row = element('li', 'attachment-selection-item');
-        const heading = element('div', 'attachment-selection-heading');
-        const label = `Selection ${index + 1}`;
-        const discard = element('button', 'attachment-remove attachment-selection-remove');
-        discard.type = 'button';
-        discard.disabled = !enabled || importing;
-        discard.title = 'Remove ' + label.toLowerCase();
-        discard.setAttribute('aria-label', discard.title);
-        discard.append(icon('close'));
-        discard.addEventListener('click', () => {
-          remove(entry, selected);
-          const buttons = review.querySelectorAll('.attachment-selection-remove');
-          (buttons[Math.min(index, buttons.length - 1)] || input).focus({ preventScroll: true });
-        });
-        heading.append(element('span', '', label), discard);
+        const heading = element('div', 'attachment-selection-heading', `Selection ${index + 1}`);
         row.append(heading, element('pre', 'attachment-selection-text', entry.selectionText));
         list.append(row);
       });
@@ -193,21 +193,26 @@ window.convokeAttachments = (() => {
         signature = next;
         visibleKey = selected;
         const left = visible?.scrollLeft ?? 0;
-        visible = gallery(entries, entry => remove(entry, selected), {
+        visible = gallery(entries, entry => remove([entry], selected), {
           id: review.id, open: reviewing,
           toggle(event) {
             reviewing = !reviewing;
             event.currentTarget.setAttribute('aria-expanded', String(reviewing));
-            renderReview(selections, selected);
+            renderReview(selections);
+          },
+          clear() {
+            if (!enabled || importing || key() !== selected) return;
+            remove(selections, selected);
+            input.focus({ preventScroll: true });
           },
         });
-        renderReview(selections, selected);
+        renderReview(selections);
         host.replaceChildren(visible, review);
         visible.scrollLeft = left;
       }
       button.disabled = !enabled || importing || entries.length >= maxFiles;
       button.setAttribute('aria-busy', String(importing));
-      for (const remove of host.querySelectorAll('.attachment-remove')) remove.disabled = !enabled || importing;
+      for (const control of host.querySelectorAll('.attachment-remove, .attachment-selection-clear')) control.disabled = !enabled || importing;
     }
 
     async function addToDraft(entries, load, size) {

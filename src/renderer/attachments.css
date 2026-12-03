@@ -106,6 +106,31 @@
 }
 .attachment-selection-badge > svg { width: 14px; height: 14px; color: var(--muted); }
 button.attachment-selection-badge:hover, button.attachment-selection-badge[aria-expanded="true"] { background: var(--hover); }
+.attachment-selection-chip { position: relative; flex: 0 0 auto; align-self: center; }
+.attachment-selection-chip .attachment-selection-badge { padding-inline-end: 29px; }
+.attachment-selection-clear {
+  position: absolute;
+  inset-inline-end: 5px;
+  inset-block-start: 50%;
+  translate: 0 -50%;
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dim);
+  opacity: 0;
+  pointer-events: none;
+}
+.attachment-selection-clear > svg { width: 12px; height: 12px; }
+.attachment-selection-chip:is(:hover, :focus-within) > .attachment-selection-clear { opacity: 1; pointer-events: auto; }
+.attachment-selection-clear:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+@media (hover: none) {
+  .attachment-selection-clear { opacity: 1; pointer-events: auto; }
+}
 .attachment-selection-review {
   max-height: 155px;
   margin: 0 2px 5px;
@@ -118,8 +143,7 @@ button.attachment-selection-badge:hover, button.attachment-selection-badge[aria-
 .attachment-selection-list { margin: 0; padding: 0; list-style: none; }
 .attachment-selection-item { padding: 6px 8px; }
 .attachment-selection-item + .attachment-selection-item { border-top: 1px solid var(--border); }
-.attachment-selection-heading { display: flex; justify-content: space-between; align-items: center; gap: 4px; color: var(--dim); font-size: 11px; font-weight: 600; }
-.attachment-selection-remove { position: static; flex: 0 0 auto; }
+.attachment-selection-heading { color: var(--dim); font-size: 11px; font-weight: 600; }
 .attachment-selection-text { margin: 3px 0 0; font: inherit; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .user-bubble .attachment-strip { margin-bottom: 4px; }
 .user-message-line .attachment-strip { overscroll-behavior: contain; }
