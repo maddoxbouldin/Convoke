@@ -25,8 +25,11 @@ function requestsComputerUse(text, previousComputerTurn = false) {
   const toolRequest = /^(?:use|using|try(?: out| using)?|retry|test(?: out)?|start|resume|run|with|turn on) (?:the |your )?(?:normal )?(?:pc control|computer use)\b/i;
   const toolName = /^(?:pc control|computer use)(?:[.!?:,]|$| (?:please|now|again|to)\b)/i;
   const desktopAction = /^(?:(?:take control of|control|operate) (?:my|the) (?:pc|computer|desktop)|(?:move|wiggle|drag) (?:my|the|your) (?:mouse|cursor|pointer)|(?:look at|inspect|view) my (?:screen|desktop)|(?:take|capture) a screenshot of my (?:screen|desktop)|click (?:on )?(?:the )?(?:windows|start) button)\b/i;
+  const windowAction = /^(?:(?:focus|activate|minimi[sz]e|maximi[sz]e|restore|close|switch to) (?:my|the|this|that) (?:(?:active|current|open) )?window\b|bring (?:my|the|this|that) [^.!?\r\n]*\b(?:window|I have open|on my screen) to the (?:front|foreground)\b|(?:open|switch to) (?:my |the )?(?:start menu|task manager|file explorer|windows settings)\b)/i;
+  const screenAction = /^(?:click|double[- ]click|right[- ]click|scroll|press|type|drag)\b[^\r\n]*\b(?:on my (?:screen|desktop)|in the (?:active|current|foreground) window|in the window I have open)\b/i;
   const withTool = /^(?:click|move|drag|scroll|open|activate|restore|focus|minimi[sz]e|take|look|show)\b[\s\S]*\b(?:using|with) (?:the )?(?:pc control|computer use)\b/i;
-  if (toolRequest.test(request) || toolName.test(request) || desktopAction.test(request) || withTool.test(request) || requestsPointerOnly(text)) return true;
+  if (toolRequest.test(request) || toolName.test(request) || desktopAction.test(request) || windowAction.test(request) ||
+      screenAction.test(request) || withTool.test(request) || requestsPointerOnly(text)) return true;
   if (!previousComputerTurn) return false;
   return /^(?:do (?:the same thing|it (?:again|once more|one more time))|(?:try|do that|run it) again|(?:click|move|drag|scroll|minimi[sz]e) (?:it|there|that|the (?:mouse|cursor|pointer|window))|where did you (?:click|move)|what (?:coordinates did you use|do you see))\b/i.test(request) ||
     /^(?:again|once more|one more time|continue|retry|go ahead|yes|do it|same thing)(?: please)?[.!?]*$/i.test(request);

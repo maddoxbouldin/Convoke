@@ -54,10 +54,12 @@
 .agent-report-label { color: var(--muted); font-size: 10px; white-space: nowrap; }
 .agent-plain-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .agent-composer-area { --composer-bottom-space: 12px; flex: 0 0 auto; width: 100%; padding: 6px 14px var(--composer-bottom-space); margin: 0 auto; }
-.agent-composer-area .composer, .agent-composer-area .error-banner { width: min(100%, 752px); margin-inline: auto; }
+.agent-composer-area .composer, .agent-composer-area .error-banner, .agent-composer-area .composer-queue { width: min(100%, 752px); margin-inline: auto; }
 .agent-composer-actions { flex: 1 1 auto; }
 .agent-composer-actions > :not(.agent-composer-model) { flex: 0 0 auto; }
-.agent-composer-model { color: var(--dim); min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; font-weight: 600; }
+.agent-composer-model { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); min-width: 0; font-size: 12px; font-weight: 600; }
+.agent-composer-model .provider-icon { width: 14px; height: 14px; flex: 0 0 14px; }
+.agent-composer-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 900px) {
   .chat-tabs { padding-inline: 7px; }
   .chat-tab { max-width: min(165px, 46vw); }

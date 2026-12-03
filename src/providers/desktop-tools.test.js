@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { agentUrl, withDesktopTools } = require('./desktop-tools');
 const { createActionApprovals } = require('../action-approvals');
 const { createActivityScreenshots } = require('../activity-screenshots');
+const { createPcControl } = require('../workbench/pc-control');
 
 test('Notepad window changes require approval of the exact window for each request', { skip: process.platform !== 'win32' }, async () => {
   const target = { hwnd: '510', pid: 20, started: '100', title: 'Fixture', path: 'fixture-notepad.exe' };
@@ -47,7 +48,7 @@ test('a dispatched worker cannot view, save or act on the desktop even with an i
   assert.ok(tools.tools.some(tool => tool.name === 'browser_read'));
 });
 
-test('full access still waits for a human desktop decision; denial and cancellation stop dispatch', async () => {
+test('full access preserves explicit approval for loopback navigation and standalone app launching', async () => {
   const approval = createActionApprovals({ change() {} });
   const agent = { id: 'agent', events: [] };
   const run = { id: 'run', status: 'running', agents: [agent], events: [] };
@@ -108,4 +109,75 @@ test('viewing a screenshot requires approval naming the native model and keeps i
   const textTools = withDesktopTools(null, { ...options, provider: 'text-only' });
   assert.ok(!textTools.tools.some(tool => tool.name === 'desktop_view'));
   await assert.rejects(textTools.execute('desktop_view', {}));
+});
+
+test('PC Control starts directly with full access and waits for a decision in ask and auto modes', { timeout: 5000 }, async () => {
+  const controller = new AbortController();
+  const events = [];
+  const agent = { id: 'lead', label: 'Codex', events: [] };
+  const run = { id: 'run', status: 'running', agents: [agent], events: [] };
+  const approvals = createActionApprovals({ change() {} });
+  let accessMode = 'ask';
+  const display = { id: '8', label: 'Test display', width: 1280, height: 800, primary: true };
+  let showCount = 0;
+  let showStarted;
+  const showing = new Promise(resolve => { showStarted = resolve; });
+  let ready;
+  const visible = new Promise(resolve => { ready = resolve; });
+  const pc = createPcControl({ input: { listDisplays: () => [display] },
+    overlay: { show() { showCount++; showStarted(); return visible; }, hide() {}, dispose() {} } });
+  const tools = withDesktopTools(null, {
+    signal: controller.signal, conversationId: 'chat', provider: 'codex', model: 'fixture', supportsDesktopImages: true, computerControl: pc,
+    sessionInfo: { conversationId: 'chat', runId: run.id, agentId: agent.id, agentLabel: agent.label, callId: 'call', desktopAllowed: true },
+    dispatch: pc.dispatch, onEvent: event => events.push(event),
+    approveAction: (action, signal) => approvals.request({ conversationId: 'chat', accessMode, run, agent, action, signal }),
+  });
+  try {
+    const input = { display: 'current', purpose: 'Open Calculator' };
+    const denied = tools.execute('computer_start', input);
+    await Promise.resolve();
+    const [first] = approvals.pending();
+    assert.equal(first.kind, 'computer_start');
+    assert.equal(showCount, 0);
+    approvals.decide({ id: first.id, conversationId: 'chat', decision: 'deny' });
+    await assert.rejects(denied, /declined/);
+    assert.equal(showCount, 0);
+    assert.deepEqual(events, []);
+
+    accessMode = 'auto';
+    const accepted = tools.execute('computer_start', input);
+    void accepted.catch(() => {});
+    await Promise.resolve();
+    const [second] = approvals.pending();
+    assert.equal(second.kind, 'computer_start');
+    assert.equal(showCount, 0);
+    approvals.decide({ id: second.id, conversationId: 'chat', decision: 'allow' });
+    await showing;
+    assert.equal(pc.state(), null);
+    assert.equal(showCount, 1);
+    assert.equal(events[0].title, 'Starting PC Control');
+    assert.equal(events[0].status, 'running');
+    ready();
+    assert.equal(JSON.parse(await accepted).display.id, display.id);
+    assert.equal(pc.state().active, true);
+    assert.equal(events[1].id, events[0].id);
+    assert.equal(events[1].status, 'succeeded');
+    assert.deepEqual(JSON.parse(await tools.execute('computer_stop', {})), { stopped: true });
+    assert.equal(pc.state().active, false);
+
+    accessMode = 'full';
+    const direct = tools.execute('computer_start', input);
+    void direct.catch(() => {});
+    await Promise.resolve();
+    assert.deepEqual(approvals.pending(), []);
+    assert.equal(JSON.parse(await direct).display.id, display.id);
+    assert.equal(showCount, 2);
+    assert.equal(pc.state().active, true);
+    assert.equal(run.approvals.at(-1).status, 'approved');
+    assert.equal(run.approvals.at(-1).decidedBy, 'policy');
+  } finally {
+    controller.abort();
+    ready();
+    pc.dispose();
+  }
 });

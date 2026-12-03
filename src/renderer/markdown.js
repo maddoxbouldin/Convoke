@@ -1,41 +1,53 @@
 'use strict';
 
 const markdown = (() => {
+  const inlinePattern = /\\(?<escaped>[\\`*_~[\]()])|(?<ticks>`+)(?<code>[^\n]+?)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]*)\](?<linkOpen>\\?\()(?:\\?<(?<angle>[^>\n]+?)\\?>|(?<target>[^)\n]+?))\\?\)|(?<emphasis>\*\*|__|~~|\*|_)(?=\S)(?<emphasized>[^\n]+?)\k<emphasis>| {2}\n/g;
+
+  function linkReference(groups) {
+    return (groups.angle ?? groups.target).trim().replace(/\\([.<>()[\]])/g, '$1');
+  }
+
   function element(tag, text) {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
     return node;
   }
 
-  function inline(source, openExternal, depth = 0) {
+  function inline(source, openExternal, media, depth = 0) {
     const fragment = document.createDocumentFragment();
     if (depth >= 5) {
       fragment.append(source);
       return fragment;
     }
 
-    const matchPattern = /\\([\\`*_~[\]()])|(`+)([^\n]+?)\2|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(\*\*|__|~~|\*|_)(?=\S)([^\n]+?)\6| {2}\n/g;
     let last = 0;
-    for (const match of source.matchAll(matchPattern)) {
+    for (const match of source.matchAll(inlinePattern)) {
+      const { escaped, code, image, label, linkOpen, emphasis, emphasized } = match.groups;
       fragment.append(source.slice(last, match.index));
-      if (match[1]) fragment.append(match[1]);
-      else if (match[2]) fragment.append(element('code', match[3]));
-      else if (match[4]) {
-        if (openExternal) {
-          const link = element('a', match[4]);
-          link.href = match[5];
-          link.title = match[5];
+      if (escaped) fragment.append(escaped);
+      else if (code !== undefined) fragment.append(element('code', code));
+      else if (label !== undefined) {
+        const reference = linkReference(match.groups);
+        const preview = media?.(reference, label);
+        const external = !image && label && linkOpen === '(' && /^https?:\/\/[^\s]+$/i.test(reference);
+        if (preview) fragment.append(preview);
+        else if (external && openExternal) {
+          const link = element('a', label);
+          link.href = reference;
+          link.title = reference;
           link.addEventListener('click', event => {
             event.preventDefault();
-            openExternal(match[5]);
+            openExternal(reference);
           });
           link.addEventListener('auxclick', event => event.preventDefault());
           fragment.append(link);
-        } else fragment.append(match[4] + ' (' + match[5] + ')');
-      } else if (match[6]) {
-        const tag = match[6] === '~~' ? 'del' : match[6].length === 2 ? 'strong' : 'em';
+        } else if (external) {
+          fragment.append(label + ' (' + reference + ')');
+        } else fragment.append(match[0]);
+      } else if (emphasis) {
+        const tag = emphasis === '~~' ? 'del' : emphasis.length === 2 ? 'strong' : 'em';
         const node = element(tag);
-        node.append(inline(match[7], openExternal, depth + 1));
+        node.append(inline(emphasized, openExternal, media, depth + 1));
         fragment.append(node);
       } else fragment.append(element('br'));
       last = match.index + match[0].length;
@@ -51,11 +63,35 @@ const markdown = (() => {
   const quote = /^ {0,3}> ?(.*)$/;
   const divider = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 
+  function hasReference(source, reference) {
+    if (typeof source !== 'string') return false;
+    function inLine(line, depth = 0) {
+      if (depth >= 5) return false;
+      for (const { groups } of line.matchAll(inlinePattern)) {
+        if (groups.label !== undefined && linkReference(groups) === reference) return true;
+        if (groups.emphasized && inLine(groups.emphasized, depth + 1)) return true;
+      }
+      return false;
+    }
+    let closingFence;
+    for (const raw of source.split(/\r\n?|\n/)) {
+      const line = raw.replace(/^(?: {0,3}> ?)+/, '');
+      if (closingFence) {
+        if (closingFence.test(line)) closingFence = undefined;
+        continue;
+      }
+      const opener = line.match(fence)?.[1];
+      if (opener) closingFence = new RegExp('^ {0,3}' + opener[0] + '{' + opener.length + ',}\\s*$');
+      else if (inLine(line)) return true;
+    }
+    return false;
+  }
+
   function rowCells(line) {
     return line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map(cell => cell.trim());
   }
 
-  function render(source, openExternal, depth = 0) {
+  function render(source, openExternal, depth = 0, media) {
     const root = element('div');
     root.className = 'markdown';
     const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n');
@@ -84,7 +120,7 @@ const markdown = (() => {
       const header = line.match(heading);
       if (header) {
         const node = element('h' + header[1].length);
-        node.append(inline(header[2], openExternal));
+        node.append(inline(header[2], openExternal, media));
         root.append(node);
         continue;
       }
@@ -101,7 +137,7 @@ const markdown = (() => {
         let entry = item;
         do {
           const entryNode = element('li');
-          entryNode.append(inline(entry[2], openExternal));
+          entryNode.append(inline(entry[2], openExternal, media));
           node.append(entryNode);
           entry = lines[index]?.match(list);
           if (!entry || /^\d/.test(entry[1]) !== ordered) break;
@@ -115,7 +151,7 @@ const markdown = (() => {
         const quoteLines = [line.match(quote)[1]];
         while (index < lines.length && quote.test(lines[index])) quoteLines.push(lines[index++].match(quote)[1]);
         const quoteNode = element('blockquote');
-        quoteNode.append(...render(quoteLines.join('\n'), openExternal, depth + 1).childNodes);
+        quoteNode.append(...render(quoteLines.join('\n'), openExternal, depth + 1, media).childNodes);
         root.append(quoteNode);
         continue;
       }
@@ -130,14 +166,14 @@ const markdown = (() => {
         for (const cell of rowCells(line)) {
           const headerCell = element('th');
           headerCell.scope = 'col';
-          headerCell.append(inline(cell, openExternal));
+          headerCell.append(inline(cell, openExternal, media));
           headerRow.append(headerCell);
         }
         index++;
         const body = table.createTBody();
         while (lines[index]?.trim() && lines[index].includes('|') && !startsBlock(index)) {
           const row = body.insertRow();
-          for (const cell of rowCells(lines[index++])) row.insertCell().append(inline(cell, openExternal));
+          for (const cell of rowCells(lines[index++])) row.insertCell().append(inline(cell, openExternal, media));
         }
         root.append(wrapper);
         continue;
@@ -146,11 +182,13 @@ const markdown = (() => {
       const paragraph = [line];
       while (index < lines.length && !startsBlock(index)) paragraph.push(lines[index++]);
       const node = element('p');
-      node.append(inline(paragraph.join('\n'), openExternal));
+      node.append(inline(paragraph.join('\n'), openExternal, media));
       root.append(node);
     }
     return root;
   }
 
-  return { render };
+  return { render, hasReference };
 })();
+
+if (typeof module !== 'undefined' && module.exports) module.exports = markdown;

@@ -62,6 +62,7 @@
   }
 
   function attach({ input, button, icon, onState = () => {}, onError = () => {},
+    prepare = () => window.convoke.prepareDictation?.(),
     transcribe = payload => window.convoke.transcribeAudio(payload) }) {
     let current = null;
     let state = 'idle';
@@ -145,6 +146,8 @@
       await started;
       check(session);
       setState('recording');
+      // Verify or install the local model while the user is speaking.
+      void Promise.resolve().then(prepare).catch(() => {});
     }
 
     function start() {

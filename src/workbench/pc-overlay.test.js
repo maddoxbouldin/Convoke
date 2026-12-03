@@ -10,7 +10,7 @@ const primary = { id: 1, label: 'Main monitor', bounds: { x: 0, y: 0, width: 192
 const secondary = { id: 2, label: 'Side monitor', bounds: { x: -1600, y: 80, width: 1600, height: 900 } };
 
 function fixture(displays = [primary, secondary], { onLoad, autoPaint = true, cursor = { x: 100, y: 80 }, getAppearance,
-  platform = 'win32', createSystemCursor = () => ({ start() {}, stop() {} }) } = {}) {
+  platform = 'win32', createSystemCursor = () => ({ start() {}, stop() {} }), canRegister = () => true } = {}) {
   const windows = [];
   const shortcuts = new Map();
   const stops = [];
@@ -48,7 +48,11 @@ function fixture(displays = [primary, secondary], { onLoad, autoPaint = true, cu
     }
   }
   const globalShortcut = {
-    register(accelerator, callback) { shortcuts.set(accelerator, callback); return true; },
+    register(accelerator, callback) {
+      if (!canRegister(accelerator)) return false;
+      shortcuts.set(accelerator, callback);
+      return true;
+    },
     unregister(accelerator) { shortcuts.delete(accelerator); },
   };
   const overlay = createPcOverlay({ BrowserWindow, ipcMain, screen, globalShortcut, getAppearance, platform, createSystemCursor, flushDesktop: async () => {}, onStop: reason => {
@@ -213,6 +217,31 @@ test('an overlay stopped while loading never shows blank or stale windows', asyn
   assert.deepEqual(stops, ['overlay-shortcut']);
   assert.deepEqual(shown, []);
   assert.ok(windows.every(window => window.destroyed));
+  overlay.dispose();
+});
+
+test('an overlay requires a global stop shortcut and uses the alternate when the first is busy', async () => {
+  const attempts = [];
+  const fallback = 'CommandOrControl+Shift+Alt+X';
+  let fallbackAvailable = false;
+  const { overlay, shortcuts, windows, stops } = fixture([primary], { canRegister(accelerator) {
+    attempts.push(accelerator);
+    return fallbackAvailable && accelerator === fallback;
+  } });
+  await assert.rejects(overlay.show(), /could not register a stop shortcut.*Ctrl\+Alt\+Esc or Ctrl\+Shift\+Alt\+X/);
+  assert.deepEqual(attempts, ['CommandOrControl+Alt+Escape', fallback]);
+  assert.equal(windows.length, 0);
+  assert.equal(shortcuts.size, 0);
+
+  fallbackAvailable = true;
+  await overlay.show();
+  assert.deepEqual([...shortcuts.keys()], [fallback]);
+  assert.deepEqual(windows.find(window => window.surface === 'stop').messages.at(-1).shortcut,
+    { keys: 'Control+Shift+Alt+X', label: 'Ctrl+Shift+Alt+X' });
+  shortcuts.get(fallback)();
+  await Promise.resolve();
+  assert.deepEqual(stops, ['overlay-shortcut']);
+  assert.equal(shortcuts.size, 0);
   overlay.dispose();
 });
 

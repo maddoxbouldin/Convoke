@@ -5,7 +5,6 @@ body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
   height: 32px;
   flex: 0 0 32px;
   display: flex;
-  justify-content: space-between;
   align-items: stretch;
   border-bottom: 1px solid var(--border);
   background: var(--sidebar-surface);
@@ -14,23 +13,42 @@ body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
   app-region: drag;
   user-select: none;
 }
-.window-caption {
+.application-menu {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 6px;
-  padding-inline: 12px;
-  font-size: 11px;
-  font-weight: 620;
-  letter-spacing: .005em;
+  gap: 2px;
+  margin-inline-end: auto;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
-.window-caption svg { width: 15px; height: 15px; stroke-width: 1.55; }
+.application-menu-anchor { position: relative; }
+.application-menu-trigger {
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--dim);
+  background: transparent;
+  font-size: 12px;
+}
+.application-menu-trigger:hover, .application-menu-trigger[aria-expanded="true"] { color: var(--ink); background: var(--hover); }
+.application-menu-anchor > .application-menu-popover {
+  z-index: 12;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: 0;
+  min-width: 166px;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.application-menu-popover > .menu-choice { white-space: nowrap; }
+.application-menu-popover > .menu-choice:focus-visible { background: var(--hover); outline-offset: -1px; }
 .window-computer-use {
   display: flex;
   align-items: center;
   align-self: center;
   gap: 7px;
   min-width: 0;
-  margin-inline: auto;
   padding-inline: 8px 3px;
   color: var(--ink);
   border: 1px solid var(--border-strong);
@@ -55,7 +73,9 @@ body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
 .window-computer-stop:hover { background: var(--active); }
 .window-controls {
   display: flex;
+  flex: none;
   align-items: stretch;
+  margin-inline-start: auto;
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }

@@ -1634,6 +1634,11 @@ window.convokeWorkbench = (() => {
 
   return {
     render, syncBrowserViewport, getTool, setDockedTools, previewReturn, placeReturnedTool, selectTab,
+    showTerminal(conversationId, terminalId) {
+      selectedTerminals.set(conversationId, terminalId);
+      selectTab('terminals', true);
+      if (scope?.id === conversationId) void refreshTools();
+    },
     refreshConfiguration: () => { if (gitView) void refreshGit(); }
   };
 })();

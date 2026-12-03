@@ -191,7 +191,9 @@ function referencedAttachments(conversations) {
   const ids = new Set();
   for (const conversation of conversations) {
     for (const lane of [conversation, ...(conversation.agentChats ?? [])]) {
-      for (const message of lane.messages ?? []) for (const entry of message.attachments ?? []) ids.add(entry.id);
+      for (const message of [...(lane.messages ?? []), ...(lane.queuedMessages ?? [])]) {
+        for (const entry of message.attachments ?? []) ids.add(entry.id);
+      }
     }
   }
   return ids;

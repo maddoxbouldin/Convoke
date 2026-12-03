@@ -17,10 +17,12 @@ window.convokeResponseStatus = (() => {
   function label(run, agentId = 'lead', status = run?.status) {
     if (run?.status !== 'running' || !activeStatuses.has(status)) return '';
     if (status === 'queued') return 'Queued…';
+    if (run.contextCompaction?.status === 'running') return 'Compacting context…';
 
     const agent = run.agents?.find(item => item.id === agentId);
     if (status === 'planning' || agent?.status === 'planning') return 'Planning this turn…';
     const approvals = run.approvals?.filter(item => item.agentId === agentId) ?? [];
+    if (approvals.some(item => item.status === 'pending' && item.kind === 'computer_start')) return 'Waiting for your PC Control approval…';
     if (approvals.some(item => item.status === 'pending')) return 'Waiting for your approval…';
     if (approvals.some(item => item.status === 'reviewing')) return 'Waiting for an action review…';
 
@@ -49,6 +51,7 @@ window.convokeResponseStatus = (() => {
         const id = event.commandId ?? event.searchId ?? event.activityId ?? event.id ?? event.type;
         if (event.type === 'mcp_tool_activity' && event.listing) toolLabel = 'Listing MCP tools…';
         if (event.type === 'computer_activity' && event.title === 'Capturing the desktop') toolLabel = 'Capturing the desktop…';
+        if (event.type === 'computer_activity' && event.title === 'Starting PC Control') toolLabel = 'Starting PC Control…';
         if (event.status === 'running') tools.set(id, toolLabel);
         else tools.delete(id);
         modelActivity = '';

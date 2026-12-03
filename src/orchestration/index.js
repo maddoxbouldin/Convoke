@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { agentUrl } = require('../providers/desktop-tools');
 const { parseVerdict } = require('../action-approvals');
 const { requestsComputerUse, requestsPointerOnly, isComputerAction } = require('./computer-turn');
+const { requestsDelegation, requestsSolo } = require('./delegation-turn');
 
 const usageFields = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
@@ -18,15 +19,40 @@ const browserInstructions = 'When the user needs to see a specific public web pa
   browserMarker + ' followed by a space and its absolute HTTP or HTTPS URL on the first line. ' +
   'Convoke requests any required approval and opens the page in a visible browser tab. Continue with your normal reply. ' +
   'Never use this marker for optional links or claim you inspected the opened page.';
-const replyInstructions = 'When you need a specific answer from the user before you can proceed, put ' +
-  inputMarker + ' alone on the first line, then ask for the missing information. Use plain text or Markdown for all other replies, including optional follow-up questions.';
+const replyInstructions = 'Keep working on any independent steps while a question is unresolved. When all remaining work depends on the user’s answer, ' +
+  'put ' + inputMarker + ' on the first line, a space, and one JSON object with "question", "options", and "recommended". ' +
+  'Make "question" a concise question, "options" an array of two or three distinct answers, and "recommended" the zero-based index of the best option. ' +
+  'After that line, summarize work already completed if relevant. The app displays the question at the end with those choices and a custom reply option. ' +
+  'If useful choices do not apply, put ' + inputMarker + ' alone on the first line and ask the question in plain text. ' +
+  'Use plain text or Markdown for other replies, including optional follow-up questions.';
 
-function readReply(text) {
+function questionChoices(value) {
+  if (value.length > 8192) return null;
+  try {
+    const data = JSON.parse(value);
+    const prompt = typeof data?.question === 'string' && data.question.trim();
+    if (!prompt || prompt.length > 1500) return null;
+    if (!Array.isArray(data.options) || data.options.length < 2 || data.options.length > 3) return { prompt };
+    const options = data.options.map(value => typeof value === 'string' ? value.trim() : '');
+    if (options.some(value => !value || value.length > 160 || /[\r\n\x00-\x1f]/.test(value)) ||
+        new Set(options.map(value => value.toLowerCase())).size !== options.length) return { prompt };
+    const recommended = Number.isInteger(data.recommended) && data.recommended >= 0 && data.recommended < options.length
+      ? data.recommended : 0;
+    return { prompt, options, recommended };
+  } catch { return null; }
+}
+
+function readReply(text, streaming = false) {
   const newline = text.indexOf('\n');
-  if (newline !== -1) {
-    const first = text.slice(0, newline).trim();
-    const body = text.slice(newline + 1).trimStart();
+  if (newline !== -1 || text.trimStart().startsWith(inputMarker + ' ')) {
+    const first = (newline === -1 ? text : text.slice(0, newline)).trim();
+    const body = newline === -1 ? '' : text.slice(newline + 1).trimStart();
     if (first === inputMarker) return { text: body, requiresInput: true };
+    if (first.startsWith(inputMarker + ' ')) {
+      const question = questionChoices(first.slice(inputMarker.length + 1));
+      return { text: question && !streaming ? [body.trimEnd(), question.prompt].filter(Boolean).join('\n\n') : body,
+        requiresInput: true, ...(question?.options && { question }) };
+    }
     if (first.startsWith(browserMarker + ' ')) {
       return { text: body, browserUrl: first.slice(browserMarker.length).trim() };
     }
@@ -68,13 +94,6 @@ async function interruptible(signal, operation) {
 
 function nonempty(value) {
   return typeof value === 'string' && value.trim().length > 0;
-}
-
-function needsPlanning(text, workers, attachments) {
-  if (workers.length || attachments.length) return true;
-  const greeting = /^(?:hi|hello|hey)(?: there)?[.!?]*$/i;
-  const thanks = /^(?:thanks|thank you)(?: so much| very much| a lot)?[.!]*$/i;
-  return !greeting.test(text.trim()) && !thanks.test(text.trim());
 }
 
 function validateModel(catalog, selection) {
@@ -123,7 +142,7 @@ function plannerPrompt(context, manual, reusable, catalog, requestTitle, desktop
       'Previously dispatched workers available to reuse\n' + JSON.stringify([...reusable.values()].map(worker =>
         workerConfig({ ...worker, label: excerpt(worker.label, 100), instructions: undefined }))),
     ] : []),
-    `Select at most ${maxNewWorkers} previous or new workers in addition to configured workers. Use an empty array for a simple request that the lead can answer alone.`,
+    `Select at most ${maxNewWorkers} previous or new workers in addition to configured workers. Honor the user’s delegation request and any worker limit they give. If automatic delegation is enabled and the user requests no specific delegation, use an empty array when the lead can handle the work alone.`,
     'Use only the provider/model pairs supplied below. Give distinct assignments grounded in the request. Assign non-overlapping file ownership if workers will edit files.',
     'Respect the existing worker assignments and the user’s model preferences.',
     'For a new worker you may give a reasoningMode from the corresponding list. Keep an existing worker’s explicitly selected model and reasoning mode.', 
@@ -169,12 +188,14 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed) {
 
 const { bytes, compactHistory, excerpt } = require('./context');
 const { isContextOverflow } = require('../providers/context-overflow');
+const { digest } = require('../native-conversations');
 
 function createOrchestrator({ providers, openBrowser, getInstructions = () => '' }) {
   const observedWindows = new Map();
-  async function run({ lead, workers = [], autoDelegate = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
-    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, safetyReviewer,
-    collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree }) {
+  async function run({ lead, workers = [], autoDelegate = false, automaticPlanning = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
+    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, safetyReviewer, registerSteer,
+    getAccessPolicy = () => ({ accessMode, safetyReviewer }), collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree, nativeSession,
+    providerHandoff }) {
     if (!nonempty(text) && attachments.length) text = 'Review the attached files.';
     if (!nonempty(text)) throw new Error('Enter a message to run.');
     const turnAttachments = collectAttachments(attachments, history);
@@ -185,8 +206,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     const previousComputerTurn = history.at(-1)?.computerUse === true;
     const desktopPointerOnly = localDesktop && requestsPointerOnly(text);
     let computerTurn = localDesktop && requestsComputerUse(text, previousComputerTurn);
-    const turnWorkers = computerTurn || directWorker ? [] : workers;
-    const planTurn = autoDelegate && !computerTurn && !directWorker && needsPlanning(text, turnWorkers, attachments);
+    const leadOnly = computerTurn || directWorker || requestsSolo(text);
+    const turnWorkers = leadOnly ? [] : workers;
+    const planTurn = !leadOnly && (automaticPlanning || (autoDelegate && requestsDelegation(text, priorWorkers)));
     validateModel(catalog, directWorker || lead);
     const ids = new Set(['lead']);
     for (const worker of turnWorkers) {
@@ -207,13 +229,15 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         try { validateModel(catalog, worker); reusable.set(id, worker); } catch { /* Cannot dispatch this worker. */ }
       }
     }
-    const contextFor = rows => [
-      'Conversation history\n' + JSON.stringify(rows.filter(row => row.role !== 'prior_worker')),
+    const contextFor = (rows, native) => [
+      ...(!native || rows.some(row => row.role !== 'prior_worker')
+        ? [(native ? 'Updates from the Convoke chat since this provider last answered' : 'Conversation history') +
+          '\n' + JSON.stringify(rows.filter(row => row.role !== 'prior_worker'))] : []),
       ...(rows.some(row => row.role === 'prior_worker') ? [
         'Earlier delegated work (historical assignments and outputs for reference)\n' +
           JSON.stringify(rows.filter(row => row.role === 'prior_worker')),
       ] : []),
-      'Current user request\n' + text,
+      ...(!native ? ['Current user request\n' + text] : []),
     ].join('\n\n');
     const agents = new Map();
     let usage = {};
@@ -240,6 +264,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
     async function reviewAction(owner, entry, prompt, actionSignal) {
       const reviewerId = 'review-' + entry.id;
+      const { safetyReviewer } = getAccessPolicy();
       const { provider, model, reasoningMode } = safetyReviewer || owner;
       update(reviewerId, {
         id: reviewerId, role: 'reviewer', label: 'Safety reviewer', instructions: entry.title,
@@ -263,35 +288,39 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
     function approve(agent, action, actionSignal) {
       if (actionSignal.aborted) return false;
-      if (!requestAction) return accessMode === 'full' && !action.requireUser;
+      if (!requestAction) return getAccessPolicy().accessMode === 'full' && !action.requireUser;
       if (isComputerAction(action.kind)) computerTurn = true;
       return requestAction({ agent, action, signal: actionSignal,
-        review: (entry, prompt) => computerTurn
+        review: (entry, prompt, reviewSignal = actionSignal) => computerTurn
           ? { decision: 'ask', reason: 'Review this action directly to keep the desktop task with your selected agent.' }
-          : reviewAction(agent, entry, prompt, actionSignal) });
+          : reviewAction(agent, entry, prompt, reviewSignal) });
     }
-    async function invoke(id, prompt, phase, callSignal = signal) {
+    async function invoke(id, prompt, phase, callSignal = signal, steering) {
       const agent = agents.get(id);
       const callCwd = agent.worktree?.cwd || cwd;
       const reviewing = phase === 'review';
       const internal = reviewing || phase === 'planning';
+      const link = id === 'lead' && !internal && !collaboration ? nativeSession : null;
       const lifetime = new AbortController();
       const actionSignal = callSignal ? AbortSignal.any([callSignal, lifetime.signal]) : lifetime.signal;
       const modelKey = JSON.stringify([agent.provider, agent.model]);
       const model = catalog.find(item => item.id === agent.provider)?.models?.find(item => item.id === agent.model);
       const reasoningMode = phase === 'planning' && model?.reasoningModes?.some(mode => mode.id === 'low') ? 'low' : agent.reasoningMode;
       const contextWindow = observedWindows.get(modelKey) || model?.contextWindow;
-      let canReplay = true;
+      let canReplay = !link;
       const call = { callId: randomUUID(), provider: agent.provider, model: agent.model, phase };
       if (agent.serviceTier) call.serviceTier = agent.serviceTier;
       if (reasoningMode) call.reasoningMode = reasoningMode;
       if (callSignal?.aborted) throw abortError();
       onEvent({ type: 'agent_event', agentId: id, event: { type: 'provider_call_started', ...call, cwd: callCwd } });
       let stream = '';
+      let observedUsage;
       let open = true;
       let readingPrefix = true;
       const receive = event => {
         if (!open || callSignal?.aborted || !event) return;
+        if (event.type === 'usage') observedUsage = event.usage;
+        if (steering && ['workspace_file', 'command_activity', 'computer_activity', 'mcp_activity'].includes(event.type)) steering.canRestart = false;
         if (event.type === 'context_window' && Number.isSafeInteger(event.tokens) && event.tokens > 0) observedWindows.set(modelKey, event.tokens);
         if (!['context_window', 'usage', 'status'].includes(event.type) || event.type === 'status' && !/^Connected to /.test(event.text || '')) canReplay = false;
         if (event.type === 'text_delta' && typeof event.text === 'string') {
@@ -302,9 +331,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
               // A provider can split the protocol marker anywhere, including between CR and LF.
               const pending = stream.trimStart();
               if (!stream.includes('\n') && (inputMarker.startsWith(pending) || stream.trim() === inputMarker ||
+                (pending.startsWith(inputMarker + ' ') && pending.length <= inputMarker.length + 8193) ||
                 browserMarker.startsWith(pending) || (pending.startsWith(browserMarker + ' ') && pending.length < 2100))) return;
               readingPrefix = false;
-              visible = readReply(stream).text;
+              visible = readReply(stream, true).text;
             }
             if (visible) {
               agent.text += visible;
@@ -312,27 +342,37 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             }
           }
         } else {
-          onEvent({ type: 'agent_event', agentId: id, event: { ...event, ...call } });
+          onEvent({ type: 'agent_event', agentId: id, event: { ...event, ...call,
+            ...(event.type === 'native_session' && link && { inputHash: event.inputHash || digest(text.trim()) }) } });
         }
       };
       let metrics;
       let status = 'completed';
       let message;
       try {
+        const handoff = id === 'lead' && !internal ? providerHandoff : undefined;
         const buildPrompt = rows => {
-          const body = typeof prompt === 'function' ? prompt(contextFor(rows)) : prompt;
+          const body = typeof prompt === 'function' ? prompt(contextFor(rows, link)) : prompt;
           return internal ? body : [replyInstructions, personalInstructions,
+            handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
+            !link && handoff,
+            !collaboration && 'Link any generated images or videos using Markdown with their workspace file paths.',
             agent.worktree && 'Work only in your assigned Git worktree. It starts at the project’s committed HEAD on first use and retains your changes on later turns. Keep edits and commits on your assigned branch.\n' + JSON.stringify(agent.worktree),
             openBrowser && !collaboration && phase !== 'worker' ? browserInstructions : '', body].filter(Boolean).join('\n\n');
         };
         const send = (preparedPrompt, files) => interruptible(callSignal, () => providers.run({
           provider: agent.provider, model: agent.model, reasoningMode, serviceTier: agent.serviceTier,
-          prompt: preparedPrompt,
+          prompt: link ? [text, handoff].filter(Boolean).join('\n\n') : preparedPrompt,
+          ...(link && { nativeSession: { id: link.id, group: link.group, title: link.title,
+            messageId: sessionIdentity.runId, conversationId: sessionIdentity.conversationId,
+            home: link.home, cwd: link.cwd, adopted: link.adopted, instructions: preparedPrompt } }),
           ...(!internal && phase !== 'worker' && files.length && { attachments: files }),
-          cwd: callCwd, signal: callSignal, onEvent: receive,
-          accessMode: internal || collaboration ? 'ask' : accessMode, toolsDisabled: reviewing || collaboration,
+          cwd: callCwd, signal: callSignal, desktopTurnSignal: localDesktop && !internal && phase !== 'worker' ? signal : undefined, onEvent: receive,
+          ...(steering && { registerNativeSteer: steering.registerNativeSteer }),
+          accessMode: internal || collaboration ? 'ask' : getAccessPolicy().accessMode, toolsDisabled: reviewing || collaboration,
           ...(!internal && !collaboration && { approveAction: (action, toolSignal) => {
             canReplay = false;
+            if (steering) steering.canRestart = false;
             return approve(agent, action, toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal);
           } }),
           sessionInfo: {
@@ -344,7 +384,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         }));
         const earlier = phase === 'worker' ? [priorReports.get(id)].filter(Boolean)
           : ['planning', 'direct', 'synthesis'].includes(phase) ? [...priorReports.values()].reverse() : [];
-        const permittedHistory = phase === 'planning' || phase === 'worker'
+        const permittedHistory = link ? link.history : phase === 'planning' || phase === 'worker'
           ? portableHistory.filter(row => !row.computerUse) : portableHistory;
         const sourceRows = earlier.length ? [...permittedHistory, ...earlier] : permittedHistory;
         let rows = sourceRows;
@@ -364,7 +404,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         let result;
         for (;;) {
           try {
-            const files = rows === sourceRows ? turnAttachments : collectAttachments(attachments, rows);
+            const files = !link && rows === sourceRows ? turnAttachments : collectAttachments(attachments, rows);
             result = await send(prepared, files);
             break;
           }
@@ -385,7 +425,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         if (!nonempty(reply.text) || reply.text.trim() === inputMarker) throw new Error(`Provider '${agent.provider}' returned an empty response.`);
         return reply;
       } catch (error) {
-        metrics ??= error?.usage;
+        metrics ??= error?.usage ?? observedUsage;
         status = callSignal?.aborted ? 'cancelled' : 'failed';
         message = error?.message || String(error);
         throw error;
@@ -399,8 +439,48 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       }
     }
 
+    const leadDirections = [];
+    const requiresNewTurn = direction => localDesktop && (desktopPointerOnly || (!computerTurn && requestsComputerUse(direction)));
+    async function steerableInvoke(id, prompt, phase) {
+      if (!registerSteer || collaboration) return invoke(id, prompt, phase);
+      const directions = id === 'lead' ? leadDirections : [];
+      let partial = '';
+      for (;;) {
+        const revision = directions.length;
+        const interrupt = new AbortController();
+        const attemptSignal = signal ? AbortSignal.any([signal, interrupt.signal]) : interrupt.signal;
+        let native;
+        const steering = { canRestart: id !== 'lead' || !nativeSession, registerNativeSteer(handler) {
+          steering.canRestart = false;
+          native = handler;
+          return () => { if (native === handler) native = undefined; };
+        } };
+        const unregister = registerSteer(id, async entry => {
+          if (signal?.aborted || requiresNewTurn(entry.text)) return false;
+          if (native && !interrupt.signal.aborted) return native(entry);
+          // A fresh inference is safe until the adapter begins a tool operation.
+          // Never replay commands, approvals, or desktop actions to apply a steer.
+          if (!steering.canRestart) return false;
+          directions.push(entry.text);
+          interrupt.abort();
+          return true;
+        });
+        const prepared = context => [prompt(context),
+          ...(partial ? ['Unfinished response before the user changed direction\n' + JSON.stringify(partial)] : []),
+          ...(directions.length ? ['Additional user instructions, in order\n' + JSON.stringify(directions)] : []),
+        ].join('\n\n');
+        try {
+          return await invoke(id, prepared, phase, attemptSignal, steering);
+        } catch (error) {
+          if (signal?.aborted || !interrupt.signal.aborted || directions.length === revision) throw error;
+          partial = excerpt(agents.get(id).text || partial, 8000);
+          update(id, { text: '' });
+        } finally { unregister(); }
+      }
+    }
+
     async function answerUser(id, prompt, phase) {
-      const { browserUrl, ...reply } = await invoke(id, prompt, phase);
+      const { browserUrl, ...reply } = await steerableInvoke(id, prompt, phase);
       if (browserUrl && openBrowser && !collaboration && !signal?.aborted) {
         try {
           const { loopback, href } = agentUrl(browserUrl);
@@ -435,6 +515,13 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       label: 'Lead', role: 'lead', provider: lead.provider, model: lead.model, reasoningMode: lead.reasoningMode, ...(lead.serviceTier && { serviceTier: lead.serviceTier }),
       instructions: '', status: planTurn ? 'planning' : 'running', text: '', usage: {},
     });
+    // During planning and delegation a main-chat steer belongs to the lead's
+    // upcoming answer. Do not disclose it to other workers or safety reviewers.
+    const releaseLead = !directWorker && !collaboration ? registerSteer?.('lead', entry => {
+      if (signal?.aborted || requiresNewTurn(entry.text)) return false;
+      leadDirections.push(entry.text);
+      return true;
+    }) : undefined;
     try {
       if (directWorker) {
         const prompt = context => [
@@ -476,7 +563,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           'Perform only your own assignment now. Use relevant details from the background. Return your finding or work product directly. Mention a limitation only if it prevented your own assigned work.',
         ].join('\n\n');
         try {
-          const report = await dispatchWorker(worker.id, () => invoke(worker.id, prompt, 'worker'));
+          const report = await dispatchWorker(worker.id, () => steerableInvoke(worker.id, prompt, 'worker'));
           update(worker.id, { status: 'completed', text: report.text });
           const { worktree } = agents.get(worker.id);
           return { ...reportSource, status: 'completed', ...report, ...(worktree && { worktree }) };
@@ -510,7 +597,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       }
       error.usage = usage;
       throw error;
-    }
+    } finally { releaseLead?.(); }
   }
   return { run };
 }

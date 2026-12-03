@@ -59,10 +59,21 @@ test('discover displays without capture and map the actual selected frame throug
   assert.equal(shot.display.width, 800);
   assert.equal(shot.display.height, 450);
   assert.deepEqual(events[0][1], { types: ['screen'], thumbnailSize: { width: 1600, height: 900 }, fetchWindowIcons: false });
-  const result = await input.act({ display: shot.display, action: { type: 'double_click', button: 'right', x: 400, y: 225 } });
+  const frames = [];
+  const result = await input.act({ display: shot.display, action: { type: 'double_click', button: 'right', x: 400, y: 225 },
+    onCursor: cursor => frames.push({ cursor, at: performance.now(), clicked: events.at(-1)[0] === 'click' }) });
   const physical = { x: -1279, y: 521 };
-  assert.deepEqual(events.slice(1), [['check', physical], ['move', physical, undefined], ['click', physical, 'right', 2]]);
+  assert.deepEqual(events[1], ['check', physical]);
+  assert.equal(frames.length, 16);
+  assert.ok(frames.at(-1).at - frames[0].at >= 200);
+  assert.ok(frames.every(frame => !frame.clicked));
+  assert.ok(events.slice(2, -1).every(([type, , button]) => type === 'move' && button === undefined));
+  assert.deepEqual(events.slice(-2), [['move', physical, undefined], ['click', physical, 'right', 2]]);
   assert.deepEqual(result, { performed: 'double_click', cursor: { x: -640, y: 260 } });
+  assert.deepEqual(frames.at(-1).cursor, result.cursor);
+  events.length = 0;
+  await input.act({ display: shot.display, action: { type: 'click', x: 400, y: 225 } });
+  assert.deepEqual(events, [['check', physical], ['click', physical, 'left', 1]]);
 });
 
 test('downsizing a large PNG returns the dimensions of the bytes actually sent', async () => {
@@ -112,7 +123,7 @@ test('Windows cursor frames arrive over time and report observed positions on a 
   const frames = [];
   const result = await input.act({ display, action, onCursor: cursor => frames.push({ cursor, at: performance.now() }) });
   assert.equal(frames.length, 17);
-  assert.ok(frames.at(-1).at - frames[0].at >= 300);
+  assert.ok(frames.at(-1).at - frames[0].at >= 200);
   assert.deepEqual(events[0], ['move', { x: -1, y: 300 }, undefined]);
   assert.ok(events.every(([event, { x, y }]) => event === 'move' && x >= -2560 && x < 0 && y >= -200 && y < 1240));
   assert.deepEqual(frames.map(frame => frame.cursor), events.map(event => screen.screenToDipPoint(event[1])));
@@ -156,6 +167,17 @@ test('a protected pointer target and a keyboard on another monitor both fail bef
   assert.deepEqual(events, []);
 });
 
+test('stopping during a click glide leaves the buttons untouched', async () => {
+  const { input, events } = fixture();
+  const display = input.listDisplays()[1];
+  const controller = new AbortController();
+  let frames = 0;
+  await assert.rejects(input.act({ display, signal: controller.signal, action: { type: 'click', x: 400, y: 225 },
+    onCursor: () => { if (++frames === 3) controller.abort(); } }), { name: 'AbortError' });
+  assert.equal(frames, 3);
+  assert.deepEqual(events.map(event => event[0]), ['check', 'move', 'move', 'move']);
+});
+
 test('typing preserves Unicode and stops when the foreground window changes', async () => {
   const { input, nativeInput, events } = fixture();
   const display = input.listDisplays()[1];
@@ -169,11 +191,19 @@ test('typing preserves Unicode and stops when the foreground window changes', as
 });
 
 test('an interrupted drag releases the held button before another action can start', async () => {
-  const { input, events } = fixture();
+  const { input, events, nativeInput } = fixture();
   const display = input.listDisplays()[1];
   const controller = new AbortController();
+  const { button } = nativeInput;
+  let pressed;
+  const holding = new Promise(resolve => { pressed = resolve; });
+  nativeInput.button = (point, which, down) => {
+    button(point, which, down);
+    if (down) pressed();
+  };
   const drag = input.act({ display, signal: controller.signal, action: { type: 'drag', x: 10, y: 10, toX: 20, toY: 20 } });
   await assert.rejects(input.act({ display, action: { type: 'move', x: 0, y: 0 } }), /already|in progress/);
+  await holding;
   controller.abort();
   await assert.rejects(drag, { name: 'AbortError' });
   assert.deepEqual(events.filter(e => ['down','up'].includes(e[0])).map(e => e[0]), ['down','up']);
@@ -186,6 +216,18 @@ test('macOS coordinates use Quartz points at Retina scale', async () => {
   screen.dipToScreenRect = () => { throw new Error('Windows-only conversion'); };
   await input.act({ display: input.listDisplays()[1], action: { type: 'scroll', x: 2, y: 50, deltaX: 2, deltaY: -3 } });
   assert.deepEqual(events.at(-1), ['scroll', { x: -1278, y: -60 }, 2, -3]);
+});
+
+test('macOS verifies the drag target again after the mouse glides to it', async () => {
+  const { input, events, nativeInput } = fixture({ platform: 'darwin' });
+  let targetChanged = false;
+  nativeInput.checkPoint = () => {
+    if (targetChanged) throw new Error('The target changed to a protected window.');
+  };
+  await assert.rejects(input.act({ display: input.listDisplays()[1], action: { type: 'drag', x: 10, y: 10, toX: 20, toY: 20 },
+    onCursor: () => { targetChanged = true; } }), /protected window/);
+  assert.ok(events.length > 1);
+  assert.ok(events.every(([event]) => event === 'move'));
 });
 
 test('Windows native entry points resolve without posting input', { skip: process.platform !== 'win32' }, () => {

@@ -5,7 +5,7 @@
     ['usage', 'Usage', 'chart', 'Check provider limits, balances, and reported token usage.'],
     ['analytics', 'Analytics', 'activity', 'Explore activity and costs across your saved conversations.'],
     ['appearance', 'Appearance', 'appearance', 'Choose how Convoke looks on this device.'],
-    ['personalization', 'Personalization', 'personalization', 'Set your reply preferences and instructions for agents.'],
+    ['personalization', 'Personalization', 'personalization', 'Set chat behavior, reply preferences, and agent instructions.'],
     ['mcp', 'MCP servers', 'mcp', 'Manage Model Context Protocol connections for your agents.'],
     ['git', 'Git', 'fork', 'Set defaults for worktrees, pull requests, merges, and pushes.'],
     ['shortcuts', 'Keyboard shortcuts', 'keyboard', 'Assign shortcuts and choose which ones are active.'],
@@ -552,6 +552,49 @@
   }
 
   function personalization(host) {
+    const behavior = group(host, 'Chat behavior');
+    const followUps = select([['steer', 'Steer'], ['queue', 'Queue']], preferences.personalization?.followUpBehavior ?? 'steer');
+    followUps.setAttribute('aria-label', 'Follow-up behavior');
+    const followUpStatus = status();
+    behavior.append(row('Follow-up behavior', 'Choose what Send does while an agent is working. Ctrl+Enter uses the other mode.', followUps), followUpStatus);
+    followUps.addEventListener('change', async () => {
+      followUps.disabled = true;
+      if (!await savePreferences('personalization', { followUpBehavior: followUps.value }, followUpStatus)) {
+        followUps.value = preferences.personalization?.followUpBehavior ?? 'steer';
+      }
+      followUps.disabled = false;
+    });
+
+    const sidebarAgentsLabel = 'Show sub-agents in the chat list';
+    const sidebarAgents = switchControl(preferences.personalization?.showSidebarAgents === true, sidebarAgentsLabel);
+    const sidebarFeedback = status();
+    behavior.append(row(sidebarAgentsLabel, 'Show sub-agent conversations beneath their lead chat.', sidebarAgents), sidebarFeedback);
+    sidebarAgents.addEventListener('change', async () => {
+      sidebarAgents.disabled = true;
+      if (!await savePreferences('personalization', { showSidebarAgents: sidebarAgents.checked }, sidebarFeedback)) {
+        sidebarAgents.checked = preferences.personalization?.showSidebarAgents === true;
+      }
+      sidebarAgents.disabled = false;
+    });
+
+    const sessions = group(host, 'Provider sessions');
+    for (const [key, label, detail] of [
+      ['nativeSessions', 'Link new chats to the provider', 'Use native history for supported CLI providers. API and local model chats keep their history in Convoke.'],
+      ['groupNativeSessions', 'Group new Codex chats in Convo', 'Put new linked Codex chats in a Convo project. Claude Code uses its working folder.'],
+    ]) {
+      const toggle = select([['on', 'On'], ['off', 'Off']], preferences.personalization?.[key] === false ? 'off' : 'on');
+      toggle.setAttribute('aria-label', label);
+      const feedback = status();
+      sessions.append(row(label, detail, toggle), feedback);
+      toggle.addEventListener('change', async () => {
+        toggle.disabled = true;
+        if (!await savePreferences('personalization', { [key]: toggle.value === 'on' }, feedback)) {
+          toggle.value = preferences.personalization?.[key] === false ? 'off' : 'on';
+        }
+        toggle.disabled = false;
+      });
+    }
+
     const reply = group(host, 'Reply preferences');
     const form = element('form', 'settings-form');
     const saved = preferences.personalization || {};

@@ -65,7 +65,8 @@ test('a real TCP project room preserves subscription ownership and saves approve
   const project = workspace.createProject({ name: 'Shared project' }).projects[0];
   const unshared = workspace.createConversation().activeConversationId;
   await workspace.refreshProviders();
-  workspace.updateSettings({ id: unshared, lead: selection, accessMode: 'full' });
+  workspace.updateAccessSettings({ accessMode: 'full' });
+  workspace.updateSettings({ id: unshared, lead: selection });
   const { invite } = await host.host({ name: 'Host', scope: { type: 'project', id: project.id }, address: '127.0.0.1' });
   const member = await guest.join({ name: 'Guest', invite });
   assert.deepEqual(member.transcript.chats, []);

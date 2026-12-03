@@ -19,7 +19,7 @@ function inside(root, file) {
 }
 
 function candidates(root, command, declared) {
-  const paths = new Set();
+  const paths = new Map();
   function add(value) {
     if (paths.size >= maxPaths || typeof value !== 'string' || !value || value.length > 1024 ||
         /[\x00-\x1f<>|?*"]/u.test(value)) return;
@@ -27,7 +27,8 @@ function candidates(root, command, declared) {
     const relative = path.relative(root, file);
     if (!inside(root, file) || (process.platform === 'win32' &&
         (relative.includes(':') || /(?:^|[\\/])(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|[\\/]|$)/i.test(relative)))) return;
-    paths.add(file);
+    const key = keyFor(file);
+    if (!paths.has(key)) paths.set(key, file);
   }
   if (Array.isArray(declared)) declared.slice(0, maxPaths).forEach(add);
   // These are hints only. Shell syntax and a model's declarations never
@@ -36,7 +37,22 @@ function candidates(root, command, declared) {
     add(match[1] ?? match[2] ?? match[3]);
     if (paths.size >= maxPaths) break;
   }
-  return [...paths];
+  const directories = new Map();
+  // Recursive creation may leave intermediate folders that were never named
+  // directly. Check just the ancestors of bounded candidates. Never list trees.
+  for (const file of paths.values()) {
+    let parent = path.dirname(file);
+    while (inside(root, parent) && directories.size < maxPaths) {
+      const key = keyFor(parent);
+      if (directories.has(key)) break;
+      if (!paths.has(key)) directories.set(key, parent);
+      parent = path.dirname(parent);
+    }
+  }
+  return [
+    ...Array.from(paths, ([key, file]) => ({ key, file, directoryOnly: false })),
+    ...Array.from(directories, ([key, file]) => ({ key, file, directoryOnly: true }))
+  ];
 }
 
 function canKeepText(relative) {
@@ -44,7 +60,7 @@ function canKeepText(relative) {
     /^\.env(?:\.|$)|\.(?:key|pem|pfx|p12)$/i.test(part));
 }
 
-async function snapshot(root, file) {
+async function snapshot(root, file, directoryOnly) {
   try {
     // Check ancestors even for new paths. Never inspect a target through a
     // junction or symbolic link leading out of the linked folder.
@@ -65,6 +81,7 @@ async function snapshot(root, file) {
     }
     const stat = await fs.lstat(target, { bigint: true });
     if (!stat.isFile() && !stat.isDirectory()) return;
+    if (directoryOnly && !stat.isDirectory()) return null;
     const item = { kind: stat.isFile() ? 'file' : 'directory', size: stat.size,
       id: stat.ino ? [stat.dev, stat.ino, stat.birthtimeNs].join('/') : null };
     if (stat.isFile() && stat.size <= BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -136,8 +153,8 @@ function differences(rows) {
 async function observeFiles(cwd, command, declared) {
   let root;
   try { root = await realpath(cwd); } catch { return async () => []; }
-  const rows = candidates(root, command, declared).map(file => ({
-    file, path: path.relative(root, file).split(path.sep).join('/'), key: keyFor(file), overlap: false
+  const rows = candidates(root, command, declared).map(candidate => ({
+    ...candidate, path: path.relative(root, candidate.file).split(path.sep).join('/'), overlap: false
   }));
   for (const row of rows) {
     const others = observing.get(row.key) ?? new Set();
@@ -149,7 +166,7 @@ async function observeFiles(cwd, command, declared) {
   async function sample(field) {
     for (let start = 0; start < rows.length; start += 8) {
       await Promise.all(rows.slice(start, start + 8).map(async row => {
-        if (!row.overlap) row[field] = await snapshot(root, row.file);
+        if (!row.overlap) row[field] = await snapshot(root, row.file, row.directoryOnly);
       }));
     }
   }

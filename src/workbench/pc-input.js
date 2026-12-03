@@ -8,8 +8,7 @@ const { createMacInput } = require('./pc-input-mac');
 const maxEdge = 1600;
 const maxPngBytes = 3 * 1024 * 1024;
 const moveFrames = 16;
-const moveFrameMs = 24;
-const moveSettleMs = 150;
+const moveFrameMs = 16;
 const buttonReleaseWaitMs = 800;
 const modifiers = new Set(['Control', 'Shift', 'Alt', 'Meta']);
 const namedKeys = new Set(['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'Space', 'Insert', 'Home', 'End',
@@ -175,11 +174,13 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
       const entersDisplay = !samePoint(currentPoint, start);
       if (entersDisplay) await frame(start);
       const steps = Math.min(moveFrames, Math.max(Math.abs(target.x - start.x), Math.abs(target.y - start.y)));
+      // Use absolute frame times so Windows timer rounding does not accumulate across the glide.
+      const firstFrameAt = performance.now() + (entersDisplay ? moveFrameMs : 0);
       for (let step = 1; step <= steps; step++) {
-        if (step > 1 || entersDisplay) await delay(moveFrameMs, undefined, { signal });
+        const wait = firstFrameAt + (step - 1) * moveFrameMs - performance.now();
+        if (wait > 0) await delay(wait, undefined, { signal });
         await frame(interpolatePoint(start, target, step / steps));
       }
-      await delay(moveSettleMs, undefined, { signal });
       return true;
     }
     function keyboardTarget() {
@@ -237,8 +238,7 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
         }
         nativeInput.checkPoint(start);
         if (action.type === 'drag') nativeInput.checkPoint(end);
-        nativeInput.move(start);
-        await confirmCursor(start);
+        await glideTo(start);
         signal?.throwIfAborted();
         verify(display);
         nativeInput.ready(action.type);
@@ -247,6 +247,7 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
         } else if (action.type === 'scroll') {
           nativeInput.scroll(start, action.deltaX, action.deltaY);
         } else if (action.type === 'drag') {
+          if (platform === 'darwin') nativeInput.checkPoint(start);
           let at = start;
           nativeInput.button(start, button, true, 1);
           try {

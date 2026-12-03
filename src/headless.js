@@ -63,7 +63,7 @@ function modelSelection(value, label) {
 function pipelineConfig(raw, promptOverride) {
   if (!object(raw)) throw new Error('Pipeline configuration must be a JSON object.');
   const lead = modelSelection(raw.lead, 'the lead');
-  const { workers = [], providers = [], files = [], autoDelegate = true, timeoutSeconds = 900 } = raw;
+  const { workers = [], providers = [], files = [], autoDelegate = false, timeoutSeconds = 900 } = raw;
   if (!Array.isArray(workers) || workers.length > 12) throw new Error('Configure up to 12 workers.');
   const roster = workers.map((worker, index) => ({
     ...modelSelection(worker, `worker ${index + 1}`), id: 'worker-' + (index + 1),
@@ -143,7 +143,7 @@ async function runPipeline({ cwd, config, env, signal, onAgent = () => {}, creat
     const lead = resolvedSelection(config.lead, catalog);
     const workers = config.workers.map(worker => resolvedSelection(worker, catalog));
     const reply = await createOrchestrator({ providers }).run({
-      lead, workers, autoDelegate: config.autoDelegate, providerCatalog: catalog, history, text: config.prompt,
+      lead, workers, automaticPlanning: config.autoDelegate, providerCatalog: catalog, history, text: config.prompt,
       cwd: sourceCwd, signal: runSignal, sessionIdentity: { runId }, collaboration: true,
       onEvent(event) {
         if (event.type !== 'agent_upsert') return;

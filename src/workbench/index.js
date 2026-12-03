@@ -53,6 +53,13 @@ function createWorkbench({ dataDir, resolveCwd, onChange, getParentWindow, getGi
       return { terminals: terminals.list(conversationId), browserTabs: browsers?.list(conversationId) ?? [] };
     },
     terminalOpen: async options => terminals.open(id(options), await cwd(options), options),
+    nativeProviderTerminal(conversationId, spec) {
+      if (terminals.hasNativeSession(conversationId, spec.key)) throw new Error('This provider session is already open in Terminals.');
+      const folder = fs.realpathSync.native(spec.cwd);
+      if (!fs.statSync(folder).isDirectory()) throw new Error('The provider session folder is unavailable.');
+      return terminals.open(id({ conversationId }), folder, { title: spec.title, interactive: true, cols: 100, rows: 28 }, spec);
+    },
+    hasNativeTerminal: terminals.hasNativeSession,
     terminalRename: options => terminals.rename(id(options), options.id, options.title),
     terminalRead: options => terminals.read(id(options), options.id, options.offset),
     terminalInput: options => terminals.input(id(options), options.id, options.data),

@@ -1,0 +1,9 @@
+.agent-question { display: grid; gap: 6px; margin-top: 8px; }
+.agent-question-choices { display: flex; flex-wrap: wrap; gap: 5px; }
+.agent-question .primary-button, .agent-question .outline-button { min-height: 29px; max-width: 100%; padding: 4px 9px; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.agent-question .outline-button { color: var(--muted); background: var(--panel); }
+.agent-question .outline-button:hover { color: var(--ink); background: var(--hover); }
+.agent-question .outline-button:disabled { opacity: .55; }
+.agent-question-custom { display: flex; gap: 5px; align-items: end; }
+.agent-question-custom textarea { flex: 1 1 auto; min-width: 0; padding: 5px 7px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); font-size: 12px; resize: vertical; }
+.agent-question-custom .primary-button { flex: 0 0 auto; }

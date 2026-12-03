@@ -1,14 +1,18 @@
+const setConsoleDiagnosticDirectory = require('./console-pipes').guardConsolePipes();
 const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, clipboard, safeStorage, net, powerMonitor,
-  screen, desktopCapturer, globalShortcut, systemPreferences, nativeTheme } = require('electron');
+  screen, desktopCapturer, globalShortcut, systemPreferences, nativeTheme, protocol } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { isIP } = require('node:net');
 const { createSessionStore } = require('./session-store');
 const { createWorkspace } = require('./workspace');
+const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
+const { writeJsonArchive } = require('./json-archive');
 const { createProviders } = require('./providers');
 const { convokeSessionRoot } = require('./providers/session-paths');
 const { providerSetup, setupLabel, closeSetup } = require('./providers/setup');
+const { openOriginal } = require('./providers/open-original');
 const { createConnections } = require('./providers/connections');
 const { createLocalModels } = require('./providers/local-models');
 const { archiveProviders } = require('./provider-archive');
@@ -16,6 +20,7 @@ const { createOrchestrator } = require('./orchestration');
 const { createTranscriber } = require('./dictation');
 const { createAttachmentStore, referencedAttachments } = require('./attachments');
 const { createActivityScreenshots } = require('./activity-screenshots');
+const { createReplyMedia, scheme: replyMediaScheme } = require('./reply-media');
 const { createSpeechOutput } = require('./speech-output');
 const { agentUrl } = require('./providers/desktop-tools');
 const { calculatorKey } = require('./workbench/calculator');
@@ -60,6 +65,7 @@ const quotaQuietSeconds = 5;
 app.setName('Convoke');
 if (process.platform === 'win32') app.setAppUserModelId(appId);
 fs.mkdirSync(dataDir, { recursive: true });
+setConsoleDiagnosticDirectory(dataDir);
 const chromiumDir = process.env.CONVOKE_DATA_DIR
   ? path.join(dataDir, 'Chromium')
   : path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'Convoke', 'Chromium');
@@ -85,6 +91,8 @@ let quotaPoll;
 let nextQuotaPollAt;
 let pendingInvite = process.argv.find(isLiveRoomInvite) || '';
 const dictation = createTranscriber();
+protocol.registerSchemesAsPrivileged([{ scheme: replyMediaScheme, privileges: { standard: true, secure: true, stream: true } }]);
+const replyMedia = createReplyMedia({ directory: query => workspace.replyMediaDirectory(query) });
 const attachmentStore = createAttachmentStore(dataDir);
 const activityScreenshots = createActivityScreenshots();
 const speechOutput = createSpeechOutput();
@@ -222,9 +230,10 @@ function openAgentBrowser(request) {
 
 function registerIpc() {
   const methods = [
-    'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'createProject', 'renameProject', 'setConversationPinned',
-    'moveConversation', 'renameConversation', 'updateSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'resolveActionApproval',
-    'listProviderConversations', 'importProviderConversations',
+    'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'setConversationPinned',
+    'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'resolveActionApproval',
+    'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'resumeQueue', 'removeQueuedMessage',
+    'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
   ];
   const actions = Object.fromEntries(methods.map(method => [method, workspace[method]]));
   for (const [suffix, method] of Object.entries({ State: 'state', Addresses: 'addresses', Host: 'host', Join: 'join',
@@ -246,10 +255,11 @@ function registerIpc() {
   actions.discardAttachment = payload => attachmentStore.discard(payload);
   actions.attachmentPreview = payload => attachmentStore.preview(payload);
   actions.activityScreenshot = payload => activityScreenshots.preview(payload);
+  actions.replyMedia = payload => replyMedia.resolve(payload);
   for (const method of ['sendMessage', 'sendAgentMessage']) {
     actions[method] = async ({ attachmentIds, ...payload } = {}) => {
       const attachments = await attachmentStore.persist(attachmentIds);
-      const state = workspace[method]({ ...payload, attachments });
+      const state = await workspace[method]({ ...payload, attachments });
       attachmentStore.sent(attachmentIds);
       return state;
     };
@@ -278,6 +288,20 @@ function registerIpc() {
   };
   actions.testMcpServer = payload => testMcpServer(payload, { cwd: path.join(dataDir, 'provider-workspace') });
   actions.startProviderSetup = ({ kind } = {}) => providerSetup(kind, { dataDir, openExternal: url => shell.openExternal(url) });
+  actions.openOriginalConversation = payload => workspace.openOriginalConversation(payload, source => openOriginal(source, {
+    openExternal: url => shell.openExternal(url),
+    async openFile(file) {
+      const error = await shell.openPath(file);
+      if (error) throw new Error(error);
+    },
+    openTerminal: spec => workbench.nativeProviderTerminal(payload.id, { ...spec, key: payload.providerId }),
+  }));
+  actions.syncNativeConversation = payload => {
+    if (payload?.continueHere && workbench.hasNativeTerminal(payload.id, payload.providerId)) {
+      throw new Error('Close the provider session in Terminals before continuing here.');
+    }
+    return workspace.syncNativeConversation(payload);
+  };
   actions.providerOptions = () => [...connections.catalog(), ...detectedConnections].map(option => {
     const detected = workspace.getState().providers.find(provider => provider.id === option.kind || provider.kind === option.kind);
     return { ...option, setupLabel: setupLabel(option.kind), status: detected?.status, installed: detected?.installed, authenticated: detected?.authenticated };
@@ -322,6 +346,18 @@ function registerIpc() {
     if (payload.archived) remoteControl.revoke(payload.id);
     return state;
   };
+  actions.removeQueuedMessage = async payload => {
+    const chat = workspace.getState().conversations.find(item => item.id === payload?.id);
+    const lane = !payload?.agentId || payload.agentId === 'lead' ? chat : chat?.agentChats?.find(item => item.id === payload.agentId);
+    const files = lane?.queuedMessages?.find(item => item.id === payload?.messageId)?.attachments || [];
+    const state = workspace.removeQueuedMessage(payload);
+    if (files.length) {
+      const retained = referencedAttachments(state.conversations);
+      try { await attachmentStore.remove(files.map(file => file.id).filter(id => !retained.has(id))); }
+      catch (error) { console.error('Could not remove unused queued attachments', error); }
+    }
+    return state;
+  };
   actions.deleteConversation = async payload => {
     const deleting = workspace.getState().conversations.find(chat => chat.id === payload?.id);
     const state = await workspace.deleteConversation(payload);
@@ -348,6 +384,11 @@ function registerIpc() {
     else window.maximize();
   };
   actions.closeWindow = () => window.close();
+  actions.editWindow = ({ command } = {}) => {
+    if (!['undo', 'redo', 'cut', 'copy', 'paste', 'selectAll'].includes(command)) throw new Error('Unknown edit command.');
+    window.webContents[command]();
+  };
+  actions.prepareDictation = async () => { await dictation.prepare(); };
   actions.transcribeAudio = ({ wav } = {}) => dictation.transcribe(wav);
   actions.readAloud = ({ text } = {}) => speechOutput.speak(text);
   actions.stopReadAloud = () => speechOutput.stop();
@@ -363,7 +404,7 @@ function registerIpc() {
     await shell.openExternal(link.href);
   };
   actions.exportConversation = async payload => {
-    const output = workspace.exportData(payload);
+    const output = workspace.exportData({ id: payload?.id });
     const title = output.conversation.title.replace(/[<>:"/\\|?*\x00-\x1F]/g, '').replace(/[. ]+$/, '').slice(0, 65) || 'Conversation';
     const answer = await dialog.showSaveDialog(window, {
       title: 'Export conversation', defaultPath: 'Convoke - ' + title + '.json',
@@ -373,6 +414,36 @@ function registerIpc() {
     const data = workspace.exportData(payload);
     await fs.promises.writeFile(answer.filePath, JSON.stringify(data, null, 2), 'utf8');
     return { saved: true, path: answer.filePath };
+  };
+  actions.exportAllConversations = async payload => {
+    const answer = await dialog.showSaveDialog(window, {
+      title: 'Export all conversations', defaultPath: 'Convoke Conversations.json',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (answer.canceled || !answer.filePath) return { saved: false };
+    const parent = await fs.promises.realpath(path.dirname(answer.filePath));
+    const dataRoot = await fs.promises.realpath(dataDir);
+    if (!path.relative(dataRoot, parent) && /^sessions\.json(?:\.(?:pending|checkpoint))?$/i.test(path.basename(answer.filePath))) {
+      throw new Error('Choose a different filename. Convoke uses this file for your saved conversations.');
+    }
+    const { conversations, ...metadata } = workspace.exportAllConversations({ localOnly: payload?.localOnly === true });
+    await writeJsonArchive(answer.filePath, { metadata, collectionKey: 'conversations', items: conversations });
+    return { saved: true, conversations: conversations.length };
+  };
+  actions.exportUsage = async () => {
+    const answer = await dialog.showSaveDialog(window, { title: 'Export all usage', defaultPath: 'Convoke Usage.json',
+      filters: [{ name: 'JSON', extensions: ['json'] }] });
+    if (answer.canceled || !answer.filePath) return { saved: false };
+    const backup = workspace.exportUsage();
+    await writeUsageArchive(answer.filePath, backup);
+    return { saved: true, runs: backup.runs.length };
+  };
+  actions.importUsage = async () => {
+    const answer = await dialog.showOpenDialog(window, { title: 'Import Convoke usage', properties: ['openFile'],
+      filters: [{ name: 'Convoke usage backup', extensions: ['json'] }] });
+    if (answer.canceled || !answer.filePaths.length) return { imported: false };
+    const archive = await readUsageArchive(answer.filePaths[0]);
+    return { imported: true, ...workspace.importUsage(archive) };
   };
   for (const [method, action] of Object.entries(actions)) {
     ipcMain.handle('convoke:' + method, (event, payload) => {
@@ -433,6 +504,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    session.defaultSession.protocol.handle(replyMediaScheme, replyMedia.serve);
     if (process.platform === 'win32' && app.isPackaged && !process.env.CONVOKE_DATA_DIR) app.setAsDefaultProtocolClient('convoke');
     Menu.setApplicationMenu(null);
     preferences = createPreferences({ dataDir, normalizeMcpServers });
@@ -496,6 +568,7 @@ if (!app.requestSingleInstanceLock()) {
     workspace = createWorkspace({
       store: createSessionStore(dataDir), dataDir, providers, sessionRoot,
       getGitPreferences: () => preferences.get().git,
+      getNativePreferences: () => preferences.get().personalization,
       isShared: chat => liveRoom?.isShared(chat) === true,
       orchestrator: createOrchestrator({
         providers,
@@ -536,6 +609,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     registerIpc();
     await createWindow();
+    workspace.watchNativeSessions();
     void workspace.refreshProviders();
     void workspace.refreshUsage({ refresh: false });
     nextQuotaPollAt = performance.now() + quotaPollInterval;

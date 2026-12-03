@@ -86,7 +86,7 @@ function archiveProviders({ providers, sessionRoot }) {
     }
   }
 
-  return { list: providers.list, usage: providers.usage, run, close };
+  return { list: providers.list, usage: providers.usage, forkCodex: providers.forkCodex, run, close };
 }
 
 module.exports = { archiveProviders };

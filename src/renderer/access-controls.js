@@ -6,15 +6,17 @@ window.convokeAccess = (() => {
   const picker = byId('access-picker');
   const tray = byId('action-approval-tray');
   const dialog = byId('action-approval-dialog');
+  const timingDialog = byId('access-timing-dialog');
   const modes = {
     ask: { name: 'Ask for approval', icon: 'shield', description: 'Ask before running commands, changing files, or opening websites.' },
     auto: { name: 'Approve for me', icon: 'shield-check', description: 'Allow routine actions. Ask about actions that need your judgment.' },
-    full: { name: 'Full access', icon: 'shield-alert', description: 'Run commands and access files and the internet with your system permissions.' },
+    full: { name: 'Full access', icon: 'shield-alert', description: 'Run commands, access files and the internet, and start PC Control without a separate confirmation.' },
   };
   let menuContext, approvalContext, selectedApproval;
   let updating = false;
   let deciding = false;
   let traySignature;
+  const promptedComputerStarts = new Set();
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -39,9 +41,9 @@ window.convokeAccess = (() => {
     return node;
   }
 
-  const prompt = element('p', 'popover-title', 'Computer access for this chat');
+  const prompt = element('p', 'popover-title', 'Computer access for all chats');
   const options = Object.entries(modes).map(([id, mode]) => {
-    const option = button('', 'access-option', () => saveSettings({ accessMode: id, reviewCommands: false }, true));
+    const option = button('', 'access-option', () => saveSettings({ accessMode: id, reviewCommands: false }));
     option.dataset.mode = id;
     const text = element('span', 'access-option-text');
     text.append(element('span', 'access-option-label', mode.name), element('span', 'access-option-detail', mode.description));
@@ -98,7 +100,6 @@ window.convokeAccess = (() => {
     const reviewing = chosen !== 'full' && context.settings?.reviewCommands === true;
     const selectedModel = context.settings?.safetyReviewer;
     const reviewerName = selectedModel ? context.reviewerLabel(selectedModel) : 'Requesting agent’s model';
-    picker.disabled = context.archived;
     picker.title = reviewing ? 'Safety reviewer · ' + reviewerName : 'Computer access · ' + modes[chosen].name;
     picker.dataset.accessMode = chosen;
     picker.dataset.reviewer = String(reviewing);
@@ -148,19 +149,42 @@ window.convokeAccess = (() => {
     selection.textContent = 'Choose a model, then pick its reasoning level to activate it.';
     window.convokePickers.render(pickerHost, {
       providers: menuContext.providers, selection: model,
-      onSelect: choice => saveSettings({ accessMode: 'auto', reviewCommands: true, safetyReviewer: choice }, true),
+      onSelect: choice => saveSettings({ accessMode: 'auto', reviewCommands: true, safetyReviewer: choice }),
       onFindLocal: () => menuContext.onClose(),
     });
   }
 
-  async function saveSettings(change, close) {
-    if (!menuContext || menuContext.archived || updating) return;
+  async function saveSettings(change) {
+    if (!menuContext || updating) return;
     const context = menuContext;
     updating = true;
     menu.setAttribute('aria-busy', 'true');
     try {
-      await context.onChange(change);
-      if (close) context.onClose();
+      if (context.hasActiveTurns()) {
+        context.onClose();
+        const timing = await new Promise(resolve => {
+          const listeners = new AbortController();
+          const finish = value => {
+            listeners.abort();
+            timingDialog.close();
+            resolve(value);
+          };
+          timingDialog.addEventListener('submit', event => {
+            event.preventDefault();
+            finish(event.submitter?.value ?? 'cancel');
+          }, { signal: listeners.signal });
+          timingDialog.addEventListener('cancel', event => {
+            event.preventDefault();
+            finish('cancel');
+          }, { signal: listeners.signal });
+          timingDialog.showModal();
+        });
+        if (timing === 'cancel') return;
+        await context.onChange({ ...change, applyToActiveTurns: timing === 'now' });
+      } else {
+        await context.onChange(change);
+        context.onClose();
+      }
     } catch (error) {
       menuContext.onError(error);
       renderMenu({ ...menuContext, focus: false });
@@ -172,19 +196,28 @@ window.convokeAccess = (() => {
 
   function renderApprovals(context) {
     approvalContext = context;
-    const [first] = context.approvals;
+    const computer = context.approvals.find(approval => approval.kind === 'computer_start');
+    const first = computer ?? context.approvals[0];
     if (dialog.open && !context.approvals.some(approval => approval.id === selectedApproval)) dialog.close();
+    for (const id of promptedComputerStarts) {
+      if (!context.approvals.some(approval => approval.id === id)) promptedComputerStarts.delete(id);
+    }
+    if (computer && !deciding && !promptedComputerStarts.has(computer.id) && !document.querySelector('dialog[open]')) {
+      promptedComputerStarts.add(computer.id);
+      openApproval(computer.id);
+    }
     const signature = JSON.stringify(context.approvals.map(approval => approval.id));
     if (signature === traySignature) return;
     traySignature = signature;
     tray.hidden = !first;
     tray.replaceChildren();
     if (!first) return;
-    const label = element('span', 'action-approval-label', context.approvals.length === 1 ? 'Action needs approval' : context.approvals.length + ' actions need approval');
+    const label = element('span', 'action-approval-label', computer ? 'PC Control needs your approval'
+      : context.approvals.length === 1 ? 'Action needs approval' : context.approvals.length + ' actions need approval');
     label.setAttribute('role', 'status');
     const text = element('div', 'action-approval-text');
     text.append(label, element('span', 'action-approval-summary', [first.agentLabel, first.title].filter(Boolean).join(' · ')));
-    tray.append(icon('shield-alert'), text, button('Review action', 'outline-button', () => openApproval(first.id)));
+    tray.append(icon('shield-alert'), text, button(computer ? 'Review PC Control' : 'Review action', 'outline-button', () => openApproval(first.id)));
   }
 
   function showDetail(body, label, value, monospace = false) {
@@ -201,7 +234,7 @@ window.convokeAccess = (() => {
     selectedApproval = id;
     const frame = element('div', 'dialog-form');
     const header = element('div', 'dialog-heading');
-    const heading = element('h2', '', 'Approve this action?');
+    const heading = element('h2', '', approval.kind === 'computer_start' ? 'Allow PC Control?' : 'Approve this action?');
     heading.id = 'action-approval-title';
     const close = button('', 'icon-button', () => dialog.close());
     close.title = 'Close';

@@ -3,19 +3,26 @@
 const { screenshotResult } = require('./screenshot-result');
 
 const { randomUUID } = require('node:crypto');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const { anthropicContent } = require('../attachments');
 const { createReasoningFeed } = require('./reasoning');
+const { createChecklistFeed, taskTools } = require('./claude-checklist');
 const { capture, communicate } = require('./process');
 const { reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel } = require('./capabilities');
 const { scopedPath } = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
 
 const transportArgs = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
-  '--include-partial-messages', '--no-session-persistence', '--restricted', '--safe-mode',
+  '--include-partial-messages', '--restricted', '--safe-mode',
   '--strict-mcp-config', '--no-chrome', '--permission-mode', 'dontAsk'];
+const ephemeralArgs = [...transportArgs, '--no-session-persistence'];
 const reads = 'Read,Glob,Grep';
-const baseArgs = [...transportArgs, '--tools', reads, '--allowedTools', reads];
+const baseArgs = [...ephemeralArgs, '--tools', reads, '--allowedTools', reads];
 const loginMessage = 'Sign in to your Claude subscription with claude auth login.';
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const activeSessions = new Set();
 
 async function account(command, options) {
   let raw;
@@ -25,7 +32,8 @@ async function account(command, options) {
     else throw err;
   }
   const auth = JSON.parse(raw);
-  return auth.loggedIn === true && ['claude.ai', 'oauth_token'].includes(auth.authMethod);
+  if (typeof auth?.loggedIn !== 'boolean') throw new Error('Claude Code could not confirm its sign-in status.');
+  return auth.loggedIn === true && ['claude.ai', 'oauth_token'].includes(auth.authMethod) ? auth : null;
 }
 
 async function initialize(ask) {
@@ -109,26 +117,54 @@ async function discover(command, options) {
   });
 }
 
+function usageFromText(text) {
+  if (typeof text !== 'string') return [];
+  const windows = [];
+  for (const line of text.split(/\r?\n/)) {
+    // These are the CLI's plan lines. The activity breakdown also contains percentages.
+    const match = /^(Current session|Current week \(([^)\r\n]{1,120})\)): (\d+(?:\.\d+)?)% used(?:\s*· resets .+)?$/.exec(line.trim());
+    if (!match) continue;
+    const scope = match[2];
+    const label = !scope ? '5h' : scope === 'all models' ? 'Weekly' : 'Weekly · ' + scope;
+    // The text reset time is localized and can omit its date or time zone.
+    windows.push(usageWindow(label, scope ? 10080 : 300, Number(match[3])));
+  }
+  return windows;
+}
+
+function reportedUsage(report, text) {
+  const rows = report?.rate_limits?.limits;
+  if (Array.isArray(rows)) {
+    const windows = rows.filter(Boolean).map(row => {
+      const mins = row.kind === 'session' ? 300 : row.group === 'weekly' ? 10080 : null;
+      const base = mins === 300 ? '5h' : mins === 10080 ? 'Weekly' : row.kind;
+      const scope = [row.scope?.model?.display_name, row.scope?.surface?.display_name].filter(Boolean).join(' · ');
+      return usageWindow(scope ? base + ' · ' + scope : base, mins, row.percent, row.resets_at);
+    });
+    if (windows.some(Boolean)) return usageSummary(windows);
+  }
+  return usageSummary(usageFromText(text));
+}
+
 async function accountUsage(command, options) {
   if (!await account(command, options)) return { windows: [], status: 'sign_in', message: loginMessage };
   let resolveReport;
   const completed = new Promise(resolve => { resolveReport = resolve; });
   const onMessage = m => {
-    if (m.type === 'assistant' && m.usage_report) resolveReport(m.usage_report);
-    if (m.type === 'result') resolveReport(null);
+    if (m.type === 'assistant' && (m.usage_report || m.local_command_source)) {
+      const text = m.message?.content?.filter?.(part => part.type === 'text').map(part => part.text).join('\n');
+      const summary = reportedUsage(m.usage_report, text);
+      if (summary.status === 'ready') resolveReport(summary);
+    }
+    if (m.type === 'result') resolveReport(reportedUsage(null, m.is_error ? null : m.result));
   };
-  return communicate(command, baseArgs, { ...options, onMessage }, async ({ ask, send }) => {
+  return communicate(command, [...ephemeralArgs, '--tools', ''], { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
-    if (!init.commands?.some(c => c.name === 'usage' && c.builtin === true)) return usageSummary([]);
+    if (!init.commands?.some(c => c.name === 'usage' && c.builtin === true)) {
+      return { status: 'unavailable', windows: [], message: 'This Claude Code CLI does not offer the built-in usage report. Update Claude Code and refresh.' };
+    }
     send({ type: 'user', parent_tool_use_id: null, session_id: '', message: { role: 'user', content: '/usage' } });
-    const report = await completed;
-    const rows = report?.rate_limits?.limits || [];
-    return usageSummary(rows.map(row => {
-      const mins = row.kind === 'session' ? 300 : row.group === 'weekly' ? 10080 : null;
-      const base = mins === 300 ? '5h' : mins === 10080 ? 'Weekly' : row.kind;
-      const scope = [row.scope?.model?.display_name, row.scope?.surface?.display_name].filter(Boolean).join(' · ');
-      return usageWindow(scope ? base + ' · ' + scope : base, mins, row.percent, row.resets_at);
-    }));
+    return completed;
   });
 }
 
@@ -191,26 +227,71 @@ async function commandMessage(message, options) {
 }
 
 async function run(command, runOptions) {
+  const native = runOptions.nativeSession;
+  if (!native) return runTurn(command, runOptions);
+  const sessionId = native.id ?? randomUUID();
+  if (typeof sessionId !== 'string' || !uuid.test(sessionId)) throw new Error('Invalid Claude Code session ID.');
+  if (native.messageId != null && (typeof native.messageId !== 'string' || !uuid.test(native.messageId))) throw new Error('Invalid Claude Code message ID.');
+  if (/^(?:1|true)$/i.test(process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY || '')) {
+    throw new Error('Claude Code session history is disabled by CLAUDE_CODE_SKIP_PROMPT_HISTORY.');
+  }
+  const key = sessionId.toLowerCase();
+  if (activeSessions.has(key)) throw new Error('This Claude Code session is already running in Convoke.');
+  activeSessions.add(key);
+  let tempDir;
+  try {
+    const args = [...transportArgs, native.id ? '--resume' : '--session-id', sessionId, '--system-prompt-snapshot', 'off'];
+    if (!native.id && typeof native.title === 'string' && native.title.trim()) {
+      args.push('--name=' + native.title.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 120));
+    }
+    const instructions = [native.instructions, !runOptions.toolsDisabled && runOptions.mcp?.computerInstructions].filter(Boolean).join('\n\n');
+    if (instructions) {
+      // Long per-turn context can exceed the Windows process argument limit.
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-'));
+      const file = path.join(tempDir, 'instructions.txt');
+      await fs.writeFile(file, instructions, { mode: 0o600 });
+      args.push('--append-system-prompt-file', file);
+    }
+    return await runTurn(command, runOptions, sessionId, args);
+  } finally {
+    activeSessions.delete(key);
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralArgs) {
   const { cwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled } = runOptions;
-  const envOverrides = { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' };
+  // Native conversations use Claude's own session-scoped task list, including
+  // after a Desktop handoff. Auxiliary calls keep their independent task lists.
+  const envOverrides = { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', CLAUDE_CODE_TASK_LIST_ID: sessionId ? null : randomUUID() };
   if (reasoningMode) envOverrides.MAX_THINKING_TOKENS = reasoningMode === 'off' ? '0' : null;
   const options = { cwd, signal, envOverrides };
-  if (!await account(command, options)) throw new Error(loginMessage);
+  const auth = await account(command, options);
+  if (!auth) throw new Error(loginMessage);
+  if (runOptions.nativeSession?.id) {
+    const sessions = JSON.parse(await capture(command, ['agents', '--json'], options));
+    if (!Array.isArray(sessions)) throw new Error('Claude Code could not check whether this session is already open.');
+    if (sessions.some(session => typeof session?.sessionId === 'string' && session.sessionId.toLowerCase() === sessionId.toLowerCase())) {
+      throw new Error('This session is open in Claude Code. Close it there before continuing in Convoke.');
+    }
+  }
   const settings = { fastMode: false, fallbackModel: [] };
   if (reasoningMode === 'off') settings.alwaysThinkingEnabled = false;
   const commandsEnabled = commandAvailable(runOptions);
   const bridgeTools = [...(commandsEnabled ? [commandTool] : []), ...(toolsDisabled ? [] : runOptions.mcp?.tools || [])];
-  const tools = ['--tools', toolsDisabled ? '' : reads];
-  if (!toolsDisabled) tools.push('--allowedTools', [reads, ...bridgeTools.map(tool => 'mcp__convoke__' + tool.name)].join(','));
+  const builtIns = [reads, ...taskTools].join(',');
+  const tools = ['--tools', toolsDisabled ? '' : builtIns];
+  if (!toolsDisabled) tools.push('--allowedTools', [builtIns, ...bridgeTools.map(tool => 'mcp__convoke__' + tool.name)].join(','));
   if (bridgeTools.length) tools.push('--mcp-config', JSON.stringify({ mcpServers: { convoke: { type: 'sdk', name: 'convoke' } } }));
-  const args = [...transportArgs, ...tools, '--disable-slash-commands', '--model', model, '--fallback-model', model, '--settings', JSON.stringify(settings)];
-  if (!toolsDisabled && runOptions.mcp?.computerInstructions) args.push('--append-system-prompt', runOptions.mcp.computerInstructions);
+  const args = [...sessionArgs, ...tools, '--disable-slash-commands', '--model', model, '--fallback-model', model, '--settings', JSON.stringify(settings)];
+  if (!sessionId && !toolsDisabled && runOptions.mcp?.computerInstructions) args.push('--append-system-prompt', runOptions.mcp.computerInstructions);
   // Older Claude 3.7 thinking blocks could contain full reasoning. Only opt
   // into the documented display channel on Claude 4+ model families.
   const family = /^claude-(?:haiku|sonnet|opus)-(\d+)/i.exec(model);
   const summariesRequested = reasoningMode !== 'off' && Number(family?.[1]) >= 4;
   if (summariesRequested) args.push('--thinking-display=summarized');
   const reasoning = createReasoningFeed(onEvent);
+  const observeChecklist = createChecklistFeed(onEvent);
   if (reasoningMode && reasoningMode !== 'off') args.push('--effort', reasoningMode);
   const readRequests = new Map();
   const confirmations = [];
@@ -222,6 +303,7 @@ async function run(command, runOptions) {
   const pendingCommands = new Map();
   let activeMessage;
   let lastUsageReport;
+  let confirmedSession = false;
   function observedUsage() {
     const combined = {};
     for (const raw of calls.values()) {
@@ -269,6 +351,7 @@ async function run(command, runOptions) {
       return;
     }
     if (msg.parent_tool_use_id) return;
+    if (!toolsDisabled) observeChecklist(msg);
     reasoning.claude(msg, summariesRequested);
     if (msg.type === 'assistant' && Array.isArray(msg.message?.content)) {
       for (const block of msg.message.content) {
@@ -288,6 +371,14 @@ async function run(command, runOptions) {
       }
     }
     if (msg.type === 'system' && msg.subtype === 'init') {
+      if (sessionId) {
+        if (typeof msg.session_id !== 'string' || msg.session_id.toLowerCase() !== sessionId.toLowerCase()) throw new Error('Claude Code opened a different session than requested.');
+        if (!confirmedSession) {
+          confirmedSession = true;
+          const home = path.resolve(cwd, auth.configDirectory || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
+          onEvent({ type: 'native_session', sessionId, cwd, home });
+        }
+      }
       onEvent({ type: 'status', text: `Connected to ${msg.model || 'Claude'}.` });
     }
     if (msg.type === 'stream_event') {
@@ -328,18 +419,24 @@ async function run(command, runOptions) {
     const live = modelCatalog(init).find(m => m.resolvedModel === model);
     if (!live) throw new Error('The selected Claude model is excluded or no longer available. Refresh the model list.');
     if (reasoningMode && !live.reasoningModes.some(m => m.id === reasoningMode)) throw new Error('Claude no longer offers this reasoning mode for the selected model.');
-    send({ type: 'user', parent_tool_use_id: null, session_id: '', message: { role: 'user', content: anthropicContent(prompt, runOptions.media) } });
+    send({ type: 'user', parent_tool_use_id: null, session_id: sessionId || '',
+      ...(runOptions.nativeSession?.messageId && { uuid: runOptions.nativeSession.messageId }),
+      message: { role: 'user', content: anthropicContent(prompt, runOptions.media) } });
     const result = await completed;
     await Promise.all(confirmations);
     const contextWindow = result.modelUsage?.[model]?.contextWindow;
     if (Number.isSafeInteger(contextWindow) && contextWindow > 0) onEvent({ type: 'context_window', tokens: contextWindow });
-    const usage = { ...observedUsage(), ...normalizedUsage(result.usage, result.total_cost_usd) };
+    // On a resume, usage is per turn but total_cost_usd includes every earlier
+    // CLI and Desktop turn. Only publish a cost when it can be attributed here.
+    const cost = runOptions.nativeSession?.id ? undefined : result.total_cost_usd;
+    const usage = { ...observedUsage(), ...normalizedUsage(result.usage, cost) };
     onEvent({ type: 'usage', usage });
     if (result.is_error || result.subtype !== 'success') {
       const err = new Error(result.errors?.join('\n') || result.result || streamed || `Claude turn ${result.subtype}.`);
       err.usage = usage;
       throw err;
     }
+    if (sessionId && !confirmedSession) throw new Error('Claude Code did not confirm the native session ID.');
     const text = result.result || streamed;
     if (!text.trim()) throw Object.assign(new Error('Claude finished without an answer.'), { usage });
     if (!streamed) onEvent({ type: 'text_delta', text });

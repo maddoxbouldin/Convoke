@@ -116,6 +116,26 @@ test('file activity confirms net changes including same-size writes, moves, and 
   assert.match(files[4].patch, /--- a\/remove\.txt\n\+\+\+ \/dev\/null/);
 });
 
+test('command activity counts new ancestor folders and omits existing folders', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-folders-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  await fs.mkdir(path.join(cwd, 'existing'));
+  const command = windows
+    ? "New-Item -ItemType Directory -Path 'existing/parent branch/one','existing/parent branch/two' -Force"
+    : "mkdir -p 'existing/parent branch/one' 'existing/parent branch/two'";
+  const events = [];
+  const options = { cwd, accessMode: 'full', onEvent: event => events.push(event) };
+  await runCommand({ command, reason }, options);
+  assert.equal(events.at(-1).status, 'succeeded');
+  assert.deepEqual(events.at(-1).files.toSorted((a, b) => a.path.localeCompare(b.path)),
+    ['existing/parent branch', 'existing/parent branch/one', 'existing/parent branch/two']
+      .map(path => ({ action: 'created', kind: 'directory', path })));
+
+  await runCommand({ command, reason }, options);
+  assert.equal(events.at(-1).status, 'succeeded');
+  assert.deepEqual(events.at(-1).files, []);
+});
+
 test('a declined command has no execution activity; a stopped command has a terminal event', async () => {
   const controller = new AbortController();
   const events = [];
@@ -138,10 +158,12 @@ test('file observations omit overlapping writers and links outside the workspace
   const outside = path.join(dir, 'external');
   await Promise.all([fs.mkdir(cwd), fs.mkdir(outside)]);
   await fs.symlink(outside, path.join(cwd, 'linked'), windows ? 'junction' : 'dir');
-  const first = await observeFiles(cwd, '', ['shared', 'linked/external.txt', '../external/external.txt', 'first']);
+  const first = await observeFiles(cwd, '', ['shared', 'linked/folder/external.txt', '../external/external.txt', 'first']);
   const second = await observeFiles(cwd, '', ['shared', 'second']);
   for (const name of ['shared', 'first', 'second']) await fs.writeFile(path.join(cwd, name), 'sample');
+  await fs.mkdir(path.join(outside, 'folder'));
   await fs.writeFile(path.join(outside, 'external.txt'), 'sample');
+  await fs.writeFile(path.join(outside, 'folder', 'external.txt'), 'sample');
   assert.deepEqual((await first()).map(({ path }) => path), ['first']);
   assert.deepEqual((await second()).map(({ path }) => path), ['second']);
 });

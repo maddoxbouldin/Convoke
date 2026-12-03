@@ -24,6 +24,8 @@ async function flushWindowsDesktop() {
 
 function createPcOverlay({ BrowserWindow, ipcMain, screen, globalShortcut, onStop, getAppearance = () => null,
   platform = process.platform, flushDesktop = flushWindowsDesktop, createSystemCursor = createWindowsCursor }) {
+  const mac = platform === 'darwin';
+  const shortcutLabel = option => `${mac ? '⌘' : 'Ctrl+'}${option.keyLabel}`;
   let active;
   let disposed = false;
   let captures = 0;
@@ -157,10 +159,9 @@ function createPcOverlay({ BrowserWindow, ipcMain, screen, globalShortcut, onSto
 
   function sendPresentation(view) {
     if (!view.ready || view.stopping) return;
-    const mac = process.platform === 'darwin';
     const shortcut = view.shortcut && {
       keys: `${mac ? 'Meta' : 'Control'}+${view.shortcut.keys}`,
-      label: `${mac ? '⌘' : 'Ctrl+'}${view.shortcut.keyLabel}`,
+      label: shortcutLabel(view.shortcut),
     };
     sendCursor(view, view.appearance);
     send(view.windows.get('stop'), { shortcut }, view.appearance);
@@ -271,6 +272,9 @@ function createPcOverlay({ BrowserWindow, ipcMain, screen, globalShortcut, onSto
     active = view;
     try {
       view.shortcut = registerShortcut(view);
+      if (!view.shortcut) {
+        throw new Error(`PC Control could not register a stop shortcut. Free ${shortcutOptions.map(shortcutLabel).join(' or ')} and try again.`);
+      }
       const positions = layout(display);
       const controlledLoads = surfaces.map(surface => {
         const window = makeWindow(surface, positions[surface], () => {

@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 const { canceled, endProcess } = require('./process');
 
 const aiderOption = {
@@ -15,7 +16,41 @@ const keyByProvider = {
   openrouter:'OPENROUTER_API_KEY', deepseek:'DEEPSEEK_API_KEY', groq:'GROQ_API_KEY', xai:'XAI_API_KEY'
 };
 const flags = ['--dry-run','--no-git','--no-auto-commits','--no-auto-lint','--no-auto-test','--no-suggest-shell-commands',
-  '--no-detect-urls','--no-analytics','--no-check-update','--no-show-release-notes','--no-restore-chat-history','--no-stream','--no-pretty'];
+  '--no-detect-urls','--no-analytics','--no-check-update','--no-show-release-notes','--no-stream','--no-pretty'];
+const historyName = '.aider.chat.history.md';
+const maxHistoryBytes = 16 * 1024 * 1024;
+const chatId = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+
+async function readNativeHistory(file) {
+  try {
+    const parent = await fs.lstat(path.dirname(file));
+    if (!parent.isDirectory()) throw new Error('The linked Aider history folder is unavailable.');
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.size > maxHistoryBytes) {
+      throw new Error('The linked Aider history is not a readable chat file.');
+    }
+    return await fs.readFile(file);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return Buffer.alloc(0);
+  }
+}
+
+async function saveNativeHistory(file, before, after, signal) {
+  const home = path.dirname(file);
+  const stage = path.join(home, randomUUID() + '.tmp');
+  await fs.mkdir(home, { recursive: true, mode: 0o700 });
+  if (!(await fs.lstat(home)).isDirectory()) throw new Error('The linked Aider history folder is unavailable.');
+  try {
+    await fs.writeFile(stage, after, { flag: 'wx', mode: 0o600 });
+    const latest = await readNativeHistory(file);
+    if (!before.equals(latest)) throw new Error('Aider history changed while this turn was running. Send the message again to continue from the latest history.');
+    signal.throwIfAborted();
+    await fs.rename(stage, file);
+  } finally {
+    await fs.rm(stage, { force: true });
+  }
+}
 
 function credential(model, env) {
   const match = typeof model === 'string' && model.match(/^([a-z0-9_]+)\/([a-z0-9][a-z0-9._:/-]{0,180})$/i);
@@ -100,29 +135,55 @@ function createAider({ locate = locateAider, environment = process.env } = {}) {
       const command = await locate();
       installed = true;
       const help = await session(command,null,AbortSignal.timeout(20000),s=>s.invoke(['--help']));
-      if (![...flags,'--message-file','--llm-history-file','--chat-mode'].every(f=>help.includes(f))) throw new Error('Update Aider to a version supporting ask-only operation.');
+      if (![...flags,'--no-restore-chat-history','--message-file','--llm-history-file','--chat-mode'].every(f=>help.includes(f))) throw new Error('Update Aider to a version supporting ask-only operation.');
       credential(model,environment);
       return { installed:true, authenticated:true, status:'ready', models:[{id:model,label:model,reasoningModes:[],isDefault:true}],
+        nativeSessions: help.includes('--chat-history-file') && help.includes('--restore-chat-history'),
         message:'Aider ask mode · provider key found in the environment.' };
     } catch (err) { return {installed,authenticated:false,status:'unavailable',models:[],message:err.message}; }
   }
-  async function runAider({model,prompt,signal,onEvent=()=>{}}) {
+  async function runAider({provider,model,prompt,signal,onEvent=()=>{},nativeSession}) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('Enter a message for Aider.');
     const key = credential(model,environment);
     const deadline = AbortSignal.timeout(540000);
     const lifetime = signal ? AbortSignal.any([signal,deadline]) : deadline;
     lifetime.throwIfAborted();
+    const id = nativeSession?.id ?? nativeSession?.conversationId;
+    if (nativeSession && (typeof id !== 'string' || !chatId.test(id) || id !== nativeSession.conversationId || !path.isAbsolute(nativeSession.root || ''))) {
+      throw new Error('Invalid linked Aider chat.');
+    }
+    const home = nativeSession && path.join(nativeSession.root,id);
+    const nativeFile = home && path.join(home,historyName);
+    const before = nativeFile && await readNativeHistory(nativeFile);
+    if (nativeSession?.id && !before.length) throw new Error('The linked Aider history could not be found.');
     return session(await locate(),key,lifetime,async s=>{
       const message = path.join(s.cwd,'message.txt'), history = path.join(s.cwd,'reply.log');
+      const stagedHistory = path.join(s.cwd,historyName);
       // --message-file uses the in-chat dispatcher. A fixed leading sentence makes slash and ! input literal.
       await fs.writeFile(message,'Answer the following user message.\n\n'+prompt,{mode:0o600});
+      if (nativeFile) await fs.writeFile(stagedHistory,before,{mode:0o600});
       await s.invoke(['--model',model,'--weak-model',model,'--chat-mode','ask',...flags,
+        before?.length ? '--restore-chat-history' : '--no-restore-chat-history',
+        ...(nativeFile ? ['--chat-history-file',stagedHistory] : []),
         '--map-tokens','0','--encoding','utf-8','--message-file',message,'--llm-history-file',history]);
       const stat = await fs.stat(history).catch(()=>null);
-      if (!stat || stat.size > 16*1024*1024) throw new Error('Aider returned no readable assistant response.');
+      if (!stat || stat.size > maxHistoryBytes) throw new Error('Aider returned no readable assistant response.');
       const text = readReply(await fs.readFile(history,'utf8'));
+      let commitNative;
+      if (nativeFile) {
+        const after = await readNativeHistory(stagedHistory);
+        if (after.length <= before.length || !after.subarray(0,before.length).equals(before)) {
+          throw new Error('Aider did not append this turn to its native chat history.');
+        }
+        let commit;
+        commitNative = () => commit ??= saveNativeHistory(nativeFile,before,after,lifetime).then(()=>{
+          onEvent({type:'native_session',provider,sessionId:id,home});
+        });
+        // The text MCP loop decides which reply is the final user-visible turn.
+        if (!nativeSession.deferCommit) await commitNative();
+      }
       onEvent({type:'text_delta',text});
-      return {text,usage:{}};
+      return {text,usage:{},...(nativeSession?.deferCommit && {commitNative})};
     });
   }
   return {discoverAider,runAider};

@@ -8,7 +8,7 @@ const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 
 const sources = {
-  codex: { homeEnv: 'CODEX_HOME', roots: [['sessions', 3], ['archived_sessions', 0]], records: /"type"\s*:\s*"(?:session_meta|message|user_message|agent_message)"/ },
+  codex: { homeEnv: 'CODEX_HOME', roots: [['sessions', 3], ['archived_sessions', 0]], records: /"type"\s*:\s*"(?:session_meta|turn_context|task_started|message|user_message|agent_message)"/ },
   claude: { homeEnv: 'CLAUDE_CONFIG_DIR', roots: [['projects', 1]], records: /"type"\s*:\s*"(?:user|assistant|custom-title|ai-title|summary)"/ },
 };
 const nativeIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -37,6 +37,10 @@ function idFor(providerId, nativeId) {
   return createHash('sha256').update(providerId + ':' + nativeId.toLowerCase()).digest('hex');
 }
 
+function historyVersion(file, stat) {
+  return createHash('sha256').update(JSON.stringify([file, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs])).digest('hex');
+}
+
 function isInside(root, file) {
   const relative = path.relative(root, file);
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
@@ -47,12 +51,12 @@ async function directoryEntries(directory) {
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
 }
 
-async function collectFiles(directory, depth, files) {
+async function collectFiles(directory, depth, files, matches = () => true) {
   const entries = await directoryEntries(directory);
   for (const entry of entries) {
     const file = path.join(directory, entry.name);
-    if (depth > 0 && entry.isDirectory()) await collectFiles(file, depth - 1, files);
-    if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push(file);
+    if (depth > 0 && entry.isDirectory()) await collectFiles(file, depth - 1, files, matches);
+    if (entry.isFile() && entry.name.endsWith('.jsonl') && matches(entry.name)) files.push(file);
   }
 }
 
@@ -161,6 +165,7 @@ async function codexIndex(home) {
 
 function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
   const catalog = new Map();
+  const linkedFiles = new Map();
   const pending = new Map();
   const managed = ['provider-workspace', 'Workspaces'].map(folder => path.resolve(dataDir, folder));
 
@@ -168,7 +173,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return typeof workdir === 'string' && path.isAbsolute(workdir) && managed.some(root => isInside(root, workdir));
   }
 
-  async function inspect(providerId, source, index) {
+  async function inspect(providerId, source, index, linkedId) {
     const { file, home } = source;
     const opened = await openHistory(file, home);
     if (!opened) return null;
@@ -176,23 +181,37 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     const end = Math.min(stat.size, headSize);
     const matcher = sources[providerId].records;
     let nativeId = path.basename(file).match(filenameIdPattern)?.[1];
+    let workspace;
     let startedAt;
     let first;
+    let forkedFrom;
+    let forkHasBaseHistory = false;
     const titles = {};
     try {
       for await (const record of records(handle, { end, complete: end === stat.size, matcher })) {
         if (providerId === 'codex') {
           const item = record.payload;
           if (record.type === 'session_meta') {
-            if (isManaged(item?.cwd) || item?.parent_thread_id || item?.source?.subagent || item?.thread_source === 'subagent' ||
-              /convoke/i.test(item?.originator || '') || /You are working in Convoke\./.test(item?.base_instructions || '')) return null;
-            if (typeof item?.id === 'string' && nativeIdPattern.test(item.id)) nativeId = item.id;
+            if (item?.parent_thread_id || item?.source?.subagent || item?.thread_source === 'subagent' ||
+              !linkedId && (isManaged(item?.cwd) || /convoke/i.test(item?.originator || '') ||
+                /You are working in Convoke\./.test(item?.base_instructions || ''))) return null;
+            if (typeof item?.id === 'string' && nativeIdPattern.test(item.id)) {
+              nativeId = item.id;
+              if (typeof item.forked_from_id === 'string' && nativeIdPattern.test(item.forked_from_id)) {
+                forkedFrom = item.forked_from_id;
+                forkHasBaseHistory = item.history_mode === 'paginated' && item.history_base?.thread_id === forkedFrom &&
+                  Number.isSafeInteger(item.forked_from_ordinal_exclusive) &&
+                  item.history_base.end_ordinal_exclusive === item.forked_from_ordinal_exclusive;
+              }
+            }
+            if (typeof item?.cwd === 'string' && path.isAbsolute(item.cwd)) workspace = item.cwd;
             startedAt = date(item?.timestamp || record.timestamp);
           }
-          if (record.type === 'response_item' && item?.role === 'developer' &&
+          if (!linkedId && record.type === 'response_item' && item?.role === 'developer' &&
             /You are working in Convoke\./.test(blockText(item.content, ['input_text', 'text']))) return null;
         } else {
-          if (record.isSidechain !== true && isManaged(record.cwd)) return null;
+          if (!linkedId && record.isSidechain !== true && isManaged(record.cwd)) return null;
+          if (!workspace && !record.isSidechain && typeof record.cwd === 'string' && path.isAbsolute(record.cwd)) workspace = record.cwd;
           if (typeof record.sessionId === 'string' && nativeIdPattern.test(record.sessionId)) nativeId ||= record.sessionId;
           Object.assign(titles, claudeTitle(record));
         }
@@ -206,23 +225,30 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
         }
       }
     } finally { await handle.close(); }
-    if (!nativeIdPattern.test(nativeId || '')) return null;
+    if (!nativeIdPattern.test(nativeId || '') || linkedId && nativeId.toLowerCase() !== linkedId) return null;
     const indexed = index.get(nativeId.toLowerCase());
-    const title = compact(indexed?.thread_name, 120) || titles.custom || titles.generated || compact(first?.text, 72);
+    const title = compact(indexed?.thread_name, 120) || titles.custom || titles.generated || compact(first?.text, 72) ||
+      (linkedId && forkedFrom ? 'Codex fork' : '');
     if (!title) return null;
-    return { ...source, id: idFor(providerId, nativeId), inode: stat.ino, device: stat.dev,
+    return { ...source, id: idFor(providerId, nativeId), nativeId, cwd: workspace, inode: stat.ino, device: stat.dev,
+      forkedFrom, forkHasBaseHistory,
       title, preview: compact(first?.text, 250), createdAt: startedAt || first?.createdAt || stat.mtime.toISOString(),
       updatedAt: date(indexed?.updated_at) || stat.mtime.toISOString() };
   }
 
-  async function scan(providerId) {
+  async function providerHome(providerId, reportedHome) {
     const source = sources[providerId];
     const defaultCwd = providerId === 'codex' ? path.resolve(dataDir, 'provider-workspace') : cwd;
-    const homeName = homes[providerId] || process.env[source.homeEnv] || path.join(os.homedir(), '.' + providerId);
-    const home = await fs.realpath(path.resolve(defaultCwd, homeName)).catch(error => {
+    const homeName = reportedHome || homes[providerId] || process.env[source.homeEnv] || path.join(os.homedir(), '.' + providerId);
+    return fs.realpath(path.resolve(defaultCwd, homeName)).catch(error => {
       if (error.code !== 'ENOENT') throw error;
       return null;
     });
+  }
+
+  async function scan(providerId) {
+    const source = sources[providerId];
+    const home = await providerHome(providerId);
     const found = new Map();
     let skipped = 0;
     if (!home) { catalog.set(providerId, found); return { conversations: [], skipped }; }
@@ -257,18 +283,28 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return pending.get(providerId);
   }
 
-  async function transcript(providerId, source) {
+  async function transcript(providerId, source, { retainNativeIds = false, includeVersion = false } = {}) {
     const opened = await openHistory(source.file, source.home);
     if (!opened) return null;
     const { handle, stat } = opened;
     const messages = [];
     const itemIds = new Set();
     let bytes = 0;
+    let model;
     try {
       if (stat.ino !== source.inode || stat.dev !== source.device) return null;
       for await (const record of records(handle, { end: stat.size, matcher: sources[providerId].records })) {
+        if (providerId === 'codex') {
+          if (record.type === 'turn_context') {
+            const selected = record.payload?.model;
+            model = typeof selected === 'string' && selected.length <= 300 ? selected.trim() || undefined : undefined;
+          } else if (record.type === 'event_msg' && record.payload?.type === 'task_started') {
+            model = undefined;
+          }
+        }
         const message = providerId === 'codex' ? codexMessage(record) : claudeMessage(record);
         if (!message || message.itemId && itemIds.has(message.itemId)) continue;
+        if (providerId === 'codex' && message.role === 'assistant' && model) message.model = model;
         if (message.itemId) itemIds.add(message.itemId);
         const size = Buffer.byteLength(message.text);
         if (size > maxMessageBytes || (bytes += size) > maxTranscriptBytes) return null;
@@ -277,12 +313,14 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     } finally { await handle.close(); }
     const recordedRoles = new Set(messages.filter(message => !message.fallback).map(message => message.role));
     const transcript = messages.filter(message => !message.fallback || !recordedRoles.has(message.role))
-      .map(({ role, text, createdAt, model }) => ({ role, text, createdAt: createdAt || source.createdAt, model }));
-    if (!transcript.some(message => message.role === 'user')) return null;
-    return { id: source.id, title: source.title, createdAt: source.createdAt, updatedAt: source.updatedAt, messages: transcript, bytes };
+      .map(({ role, text, createdAt, model, itemId }) => ({ role, text, createdAt: createdAt || source.createdAt, model,
+        ...(retainNativeIds && { itemId }) }));
+    if (!(retainNativeIds && source.forkedFrom) && !transcript.some(message => message.role === 'user')) return null;
+    return { id: source.id, title: source.title, createdAt: source.createdAt, updatedAt: source.updatedAt, messages: transcript, bytes,
+      ...(includeVersion && { version: historyVersion(source.file, stat) }) };
   }
 
-  async function read(providerId, ids, importedIds) {
+  async function read(providerId, ids, importedIds, { linkNative = false } = {}) {
     validate(providerId);
     if (!Array.isArray(ids) || ids.length > maxSelection || ids.some(id => typeof id !== 'string' || !importIdPattern.test(id))) {
       throw new Error('Choose up to ' + maxSelection + ' conversations from the import list.');
@@ -295,15 +333,97 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     for (const id of new Set(ids)) {
       if (importedIds.has(id)) { alreadyImportedIds.push(id); skipped += 1; continue; }
       const row = known?.get(id);
-      const item = row && await transcript(providerId, row).catch(() => null);
+      const item = row && await transcript(providerId, row, { retainNativeIds: linkNative }).catch(() => null);
       if (!item || bytes + item.bytes > maxBatchBytes) { skipped += 1; continue; }
       bytes += item.bytes;
-      conversations.push(item);
+      conversations.push({ ...item, ...(row.cwd && { cwd: row.cwd }),
+        ...(linkNative && { original: { id: row.nativeId, home: row.home, cwd: row.cwd } }) });
     }
     return { conversations, skipped, alreadyImportedIds };
   }
 
-  return { list, read };
+  async function original(providerId, id) {
+    validate(providerId);
+    if (typeof id !== 'string' || !importIdPattern.test(id)) throw new Error('Invalid source conversation.');
+    const source = catalog.get(providerId)?.get(id);
+    if (source) {
+      const titles = new Map([[source.nativeId.toLowerCase(), { thread_name: source.title }]]);
+      const current = await inspect(providerId, { file: source.file, home: source.home }, titles).catch(() => null);
+      if (current?.id === id && current.inode === source.inode && current.device === source.device) {
+        return { providerId, nativeId: current.nativeId, home: current.home, ...(current.cwd && { cwd: current.cwd }) };
+      }
+    }
+    // A restart empties the catalog, and archiving can move a genuine session.
+    await list(providerId);
+    const found = catalog.get(providerId)?.get(id);
+    if (found) return { providerId, nativeId: found.nativeId, home: found.home, ...(found.cwd && { cwd: found.cwd }) };
+    throw new Error('The original conversation is no longer available in this provider profile.');
+  }
+
+  async function linked(providerId, { id, home: reportedHome }, { after } = {}) {
+    if (providerId === 'copilot-cli') {
+      const { readCopilotHistory } = require('./providers/copilot-history');
+      return readCopilotHistory({ id, home: reportedHome || homes[providerId] }, { openHistory, records });
+    }
+    if (providerId === 'gemini-cli') {
+      const { readGeminiHistory } = require('./providers/gemini-history');
+      return readGeminiHistory({ id, home: reportedHome || homes[providerId] }, { openHistory, records });
+    }
+    if (providerId === 'aider-cli') {
+      const root = path.resolve(dataDir, 'Native', 'Aider');
+      if (typeof id !== 'string' || !nativeIdPattern.test(id) || typeof reportedHome !== 'string' ||
+          !path.isAbsolute(reportedHome) || !isInside(root, reportedHome) || path.basename(reportedHome) !== id) return null;
+      const file = path.join(reportedHome, '.aider.chat.history.md');
+      const opened = await openHistory(file, root).catch(() => null);
+      if (!opened) return null;
+      await opened.handle.close();
+      return { nativeId: id, home: reportedHome, cwd: reportedHome, file, messages: [] };
+    }
+    validate(providerId);
+    if (typeof id !== 'string' || !nativeIdPattern.test(id)) throw new Error('Invalid linked session.');
+    const nativeId = id.toLowerCase();
+    const home = await providerHome(providerId, reportedHome);
+    if (!home) return null;
+    const key = JSON.stringify([providerId, home, nativeId]);
+    const cached = linkedFiles.get(key);
+    const includeVersion = providerId === 'codex';
+    const read = async file => {
+      const source = await inspect(providerId, { file, home }, new Map(), nativeId).catch(() => null);
+      const result = source && await transcript(providerId, source, { retainNativeIds: true, includeVersion }).catch(() => null);
+      return result && { ...result, home, nativeId, cwd: source.cwd, file,
+        ...(source.forkHasBaseHistory && { historyBase: source.forkedFrom }) };
+    };
+    if (cached) {
+      if (includeVersion && typeof after === 'string') {
+        const opened = await openHistory(cached, home).catch(() => null);
+        if (opened) {
+          const version = historyVersion(cached, opened.stat);
+          await opened.handle.close();
+          if (version === after) return { unchanged: true, version };
+        }
+      }
+      const result = await read(cached);
+      if (result) return result;
+      linkedFiles.delete(key);
+    }
+    for (const [name, depth] of sources[providerId].roots) {
+      const directory = path.join(home, name);
+      if (!(await fs.lstat(directory).catch(() => null))?.isDirectory()) continue;
+      const files = [];
+      await collectFiles(directory, depth, files, file => file.toLowerCase().endsWith(nativeId + '.jsonl'));
+      for (const file of files) {
+        const result = await read(file);
+        if (result) {
+          linkedFiles.set(key, file);
+          if (linkedFiles.size > 256) linkedFiles.delete(linkedFiles.keys().next().value);
+          return result;
+        }
+      }
+    }
+    return null;
+  }
+
+  return { list, read, original, linked };
 }
 
 module.exports = { createProviderImport };

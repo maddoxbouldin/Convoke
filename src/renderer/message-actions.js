@@ -62,35 +62,40 @@ window.convokeMessageActions = (() => {
     return time;
   }
 
-  function confirmFork() {
-    let dialog = document.getElementById('fork-confirm-dialog');
-    if (!dialog) {
-      dialog = node('dialog', 'fork-confirm-dialog');
-      dialog.id = 'fork-confirm-dialog';
-      dialog.setAttribute('aria-labelledby', 'fork-confirm-title');
-      dialog.setAttribute('aria-describedby', 'fork-confirm-description');
-      const content = node('div', 'dialog-form');
-      const title = node('h2', '', 'Fork conversation?');
-      title.id = 'fork-confirm-title';
-      const description = node('p', 'fork-confirm-description', 'Start a new chat from this reply.');
-      description.id = 'fork-confirm-description';
-      const controls = node('div', 'dialog-actions');
-      const cancel = node('button', 'outline-button', 'Cancel');
-      cancel.type = 'button';
-      cancel.autofocus = true;
-      cancel.addEventListener('click', () => dialog.close('cancel'));
-      const confirm = node('button', 'primary-button', 'Fork chat');
-      confirm.type = 'button';
-      confirm.addEventListener('click', () => dialog.close('confirm'));
-      controls.append(cancel, confirm);
-      content.append(title, description, controls);
-      dialog.append(content);
-      document.body.append(dialog);
-    }
-    if (dialog.open) return Promise.resolve(false);
-    dialog.returnValue = '';
+  function confirmFork(editing = false) {
+    if (document.getElementById('fork-confirm-dialog')) return Promise.resolve(false);
+    const dialog = node('dialog', 'fork-confirm-dialog');
+    dialog.id = 'fork-confirm-dialog';
+    dialog.setAttribute('aria-labelledby', 'fork-confirm-title');
+    dialog.setAttribute('aria-describedby', 'fork-confirm-description');
+    const content = node('div', 'dialog-form');
+    const title = node('h2', '', editing ? 'Send edit in a new chat?' : 'Fork conversation?');
+    title.id = 'fork-confirm-title';
+    const description = node('p', 'fork-confirm-description', editing
+      ? 'Send the edited message in a new chat using the earlier context.' : 'Start a new chat from this reply.');
+    description.id = 'fork-confirm-description';
+    const controls = node('div', 'dialog-actions');
+    const cancel = node('button', 'outline-button', 'Cancel');
+    cancel.type = 'button';
+    cancel.autofocus = true;
+    const confirm = node('button', 'primary-button', editing ? 'Fork and send' : 'Fork chat');
+    confirm.type = 'button';
+    controls.append(cancel, confirm);
+    content.append(title, description, controls);
+    dialog.append(content);
+    document.body.append(dialog);
     return new Promise(resolve => {
-      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+      const finish = confirmed => {
+        dialog.close();
+        dialog.remove();
+        resolve(confirmed);
+      };
+      cancel.addEventListener('click', () => finish(false));
+      confirm.addEventListener('click', () => finish(true));
+      dialog.addEventListener('cancel', event => {
+        event.preventDefault();
+        finish(false);
+      });
       dialog.showModal();
     });
   }
@@ -252,7 +257,7 @@ window.convokeMessageActions = (() => {
     const tools = node('div', 'user-inline-editor-actions');
     const cancel = node('button', 'outline-button', 'Cancel');
     cancel.type = 'button';
-    const send = node('button', 'primary-button', 'Send');
+    const send = node('button', 'primary-button', 'Fork and send…');
     send.type = 'submit';
     const error = node('p', 'message-action-error');
     error.setAttribute('role', 'alert');
@@ -270,7 +275,7 @@ window.convokeMessageActions = (() => {
       const text = input.value.trim();
       send.disabled = editor.pending || !text || text === String(editor.message.text ?? '').trim();
       cancel.disabled = editor.pending;
-      send.textContent = editor.pending ? 'Sending…' : 'Send';
+      send.textContent = editor.pending ? 'Sending…' : 'Fork and send…';
       input.readOnly = editor.pending;
     };
     cancel.addEventListener('click', () => closeEditor(editor, true));
@@ -282,19 +287,21 @@ window.convokeMessageActions = (() => {
         event.preventDefault();
         closeEditor(editor, true);
       }
-      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
-        event.preventDefault();
-        if (!send.disabled) form.requestSubmit(send);
-      }
     });
     form.addEventListener('submit', async event => {
       event.preventDefault();
+      event.stopPropagation();
       if (send.disabled) return;
+      const text = input.value.trim();
       editor.pending = true;
       error.hidden = true;
       sync();
       try {
-        const result = await editor.onEdit(input.value.trim());
+        if (!await confirmFork(true)) {
+          input.focus({ preventScroll: true });
+          return;
+        }
+        const result = await editor.onEdit(text);
         if (result !== false) closeEditor(editor, false);
       } catch (failure) {
         error.textContent = errorText(failure);

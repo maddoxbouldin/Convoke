@@ -1,9 +1,10 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const { digest } = require('../native-conversations');
 const path = require('node:path');
 const os = require('node:os');
-const { locate, canceled } = require('./process');
+const { locate, usageCommands, canceled } = require('./process');
 const codex = require('./codex');
 const { runWithMcpText } = require('./mcp-text');
 const { withDesktopTools } = require('./desktop-tools');
@@ -99,21 +100,30 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     }
   }
 
+  async function subscriptionLimits(id) {
+    const signal = AbortSignal.timeout(60000);
+    let failure;
+    for await (const command of usageCommands(id)) {
+      let result;
+      try {
+        result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal });
+      } catch (error) {
+        const timedOut = signal.aborted || error.code === 'ETIMEDOUT' || error.killed === true;
+        result = { status: 'unavailable', windows: [], timedOut, message: timedOut
+          ? 'The CLI usage refresh timed out.' : `${labels[id]} could not read account limits. Try refreshing again.` };
+      }
+      if (result.status === 'ready') return { id, ...result };
+      if (!failure || failure.status === 'sign_in') failure = result;
+      if (signal.aborted || result.timedOut) break;
+    }
+    return { id, ...(failure || { windows: [], status: 'missing', message: `Install the ${labels[id]} CLI and refresh.` }) };
+  }
+
   async function usage({ onProvider } = {}) {
     if (pendingUsage) return pendingUsage;
     pendingUsage = (async () => {
       await fs.mkdir(privateCwd, { recursive: true });
-      const subscriptionUsage = Object.keys(adapters).map(id => checkProvider(id, async () => {
-        const signal = AbortSignal.timeout(60000);
-        try {
-          const command = commands.get(id) || await locate(id);
-          if (!command) return { id, windows: [], status: 'missing', message: 'CLI is not installed.' };
-          const result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal });
-          return { id, ...result };
-        } catch (err) {
-          return { id, windows: [], status: 'unavailable', timedOut: signal.aborted, message: signal.aborted ? 'The CLI usage refresh timed out.' : err.message };
-        }
-      }).then(row => {
+      const subscriptionUsage = Object.keys(adapters).map(id => checkProvider(id, () => subscriptionLimits(id)).then(row => {
         onProvider?.(row);
         return row;
       }));
@@ -125,8 +135,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     return pendingUsage;
   }
 
-  async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, onEvent = () => {},
-    accessMode = 'ask', toolsDisabled = false, approveAction, sessionInfo, attachments = [] }) {
+  async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
+    accessMode = 'ask', toolsDisabled = false, approveAction, sessionInfo, attachments = [], registerNativeSteer, nativeSession }) {
     if (reasoningMode === 'default') reasoningMode = '';
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A nonempty prompt is required.');
@@ -173,29 +183,71 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         supportsDesktopImages = await localModels?.supportsImageInput?.(provider, selected.id, runSignal) === true;
       }
       const managed = toolsDisabled ? search : withDesktopTools(search, {
-        dispatch: desktopDispatch, approveAction, conversationId: sessionInfo?.conversationId, signal: runSignal, provider, model: selected.id, cwd,
+        dispatch: desktopDispatch, approveAction, conversationId: sessionInfo?.conversationId, signal: runSignal, desktopTurnSignal,
+        provider, model: selected.id, cwd,
         modelLabel: selected.label, sessionInfo, agentLabel: sessionInfo?.agentLabel, agentId: sessionInfo?.agentId, onEvent,
         computerControl: computerEnabled ? computerControl : false, supportsDesktopImages, retainActivityScreenshot,
       });
       if (!Object.hasOwn(adapters, provider)) {
         const service = catalog.local ? localModels : connections;
         if (!service) throw new Error('Unsupported provider.');
-        const invoke = (text, receive, image) => service.run({ provider, model: selected.id, reasoningMode, prompt: text,
-          media: image ? [...(media || []), image] : media, signal: runSignal, onEvent: receive });
-        return managed ? await runWithMcpText({ prompt, signal: runSignal, onEvent, mcp: managed, run: invoke, supportsDesktopImages })
-          : await invoke(prompt, onEvent);
+        const directions = [];
+        const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(async entry => {
+          const delivered = await handler(entry);
+          if (delivered) directions.push(entry.text);
+          return delivered;
+        }));
+        const link = !toolsDisabled && !catalog.local && catalog.nativeSessions === true && nativeSession
+          ? { ...nativeSession } : null;
+        const directTools = link && catalog.kind === 'copilot-cli';
+        const stagedHistory = link && catalog.kind === 'aider-cli';
+        const nativeToolHistory = link && catalog.kind === 'gemini-cli';
+        const invoke = (text, receive, image, instructions) => {
+          const input = !link && directions.length ? text + '\n\nAdditional user instructions, in order\n' + JSON.stringify(directions) : text;
+          return service.run({ provider, model: selected.id, reasoningMode, prompt: input,
+            registerNativeSteer: rememberSteer, media: image ? [...(media || []), image] : media, signal: runSignal,
+            ...(directTools && { mcp: managed }),
+            ...(link && { nativeSession: { ...link, deferCommit: Boolean(stagedHistory),
+              instructions: [link.instructions, instructions].filter(Boolean).join('\n\n') } }),
+            onEvent(event) {
+              if (link && event.type === 'native_session') {
+                if (nativeToolHistory && link.id && event.sessionId !== link.id) throw new Error('Gemini opened a different conversation.');
+                link.id = event.sessionId;
+                link.home ??= event.home;
+                link.cwd ??= event.cwd;
+                receive({ ...event, inputHash: event.inputHash || digest(prompt.trim()) });
+              } else receive(event);
+            } });
+        };
+        const input = stagedHistory ? [link.instructions, 'Current user request\n' + prompt].filter(Boolean).join('\n\n') : prompt;
+        const result = managed && !directTools
+          ? await runWithMcpText({ prompt: input, signal: runSignal, onEvent, mcp: managed, run: invoke,
+            supportsDesktopImages, native: Boolean(nativeToolHistory) })
+          : await invoke(input, onEvent);
+        if (!stagedHistory) return result;
+        const { commitNative, ...reply } = result;
+        await commitNative?.();
+        return reply;
       }
-      const root = await realpath(toolsDisabled ? privateCwd : cwd || privateCwd);
+      const root = await realpath(toolsDisabled ? privateCwd : (provider === 'claude' && nativeSession?.cwd) || cwd || privateCwd);
       if (!(await fs.stat(root)).isDirectory()) throw new Error('The linked folder is unavailable.');
       const command = commands.get(provider) || await locate(provider);
       if (!command) throw new Error(`Install the ${labels[provider]} CLI and refresh.`);
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
-        cwd: root, privateCwd, signal: runSignal, onEvent, toolsDisabled, accessMode, approveAction, mcp: managed });
+        cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed, registerNativeSteer, nativeSession,
+        onEvent: event => onEvent(event.type === 'native_session' ? { ...event, inputHash: digest(prompt.trim()) } : event) });
     } finally {
       try { await mcpTurn?.close(); } finally { lifetime.abort(); }
     }
   }
-  return { list, run, usage, describe: (provider, { signal } = {}) => turnCatalog(provider, signal) };
+  async function forkCodex(options) {
+    const command = commands.get('codex') || await locate('codex');
+    if (!command) return null;
+    await fs.mkdir(privateCwd, { recursive: true });
+    return codex.forkNative(command, { ...options, privateCwd });
+  }
+
+  return { list, run, usage, forkCodex, describe: (provider, { signal } = {}) => turnCatalog(provider, signal) };
 }
 
 module.exports = { createProviders };

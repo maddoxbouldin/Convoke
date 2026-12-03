@@ -4,6 +4,8 @@ const { communicate } = require('./process');
 const { imageUrl } = require('../attachments');
 const { screenshotResult } = require('./screenshot-result');
 const { createReasoningFeed } = require('./reasoning');
+const { openNativeThread, forkNativeThread, toolDirectory } = require('./codex-session');
+const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
 const { reasoningModes, usageWindow, usageSummary, imageInputCapability } = require('./capabilities');
@@ -15,6 +17,7 @@ for (const feature of ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v
   args.push('-c', `features.${feature}=false`);
 }
 const loginMessage = 'Sign in with your ChatGPT account using codex login.';
+const activeNativeSessions = new Set();
 
 async function connect(command, options, work) {
   return communicate(command, args, options, async ({ ask, send }) => {
@@ -23,11 +26,11 @@ async function connect(command, options, work) {
       const id = ++seq;
       return ask(id, { id, method, params });
     };
-    await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
+    const initialized = await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
       capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
     const { account } = await call('account/read', { refreshToken: false });
-    return work(call, account);
+    return work(call, account, initialized?.codexHome);
   });
 }
 
@@ -82,6 +85,12 @@ async function accountUsage(command, options) {
   });
 }
 
+async function forkNative(command, options) {
+  if (activeNativeSessions.has(options.sourceId?.toLowerCase())) return null;
+  return connect(command, { cwd: options.privateCwd, signal: options.signal }, (call, _account, codexHome) =>
+    forkNativeThread(call, options, codexHome));
+}
+
 function normalizedUsage(raw) {
   const usage = {};
   if (!raw) return usage;
@@ -94,51 +103,84 @@ function normalizedUsage(raw) {
 }
 
 async function run(command, options) {
-  const { cwd, privateCwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled } = options;
+  const { cwd, privateCwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled, nativeSession } = options;
+  const hostCommandAvailable = commandAvailable(options);
   const dynamicTools = toolsDisabled ? [] : [...workspace.tools];
-  if (commandAvailable(options)) dynamicTools.push(commandTool);
+  if (hostCommandAvailable) dynamicTools.push(commandTool);
   const mcpTools = toolsDisabled ? [] : options.mcp?.tools || [];
   dynamicTools.push(...mcpTools);
   const reasoning = createReasoningFeed(onEvent);
   const messages = new Map();
   const pendingCommands = new Map();
   let usage = {};
+  let claimedSession;
+  let priorUsage;
   let threadId;
+  let activeTurnId;
+  let hostBridge;
+  let queuedMessages;
+  let releaseSteer;
+  let turnFinished = false;
   let resolveTurn;
   const completed = new Promise(resolve => { resolveTurn = resolve; });
+  function claimSession(id) {
+    const key = id.toLowerCase();
+    if (key === claimedSession) return;
+    if (activeNativeSessions.has(key)) throw new Error('This Codex chat is already running in Convoke.');
+    activeNativeSessions.add(key);
+    claimedSession = key;
+  }
   function message(id) {
     if (!messages.has(id)) messages.set(id, { text: '', phase: null });
     return messages.get(id);
   }
+  function executeHostTool(name, input, toolSignal) {
+    if (name === commandTool.name) return runCommand(input, { ...options, signal: toolSignal });
+    if (mcpTools.some(tool => tool.name === name)) return options.mcp.execute(name, input, toolSignal);
+    onEvent({ type: 'status', text: `Reading workspace · ${name}` });
+    return workspace.readWorkspace(cwd, name, input, file => {
+      onEvent({ type: 'workspace_file', path: file, tool: name });
+    });
+  }
   async function onMessage(msg, send) {
-    const p = msg.params || {};
+    let p = msg.params || {};
+    if (nativeSession && threadId && p.threadId === threadId) {
+      // The server can stream before replying to turn/start. Handle only
+      // messages from the turn it actually assigned to this request.
+      if (queuedMessages) { queuedMessages.push([msg, send]); return; }
+      const incomingTurn = p.turnId || p.turn?.id;
+      if (!activeTurnId || (incomingTurn && incomingTurn !== activeTurnId)) {
+        if (msg.id != null && msg.method) send({ id: msg.id, error: { code: -32601, message: 'This turn is unavailable in Convoke.' } });
+        return;
+      }
+    }
     if (msg.method === 'serverRequest/resolved' && p.threadId === threadId) {
       pendingCommands.get(p.requestId)?.abort();
       return;
     }
     if (msg.id != null && msg.method) {
+      if (nativeSession && !toolsDisabled && msg.method === 'item/tool/call' && threadId && p.threadId === threadId &&
+          !p.namespace && p.tool === toolDirectory.name) {
+        if (p.arguments?.name === undefined) {
+          send({ id: msg.id, result: { contentItems: [{ type: 'inputText', text: JSON.stringify(dynamicTools) }], success: true } });
+          return;
+        }
+        p = { ...p, tool: p.arguments.name, arguments: p.arguments.arguments || {} };
+      }
       if (msg.method === 'item/tool/call' && threadId && p.threadId === threadId && !p.namespace &&
           dynamicTools.some(tool => tool.name === p.tool)) {
         let success = true;
         let text;
         try {
-          if (p.tool === commandTool.name || mcpTools.some(tool => tool.name === p.tool)) {
-            if (pendingCommands.has(msg.id)) return;
-            const controller = new AbortController();
-            pendingCommands.set(msg.id, controller);
-            try {
-              const toolSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-              text = p.tool === commandTool.name ? await runCommand(p.arguments, { ...options, signal: toolSignal })
-                : await options.mcp.execute(p.tool, p.arguments, toolSignal);
-            } finally {
-              pendingCommands.delete(msg.id);
-            }
-          }
-          else {
-            onEvent({ type: 'status', text: `Reading workspace · ${p.tool}` });
-            text = await workspace.readWorkspace(cwd, p.tool, p.arguments, file => {
-              onEvent({ type: 'workspace_file', path: file, tool: p.tool });
-            });
+          if (pendingCommands.has(msg.id)) return;
+          const controller = new AbortController();
+          pendingCommands.set(msg.id, controller);
+          try {
+            const toolSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+            text = await executeHostTool(p.tool, p.arguments, toolSignal);
+            if (toolSignal.aborted) return;
+          } finally {
+            pendingCommands.delete(msg.id);
           }
         }
         catch (err) {
@@ -179,7 +221,16 @@ async function run(command, options) {
       item.text = text;
     }
     if (msg.method === 'thread/tokenUsage/updated') {
-      usage = normalizedUsage(p.tokenUsage?.total);
+      const total = normalizedUsage(p.tokenUsage?.total);
+      if (nativeSession?.id) {
+        // Totals cover the lifetime of a thread. The first update of this
+        // turn gives both the cumulative total and the latest model call.
+        const last = normalizedUsage(p.tokenUsage?.last);
+        priorUsage ??= Object.fromEntries(Object.entries(total).filter(([key]) => key in last)
+          .map(([key, count]) => [key, Math.max(0, count - last[key])]));
+        usage = Object.fromEntries(Object.entries(total).filter(([key]) => key in priorUsage)
+          .map(([key, count]) => [key, Math.max(0, count - priorUsage[key])]));
+      } else usage = total;
       if (Number.isSafeInteger(p.tokenUsage?.modelContextWindow)) {
         onEvent({ type: 'context_window', tokens: p.tokenUsage.modelContextWindow });
       }
@@ -187,31 +238,78 @@ async function run(command, options) {
     }
     if (msg.method === 'error' && p.willRetry) onEvent({ type: 'status', text: 'Codex is reconnecting.' });
     if (msg.method === 'model/rerouted') onEvent({ type: 'status', text: `Codex routed this request to ${p.toModel}.` });
-    if (msg.method === 'turn/completed') resolveTurn(p.turn);
+    if (msg.method === 'turn/completed') {
+      turnFinished = true;
+      releaseSteer?.();
+      resolveTurn(p.turn);
+    }
   }
   try {
-    return await connect(command, { cwd: privateCwd, signal, onMessage }, async (call, account) => {
+    if (typeof nativeSession?.id === 'string') claimSession(nativeSession.id);
+    if (nativeSession?.id && nativeSession.adopted && dynamicTools.length) {
+      hostBridge = await openCodexHostBridge({ tools: dynamicTools, signal, execute(name, input, toolSignal) {
+        if (!activeTurnId || turnFinished) throw new Error('This Convoke turn is unavailable.');
+        return executeHostTool(name, input, toolSignal);
+      } });
+    }
+    return await connect(command, { cwd: privateCwd, signal, onMessage, envOverrides: hostBridge?.envOverrides }, async (call, account, codexHome) => {
       if (account?.type !== 'chatgpt') throw new Error(loginMessage);
       // Config layers merge individual MCP server keys. Override each effective
       // entry before starting a thread so external user MCP tools cannot run.
       const { config } = await call('config/read', { cwd: privateCwd, includeLayers: false });
       const servers = Object.fromEntries(Object.keys(config.mcp_servers || {}).map(key => [key, { enabled: false }]));
-      const started = await call('thread/start', {
+      const hostCommandInstructions = hostCommandAvailable
+        ? ' The built-in Codex sandbox is read-only. Convoke provides a separate host tool, run_command, for file edits and other local commands in the working folder. ' +
+          'Convoke applies its access policy to that tool. If the user asks for file changes, use run_command to apply and verify the authorized changes. ' +
+          'Base any report that a write is blocked on the Convoke approval or host command result.'
+        : '';
+      const common = {
         cwd: privateCwd, model: model === 'default' ? null : model, modelProvider: 'openai',
-        allowProviderModelFallback: false, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only', environments: [],
-        selectedCapabilityRoots: [], dynamicTools, config: { mcp_servers: servers, web_search: 'disabled' },
+        approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: servers, web_search: 'disabled' },
         developerInstructions: toolsDisabled ? 'Respond using only the information provided in this request.' :
-          'You are working in Convoke. Use list_directory and read_text for files in the linked folder.' +
-          (commandAvailable(options) ? ' Use run_command for local development actions such as edits and network requests.' : '') +
+          (hostBridge ? `You are continuing a linked Codex conversation in Convoke. Use the ${hostBridge.name} MCP server for this turn’s Convoke tools. ` +
+            `Its workspace tools operate in ${JSON.stringify(cwd)}, even when the native Codex thread has a different working folder. ` :
+            'You are working in Convoke. ') + 'Use list_directory and read_text for files in the linked folder.' +
+          hostCommandInstructions +
           (dynamicTools.some(tool => tool.name === 'search_web') ? ' Use search_web to find current public sources.' : '') +
           (options.mcp?.computerInstructions ? ' ' + options.mcp.computerInstructions : '') +
           ' Return the requested answer directly.'
-      });
-      if (started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
+      };
+      if (nativeSession && !nativeSession.adopted && !toolsDisabled) common.developerInstructions +=
+        ' During Convoke turns, convoke_tools can list and call the tools currently available in Convoke.' +
+        (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
+      if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
+      const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge)
+        : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: true, environments: [],
+          selectedCapabilityRoots: [], dynamicTools });
+      if (!nativeSession && started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
       threadId = started.thread.id;
       onEvent({ type: 'status', text: `Connected to ${started.model || 'Codex'}.` });
-      await call('turn/start', { threadId, environments: [], summary: 'auto', serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
+      if (nativeSession) queuedMessages = [];
+      const startedTurn = await call('turn/start', { threadId, environments: [], summary: 'auto',
+        ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
+        serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
         input: [{ type: 'text', text: prompt, text_elements: [] }, ...(options.media ?? []).map(item => ({ type: 'image', url: imageUrl(item) }))] });
+      const expectedTurnId = startedTurn.turn?.id;
+      if (nativeSession) {
+        if (!expectedTurnId) throw new Error('Codex did not confirm the new turn.');
+        activeTurnId = expectedTurnId;
+        const queued = queuedMessages;
+        queuedMessages = undefined;
+        for (const [msg, send] of queued) await onMessage(msg, send);
+      }
+      if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text }) => {
+        if (turnFinished || signal?.aborted) return false;
+        try {
+          const reply = await call('turn/steer', { threadId, expectedTurnId, clientUserMessageId: id,
+            input: [{ type: 'text', text, text_elements: [] }] });
+          if (reply.turnId !== expectedTurnId) throw new Error('Unexpected Codex steering receipt.');
+          return true;
+        } catch (error) {
+          if (/no active turn|turn.*(?:mismatch|not active)|method not found/i.test(error.message)) return false;
+          throw error;
+        }
+      });
       const turn = await completed;
       if (turn.status !== 'completed') {
         throw Object.assign(new Error(turn.error?.message || `Codex turn ${turn.status}.`), { code: turn.error?.codexErrorInfo });
@@ -222,6 +320,11 @@ async function run(command, options) {
       return { text, usage };
     });
   } catch (err) { err.usage = usage; throw err; }
+  finally {
+    releaseSteer?.();
+    try { await hostBridge?.close(); }
+    finally { if (claimedSession) activeNativeSessions.delete(claimedSession); }
+  }
 }
 
-module.exports = { discover, run, normalizedUsage, accountUsage };
+module.exports = { discover, run, forkNative, normalizedUsage, accountUsage };

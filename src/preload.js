@@ -1,15 +1,16 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const methods = [
-  'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'createProject', 'renameProject', 'setConversationPinned',
-  'moveConversation', 'renameConversation', 'updateSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'chooseFolder',
-  'listProviderConversations', 'importProviderConversations',
-  'exportConversation', 'openExternal', 'copyText', 'transcribeAudio', 'readAloud', 'stopReadAloud',
-  'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow',
+  'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'setConversationPinned',
+  'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'chooseFolder',
+  'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'openOriginalConversation', 'syncNativeConversation', 'resumeQueue', 'removeQueuedMessage',
+  'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
+  'exportConversation', 'exportAllConversations', 'exportUsage', 'importUsage', 'openExternal', 'copyText', 'prepareDictation', 'transcribeAudio', 'readAloud', 'stopReadAloud',
+  'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow', 'editWindow',
   'getComputerControlState', 'stopComputerControl',
   'archiveConversation', 'deleteConversation', 'resolveActionApproval',
   'siteIcon',
-  'stageAttachment', 'discardAttachment', 'attachmentPreview', 'activityScreenshot',
+  'stageAttachment', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia',
   'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
   'providerOptions', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
   'gitStatus', 'gitDiff', 'createWorktree', 'pullRequest', 'mergeBranch', 'pushBranch', 'toolsState',

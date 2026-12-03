@@ -66,6 +66,30 @@ test('palette edits validate contrast before writing and support atomic changes 
   assert.equal(palette.blendScale('#ffffff', '#000000'), 1);
 });
 
+test('older profiles default to steering and can save queue as the follow-up behavior', t => {
+  const dataDir = sandbox(t);
+  fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ personalization: { tone: 'direct' } }));
+  const preferences = createPreferences({ dataDir });
+  assert.equal(preferences.get().personalization.followUpBehavior, 'steer');
+  preferences.update({ section: 'personalization', values: { followUpBehavior: 'queue' } });
+  assert.throws(() => preferences.update({ section: 'personalization', values: { followUpBehavior: 'other' } }), /follow-up behavior/);
+  const reopened = createPreferences({ dataDir });
+  assert.equal(reopened.get().personalization.followUpBehavior, 'queue');
+  assert.equal(reopened.get().personalization.tone, 'direct');
+});
+
+test('the chat list hides sub-agents by default and remembers the setting', t => {
+  const dataDir = sandbox(t);
+  fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ personalization: { tone: 'direct' } }));
+  const preferences = createPreferences({ dataDir });
+  assert.equal(preferences.get().personalization.showSidebarAgents, false);
+  preferences.update({ section: 'personalization', values: { showSidebarAgents: true } });
+  const reopened = createPreferences({ dataDir });
+  assert.equal(reopened.get().personalization.showSidebarAgents, true);
+  assert.equal(reopened.get().personalization.tone, 'direct');
+  assert.equal(reopened.update({ section: 'personalization', values: { showSidebarAgents: false } }).personalization.showSidebarAgents, false);
+});
+
 test('System permits a single override in the readable mode and legacy colors can be reset', t => {
   const dataDir = sandbox(t);
   fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({

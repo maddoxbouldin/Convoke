@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  function attach({ input, messages, onChange }) {
+  function attach({ input, messages, onChange, enabled = () => true }) {
     let history;
 
     function reset() {
@@ -24,7 +24,7 @@
     input.addEventListener('input', reset);
     input.addEventListener('keydown', event => {
       const older = event.key === 'ArrowUp';
-      if ((!older && event.key !== 'ArrowDown') || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      if (!enabled() || (!older && event.key !== 'ArrowDown') || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
           event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || input.readOnly || input.disabled) return;
 
       const caret = input.selectionStart;

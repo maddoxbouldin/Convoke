@@ -1,0 +1,35 @@
+.reply-media {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-block: .5rem;
+}
+.reply-media :is(img, video) {
+  display: block;
+  max-width: 100%;
+  max-height: min(62vh, 540px);
+  object-fit: contain;
+  border-radius: 8px;
+}
+.reply-media:has(> img, > .reply-media-preview) { max-width: 25%; }
+.reply-media img { max-height: min(15.5vh, 135px); }
+.reply-media-preview {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  cursor: zoom-in;
+}
+.reply-media-preview:focus-visible { outline-offset: 3px; }
+.reply-media-caption {
+  display: block;
+  margin-block-start: .25rem;
+  font-size: .85em;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.reply-media-unavailable .reply-media-caption::after {
+  content: " · Preview unavailable";
+}

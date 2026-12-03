@@ -21,30 +21,8 @@ async function installedCodexPackage() {
   } catch { return null; }
 }
 
-async function locate(provider) {
-  const explicit = process.env[`CONVOKE_${provider.toUpperCase()}_PATH`];
-  const filename = windows ? `${provider}.exe` : provider;
-  const folders = (process.env.PATH || '').split(path.delimiter)
-    .map(p => p.replace(/^"|"$/g, '')).filter(p => p && path.isAbsolute(p));
-  const local = process.env.LOCALAPPDATA;
-  const paths = [];
-  if (provider === 'codex') {
-    paths.push(process.env.CODEX_APP_RUNTIME_CLI_PATH);
-    if (!explicit && !paths[0]) paths.push(await installedCodexPackage());
-    if (local) paths.push(path.join(local, 'Programs/OpenAI/Codex/bin', filename));
-  }
-  paths.push(path.join(os.homedir(), '.local/bin', filename));
-  if (local) paths.push(path.join(local, 'Microsoft/WinGet/Links', filename));
-  for (const folder of folders) {
-    // Microsoft Store execution aliases can launch the GUI. Use the package's real CLI.
-    if (windows && /Microsoft[\\/]WindowsApps$/i.test(folder)) continue;
-    paths.push(path.join(folder, filename));
-    if (windows) {
-      paths.push(path.join(folder, 'node_modules', provider === 'codex'
-        ? '@openai/codex/bin/codex.js' : '@anthropic-ai/claude-code/cli.js'));
-    }
-  }
-  for (const candidate of explicit ? [explicit] : paths) {
+async function findCommand(paths) {
+  for (const candidate of paths) {
     if (!candidate || !path.isAbsolute(candidate)) continue;
     if (windows && !/\.(exe|[cm]?js)$/i.test(candidate)) continue;
     try {
@@ -56,6 +34,53 @@ async function locate(provider) {
     } catch { /* Try the next installation. */ }
   }
   return null;
+}
+
+async function bundledCodexCommand() {
+  return await findCommand([process.env.CODEX_APP_RUNTIME_CLI_PATH]) || findCommand([await installedCodexPackage()]);
+}
+
+async function standaloneCommand(provider) {
+  const filename = windows ? `${provider}.exe` : provider;
+  const folders = (process.env.PATH || '').split(path.delimiter)
+    .map(p => p.replace(/^"|"$/g, '')).filter(p => p && path.isAbsolute(p));
+  // A GUI process may have started before a CLI installer updated PATH.
+  if (windows && process.env.APPDATA) folders.push(path.join(process.env.APPDATA, 'npm'));
+  if (process.platform === 'darwin') folders.push('/opt/homebrew/bin', '/usr/local/bin');
+  const local = process.env.LOCALAPPDATA;
+  const paths = [];
+  if (provider === 'codex' && local) paths.push(path.join(local, 'Programs/OpenAI/Codex/bin', filename));
+  paths.push(path.join(os.homedir(), '.local/bin', filename));
+  if (local) paths.push(path.join(local, 'Microsoft/WinGet/Links', filename));
+  for (const folder of folders) {
+    // Microsoft Store execution aliases can launch the GUI. Use the package's real CLI.
+    if (windows && /Microsoft[\\/]WindowsApps$/i.test(folder)) continue;
+    paths.push(path.join(folder, filename));
+    if (windows) {
+      paths.push(path.join(folder, 'node_modules', provider === 'codex'
+        ? '@openai/codex/bin/codex.js' : '@anthropic-ai/claude-code/cli.js'));
+    }
+  }
+  return findCommand(paths);
+}
+
+async function locate(provider) {
+  const explicit = process.env[`CONVOKE_${provider.toUpperCase()}_PATH`];
+  if (explicit) return findCommand([explicit]);
+  if (provider === 'codex') {
+    const bundled = await bundledCodexCommand();
+    if (bundled) return bundled;
+  }
+  return standaloneCommand(provider);
+}
+
+async function* usageCommands(provider) {
+  const explicit = process.env[`CONVOKE_${provider.toUpperCase()}_PATH`];
+  const standalone = explicit ? await findCommand([explicit]) : await standaloneCommand(provider);
+  if (standalone) yield standalone;
+  if (explicit || provider !== 'codex') return;
+  const bundled = await bundledCodexCommand();
+  if (bundled && (!standalone || path.relative(standalone.prefix[0] || standalone.file, bundled.prefix[0] || bundled.file))) yield bundled;
 }
 
 function environment(command) {
@@ -130,7 +155,7 @@ async function communicate(command, args, { cwd, signal, onMessage, envOverrides
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error('Timed out waiting for the local CLI to respond.'));
+        reject(Object.assign(new Error('Timed out waiting for the local CLI to respond.'), { code: 'ETIMEDOUT' }));
       }, timeout);
       pending.set(id, {
         resolve: value => { clearTimeout(timer); resolve(value); },
@@ -191,4 +216,4 @@ async function communicate(command, args, { cwd, signal, onMessage, envOverrides
   }
 }
 
-module.exports = { locate, capture, communicate, canceled, endProcess, environment };
+module.exports = { locate, findCommand, usageCommands, capture, communicate, canceled, endProcess, environment };

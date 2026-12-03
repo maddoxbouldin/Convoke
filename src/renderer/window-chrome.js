@@ -4,7 +4,7 @@
   const api = window.convoke;
   if (!api?.getWindowState || !api.onWindowState || !api.minimizeWindow || !api.toggleWindowMaximize || !api.closeWindow) return;
 
-  const chrome = document.getElementById('window-chrome');
+  const controls = document.getElementById('window-controls');
   const minimize = document.getElementById('window-minimize');
   const maximize = document.getElementById('window-maximize');
   const close = document.getElementById('window-close');
@@ -69,5 +69,5 @@
     bind(stop, api.stopComputerControl);
     window.addEventListener('beforeunload', unsubscribeComputer, { once: true });
   }
-  chrome.hidden = false;
+  controls.hidden = false;
 })();

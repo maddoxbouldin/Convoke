@@ -79,6 +79,11 @@ window.convokeAgentTabs = (() => {
     return lane?.runs?.findLast(run => working.has(run.status));
   }
 
+  function busyAgent(tab) {
+    return Boolean(activeRun(tab?.lane) || tab?.reports?.some(({ run, agent }) =>
+      run.status === 'running' && agent.role === 'worker' && working.has(agent.status)));
+  }
+
   function buildTabs(conversation) {
     const mainRun = activeRun(conversation) ?? conversation?.runs?.at(-1);
     const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainRun?.status }]]);
@@ -548,6 +553,25 @@ window.convokeAgentTabs = (() => {
     showUnderline(tabElements.get(layout.selected)?.button);
   }
 
+  function readDraft(input) {
+    return {
+      text: input.value,
+      start: input.selectionStart,
+      end: input.selectionEnd,
+      direction: input.selectionDirection,
+      scrollTop: input.scrollTop,
+      scrollLeft: input.scrollLeft,
+    };
+  }
+
+  function writeDraft(input, draft) {
+    if (!draft) return;
+    input.value = draft.text;
+    input.setSelectionRange(draft.start, draft.end, draft.direction);
+    input.scrollTop = draft.scrollTop;
+    input.scrollLeft = draft.scrollLeft;
+  }
+
   function createAgentPane(id) {
     const section = make('section', 'agent-conversation');
     const transcript = make('div', 'agent-conversation-scroll');
@@ -559,11 +583,21 @@ window.convokeAgentTabs = (() => {
     error.hidden = true;
     error.setAttribute('role', 'alert');
     const form = make('form', 'composer agent-composer');
+    const editBanner = make('div', 'composer-queue-edit');
+    editBanner.hidden = true;
+    const editNotice = make('span', '', 'Editing queued message');
+    editNotice.setAttribute('role', 'status');
+    const cancelEdit = make('button', 'tool-button', 'Cancel');
+    cancelEdit.type = 'button';
+    cancelEdit.setAttribute('aria-label', 'Cancel queued message edit');
+    editBanner.append(editNotice, cancelEdit);
     const input = make('textarea');
     input.rows = 2;
     input.spellcheck = true;
     const toolbar = make('div', 'composer-toolbar');
     const description = make('span', 'agent-composer-model');
+    const modelText = make('span', 'agent-composer-model-name');
+    description.append(modelText);
     const send = action('Send message', 'arrow-up', 'send-button');
     send.type = 'submit';
     const stop = action('Stop current turn', 'stop', 'send-button stop-button');
@@ -579,23 +613,35 @@ window.convokeAgentTabs = (() => {
     tools.append(addAttachment);
     actions.append(description, speed, mic, send, stop);
     toolbar.append(tools, actions);
-    form.append(input, toolbar);
+    form.append(editBanner, input, toolbar);
     composerArea.append(error, form);
     transcript.append(composerArea);
     section.append(transcript);
 
     const key = JSON.stringify([chatKey, id]);
-    input.value = drafts.get(key) ?? '';
-    const record = { id, key, section, transcript, messages, input, description, speed, send, stop, mic, error, dictation: null, pending: false, cancelling: false, signature: '' };
+    writeDraft(input, drafts.get(key));
+    const record = { id, key, section, transcript, messages, input, description, modelText, speed, send, stop, mic, error,
+      addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '' };
+    record.work = window.convokeConversationWork.create();
+    record.queue = window.convokeFollowUpQueue.create({
+      onResume: () => context.onResumeQueue(id),
+      onRemove: messageId => context.onRemoveQueued(id, messageId),
+      onEdit: entry => beginQueueEdit(record, entry),
+      onSteer: messageId => steerQueuedMessage(record, messageId),
+      onError: error => showPaneError(record, error),
+    });
+    form.before(record.queue.box);
     record.attachments = window.convokeAttachments.attach({ input, button: addAttachment, key: () => key,
       onChange: () => syncComposer(record), onError: error => showPaneError(record, error) });
+    record.attachmentDraft = form.querySelector('.composer-attachments');
     record.slash = window.convokeSlashCommands.attach({
       input, form, commands: () => context.slashCommands(id),
+      enabled: () => !record.queueEdit,
       onOpen: () => context.onSlashOpen(),
       onError: error => showPaneError(record, error),
     });
     input.addEventListener('input', () => {
-      drafts.set(key, input.value);
+      if (!record.queueEdit) drafts.set(key, readDraft(input));
       syncComposer(record);
     });
     form.addEventListener('submit', event => {
@@ -603,13 +649,29 @@ window.convokeAgentTabs = (() => {
       void sendMessage(record);
     });
     input.addEventListener('keydown', event => {
-      if (window.convokeAppShortcuts?.matches('send', event)) {
+      if (record.queueEdit) {
+        if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          if (!record.queueEdit.saving) cancelQueueEdit(record, true);
+          return;
+        }
+        const enter = event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
+        if (enter || window.convokeAppShortcuts?.composerShortcut(event, busyAgent(tabs.get(id)))) {
+          event.preventDefault();
+          void saveQueueEdit(record);
+        }
+        return;
+      }
+      const followUpMode = window.convokeAppShortcuts?.composerShortcut(event, busyAgent(tabs.get(id)));
+      if (followUpMode) {
         event.preventDefault();
-        void sendMessage(record);
+        void sendMessage(record, followUpMode);
       }
     });
     record.history = window.convokeComposerHistory.attach({
       input,
+      enabled: () => !record.queueEdit,
       messages: () => {
         const lane = tabs.get(id)?.lane;
         if (!lane) return [];
@@ -624,6 +686,7 @@ window.convokeAgentTabs = (() => {
         syncComposer(record);
       },
     });
+    cancelEdit.addEventListener('click', () => cancelQueueEdit(record, true));
     stop.addEventListener('click', () => void cancelMessage(record));
     return record;
   }
@@ -631,12 +694,28 @@ window.convokeAgentTabs = (() => {
   function syncComposer(record) {
     const tab = tabs.get(record.id);
     const run = activeRun(tab?.lane);
+    const busy = busyAgent(tab);
+    const edit = record.queueEdit;
+    const awaitingReply = tab?.lane?.runs?.at(-1)?.status === 'waiting_for_input';
+    const label = tab?.label || 'sub-agent';
     const hasDraft = Boolean(record.input.value.trim()) || record.attachments.ids().length > 0 || record.dictation?.recording;
     const archived = context.conversation?.archived === true;
-    record.attachments.enabled(!archived && !record.pending);
-    record.send.disabled = archived || !hasDraft || record.attachments.busy || record.pending || !context.onSend;
-    record.mic.disabled = archived || !!run || record.pending;
-    record.send.hidden = Boolean(run);
+    record.editBanner.hidden = !edit;
+    record.cancelEdit.disabled = Boolean(edit?.saving);
+    record.input.readOnly = Boolean(edit?.claiming || edit?.saving);
+    record.input.placeholder = edit ? 'Edit queued message…'
+      : busy ? context.getFollowUpMode() === 'queue' ? 'Queue a follow-up…' : 'Steer ' + label + '…'
+      : awaitingReply ? 'Reply to the question…' : 'Message ' + label + '…';
+    record.input.setAttribute('aria-label', edit ? 'Edit queued message' : awaitingReply ? 'Reply to ' + label + '’s question' : 'Message ' + label);
+    record.attachments.enabled(!edit && !archived && !record.pending);
+    record.attachmentDraft.hidden = Boolean(edit);
+    record.addAttachment.hidden = Boolean(edit);
+    record.send.disabled = edit
+      ? archived || edit.claiming || edit.saving || (!record.input.value.trim() && !edit.hasAttachments) || !context.onEditQueue
+      : archived || !hasDraft || record.attachments.busy || record.pending || !context.onSend;
+    record.mic.disabled = Boolean(edit) || archived || busy || record.pending;
+    record.send.title = edit ? 'Save queued message' : context.composerSendLabel(busy);
+    record.send.setAttribute('aria-label', record.send.title);
     record.stop.hidden = !run;
     record.stop.disabled = record.cancelling || !context.onCancel;
   }
@@ -663,32 +742,151 @@ window.convokeAgentTabs = (() => {
     record.error.textContent = error?.message || (error ? String(error) : '');
   }
 
-  async function sendMessage(record) {
+  function refreshQueue(record) {
+    const tab = tabs.get(record.id);
+    const lane = tab?.lane;
+    if (!lane?.queuedMessages?.length) record.followUpReason = undefined;
+    record.queue.render(lane?.queuedMessages, lane?.queuePaused, record.followUpReason, {
+      canSteer: Boolean(context.onSteerQueue && busyAgent(tab) && !lane?.queuePaused && !context.conversation?.archived),
+      editingId: record.queueClaim?.id,
+    });
+  }
+
+  async function beginQueueEdit(record, entry) {
+    const { onBeginQueueEdit, onCancelQueueEdit, onEditQueue, conversation } = context;
+    if (!onBeginQueueEdit || !onCancelQueueEdit || !onEditQueue || conversation?.archived || record.pending) return;
+    if (record.queueClaim) throw new Error('Finish or cancel the current queued message edit first.');
+    if (record.dictation?.busy) throw new Error('Finish dictating before editing a queued message.');
+    const edit = {
+      id: entry.id, hasAttachments: Boolean(entry.attachments?.length), draft: readDraft(record.input),
+      release: () => onCancelQueueEdit(record.id, entry.id), claiming: true, saving: false,
+    };
+    record.queueEdit = edit;
+    record.queueClaim = edit;
+    record.input.value = entry.text ?? '';
+    record.input.setSelectionRange(record.input.value.length, record.input.value.length);
+    record.slash.reset();
+    showPaneError(record, null);
+    syncComposer(record);
+    refreshQueue(record);
+    record.input.focus({ preventScroll: true });
+    try {
+      await onBeginQueueEdit(record.id, entry.id);
+    } catch (error) {
+      record.queueClaim = null;
+      if (record.queueEdit === edit) {
+        restoreQueueDraft(record, true);
+        showPaneError(record, error);
+      }
+      return;
+    } finally {
+      edit.claiming = false;
+    }
+    if (record.queueEdit !== edit) {
+      await releaseQueueEdit(record, edit);
+      return;
+    }
+    syncComposer(record);
+    refreshQueue(record);
+  }
+
+  function restoreQueueDraft(record, focus) {
+    const edit = record.queueEdit;
+    record.queueEdit = null;
+    drafts.set(record.key, edit.draft);
+    writeDraft(record.input, edit.draft);
+    if (focus) {
+      showPaneError(record, null);
+      syncComposer(record);
+      refreshQueue(record);
+      record.input.focus({ preventScroll: true });
+    }
+    return edit;
+  }
+
+  async function releaseQueueEdit(record, edit) {
+    try {
+      await edit.release();
+    } catch (error) {
+      if (agentPanes.get(record.id) === record && layout.selected === record.id) showPaneError(record, error);
+    } finally {
+      record.queueClaim = null;
+      if (agentPanes.get(record.id) === record) refreshQueue(record);
+    }
+  }
+
+  function cancelQueueEdit(record, focus = false) {
+    if (!record.queueEdit) return;
+    const edit = restoreQueueDraft(record, focus);
+    if (!edit.claiming && !edit.saving) void releaseQueueEdit(record, edit);
+  }
+
+  async function saveQueueEdit(record) {
+    const edit = record.queueEdit;
+    const { onEditQueue, conversation } = context;
+    const text = record.input.value.trim();
+    if (!edit || edit.claiming || edit.saving || conversation?.archived || (!text && !edit.hasAttachments) || !onEditQueue) return;
+    edit.saving = true;
+    showPaneError(record, null);
+    syncComposer(record);
+    try {
+      await onEditQueue(record.id, edit.id, text);
+      record.queueClaim = null;
+      if (record.queueEdit === edit) restoreQueueDraft(record, true);
+    } catch (error) {
+      if (record.queueEdit !== edit) {
+        await releaseQueueEdit(record, edit);
+        return;
+      }
+      showPaneError(record, error);
+      record.input.focus({ preventScroll: true });
+    } finally {
+      edit.saving = false;
+      if (record.queueEdit === edit) syncComposer(record);
+    }
+  }
+
+  async function steerQueuedMessage(record, messageId) {
+    if (!context.onSteerQueue) return;
+    showPaneError(record, null);
+    const { followUpResult } = await context.onSteerQueue(record.id, messageId);
+    if (agentPanes.get(record.id) !== record) return;
+    record.followUpReason = followUpResult?.reason;
+    refreshQueue(record);
+  }
+
+  async function sendMessage(record, followUpMode = context.getFollowUpMode()) {
+    if (record.queueEdit) return saveQueueEdit(record);
     const voice = record.dictation;
     const send = context.onSend;
-    if ((!record.input.value.trim() && !voice?.recording && !record.attachments.ids().length) || record.attachments.busy || record.pending || activeRun(tabs.get(record.id)?.lane) || !send) return;
+    if (context.conversation?.archived || (!record.input.value.trim() && !voice?.recording && !record.attachments.ids().length) ||
+        record.attachments.busy || record.pending || !send) return;
     record.pending = true;
     showPaneError(record, null);
     syncComposer(record);
-    let sentDraft = '';
+    let sentDraft;
     try {
       if (voice?.busy) {
         try { await voice.finish(); }
         catch { return; } // The dictation controller displays active capture errors.
       }
       if (agentPanes.get(record.id) !== record || (voice && record.dictation !== voice)) return;
-      sentDraft = record.input.value;
-      const text = sentDraft.trim();
+      sentDraft = readDraft(record.input);
+      const text = sentDraft.text.trim();
       const attachmentIds = record.attachments.ids();
       if (!text && !attachmentIds.length) return;
       record.history.reset();
       record.input.value = '';
-      drafts.set(record.key, '');
-      await send(record.id, text, attachmentIds);
+      drafts.delete(record.key);
+      const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode);
+      if (agentPanes.get(record.id) === record) {
+        record.followUpReason = followUpResult?.reason;
+        refreshQueue(record);
+      }
       window.convokeAttachments.sent(record.key, attachmentIds);
     } catch (error) {
-      if (!record.input.value) {
-        record.input.value = sentDraft;
+      if (!record.input.value && sentDraft) {
+        writeDraft(record.input, sentDraft);
         drafts.set(record.key, sentDraft);
       }
       showPaneError(record, error);
@@ -713,7 +911,7 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  function makeResponse(tab, text, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt) {
+  function makeResponse(record, tab, text, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt) {
     const agent = reportAgent ?? run?.agents?.find(item => item.id === tab.id) ?? run?.agents?.[0];
     const status = reportAgent?.status ?? run?.status;
     const article = make('article', 'message assistant');
@@ -751,10 +949,29 @@ window.convokeAgentTabs = (() => {
       if (statusIcon) prompt.prepend(statusIcon);
       article.append(prompt);
     }
+    if (run && finished.has(status)) {
+      const work = record.work.renderTurn?.(activityKey, { run, agentId: tab.id, text }, context);
+      if (work) article.append(work);
+    }
 
     const activity = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
-      text, openSource: context.openSource, formatMarkup: context.formatMarkup });
+      text, openSource: context.openSource, formatMarkup: context.formatMarkup,
+      formatAnswer: text => context.formatReplyMarkup(text,
+        { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id }) });
     if (activity) article.append(activity);
+    const answerQuestion = context.onAnswerQuestion;
+    if (awaitingReply && sourceMessage?.question && answerQuestion && !context.conversation?.archived) {
+      const choices = window.convokeAgentQuestion?.render({
+        question: sourceMessage.question,
+        onAnswer: text => answerQuestion(tab.id, run.id, text),
+        onError: error => {
+          if (agentPanes.get(tab.id) === record) showPaneError(record, error);
+        },
+      });
+      if (choices) article.append(choices);
+    }
+    const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id));
+    if (checklist) article.append(checklist);
     const error = agent?.error ?? (reviewing ? undefined : run?.error);
     if (error) article.append(make('p', 'message-failure', error));
     if (liveStatus && !error) article.append(window.convokeResponseStatus.render(liveStatus, statusIcon));
@@ -789,7 +1006,7 @@ window.convokeAgentTabs = (() => {
     return article;
   }
 
-  function reportRows(tab, report) {
+  function reportRows(record, tab, report) {
     const { run, agent } = report;
     const events = (run.events ?? []).filter(event => event.agentId === agent.id);
     const assignments = events.filter(event => event.type === 'agent_assignment' && event.senderAgentId === 'lead' && event.text?.trim());
@@ -805,7 +1022,7 @@ window.convokeAgentTabs = (() => {
     const lastActivity = events.findLast(event => event.type === 'provider_call_finished' || event.type === 'text_delta' ||
       event.type === 'agent_status' && finished.has(event.status));
     const at = lastActivity?.updatedAt ?? lastActivity?.at ?? run.finishedAt ?? assignments.at(-1)?.at ?? run.createdAt;
-    rows.push({ at, model: agent, node: makeResponse(tab, agent.text, run, agent, null, at) });
+    rows.push({ at, model: agent, node: makeResponse(record, tab, agent.text, run, agent, null, at) });
     return rows;
   }
 
@@ -813,10 +1030,7 @@ window.convokeAgentTabs = (() => {
     const { lane, reports = [] } = tab;
     const messages = lane?.messages ?? [];
     const runs = lane?.runs ?? [];
-    const awaitingReply = runs.at(-1)?.status === 'waiting_for_input';
     record.section.querySelector('.agent-composer-area').hidden = tab.role === 'reviewer';
-    record.input.placeholder = awaitingReply ? 'Reply to the question…' : 'Message ' + tab.label + '…';
-    record.input.setAttribute('aria-label', awaitingReply ? 'Reply to ' + tab.label + '’s question' : 'Message ' + tab.label);
     const settings = context.conversation?.settings;
     const configured = settings?.workers?.find(worker => worker.id === tab.id);
     const latestReport = reports.at(-1)?.agent;
@@ -825,14 +1039,19 @@ window.convokeAgentTabs = (() => {
     const selection = !configured && speedOverride && speedOverride.provider === model.provider && speedOverride.model === model.model
       ? { ...model, serviceTier: speedOverride.serviceTier } : model;
     const modelDescription = context.describeAgentModel(selection);
-    if (record.description.textContent !== modelDescription) {
-      record.description.textContent = modelDescription;
+    if (record.modelText.textContent !== modelDescription) {
+      record.modelText.textContent = modelDescription;
       record.description.title = modelDescription;
+    }
+    if (record.modelProvider !== selection.provider) {
+      record.modelProvider = selection.provider;
+      record.description.replaceChildren(...(selection.provider ? [context.providerIcon(selection.provider)] : []), record.modelText);
     }
     context.renderAgentSpeed?.(record.speed, selection);
     syncComposer(record);
+    refreshQueue(record);
     record.slash.refresh();
-    const signature = JSON.stringify([tab.label, tab.provider, messages, runs,
+    const signature = JSON.stringify([context.conversation?.archived, tab.label, tab.provider, messages, runs,
       reports.map(({ agent, run }) => [agent.status, agent.text, agent.label, agent.provider, agent.model, agent.reasoningMode, agent.usage, agent.instructions, agent.error,
         run.id, run.status, run.error, run.createdAt, run.finishedAt, window.convokeResponseStatus.label(run, tab.id, agent.status),
         run.events?.filter(event => event.agentId === tab.id)])]);
@@ -841,8 +1060,9 @@ window.convokeAgentTabs = (() => {
 
     const byRun = new Map(runs.map(run => [run.id, run]));
     const replied = new Set(messages.filter(message => message.role === 'assistant').map(message => message.runId));
+    const lastUserByRun = new Map(messages.filter(message => message.role === 'user').map(message => [message.runId, message]));
     const shouldFollow = record.transcript.scrollHeight - record.transcript.scrollTop - record.transcript.clientHeight < 85;
-    const rows = reports.flatMap(report => reportRows(tab, report));
+    const rows = reports.flatMap(report => reportRows(record, tab, report));
     for (const message of messages) {
       const run = byRun.get(message.runId);
       if (message.role === 'user') {
@@ -853,12 +1073,12 @@ window.convokeAgentTabs = (() => {
           key: JSON.stringify([chatKey, tab.id, message.id]),
           onEdit: edit ? text => edit(tab.id, message.id, text) : null,
         }) });
-        if (run && !replied.has(run.id)) {
+        if (run && !replied.has(run.id) && lastUserByRun.get(run.id) === message) {
           const agent = run.agents?.find(item => item.id === tab.id) ?? run.agents?.[0];
-          rows.push({ at: run.finishedAt ?? message.createdAt, model, node: makeResponse(tab, agent?.text, run) });
+          rows.push({ at: run.finishedAt ?? message.createdAt, model, node: makeResponse(record, tab, agent?.text, run) });
         }
       } else if (message.role === 'assistant') {
-        rows.push({ at: message.createdAt, model: run?.model, node: makeResponse(tab, message.text, run, null, message) });
+        rows.push({ at: message.createdAt, model: run?.model, node: makeResponse(record, tab, message.text, run, null, message) });
       }
     }
     const children = [];
@@ -880,6 +1100,11 @@ window.convokeAgentTabs = (() => {
   }
 
   function paint() {
+    for (const [id, record] of agentPanes) {
+      if (record.queueEdit && (layout.selected !== id || context.conversation?.archived || tabs.get(id)?.role === 'reviewer')) {
+        cancelQueueEdit(record);
+      }
+    }
     const workbench = window.convokeWorkbench;
     workbench?.setDockedTools(layout.tools, chatKey);
     paintTabBar();
@@ -972,6 +1197,7 @@ window.convokeAgentTabs = (() => {
     const changedChat = !layout || chatKey !== nextKey;
     if (changedChat) {
       for (const record of agentPanes.values()) {
+        if (record.queueEdit) cancelQueueEdit(record);
         disposeDictation(record);
         record.section.remove();
       }

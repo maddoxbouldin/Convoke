@@ -19,6 +19,7 @@
 .model-divider { display: flex; align-items: center; justify-content: center; gap: .45em; margin: 18px auto; width: 100%; color: var(--muted); font-size: 12px; }
 .model-divider::before, .model-divider::after { content: ''; flex: 1; height: 1px; background: var(--border); }
 .model-divider svg, .model-speed-control svg { width: 14px; height: 14px; flex: none; }
+.message-context-note { margin: 4px 0 8px; color: var(--dim); font-size: 12px; }
 .model-speed-control { position: relative; display: inline-flex; align-items: center; gap: 4px; }
 .model-speed-control[hidden] { display: none; }
 .model-speed-control.model-fast .speed-dropdown { color: light-dark(#2363a6, #80baff); }

@@ -83,6 +83,7 @@
 .cvu-limit-row { display: grid; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
 .cvu-limit-provider { margin: 0; font-size: 13px; font-weight: 650; }
 .cvu-limit-values { display: grid; gap: 11px; color: var(--dim); }
+.cvu-limit-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); }
 .cvu-limit-item { display: grid; gap: 5px; min-width: 0; }
 .cvu-limit-header { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
 .cvu-limit-period { display: grid; min-width: 0; gap: 1px; }

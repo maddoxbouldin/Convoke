@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data: convoke-media:; media-src 'self' convoke-media:; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Convoke</title>
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./workspace.css">
@@ -26,6 +26,9 @@
   <link rel="stylesheet" href="./settings-fonts.css">
   <link rel="stylesheet" href="./settings-analytics.css">
   <link rel="stylesheet" href="./response-activity.css">
+  <link rel="stylesheet" href="./agent-question.css">
+  <link rel="stylesheet" href="./checklist.css">
+  <link rel="stylesheet" href="./reply-media.css">
   <link rel="stylesheet" href="./attachments.css">
   <link rel="stylesheet" href="./image-viewer.css">
   <link rel="stylesheet" href="./menu-controls.css">
@@ -110,14 +113,27 @@
     <symbol id="i-window-restore" viewBox="0 0 16 16"><path d="M6 5V3h7v7h-2M3 6h7v7H3z"/></symbol>
     <symbol id="i-window-close" viewBox="0 0 16 16"><path d="m3.5 3.5 9 9m0-9-9 9"/></symbol>
   </svg>
-  <header class="window-chrome" id="window-chrome" aria-label="Convoke window" hidden>
-    <div class="window-caption"><svg aria-hidden="true"><use href="#i-mark"></use></svg><span>Convoke</span></div>
+  <header class="window-chrome" aria-label="Convoke window">
+    <nav class="application-menu" id="application-menu" aria-label="Application menu">
+      <div class="application-menu-anchor">
+        <button class="application-menu-trigger" id="file-menu-button" type="button" data-application-menu="file" aria-haspopup="menu" aria-expanded="false" aria-controls="file-menu">File</button>
+        <div class="popover application-menu-popover" id="file-menu" role="menu" aria-labelledby="file-menu-button" hidden></div>
+      </div>
+      <div class="application-menu-anchor">
+        <button class="application-menu-trigger" id="edit-menu-button" type="button" data-application-menu="edit" aria-haspopup="menu" aria-expanded="false" aria-controls="edit-menu">Edit</button>
+        <div class="popover application-menu-popover" id="edit-menu" role="menu" aria-labelledby="edit-menu-button" hidden></div>
+      </div>
+      <div class="application-menu-anchor">
+        <button class="application-menu-trigger" id="view-menu-button" type="button" data-application-menu="view" aria-haspopup="menu" aria-expanded="false" aria-controls="view-menu">View</button>
+        <div class="popover application-menu-popover" id="view-menu" role="menu" aria-labelledby="view-menu-button" hidden></div>
+      </div>
+    </nav>
     <div class="window-computer-use" id="window-computer-use" hidden>
       <svg aria-hidden="true"><use href="#i-computer"></use></svg>
       <span class="window-computer-status" id="window-computer-status" role="status"></span>
       <button class="window-computer-stop" id="window-computer-stop" type="button" aria-label="Stop Computer Use">Stop</button>
     </div>
-    <div class="window-controls" role="group" aria-label="Window controls">
+    <div class="window-controls" id="window-controls" role="group" aria-label="Window controls" hidden>
       <button class="window-control" id="window-minimize" type="button" title="Minimize window" aria-label="Minimize window"><svg aria-hidden="true"><use href="#i-window-minimize"></use></svg></button>
       <button class="window-control" id="window-maximize" type="button" title="Maximize window" aria-label="Maximize window"><svg aria-hidden="true"><use href="#i-window-maximize"></use></svg></button>
       <button class="window-control window-control-close" id="window-close" type="button" title="Close window" aria-label="Close window"><svg aria-hidden="true"><use href="#i-window-close"></use></svg></button>
@@ -127,7 +143,6 @@
     <header class="workspace-header">
       <div class="workspace-heading">
         <button class="icon-button show-sidebar" id="show-sidebar" type="button" title="Show sidebar" aria-label="Show sidebar"><svg><use href="#i-sidebar"></use></svg></button>
-        <div class="breadcrumbs" id="breadcrumbs"><span class="current-title">New chat</span></div>
       </div>
       <div class="workspace-header-actions">
         <button class="outline-button live-room-button" id="live-room-button" type="button" aria-haspopup="dialog" aria-controls="live-room-dialog" hidden><svg aria-hidden="true"><use href="#i-agents"></use></svg><span>Live room</span></button>
@@ -176,7 +191,10 @@
       <section id="settings-view" aria-label="Settings" hidden></section>
       <div class="workspace-body">
         <div class="chat-deck" id="chat-deck" data-pane-count="1">
-          <div class="chat-tabs" id="agent-tabs" role="tablist" aria-label="Agent conversations" aria-multiselectable="true"></div>
+          <header class="chat-header">
+            <div class="breadcrumbs" id="breadcrumbs"><span class="current-title">New chat</span></div>
+            <div class="chat-tabs" id="agent-tabs" role="tablist" aria-label="Agent conversations" aria-multiselectable="true"></div>
+          </header>
           <section id="action-approval-tray" class="action-approval-tray" aria-label="Action approvals" hidden></section>
           <div class="chat-pane-area">
             <div class="chat-panes" id="chat-panes">
@@ -316,13 +334,28 @@
   <dialog id="usage-dialog" aria-labelledby="usage-heading"></dialog>
   <dialog id="provider-connections-dialog" aria-labelledby="provider-connections-heading"></dialog>
   <dialog id="action-approval-dialog" class="action-approval-dialog" aria-labelledby="action-approval-title"></dialog>
+  <dialog id="access-timing-dialog" class="access-timing-dialog" aria-labelledby="access-timing-title" aria-describedby="access-timing-detail">
+    <form method="dialog" class="dialog-form">
+      <h2 id="access-timing-title">Would you like to apply these permissions immediately?</h2>
+      <p id="access-timing-detail">Apply the change to active and future turns across your chats, or save it for future turns only.</p>
+      <div class="dialog-actions">
+        <button value="cancel" class="outline-button">Cancel</button>
+        <button value="future" class="outline-button" autofocus>Future turns only</button>
+        <button value="now" class="primary-button">Apply now</button>
+      </div>
+    </form>
+  </dialog>
   <dialog class="agent-work-dialog" id="agent-compare-dialog" aria-labelledby="agent-work-heading"></dialog>
   <script src="./menu-controls.js" defer></script>
   <script src="./markdown.js" defer></script>
+  <script src="./reply-media.js" defer></script>
   <script src="./pickers.js" defer></script>
   <script src="./slash-commands.js" defer></script>
   <script src="./composer-history.js" defer></script>
+  <script src="./follow-up-queue.js" defer></script>
   <script src="./provider-import.js" defer></script>
+  <script src="./conversation-export.js" defer></script>
+  <script src="./usage-data.js" defer></script>
   <script src="./usage.js" defer></script>
   <script src="./provider-connections.js" defer></script>
   <script src="./tab-underline.js" defer></script>
@@ -346,6 +379,9 @@
   <script src="./settings.js" defer></script>
   <script src="./streaming-text.js" defer></script>
   <script src="./response-activity.js" defer></script>
+  <script src="./checklist.js" defer></script>
+  <script src="./conversation-work.js" defer></script>
+  <script src="./agent-question.js" defer></script>
   <script src="./response-status.js" defer></script>
   <script src="./image-viewer.js" defer></script>
   <script src="./attachments.js" defer></script>
@@ -438,6 +474,7 @@
   </dialog>
   <script src="./live-room.js" defer></script>
   <script src="./sidebar-resize.js" defer></script>
+  <script src="./application-menu.js" defer></script>
   <script src="./notifications.js" defer></script>
   <script src="./app.js" defer></script>
 </body>

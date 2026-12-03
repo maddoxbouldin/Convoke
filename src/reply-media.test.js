@@ -1,0 +1,129 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { createReplyMedia, containsReplyMediaReference } = require('./reply-media');
+const { createSessionStore } = require('./session-store');
+const { createWorkspace } = require('./workspace');
+
+async function temporaryDirectory(t) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-reply-media-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+test('reply media recognizes the exact assistant Markdown reference including escaped Codex paths', () => {
+  const reference = 'E:/Unreal Projects/Wendigo/Saved/Screenshots/tower-review.jpg';
+  const normal = `![Tower review](<${reference}>)`;
+  const escaped = String.raw`![Tower review]\(\<${reference.replace('.jpg', '\\.jpg')}>\)`;
+  for (const text of [normal, escaped, `> **${normal}**`]) assert.equal(containsReplyMediaReference(text, reference), true);
+  for (const text of [reference, '`' + normal + '`', '```md\n' + escaped + '\n```', `![Tower review](<${reference}.webp>)`]) {
+    assert.equal(containsReplyMediaReference(text, reference), false);
+  }
+});
+
+test('reply media is restricted to the recorded run and agent workspace', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const project = path.join(dataDir, 'project');
+  const checkout = path.join(dataDir, 'worker-checkout');
+  const outside = path.join(dataDir, 'outside');
+  await Promise.all([project, checkout, outside].map(folder => fs.mkdir(folder)));
+  const filename = 'diagram 1.png';
+  const pngHeader = Buffer.from('89504e470d0a1a0a', 'hex');
+  const projectImage = Buffer.concat([pngHeader, Buffer.from('project')]);
+  const workerImage = Buffer.concat([pngHeader, Buffer.from('worker')]);
+  const outsideImage = path.join(outside, filename);
+  const restricted = [outsideImage, '../outside/' + filename, 'linked/' + filename, 'misleading.png', 'unsupported.svg',
+    'https://example.invalid/diagram.png', 'data:image/png;base64,AA', 'diagram%ZZ.png', 'diagram%00.png'];
+  const workerReference = pathToFileURL(path.join(checkout, filename)).href;
+  const reply = references => references.map(reference => `![Diagram](<${reference}>)`).join('\n');
+  await Promise.all([
+    fs.writeFile(path.join(project, filename), projectImage),
+    fs.writeFile(path.join(checkout, filename), workerImage),
+    fs.writeFile(outsideImage, pngHeader),
+    fs.writeFile(path.join(project, 'unreferenced.png'), pngHeader),
+    fs.writeFile(path.join(project, 'misleading.png'), 'not image bytes'),
+    fs.writeFile(path.join(project, 'unsupported.svg'), '<svg/>'),
+    fs.symlink(outside, path.join(project, 'linked'), process.platform === 'win32' ? 'junction' : 'dir'),
+  ]);
+  const store = createSessionStore(dataDir);
+  const saved = store.load();
+  saved.projects.push({ id: 'project', folder: project });
+  saved.conversations.push({ id: 'chat', projectId: 'project', messages: [], runs: [{
+    id: 'run', status: 'completed', agents: [
+      { id: 'lead', role: 'lead', text: reply(['diagram%201.png', ...restricted]) },
+      { id: 'worker', role: 'worker', text: reply([workerReference]) },
+      { id: 'reviewer', role: 'reviewer', text: reply(['diagram%201.png']) },
+    ],
+    events: [{ type: 'provider_call_started', phase: 'worker', agentId: 'worker', cwd: checkout }],
+  }] });
+  store.save(saved);
+  const workspace = createWorkspace({ store, dataDir });
+  const media = createReplyMedia({ directory: workspace.replyMediaDirectory });
+  const scope = { id: 'chat', runId: 'run', agentId: 'lead' };
+  const lead = await media.resolve({ ...scope, reference: 'diagram%201.png' });
+  const worker = await media.resolve({ ...scope, agentId: 'worker', reference: workerReference });
+  assert.equal(lead.mime, 'image/png');
+  assert.equal(lead.name, filename);
+  assert.match(lead.url, /^convoke-media:\/\/file\/[\da-f-]{36}$/);
+  assert.deepEqual(Buffer.from(await (await media.serve(new Request(lead.url))).arrayBuffer()), projectImage);
+  assert.deepEqual(Buffer.from(await (await media.serve(new Request(worker.url))).arrayBuffer()), workerImage);
+
+  for (const reference of [...restricted, 'unreferenced.png']) {
+    assert.equal(await media.resolve({ ...scope, reference }), null, reference);
+  }
+  assert.equal(await media.resolve({ ...scope, agentId: 'worker', reference: 'diagram%201.png' }), null);
+  for (const override of [{ id: 'another-chat' }, { runId: 'another-run' }, { agentId: 'unknown' }, { agentId: 'reviewer' }]) {
+    assert.equal(await media.resolve({ ...scope, reference: 'diagram%201.png', ...override }), null);
+  }
+  await fs.writeFile(path.join(project, filename), 'replacement with invalid image bytes');
+  assert.equal((await media.serve(new Request(lead.url))).status, 404);
+});
+
+test('reply media supports protected byte-range GET and HEAD requests', async t => {
+  const directory = await temporaryDirectory(t);
+  const video = Buffer.from('00000014667479706d703432000000006d703432', 'hex');
+  await fs.writeFile(path.join(directory, 'clip.mp4'), video);
+  const media = createReplyMedia({ directory: () => directory });
+  const { url } = await media.resolve({ reference: 'clip.mp4' });
+  const full = await media.serve(new Request(url));
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-type'), 'video/mp4');
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  assert.equal(full.headers.get('content-length'), String(video.length));
+  assert.equal(full.headers.get('cache-control'), 'no-store');
+  assert.equal(full.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()), video);
+
+  for (const [range, start, end] of [['bytes=3-7', 3, 7], ['bytes=12-', 12, 19], ['bytes=-5', 15, 19], ['bytes=18-99', 18, 19]]) {
+    const partial = await media.serve(new Request(url, { headers: { Range: range } }));
+    assert.equal(partial.status, 206, range);
+    assert.equal(partial.headers.get('content-range'), `bytes ${start}-${end}/${video.length}`);
+    assert.equal(partial.headers.get('content-length'), String(end - start + 1));
+    assert.deepEqual(Buffer.from(await partial.arrayBuffer()), video.subarray(start, end + 1));
+  }
+
+  const head = await media.serve(new Request(url, { method: 'HEAD' }));
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(video.length));
+  assert.equal(head.body, null);
+  const partialHead = await media.serve(new Request(url, { method: 'HEAD', headers: { Range: 'bytes=5-9' } }));
+  assert.equal(partialHead.status, 206);
+  assert.equal(partialHead.headers.get('content-range'), `bytes 5-9/${video.length}`);
+  assert.equal(partialHead.headers.get('content-length'), '5');
+  assert.equal(partialHead.body, null);
+
+  for (const range of ['bytes=999-', 'bytes=8-3', 'bytes=0-2,5-6', 'items=1-2', 'bytes=-0']) {
+    const refused = await media.serve(new Request(url, { headers: { Range: range } }));
+    assert.equal(refused.status, 416, range);
+    assert.equal(refused.headers.get('content-range'), `bytes */${video.length}`);
+    assert.equal(refused.body, null);
+  }
+  assert.equal((await media.serve(new Request(url, { method: 'POST' }))).status, 404);
+  assert.equal((await media.serve(new Request(url + '?extra=1'))).status, 404);
+  assert.equal((await media.serve(new Request('convoke-media://file/unknown'))).status, 404);
+});

@@ -53,7 +53,19 @@ function makeBranch(source, { messageId, agentId, runId }, editing = false) {
   if (editing && !messageId) throw new Error('Choose a user message to edit.');
   const target = findTarget(source, { agentId, messageId, runId }, editing);
   const { lane, message, run, report, index, at } = target;
-  const prefix = sourceLane => copyHistory(sourceLane, sourceLane.messages.slice(0, index + (editing ? 0 : 1)));
+  const prefix = sourceLane => {
+    const messages = sourceLane.messages.slice(0, index + (editing ? 0 : 1));
+    if (editing && message.followUpMode === 'steer' && run) {
+      // Earlier inputs from the same run predate this correction. Its assistant
+      // answer and final agent states depend on the correction and belong to the source.
+      return copyHistory(sourceLane, messages.map(item => {
+        if (item.runId !== run.id) return item;
+        const { runId, followUpMode, ...earlierInput } = item;
+        return earlierInput;
+      }));
+    }
+    return copyHistory(sourceLane, messages);
+  };
   let mainHistory;
   if (report) mainHistory = copyHistory(source, source.messages.slice(0, index));
   else if (!agentId) mainHistory = prefix(source);

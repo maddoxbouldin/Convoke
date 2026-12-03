@@ -10,7 +10,8 @@ const defaults = {
   appearance: { theme: 'system', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
     vantaEnabled: true, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
     vantaColor: '', vantaBackgroundColor: '' },
-  personalization: { replyStyle: 'default', tone: 'default', instructions: '' },
+  personalization: { replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer',
+    nativeSessions: true, groupNativeSessions: true, showSidebarAgents: false },
   git: { defaultBranch: '', branchPrefix: '', remote: 'origin', mergeMethod: 'merge', forcePush: false },
   shortcuts: Object.fromEntries(Object.entries(SHORTCUTS).map(([id, item]) => [id, { enabled: true, accelerator: item.accelerator }])),
   mcpServers: [],
@@ -75,7 +76,10 @@ function normalize(section, values, current, normalizeMcpServers) {
     case 'personalization':
       return { replyStyle: option(result.replyStyle, ['default', 'concise', 'detailed'], 'reply length'),
         tone: option(result.tone, ['default', 'direct', 'friendly', 'technical'], 'tone'),
-        instructions: bounded(result.instructions, 12000, 'Reply instructions') };
+        instructions: bounded(result.instructions, 12000, 'Reply instructions'),
+        followUpBehavior: option(result.followUpBehavior, ['steer', 'queue'], 'follow-up behavior'),
+        nativeSessions: result.nativeSessions !== false, groupNativeSessions: result.groupNativeSessions !== false,
+        showSidebarAgents: result.showSidebarAgents === true };
     case 'git':
       return { defaultBranch: gitRef(result.defaultBranch, 'Default branch'), branchPrefix: gitRef(result.branchPrefix, 'Branch prefix', 'branch'),
         remote: gitRef(result.remote, 'Git remote') || 'origin', mergeMethod: option(result.mergeMethod, ['merge', 'squash', 'ff-only'], 'merge method'),

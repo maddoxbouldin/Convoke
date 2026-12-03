@@ -29,14 +29,14 @@ function terminalDimensions({ cols = 80, rows = 24 } = {}) {
   return { cols, rows };
 }
 
-function startInteractive(term, size) {
+function startInteractive(term, size, executable) {
   const { spawn: spawnPty } = require('node-pty');
-  const program = windows ? path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    : path.isAbsolute(process.env.SHELL || '') ? process.env.SHELL : process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh';
-  const env = { ...process.env };
-  delete env.ELECTRON_RUN_AS_NODE;
+  const program = executable?.file ?? (windows ? path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : path.isAbsolute(process.env.SHELL || '') ? process.env.SHELL : process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
+  const env = { ...(executable?.env ?? process.env) };
+  if (!executable) delete env.ELECTRON_RUN_AS_NODE;
   delete env.CONVOKE_DATA_DIR;
-  const pty = spawnPty(program, windows ? ['-NoLogo', '-NoProfile'] : [], {
+  const pty = spawnPty(program, executable?.args ?? (windows ? ['-NoLogo', '-NoProfile'] : []), {
     ...terminalDimensions(size), cwd: term.cwd, env, name: 'xterm-256color',
   });
   term.pty = pty;
@@ -168,13 +168,16 @@ function createTerminals(notify) {
   }
   return {
     list: conversationId => [...terms.values()].filter(term => term.conversationId === conversationId).map(snapshot),
-    open(conversationId, cwd, { title, interactive, cols, rows } = {}) {
+    hasNativeSession: (conversationId, key) => [...terms.values()].some(term =>
+      term.conversationId === conversationId && term.nativeSession === key && term.status === 'open'),
+    open(conversationId, cwd, { title, interactive, cols, rows } = {}, executable) {
       if (terms.size >= 32) throw new Error('Close a terminal before opening another.');
       const label = typeof title === 'string' && title.trim() || (windows ? 'PowerShell' : 'Shell');
       const term = { conversationId, id: randomUUID(), title: label.slice(0, 80), cwd,
         status: 'idle', output: '', outputOffset: 0, exitCode: null, interactive: interactive === true,
+        nativeSession: executable?.key,
         marker: randomUUID(), notify: () => notify(conversationId, 'terminal') };
-      if (term.interactive) startInteractive(term, { cols, rows });
+      if (term.interactive) startInteractive(term, { cols, rows }, executable);
       terms.set(term.id, term);
       term.notify();
       return snapshot(term);

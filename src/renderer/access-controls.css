@@ -17,6 +17,9 @@
 .access-review-models { padding: 7px 8px 4px 16px; }
 .access-review-models .cvp-picker { width: 100%; max-height: none; overflow: visible; }
 .access-review-selection { margin: 0 0 3px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.access-timing-dialog .dialog-form h2 { margin-top: 0; }
+.access-timing-dialog p { margin: 8px 0 0; color: var(--dim); font-size: 13px; }
+.access-timing-dialog .dialog-actions { flex-wrap: wrap; }
 
 .action-approval-tray { display: flex; align-items: center; gap: 9px; min-width: 0; margin: 8px 12px 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
 .action-approval-tray > svg { width: 17px; height: 17px; color: var(--orange); }

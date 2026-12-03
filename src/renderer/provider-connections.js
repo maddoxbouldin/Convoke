@@ -316,7 +316,7 @@
     });
   }
 
-  async function open() {
+  async function open(preferredKind) {
     prepare();
     if (!dialog || dialog.open) return;
     viewId += 1;
@@ -336,6 +336,7 @@
       if (catalogRequest !== request) return;
       catalog = options;
       if (!Array.isArray(catalog)) throw new Error('The provider catalog is unavailable.');
+      selected = catalog.find(option => option.kind === preferredKind) ?? null;
     } catch (error) {
       if (catalogRequest !== request) return;
       catalog = [];
@@ -343,7 +344,11 @@
     } finally {
       if (catalogRequest === request) {
         loading = false;
-        if (dialog.open) { drawList(); drawDetails(); }
+        if (dialog.open) {
+          drawList();
+          drawDetails();
+          if (selected && document.activeElement === search) list.querySelector('[aria-pressed="true"]')?.focus();
+        }
       }
     }
   }

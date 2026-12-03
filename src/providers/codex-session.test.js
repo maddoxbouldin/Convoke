@@ -1,0 +1,304 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { run } = require('./codex');
+const { forkNativeThread } = require('./codex-session');
+
+const id = '01910000-0000-7000-8000-000000000001';
+
+function server() {
+  const { appendFileSync } = require('node:fs');
+  const originalCwd = require('node:path').join(process.cwd(), 'existing-project');
+  const { id, mode, sdkClient, sdkTransport } = require('./mode.json');
+  let bridge;
+  const send = object => console.log(JSON.stringify(object));
+  const emit = (method, params) => send({ method, params: { threadId: id, turnId: 'turn', ...params } });
+  require('node:readline').createInterface({ input: process.stdin }).on('line', async line => {
+    const msg = JSON.parse(line);
+    appendFileSync('requests.jsonl', line + '\n');
+    const reply = result => send({ id: msg.id, result });
+    const error = message => send({ id: msg.id, error: { code: -32601, message } });
+    const thread = { id, ephemeral: false, projectId: msg.params?.projectId, status: { type: 'idle' } };
+    const permissions = { approvalPolicy: 'never', sandbox: { type: 'readOnly' }, model: 'codex-model' };
+    if (msg.method === 'initialize') return reply({ codexHome: process.cwd() });
+    if (msg.method === 'initialized') return;
+    if (msg.method === 'account/read') return reply({ account: { type: 'chatgpt' } });
+    if (msg.method === 'config/read') return reply({ config: {
+      mcp_servers: { [msg.params.cwd === originalCwd ? 'projectTool' : 'other']: { enabled: true } },
+    } });
+    if (msg.method === 'project/create') return mode === 'no-project' ? error('Unknown method') : reply({ project: { id: 'project' } });
+    if (msg.method === 'thread/start') return reply({ thread: { ...thread, ephemeral: msg.params.ephemeral }, ...permissions });
+    if (msg.method === 'thread/name/set') return reply({});
+    if (msg.method === 'thread/read') return reply({ thread: { ...thread, cwd: originalCwd } });
+    if (msg.method === 'thread/turns/list') return reply({ data: [{ status: mode === 'busy' ? 'inProgress' : 'completed' }] });
+    if (msg.method === 'thread/resume') {
+      bridge = Object.values(msg.params.config.mcp_servers).find(entry => entry.url);
+      if (mode === 'wrong-id') thread.id = '01910000-0000-7000-8000-000000000002';
+      if (mode === 'wrong-policy') permissions.sandbox.type = 'workspaceWrite';
+      return reply({ thread, ...permissions });
+    }
+    if (msg.method === 'turn/start') {
+      if (mode === 'turn-error') return error('Cannot start turn');
+      // These notifications may arrive alongside the turn/start receipt.
+      if (mode === 'resume') emit('item/agentMessage/delta', { itemId: 'old', turnId: 'old-turn', delta: 'Do not replay' });
+      emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 56 }, last: { totalTokens: 6 } } });
+      reply({ turn: { id: 'turn' } });
+      if (mode === 'adopted-write') {
+        const { Client } = require(sdkClient);
+        const { StreamableHTTPClientTransport } = require(sdkTransport);
+        const client = new Client({ name: 'codex-fixture', version: '1' });
+        const transport = new StreamableHTTPClientTransport(new URL(bridge.url), {
+          requestInit: { headers: { Authorization: 'Bearer ' + process.env[bridge.bearer_token_env_var] } },
+        });
+        await client.connect(transport);
+        const callTool = (name, args) => client.callTool({ name, arguments: args });
+        const command = process.platform === 'win32'
+          ? "Set-Content -LiteralPath proof.txt -Value 'Bridge wrote this' -NoNewline"
+          : "printf '%s' 'Bridge wrote this' > proof.txt";
+        const write = await callTool('run_command', { command, reason: 'Apply the requested change.', filePaths: ['proof.txt'] });
+        const managed = await callTool('new_tool', { value: 7 });
+        const read = await callTool('read_text', { path: 'workspace-only.txt' });
+        appendFileSync('bridge-results.json', JSON.stringify({ write, managed, read }));
+        await client.close();
+      }
+      if (mode === 'write' || mode === 'write-resume') {
+        const command = process.platform === 'win32'
+          ? "Set-Content -LiteralPath proof.txt -Value 'Convoke host wrote this' -NoNewline"
+          : "printf '%s' 'Convoke host wrote this' > proof.txt";
+        const args = { command, reason: 'Verify a requested write in the temporary working folder.', filePaths: ['proof.txt'] };
+        const routed = mode === 'write-resume'
+          ? { tool: 'convoke_tools', arguments: { name: 'run_command', arguments: args } }
+          : { tool: 'run_command', arguments: args };
+        send({ id: 102, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', ...routed } });
+        return;
+      }
+      if (mode === 'resume') {
+        send({ id: 100, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'convoke_tools', arguments: { name: 'run_command', arguments: {} } } });
+        send({ id: 101, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'convoke_tools', arguments: { name: 'new_tool', arguments: { value: 7 } } } });
+        return;
+      }
+    } else if (msg.id !== 101 && msg.id !== 102) return;
+    emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 60 }, last: { totalTokens: 4 } } });
+    emit('item/completed', { item: { type: 'agentMessage', phase: 'final_answer', id: 'a', text: 'Answer' } });
+    emit('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+  });
+}
+
+async function setup(t, mode, nativeSession, overrides = {}) {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-native-codex-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const fixture = path.join(cwd, 'stdio.cjs');
+  await fs.writeFile(fixture, '(' + server.toString() + ')()');
+  await fs.writeFile(path.join(cwd, 'mode.json'), JSON.stringify({ id, mode,
+    sdkClient: require.resolve('@modelcontextprotocol/sdk/client/index.js'),
+    sdkTransport: require.resolve('@modelcontextprotocol/sdk/client/streamableHttp.js') }));
+  const events = [];
+  const options = { cwd, privateCwd: cwd, model: 'codex-model', prompt: 'Current message', nativeSession,
+    accessMode: 'ask', onEvent: event => events.push(event), signal: AbortSignal.timeout(10000),
+    mcp: { tools: [{ type: 'function', name: 'new_tool', description: 'A new tool.', inputSchema: { type: 'object' } }],
+      execute: async (name, args) => { assert.equal(name, 'new_tool'); assert.deepEqual(args, { value: 7 }); return 'Seven'; } },
+    ...overrides,
+  };
+  return { cwd, events, invoke: () => run({ file: process.execPath, prefix: [fixture] }, options),
+    requests: async () => (await fs.readFile(path.join(cwd, 'requests.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)) };
+}
+
+test('Codex creates, groups, and names new durable sessions with the exact user input', async t => {
+  const f = await setup(t, 'start', { group: true, title: 'A chat', instructions: 'Convoke context.', messageId: 'message-id' });
+  assert.equal((await f.invoke()).text, 'Answer');
+  assert.deepEqual(f.events.find(e => e.type === 'native_session'), { type: 'native_session', sessionId: id, grouped: true, home: f.cwd });
+  const requests = await f.requests();
+  const get = method => requests.find(r => r.method === method).params;
+  assert.deepEqual(get('project/create').roots, []);
+  assert.equal(get('project/create').name, 'Convo');
+  assert.equal(get('thread/start').ephemeral, false);
+  assert.equal(get('thread/start').projectId, 'project');
+  assert.equal(get('thread/start').sandbox, 'read-only');
+  assert.equal(get('thread/start').approvalPolicy, 'never');
+  assert.equal(get('thread/start').config.mcp_servers.other.enabled, false);
+  assert.ok(get('thread/start').developerInstructions.includes('Convoke context.'));
+  assert.equal(get('thread/name/set').name, 'A chat');
+  assert.equal(get('turn/start').clientUserMessageId, 'message-id');
+  assert.equal(get('turn/start').input[0].text, 'Current message');
+});
+
+test('Codex explains and routes approved host writes while its own sandbox stays read-only', async t => {
+  for (const [mode, nativeSession] of [['write', undefined], ['write', { group: false }], ['write-resume', { id }]]) {
+    const approvals = [];
+    const f = await setup(t, mode, nativeSession, {
+      accessMode: 'full', approveAction: action => { approvals.push(action); return true; },
+    });
+    assert.equal((await f.invoke()).text, 'Answer');
+    const requests = await f.requests();
+    const { params } = requests.find(r => ['thread/start', 'thread/resume'].includes(r.method));
+    assert.equal(params.sandbox, 'read-only');
+    assert.equal(params.approvalPolicy, 'never');
+    assert.match(params.developerInstructions, /built-in Codex sandbox is read-only/);
+    assert.match(params.developerInstructions, /use run_command to apply and verify/);
+    assert.match(params.developerInstructions, /Convoke approval or host command result/);
+    if (nativeSession?.id) assert.match(params.developerInstructions, /call it through convoke_tools/);
+    else assert.ok(params.dynamicTools.some(tool => tool.name === 'run_command'));
+    assert.equal(approvals.length, 1);
+    assert.equal(approvals[0].cwd, f.cwd);
+    assert.equal(requests.find(r => r.id === 102).result.success, true);
+    assert.equal(await fs.readFile(path.join(f.cwd, 'proof.txt'), 'utf8'), 'Convoke host wrote this');
+  }
+});
+
+test('Codex resumes the linked thread, refreshes tool access, and counts usage for this turn', async t => {
+  const f = await setup(t, 'resume', { id, group: true, title: 'Keep native rename' });
+  const result = await f.invoke();
+  assert.equal(result.text, 'Answer');
+  assert.equal(result.usage.totalTokens, 10);
+  const requests = await f.requests();
+  const resume = requests.find(r => r.method === 'thread/resume').params;
+  assert.equal(resume.threadId, id);
+  assert.equal(resume.excludeTurns, true);
+  assert.equal(resume.approvalPolicy, 'never');
+  assert.equal(resume.sandbox, 'read-only');
+  assert.doesNotMatch(resume.developerInstructions, /run_command/);
+  assert.equal(requests.find(r => r.id === 100).error.code, -32601);
+  assert.equal(requests.find(r => r.id === 101).result.contentItems[0].text, 'Seven');
+  assert.ok(!requests.some(r => ['project/create', 'thread/start', 'thread/name/set'].includes(r.method)));
+  assert.equal(requests.find(r => r.method === 'turn/start').params.input[0].text, 'Current message');
+});
+
+test('adopted Codex chats retain their native cwd and expose Convoke tools through a private turn bridge', async t => {
+  const f = await setup(t, 'adopted-write', { id, adopted: true }, { accessMode: 'full' });
+  await fs.writeFile(path.join(f.cwd, 'workspace-only.txt'), 'linked working folder');
+  assert.equal((await f.invoke()).text, 'Answer');
+  const requests = await f.requests();
+  const resume = requests.find(r => r.method === 'thread/resume').params;
+  const turn = requests.find(r => r.method === 'turn/start').params;
+  assert.ok(requests.some(r => r.method === 'config/read' && r.params.cwd === path.join(f.cwd, 'existing-project')));
+  assert.equal(Object.hasOwn(resume, 'cwd'), false);
+  assert.equal(Object.hasOwn(turn, 'cwd'), false);
+  assert.equal(resume.sandbox, 'read-only');
+  assert.equal(resume.approvalPolicy, 'never');
+  const { other, projectTool, ...servers } = resume.config.mcp_servers;
+  assert.deepEqual([other, projectTool], [{ enabled: false }, { enabled: false }]);
+  assert.equal(Object.keys(servers).length, 1);
+  const [server, config] = Object.entries(servers)[0];
+  assert.ok(resume.developerInstructions.includes(server));
+  assert.ok(resume.developerInstructions.includes(JSON.stringify(f.cwd)));
+  assert.match(config.url, /^http:\/\/127\.0\.0\.1:/);
+  assert.equal(resume.config.features.hooks, false);
+  assert.equal(resume.config.features.shell_tool, false);
+  assert.match(resume.developerInstructions, /use run_command to apply and verify/);
+  assert.doesNotMatch(resume.developerInstructions, /convoke_tools/);
+  assert.equal(await fs.readFile(path.join(f.cwd, 'proof.txt'), 'utf8'), 'Bridge wrote this');
+  const results = JSON.parse(await fs.readFile(path.join(f.cwd, 'bridge-results.json'), 'utf8'));
+  assert.equal(results.managed.content[0].text, 'Seven');
+  assert.equal(results.read.content[0].text, 'linked working folder');
+  await assert.rejects(fetch(config.url));
+});
+
+test('adopted Codex host commands honor declined approvals; disabled tools create no host bridge', async t => {
+  const approvals = [];
+  const f = await setup(t, 'adopted-write', { id, adopted: true }, {
+    accessMode: 'ask', approveAction: action => { approvals.push(action); return false; },
+  });
+  await fs.writeFile(path.join(f.cwd, 'workspace-only.txt'), 'temporary workspace');
+  await f.invoke();
+  const results = JSON.parse(await fs.readFile(path.join(f.cwd, 'bridge-results.json'), 'utf8'));
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].cwd, f.cwd);
+  assert.equal(results.write.isError, true);
+  assert.match(results.write.content[0].text, /declined/);
+  await assert.rejects(fs.stat(path.join(f.cwd, 'proof.txt')), { code: 'ENOENT' });
+  const disabled = await setup(t, 'adopted', { id, adopted: true }, { toolsDisabled: true, accessMode: 'full' });
+  await disabled.invoke();
+  const resume = (await disabled.requests()).find(r => r.method === 'thread/resume').params;
+  assert.deepEqual(resume.config.mcp_servers, { other: { enabled: false }, projectTool: { enabled: false } });
+  assert.doesNotMatch(resume.developerInstructions, /run_command/);
+});
+
+test('linked Codex sessions stop before sending on busy, identity, or permission errors', async t => {
+  for (const [mode, expected] of [['busy', /active turn/], ['wrong-id', /persistent chat/], ['wrong-policy', /read-only/]]) {
+    const f = await setup(t, mode, { id, group: false });
+    await assert.rejects(f.invoke, expected);
+    const requests = await f.requests();
+    assert.ok(!requests.some(r => r.method === 'turn/start' || r.method === 'thread/start'));
+    if (mode === 'busy') assert.ok(!requests.some(r => r.method === 'thread/resume'));
+  }
+});
+
+test('Codex rejects overlapping resumes and profile changes before writing', async t => {
+  const f = await setup(t, 'resume', { id });
+  const first = f.invoke();
+  await assert.rejects(f.invoke, /already running in Convoke/);
+  assert.equal((await first).text, 'Answer');
+  const wrong = await setup(t, 'resume', { id, home: path.join(f.cwd, 'another-profile') });
+  await assert.rejects(wrong.invoke, /another Codex profile/);
+  assert.ok(!(await wrong.requests()).some(r => ['thread/resume', 'turn/start'].includes(r.method)));
+});
+
+test('Codex keeps the link through turn failures and missing optional project support', async t => {
+  const failed = await setup(t, 'turn-error', { group: false });
+  await assert.rejects(failed.invoke, /Cannot start turn/);
+  assert.equal(failed.events.find(e => e.type === 'native_session').sessionId, id);
+  assert.ok(!(await failed.requests()).some(r => r.method === 'project/create'));
+  const unsupported = await setup(t, 'no-project', { group: true });
+  assert.equal((await unsupported.invoke()).text, 'Answer');
+  assert.equal(unsupported.events.find(e => e.type === 'native_session').grouped, false);
+  assert.ok(unsupported.events.some(e => e.text?.includes('without a project')));
+});
+
+test('native Codex forks match the selected completed answer and verify the new independent thread', async () => {
+  const forkId = '01910000-0000-7000-8000-000000000003';
+  const home = os.tmpdir();
+  const privateCwd = path.join(home, 'private');
+  const cwd = path.join(home, 'project');
+  const turn = (id, text) => ({ id, status: 'completed', items: [{ type: 'agentMessage', id: id + '-answer', phase: 'final_answer', text }] });
+  const first = turn('first', 'Selected response');
+  const next = turn('later', 'Later response');
+  async function fork(extra = {}, { older = [first], recent = [next], copied = first, resultId = forkId } = {}) {
+    const requests = [];
+    const call = async (method, p) => {
+      requests.push({ method, ...p });
+      if (method === 'thread/read') return { thread: { id, cwd, ephemeral: false, status: { type: 'idle' } } };
+      if (method === 'thread/turns/list') {
+        if (p.threadId === forkId) return { data: [copied] };
+        return p.cursor ? { data: older } : { data: recent, nextCursor: 'older' };
+      }
+      if (method === 'config/read') return { config: { mcp_servers: { [p.cwd === cwd ? 'projectTool' : 'privateTool']: {} } } };
+      if (method === 'thread/fork') return { thread: { id: resultId, forkedFromId: id, cwd, ephemeral: false },
+        approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } };
+      assert.ok(['thread/name/set', 'thread/archive'].includes(method));
+      return {};
+    };
+    const result = await forkNativeThread(call, { sourceId: id, privateCwd, title: 'Fork', text: first.items[0].text, ...extra }, home);
+    return { result, requests };
+  }
+  for (const selection of [{}, { itemId: 'first-answer' }]) {
+    const { result, requests } = await fork(selection);
+    assert.deepEqual(result, { id: forkId, home, cwd, adopted: true, cutoffItemId: 'first-answer' });
+    const request = requests.find(r => r.method === 'thread/fork');
+    assert.equal(request.threadId, id);
+    assert.equal(request.lastTurnId, first.id);
+    assert.equal(request.cwd, cwd);
+    assert.equal(request.deferGoalContinuation, true);
+    assert.equal(request.sandbox, 'read-only');
+    assert.equal(request.approvalPolicy, 'never');
+    assert.deepEqual(request.config.mcp_servers, { privateTool: { enabled: false }, projectTool: { enabled: false } });
+    assert.equal(requests.find(r => r.method === 'thread/name/set').threadId, forkId);
+  }
+  for (const [input, history] of [[{ itemId: 'unavailable' }, {}], [{ itemId: 'later-answer' }, {}],
+    [{ itemId: 'first-answer' }, { recent: [first] }],
+    [{}, { recent: [turn('duplicate', first.items[0].text)] }],
+    [{}, { older: [{ ...first, status: 'inProgress' }] }], [{ home: privateCwd }, {}]]) {
+    const { result, requests } = await fork(input, history);
+    assert.equal(result, null);
+    assert.ok(!requests.some(r => r.method === 'thread/fork'));
+  }
+  const stale = await fork({}, { copied: next });
+  assert.equal(stale.result, null);
+  assert.equal(stale.requests.find(r => r.method === 'thread/archive').threadId, forkId);
+  const reusedSource = await fork({}, { resultId: id });
+  assert.equal(reusedSource.result, null);
+  assert.ok(!reusedSource.requests.some(r => ['thread/archive', 'thread/name/set'].includes(r.method)));
+});

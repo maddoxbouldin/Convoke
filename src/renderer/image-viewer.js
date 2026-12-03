@@ -3,7 +3,7 @@
 window.convokeImageViewer = (() => {
   const dialog = document.createElement('dialog');
   dialog.className = 'image-viewer';
-  dialog.setAttribute('aria-label', 'Attachment image viewer');
+  dialog.setAttribute('aria-label', 'Image viewer');
   dialog.innerHTML = `
     <header class="image-viewer-header">
       <div class="image-viewer-details" role="status">
@@ -85,6 +85,10 @@ window.convokeImageViewer = (() => {
     if (photos.length > 1) position.push(`Image ${photoIndex + 1} of ${photos.length}`);
     parts.position.textContent = position.join(' · ');
     parts.position.hidden = !position.length;
+    if (gallery.length === 1) {
+      parts.previous.setAttribute('aria-disabled', String(photoIndex === 0));
+      parts.next.setAttribute('aria-disabled', String(photoIndex === photos.length - 1));
+    }
 
     showImage(photo, name);
     [...parts.thumbnails.children].forEach((button, index) => {
@@ -101,8 +105,14 @@ window.convokeImageViewer = (() => {
     const { photos } = gallery[groupIndex];
     const multipleGroups = gallery.length > 1;
     sources.clear();
-    parts.previous.hidden = !multipleGroups;
-    parts.next.hidden = !multipleGroups;
+    parts.previous.hidden = !multipleGroups && photos.length <= 1;
+    parts.next.hidden = parts.previous.hidden;
+    const previous = multipleGroups ? 'Previous message with images' : 'Previous image';
+    const next = multipleGroups ? 'Next message with images' : 'Next image';
+    parts.previous.setAttribute('aria-label', previous);
+    parts.next.setAttribute('aria-label', next);
+    parts.previous.title = previous;
+    parts.next.title = next;
     parts.previous.setAttribute('aria-disabled', String(groupIndex === 0));
     parts.next.setAttribute('aria-disabled', String(groupIndex === gallery.length - 1));
     parts.thumbnails.hidden = photos.length <= 1;
@@ -144,6 +154,11 @@ window.convokeImageViewer = (() => {
     groupIndex = next;
     photoIndex = 0;
     renderGroup();
+  }
+
+  function move(direction) {
+    if (gallery.length > 1) stepMessage(direction);
+    else selectImage(photoIndex + direction);
   }
 
   function open({ groups, index = 0, imageIndex = 0, trigger, restoreFocus } = {}) {
@@ -188,8 +203,8 @@ window.convokeImageViewer = (() => {
   }
 
   parts.close.addEventListener('click', close);
-  parts.previous.addEventListener('click', () => stepMessage(-1));
-  parts.next.addEventListener('click', () => stepMessage(1));
+  parts.previous.addEventListener('click', () => move(-1));
+  parts.next.addEventListener('click', () => move(1));
   dialog.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
       event.preventDefault();

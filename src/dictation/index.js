@@ -8,9 +8,10 @@ const { readWav } = require('./wav');
 function recognize(runtime, audio, signal) {
   return new Promise((resolve, reject) => {
     const threads = String(Math.max(1, Math.min(8, os.availableParallelism())));
-    // 768 encoder frames cover 15.36 seconds, leaving at least five seconds
-    // of padding on short dictation. Longer audio retains the full window.
-    const context = audio.seconds <= 10 ? '768' : '0';
+    // Use a shorter encoder window for quick dictation with five seconds of padding.
+    // Longer recordings retain the model's full window.
+    const shortFrames = Math.ceil((audio.seconds + 5) * 50 / 64) * 64;
+    const context = audio.seconds <= 10 ? String(Math.min(768, Math.max(384, shortFrames))) : '0';
     const args = ['-m', runtime.model, '-l', 'en', '-t', threads, '-ac', context, '-ng', '-nf', '-bs', '1', '-bo', '1',
       '-sns', '-nt', '-np', '-otxt', '-of', '-', '-f', '-'];
     const child = spawn(runtime.executable, args, { cwd: runtime.dir, signal, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });

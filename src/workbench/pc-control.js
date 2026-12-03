@@ -11,19 +11,20 @@ function createPcControl({ input, overlay, duration = approvalDuration, currentD
   let state = null;
   const stoppedTurns = new WeakSet();
 
-  function identity({ sessionInfo, sessionSignal } = {}) {
+  function identity({ sessionInfo, sessionSignal, desktopTurnSignal = sessionSignal } = {}) {
     if (sessionInfo?.desktopAllowed !== true || !sessionInfo.conversationId || !sessionInfo.runId ||
         !sessionInfo.agentId || !sessionInfo.callId || !sessionSignal) {
       throw new Error('Computer Use is available during local desktop turns.');
     }
     sessionSignal.throwIfAborted();
-    if (stoppedTurns.has(sessionSignal)) throw new Error('Computer Use was stopped for this turn.');
+    desktopTurnSignal.throwIfAborted();
+    if (stoppedTurns.has(desktopTurnSignal)) throw new Error('Computer Use was stopped for this turn.');
     return sessionSignal;
   }
 
   function finish(lease, reason, revoke = false) {
     if (current !== lease || lease.controller.signal.aborted) return;
-    if (revoke) stoppedTurns.add(lease.owner);
+    if (revoke) stoppedTurns.add(lease.turn);
     clearTimeout(lease.timer);
     lease.owner.removeEventListener('abort', lease.ended);
     lease.controller.abort(new Error(reason));
@@ -103,7 +104,7 @@ function createPcControl({ input, overlay, duration = approvalDuration, currentD
       const display = displayFor(args.display);
       const worker = context.sessionInfo.agentId !== 'lead';
       const pointerOnly = context.sessionInfo.desktopPointerOnly === true;
-      const lease = { owner, display, pointerOnly, allowsImages: !pointerOnly && context.supportsDesktopImages === true,
+      const lease = { owner, turn: context.desktopTurnSignal ?? owner, display, pointerOnly, allowsImages: !pointerOnly && context.supportsDesktopImages === true,
         agentName: worker ? context.sessionInfo.agentLabel || 'Sub-agent' : null, modelName: context.modelName || 'Convoke agent',
         controller: new AbortController(), actions: 0, movements: 0, minimized: 0 };
       lease.ended = () => finish(lease, 'The agent finished its turn.');

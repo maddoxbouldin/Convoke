@@ -6,12 +6,9 @@
     { minutes: 300, label: '5h', detail: 'Five-hour', radius: 20 },
     { minutes: 10080, label: 'Weekly', detail: 'Weekly', radius: 16 },
   ];
-  const metrics = [
-    ['totalTokens', 'Total tokens'], ['inputTokens', 'Input tokens'], ['outputTokens', 'Output tokens'],
-    ['cachedInputTokens', 'Cached input'], ['cacheCreationInputTokens', 'Cache creation'],
-    ['reasoningTokens', 'Reasoning tokens'], ['reportedCostUsd', 'Reported cost'],
-  ];
+  const { metrics, totalsFor: usageTotals } = window.convokeUsageData;
   const numeral = new Intl.NumberFormat();
+  const plural = new Intl.PluralRules();
   const creditCount = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 });
   const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
   const cost = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
@@ -34,6 +31,12 @@
   let filterOptionsSignature;
   let overview;
   let totalsHistory;
+  let totalsArchive;
+  let modalTransfer;
+  let transferPending = '';
+  let transferNotice = '';
+  let transferError = false;
+  let selectedChatId;
   const cachedTotals = new Map();
 
   function create(tag, className, text) {
@@ -167,39 +170,13 @@
   }
 
   function totalsFor(selected) {
-    const conversations = state.conversations;
-    if (totalsHistory !== conversations) {
-      totalsHistory = conversations;
+    if (totalsHistory !== state.conversations || totalsArchive !== state.usageArchive) {
+      totalsHistory = state.conversations;
+      totalsArchive = state.usageArchive;
       cachedTotals.clear();
     }
-    if (cachedTotals.has(selected)) return cachedTotals.get(selected);
-
-    const totals = {};
-    function add(usage) {
-      for (const [key] of metrics) {
-        if (Number.isFinite(usage?.[key])) totals[key] = (totals[key] ?? 0) + usage[key];
-      }
-    }
-    for (const chat of conversations ?? []) {
-      const turns = [...(chat.runs ?? []), ...(chat.agentChats ?? []).flatMap(thread => thread.runs ?? [])];
-      for (const run of turns) {
-        if (run.inherited) continue;
-        const calls = (run.events || []).filter(event => event.type === 'provider_call_finished');
-        if (calls.length) {
-          for (const call of calls) {
-            if (selected === 'all' || call.provider === selected) add(call.usage);
-          }
-        } else if (selected === 'all' && metrics.some(([key]) => Number.isFinite(run.usage?.[key]))) {
-          add(run.usage);
-        } else {
-          for (const agent of run.agents || []) {
-            if (selected === 'all' || agent.provider === selected) add(agent.usage);
-          }
-        }
-      }
-    }
-    cachedTotals.set(selected, totals);
-    return totals;
+    if (!cachedTotals.has(selected)) cachedTotals.set(selected, usageTotals(state, selected));
+    return cachedTotals.get(selected);
   }
 
   async function refresh(refreshProviders = false) {
@@ -245,6 +222,7 @@
     filters.addEventListener('change', () => { filter = filters.value; drawModal(); });
     const filterRow = create('div', 'cvu-filter-row');
     filterRow.append(filterLabel, filterControl.wrap);
+    modalTransfer = usageTransfer('usage-dialog-chat');
     content = create('div', 'cvu-detail');
     refreshButton = button('outline-button cvu-refresh', 'Refresh limits');
     refreshButton.addEventListener('click', () => void refresh());
@@ -254,7 +232,7 @@
     importButton.addEventListener('click', () => window.convokeProviderImport?.open(filter));
     const actions = create('div', 'cvu-dialog-actions');
     actions.append(refreshButton, importButton);
-    shell.append(heading, filterRow, content, actions);
+    shell.append(heading, filterRow, modalTransfer.section, content, actions);
     modal.replaceChildren(shell);
     modal.addEventListener('click', event => {
       if (event.target !== modal) return;
@@ -299,7 +277,11 @@
   }
 
   function providerOptions(rows) {
-    return [['all', 'All providers'], ...rows.map(provider => [provider.id, providerLabel(provider)])];
+    const labels = new Map(rows.map(provider => [provider.id, providerLabel(provider)]));
+    for (const provider of state.usageArchive?.providers ?? []) {
+      if (!labels.has(provider.id)) labels.set(provider.id, provider.label);
+    }
+    return [['all', 'All providers'], ...labels];
   }
 
   function providerSelect() {
@@ -319,9 +301,116 @@
     }));
   }
 
+  function usageTransfer(id) {
+    const section = create('section', 'cvu-transfer');
+    const heading = create('h3', 'cvu-section-title', 'Usage and conversation files');
+    const backups = create('div', 'cvu-transfer-row');
+    const backup = button('outline-button', 'Export all usage…');
+    const restore = button('outline-button', 'Import usage…');
+    backup.addEventListener('click', () => void transfer('exportUsage', 'Preparing usage backup…'));
+    restore.addEventListener('click', () => void transfer('importUsage', 'Importing usage backup…'));
+    const exportAll = button('outline-button', 'Export all conversations…');
+    exportAll.addEventListener('click', () => void exportAllConversations());
+    backups.append(backup, restore, exportAll);
+
+    const chatRow = create('div', 'cvu-transfer-row cvu-export-chat');
+    const label = create('label', 'cvu-filter-label', 'Chat');
+    const { wrap, select } = providerSelect();
+    select.id = id;
+    label.htmlFor = select.id;
+    const exportChat = button('outline-button', 'Export chat as JSON…');
+    select.addEventListener('change', () => {
+      selectedChatId = select.value;
+      transferNotice = '';
+      updateTransfers();
+    });
+    exportChat.addEventListener('click', () => void transfer('exportConversation', 'Preparing chat export…', { id: select.value, includeUsage: true }));
+    chatRow.append(label, wrap, exportChat);
+
+    const message = create('p', 'cvu-transfer-message');
+    message.setAttribute('role', 'status');
+    section.append(heading, backups, chatRow, message);
+    return { section, backups, backup, restore, exportAll, chatRow, select, exportChat, message };
+  }
+
+  function drawTransfer(view, options) {
+    if (!view) return;
+    const api = window.convoke;
+    view.backup.hidden = typeof api?.exportUsage !== 'function';
+    view.restore.hidden = typeof api?.importUsage !== 'function';
+    view.exportAll.hidden = typeof api?.exportAllConversations !== 'function';
+    view.backups.hidden = view.backup.hidden && view.restore.hidden && view.exportAll.hidden;
+    view.chatRow.hidden = typeof api?.exportConversation !== 'function';
+    view.section.hidden = view.backups.hidden && view.chatRow.hidden;
+    const signature = JSON.stringify(options);
+    if (signature !== view.optionsSignature) {
+      view.optionsSignature = signature;
+      replaceOptions(view.select, options.length ? options : [['', 'No saved chats']]);
+    }
+    const chosen = options.find(([id]) => id === selectedChatId) || options.find(([id]) => id === state.activeConversationId) || options[0];
+    view.select.value = chosen?.[0] ?? '';
+    view.backup.disabled = view.restore.disabled = view.exportAll.disabled = Boolean(transferPending);
+    view.select.disabled = view.exportChat.disabled = !chosen || Boolean(transferPending);
+    const notice = transferPending || transferNotice;
+    if (view.message.textContent !== notice) view.message.textContent = notice;
+    view.message.hidden = !notice;
+    view.message.classList.toggle('dialog-error', transferError);
+  }
+
+  function updateTransfers() {
+    const views = [modal?.open && modalTransfer, overview?.host.isConnected && !overview.host.closest('[hidden]') && overview.transfer];
+    if (!views.some(Boolean)) return;
+    const projectNames = new Map((state.projects ?? []).map(project => [project.id, project.name]));
+    const options = (state.conversations ?? []).map(chat => [chat.id,
+      [chat.title || 'New chat', projectNames.get(chat.projectId), chat.archived && 'Archived'].filter(Boolean).join(' · ')]);
+    for (const view of views) drawTransfer(view, options);
+  }
+
+  function exportAllConversations({ reportError = false } = {}) {
+    return transfer('exportAllConversations', 'Preparing conversation export…', undefined, reportError);
+  }
+
+  async function transfer(method, pending, payload, reportError = false) {
+    if (transferPending) return;
+    const allConversations = method === 'exportAllConversations';
+    const previousFocus = allConversations ? document.activeElement : null;
+    transferPending = pending;
+    transferNotice = '';
+    transferError = false;
+    updateTransfers();
+    try {
+      const result = allConversations ? await window.convokeConversationExport.run() : await window.convoke[method](payload);
+      if (result.saved) {
+        if (allConversations) {
+          const count = result.conversations;
+          const label = plural.select(count) === 'one' ? 'conversation' : 'conversations';
+          transferNotice = Number.isInteger(count) ? `Exported ${numeral.format(count)} ${label}.` : 'Conversation export saved.';
+        } else {
+          transferNotice = method === 'exportUsage' ? 'Usage backup saved.' : 'Chat export saved.';
+        }
+      }
+      if (result.imported) {
+        const changes = [];
+        if (result.added) changes.push(`${numeral.format(result.added)} added`);
+        if (result.updated) changes.push(`${numeral.format(result.updated)} updated`);
+        if (result.skipped) changes.push(`${numeral.format(result.skipped)} already saved`);
+        transferNotice = changes.length ? 'Usage records · ' + changes.join(' · ') : 'The backup contains no usage records.';
+      }
+    } catch (error) {
+      transferError = true;
+      transferNotice = error.message || (allConversations ? 'The conversation export could not be saved.' : 'The usage file could not be processed.');
+      if (reportError) throw error;
+    } finally {
+      transferPending = '';
+      updateTransfers();
+      if (previousFocus?.isConnected && document.activeElement === document.body) previousFocus.focus({ preventScroll: true });
+    }
+  }
+
   function metricDetails(totals) {
     const section = document.createDocumentFragment();
-    section.append(create('h3', 'cvu-section-title', 'Local token usage'), create('p', 'cvu-caption', 'Across saved Convoke chats'));
+    const scope = state.usageArchive?.runs.length ? 'Across saved Convoke chats and imported usage' : 'Across saved Convoke chats';
+    section.append(create('h3', 'cvu-section-title', 'Local token usage'), create('p', 'cvu-caption', scope));
     const table = create('dl', 'cvu-metrics');
     for (const [key, label] of metrics) {
       if (!Number.isFinite(totals[key])) continue;
@@ -337,6 +426,9 @@
   function limitDetails(rows, selected) {
     const section = document.createDocumentFragment();
     section.append(create('h3', 'cvu-section-title', 'Provider limits and balances'));
+    if (selected !== 'all' && !rows.some(provider => provider.id === selected)) {
+      section.append(create('p', 'cvu-empty', 'Provider limits are unavailable.'));
+    }
     for (const entry of rows) {
       const { id } = entry;
       if (selected !== 'all' && selected !== id) continue;
@@ -362,6 +454,17 @@
       }
       if (!items.childElementCount) items.append(create('span', '', provider?.message || 'Usage unavailable.'));
       group.append(items);
+      if (Object.hasOwn(names, id) && provider?.status !== 'ready' && provider?.message) {
+        const status = create('div', 'cvu-limit-status');
+        status.append(create('span', '', provider.message));
+        if (['sign_in', 'missing'].includes(provider.status) && window.convokeProviderConnections) {
+          const setup = button('outline-button', provider.status === 'sign_in' ? 'Open sign-in setup' : 'Open CLI setup');
+          setup.setAttribute('aria-haspopup', 'dialog');
+          setup.addEventListener('click', () => void window.convokeProviderConnections.open(id));
+          status.append(setup);
+        }
+        group.append(status);
+      }
       section.append(group);
     }
     return section;
@@ -369,13 +472,14 @@
 
   function drawModal() {
     if (!modal?.open) return;
+    updateTransfers();
     const rows = providerRows();
-    if (filter !== 'all' && !rows.some(provider => provider.id === filter)) filter = 'all';
+    const options = providerOptions(rows);
+    if (!options.some(([id]) => id === filter)) filter = 'all';
     importButton.hidden = !window.convokeProviderImport?.supports(filter);
     const totals = totalsFor(filter);
-    const options = providerOptions(rows);
     const optionsSignature = JSON.stringify(options);
-    const signature = JSON.stringify([filter, totals, optionsSignature, state.providerUsage, refreshing, refreshError]);
+    const signature = JSON.stringify([filter, totals, optionsSignature, state.providerUsage, state.usageArchive?.runs.length, refreshing, refreshError]);
     if (signature === modalSignature) return;
     modalSignature = signature;
     if (optionsSignature !== filterOptionsSignature) {
@@ -394,11 +498,12 @@
 
   function drawOverview() {
     if (!overview?.host.isConnected || overview.host.closest('[hidden]')) return;
+    updateTransfers();
     const rows = providerRows();
-    if (overview.selected !== 'all' && !rows.some(row => row.id === overview.selected)) {
+    const options = providerOptions(rows);
+    if (!options.some(([id]) => id === overview.selected)) {
       overview.selected = 'all';
     }
-    const options = providerOptions(rows);
     const optionsSignature = JSON.stringify(options);
     if (optionsSignature !== overview.optionsSignature) {
       overview.optionsSignature = optionsSignature;
@@ -412,7 +517,7 @@
     overview.error.textContent = refreshError;
 
     const totals = totalsFor(overview.selected);
-    const signature = JSON.stringify([overview.selected, optionsSignature, totals, state.providerUsage]);
+    const signature = JSON.stringify([overview.selected, optionsSignature, totals, state.providerUsage, state.usageArchive?.runs.length]);
     if (signature === overview.signature) return;
     overview.signature = signature;
     overview.limits.replaceChildren(limitDetails(rows, overview.selected));
@@ -439,9 +544,11 @@
       error.setAttribute('role', 'status');
       const limits = create('section', 'cvu-overview-card');
       const metricSection = create('section', 'cvu-overview-card');
-      overview = { host, select, refresh: refreshLimits, error, limits, metrics: metricSection, selected: 'all' };
+      const transfer = usageTransfer('usage-settings-chat');
+      transfer.section.classList.add('cvu-overview-card');
+      overview = { host, select, refresh: refreshLimits, error, limits, metrics: metricSection, transfer, selected: 'all' };
       host.classList.add('cvu-overview');
-      host.replaceChildren(toolbar, error, limits, metricSection);
+      host.replaceChildren(toolbar, error, transfer.section, limits, metricSection);
     }
     if (provider) overview.selected = provider;
     drawOverview();
@@ -503,5 +610,5 @@
     drawOverview();
   }
 
-  window.convokeUsage = { render, open, renderOverview };
+  window.convokeUsage = { render, open, renderOverview, exportAllConversations, get transferPending() { return Boolean(transferPending); } };
 })();

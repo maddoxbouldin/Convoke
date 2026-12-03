@@ -46,6 +46,7 @@ function rememberedCommandKey(scope, provider, action) {
 
 function createActionApprovals({ change, dataDir, reportError = console.error }) {
   const waiting = new Map();
+  const reviewing = new Map();
   const rememberedFile = dataDir && path.join(dataDir, 'command-approvals.json');
   const remembered = new Set();
   if (rememberedFile) {
@@ -84,7 +85,25 @@ function createActionApprovals({ change, dataDir, reportError = console.error })
     change();
   }
 
-  async function request({ conversationId, scope, run, accessMode, reviewCommands, text, agent, action, review, signal }) {
+  function immediateApproval(action, { accessMode, reviewCommands }) {
+    if (action.requireUser) return;
+    if (accessMode === 'full') return 'Full access is enabled.';
+    if (accessMode === 'auto' && !reviewCommands && action.autoEligible === true) return 'Eligible for automatic approval.';
+  }
+
+  function applyRunAccess(runId, policy) {
+    for (const pending of waiting.values()) {
+      if (pending.entry.runId !== runId) continue;
+      const reason = immediateApproval(pending.action, policy);
+      if (reason) pending.finish('approved', reason, 'policy');
+    }
+    for (const active of reviewing.values()) {
+      if (active.runId === runId) active.controller.abort();
+    }
+  }
+
+  async function request({ conversationId, scope, run, accessMode, reviewCommands,
+    getAccessPolicy = () => ({ accessMode, reviewCommands }), text, agent, action, review, signal }) {
     if (signal.aborted || run.status !== 'running') return false;
     if (typeof action?.kind !== 'string' || !action.title || typeof action.details !== 'string' || !action.details.length) return false;
     const id = randomUUID();
@@ -93,31 +112,38 @@ function createActionApprovals({ change, dataDir, reportError = console.error })
       ...(action.command && { command: action.command }), ...(action.reason && { justification: action.reason }),
       createdAt: new Date().toISOString() };
     (run.approvals ??= []).push(entry);
-    if (accessMode === 'full' && !action.requireUser) {
-      transition(run, entry, 'approved', 'Full access is enabled.', 'policy');
-      return true;
-    }
-    let reason = action.reason || 'This action needs your permission.';
-    let reviewAllows = !reviewCommands;
-    if (accessMode === 'auto' || reviewCommands) {
-      const eligible = accessMode === 'auto' && !action.requireUser && action.autoEligible === true;
-      let approved = eligible;
-      reason = eligible ? 'Eligible for automatic approval.' : 'This action requires your approval.';
-      if (reviewCommands) {
-        transition(run, entry, 'reviewing', 'Checking the proposed action.');
-        const result = await review(entry, reviewPrompt(text, entry));
-        if (signal.aborted || run.status !== 'running') {
-          transition(run, entry, 'cancelled', 'The request ended before a decision.', 'system');
-          return false;
-        }
-        reviewAllows = result.decision === 'allow';
-        approved = eligible && reviewAllows;
-        reason = !eligible && result.decision === 'allow' ? 'This action still needs your approval. ' + result.reason : result.reason;
-      }
-      if (approved) {
-        transition(run, entry, 'approved', reason, reviewCommands ? 'reviewer' : 'policy');
+    let reason;
+    let reviewAllows;
+    while (!signal.aborted && run.status === 'running') {
+      const policy = getAccessPolicy();
+      const allowed = immediateApproval(action, policy);
+      if (allowed) {
+        transition(run, entry, 'approved', allowed, 'policy');
         return true;
       }
+      reason = policy.accessMode === 'auto' ? 'This action requires your approval.' : action.reason || 'This action needs your permission.';
+      reviewAllows = true;
+      if (!policy.reviewCommands) break;
+
+      const controller = new AbortController();
+      reviewing.set(id, { runId: run.id, controller });
+      let result;
+      try {
+        transition(run, entry, 'reviewing', 'Checking the proposed action.');
+        result = await review(entry, reviewPrompt(text, entry), AbortSignal.any([signal, controller.signal]));
+      } finally {
+        reviewing.delete(id);
+      }
+      if (signal.aborted || run.status !== 'running') break;
+      if (controller.signal.aborted) continue;
+      const eligible = policy.accessMode === 'auto' && !action.requireUser && action.autoEligible === true;
+      reviewAllows = result.decision === 'allow';
+      if (eligible && reviewAllows) {
+        transition(run, entry, 'approved', result.reason, 'reviewer');
+        return true;
+      }
+      reason = !eligible && reviewAllows ? 'This action still needs your approval. ' + result.reason : result.reason;
+      break;
     }
     if (signal.aborted || run.status !== 'running') {
       transition(run, entry, 'cancelled', 'The request ended before a decision.', 'system');
@@ -140,7 +166,7 @@ function createActionApprovals({ change, dataDir, reportError = console.error })
           resolve(status === 'approved');
         } catch (error) { reject(error); }
       };
-      waiting.set(id, { entry, finish, key, getKey });
+      waiting.set(id, { action, entry, finish, key, getKey });
       signal.addEventListener('abort', abort, { once: true });
       try { transition(run, entry, 'pending', reason); }
       catch (error) {
@@ -165,7 +191,7 @@ function createActionApprovals({ change, dataDir, reportError = console.error })
     else pending.finish('approved', 'You allowed this action once.', 'user');
   }
 
-  return { request, decide, pending: () => [...waiting.values()].map(item => item.entry) };
+  return { request, decide, applyRunAccess, pending: () => [...waiting.values()].map(item => item.entry) };
 }
 
 module.exports = { accessModes, createActionApprovals, parseVerdict };

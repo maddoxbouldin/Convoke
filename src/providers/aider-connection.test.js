@@ -15,10 +15,13 @@ async function setup(t) {
     const fs=require('node:fs'), args=process.argv.slice(3), record=process.argv[2];
     const arg=name=>args[args.indexOf(name)+1];
     if(args.includes('--help')) {
-      console.log('--dry-run --no-git --no-auto-commits --no-auto-lint --no-auto-test --no-suggest-shell-commands --no-detect-urls --no-analytics --no-check-update --no-show-release-notes --no-restore-chat-history --no-stream --no-pretty --message-file --llm-history-file --chat-mode');
+      console.log('--dry-run --no-git --no-auto-commits --no-auto-lint --no-auto-test --no-suggest-shell-commands --no-detect-urls --no-analytics --no-check-update --no-show-release-notes --no-restore-chat-history --restore-chat-history --chat-history-file --no-stream --no-pretty --message-file --llm-history-file --chat-mode');
     } else {
       const message=fs.readFileSync(arg('--message-file'),'utf8');
-      fs.writeFileSync(record,JSON.stringify({message,args,env:process.env,cwd:process.cwd()}));
+      const chatHistory=args.includes('--chat-history-file') && arg('--chat-history-file');
+      const before=chatHistory && fs.readFileSync(chatHistory,'utf8');
+      if (chatHistory) fs.appendFileSync(chatHistory,'\\n# aider chat started at 2026-12-03 00:00:00\\n\\n#### '+message.split('\\n').join('\\n#### ')+'\\n\\nfirst\\n');
+      fs.writeFileSync(record,JSON.stringify({message,args,env:process.env,cwd:process.cwd(),before}));
       console.log('unrelated banner and accounting output');
       if(message.endsWith('hang')) setInterval(()=>{},1000);
       else if(!message.endsWith('missing')) fs.writeFileSync(arg('--llm-history-file'),[
@@ -69,4 +72,52 @@ test('cancelling a running Aider process cleans up the isolated invocation', asy
   await assert.rejects(run,{name:'AbortError'});
   assert.ok(x);
   await assert.rejects(fs.stat(x.cwd),{code:'ENOENT'});
+});
+
+test('Aider resumes the genuine native history and commits only the final accepted invocation',async t=>{
+  const {service,record,dir} = await setup(t);
+  const model = 'openai/example';
+  const provider = 'connection-fixture';
+  const conversationId = '4605fc2d-9ba7-48c9-bdb7-71043eb3539c';
+  const root = path.join(dir,'native');
+  const home = path.join(root,conversationId);
+  const history = path.join(home,'.aider.chat.history.md');
+  const nativeSession = {root,conversationId,deferCommit:true};
+  const events = [];
+  const run = (prompt, session = nativeSession)=>service.runAider({provider,model,prompt,nativeSession:session,onEvent:event=>events.push(event)});
+
+  assert.equal((await service.discoverAider({model})).nativeSessions,true);
+  await run('intermediate tool request');
+  const first = await run('first accepted request');
+  const firstInvocation = JSON.parse(await fs.readFile(record,'utf8'));
+  assert.ok(firstInvocation.args.includes('--no-restore-chat-history'));
+  assert.ok(!firstInvocation.args.includes('--restore-chat-history'));
+  await assert.rejects(fs.stat(history),{code:'ENOENT'});
+  assert.equal(events.some(event=>event.type==='native_session'),false);
+  await first.commitNative();
+  await first.commitNative();
+  assert.deepEqual(events.filter(event=>event.type==='native_session'),[{type:'native_session',provider,sessionId:conversationId,home}]);
+  const firstHistory = await fs.readFile(history,'utf8');
+  assert.match(firstHistory,/first accepted request/);
+  assert.doesNotMatch(firstHistory,/intermediate tool request/);
+
+  const nativeFollowUp = '\n#### user continued in Aider\n\nAider reply\n';
+  await fs.appendFile(history,nativeFollowUp);
+  const linked = {...nativeSession,id:conversationId};
+  const resumed = await run('Convoke resumed request',linked);
+  const resumedInvocation = JSON.parse(await fs.readFile(record,'utf8'));
+  assert.ok(resumedInvocation.args.includes('--restore-chat-history'));
+  assert.ok(!resumedInvocation.args.includes('--no-restore-chat-history'));
+  assert.equal(resumedInvocation.before,firstHistory+nativeFollowUp);
+  assert.doesNotMatch(resumedInvocation.message,/first accepted request|user continued in Aider/);
+  await assert.rejects(run('missing',linked),/no readable assistant response/);
+  assert.equal(await fs.readFile(history,'utf8'),firstHistory+nativeFollowUp);
+  await resumed.commitNative();
+
+  const concurrent = await run('simultaneous request',linked);
+  const previousHistory = await fs.readFile(history,'utf8');
+  assert.match(previousHistory,/Convoke resumed request/);
+  await fs.appendFile(history,nativeFollowUp);
+  await assert.rejects(concurrent.commitNative(),/history changed/);
+  assert.equal(await fs.readFile(history,'utf8'),previousHistory+nativeFollowUp);
 });

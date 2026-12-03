@@ -61,7 +61,8 @@ async function provider(t, answer) {
 }
 
 test('the CLI runs planner, worker, and lead in a terminal and produces a clean CI report', async t => {
-  const { cwd } = await workspace(t);
+  const { cwd, write } = await workspace(t);
+  await write({ autoDelegate: true });
   const { calls, catalogChecks, env } = await provider(t, prompt => prompt.startsWith('You are the lead agent in Convoke.')
     ? '{"agents":[]}' : prompt.includes('Worker assignment\n') ? 'Verified source.' : `Final result. ${fixtureToken}`);
   const { stdout, stderr } = await exec(process.execPath, [path.join(__dirname, 'headless.js'), 'run', '--ci', '--json', '--output', 'report.md'], { cwd, env });
@@ -78,6 +79,15 @@ test('the CLI runs planner, worker, and lead in a terminal and produces a clean 
   const markdown = await fs.readFile(path.join(cwd, 'report.md'), 'utf8');
   assert.match(markdown, /Final result\. \[redacted\]/);
   assert.doesNotMatch(markdown, new RegExp(fixtureToken));
+});
+
+test('a pipeline without delegation or a worker roster uses the lead once', async t => {
+  const { cwd, write } = await workspace(t);
+  await write({ workers: [] });
+  const { calls, env } = await provider(t, () => 'Reviewed source.');
+  assert.equal(await main(['run', '--cwd', cwd, '--json'], { env, stdout: { write() {} } }), 0);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].prompt, /Respond directly/);
 });
 
 test('PR publication receives only the finished report and is skipped on failed or paused pipelines', async t => {

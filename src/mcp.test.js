@@ -227,7 +227,7 @@ test('native Codex and Claude bridges advertise the host tools and route calls b
         if (msg.type === 'control_request' && msg.request.subtype === 'initialize') {
           const value = key => args[args.indexOf(key) + 1];
           if (!args.includes('--safe-mode') || !args.includes('--restricted') || !args.includes('--strict-mcp-config') ||
-              value('--permission-mode') !== 'dontAsk' || value('--tools') !== 'Read,Glob,Grep' ||
+              value('--permission-mode') !== 'dontAsk' || value('--tools') !== 'Read,Glob,Grep,TaskCreate,TaskUpdate,TaskGet,TaskList,TodoWrite' ||
               JSON.parse(value('--mcp-config')).mcpServers.convoke.type !== 'sdk' ||
               !value('--allowedTools').split(',').includes('mcp__convoke__computer_screenshot') ||
               value('--append-system-prompt') !== 'Use the frameId from the screenshot.') throw Error('Incorrect managed screenshot tool configuration');

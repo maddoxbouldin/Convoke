@@ -20,15 +20,15 @@ function fixture(inputOverrides, options) {
     withCapture: capture => capture(),
     hide: () => calls.push(['hide']), dispose: () => calls.push(['dispose']) };
   const service = createPcControl({ input, overlay, ...options });
-  function connection({ approved = true, images = true, local = true, id = 'lead', pointerOnly = false } = {}) {
+  function connection({ approved = true, images = true, local = true, id = 'lead', pointerOnly = false, desktopTurnSignal } = {}) {
     const turn = new AbortController();
     const events = [];
     const sessionInfo = { desktopAllowed: local, desktopPointerOnly: pointerOnly, conversationId: 'chat', agentId: id,
       agentLabel: 'Reviewer', runId: 'run', callId: 'call' };
     const tools = withDesktopTools(null, { dispatch: service.dispatch, signal: turn.signal, conversationId: 'chat', provider: 'openai',
       model: 'vision', supportsDesktopImages: images, computerControl: true, onEvent: event => events.push(event),
-      sessionInfo, approveAction: entry => { calls.push(['approval', entry]); return approved; } });
-    return { tools, turn, events, context: { sessionInfo, sessionSignal: turn.signal, supportsDesktopImages: images } };
+      sessionInfo, desktopTurnSignal, approveAction: entry => { calls.push(['approval', entry]); return approved; } });
+    return { tools, turn, events, context: { sessionInfo, sessionSignal: turn.signal, desktopTurnSignal, supportsDesktopImages: images } };
   }
   return { calls, connection, service };
 }
@@ -41,12 +41,11 @@ function frameId(frame) {
   return match[1];
 }
 
-test('desktop use requires a human approval, isolates agents, and keeps screenshot bytes and typed values out of activity', async () => {
+test('desktop use respects the approval policy, isolates agents, and keeps screenshot bytes and typed values out of activity', async () => {
   const { service, calls, connection } = fixture();
   const denied = connection({ approved: false });
   await assert.rejects(start(denied.tools), /declined/);
   assert.deepEqual(calls.map(([name]) => name), ['approval']);
-  assert.equal(calls[0][1].requireUser, true);
   assert.equal(calls[0][1].autoEligible, false);
   assert.match(calls[0][1].details, /openai \/ vision/);
   const active = connection();
@@ -63,9 +62,10 @@ test('desktop use requires a human approval, isolates agents, and keeps screensh
   await click(active.tools, frameId(frame));
   const next = await active.tools.execute('computer_screenshot', {});
   await active.tools.execute('computer_action', { frameId: frameId(next), action: { type: 'type', text: 'Unlogged typed value' } });
-  assert.deepEqual(active.events.map(event => event.title), ['Computer input did not complete', 'Started Computer Use',
+  assert.deepEqual(active.events.map(event => event.title), ['Computer input did not complete', 'Starting PC Control', 'Started Computer Use',
     'Capturing the desktop', 'Viewed a desktop screenshot', 'Clicked the display', 'Capturing the desktop', 'Viewed a desktop screenshot', 'Typed text']);
-  assert.equal(active.events[2].activityId, active.events[3].activityId);
+  assert.equal(active.events[1].id, active.events[2].id);
+  assert.equal(active.events[3].activityId, active.events[4].activityId);
   assert.doesNotMatch(JSON.stringify(active.events), /fixture screenshot|Unlogged typed value/);
   active.turn.abort();
   assert.equal(calls.at(-1)[0], 'hide');
@@ -120,7 +120,8 @@ test('emergency stop cancels in-flight input, keeps other agents out until it se
     await new Promise(resolve => { release = resolve; });
     signal.throwIfAborted();
   } });
-  const active = connection();
+  const turn = new AbortController();
+  const active = connection({ desktopTurnSignal: turn.signal });
   const waiting = connection({ id: 'worker' });
   await start(active.tools);
   const pending = click(active.tools, frameId(await active.tools.execute('computer_screenshot', {})));
@@ -130,6 +131,8 @@ test('emergency stop cancels in-flight input, keeps other agents out until it se
   release();
   await assert.rejects(pending, /You stopped Computer Use/);
   await assert.rejects(start(active.tools), /stopped for this turn/);
+  const replacement = connection({ desktopTurnSignal: turn.signal });
+  await assert.rejects(start(replacement.tools), /stopped for this turn/);
   await start(waiting.tools);
   service.dispose();
 });
@@ -204,7 +207,7 @@ test('pointer-only approval permits coordinate moves without capture and cannot 
     const started = JSON.parse(await tools.execute('computer_start', request));
     assert.equal(started.mode, 'pointer_only');
     const approval = calls.find(([name]) => name === 'approval')[1];
-    assert.ok(approval.requireUser);
+    assert.equal(approval.autoEligible, false);
     assert.match(approval.title, /pointer movement/);
     assert.match(approval.details, /Screenshots are disabled/);
     const unavailable = ['computer_screenshot', 'computer_windows', 'computer_activate_window', 'computer_minimize_window',
@@ -238,7 +241,7 @@ test('an ordinary desktop request receives standard approval despite a model ask
   assert.match(approval.title, /Allow Computer Use/);
   assert.match(approval.details, /mouse and keyboard/);
   assert.match(approval.details, /Screenshots can be sent/);
-  assert.equal(approval.requireUser, true);
+  assert.equal(approval.autoEligible, false);
   if (process.platform === 'win32') assert.match(approval.details, /list, activate, and minimize eligible windows/);
   await assert.rejects(click(tools), /computer_screenshot/);
   await click(tools, frameId(await tools.execute('computer_screenshot', {})));

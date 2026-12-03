@@ -24,7 +24,7 @@
     return query.toLowerCase().trim().split(/\s+/).every(term => search.includes(term));
   }
 
-  function attach({ input, form, commands, onOpen, onError }) {
+  function attach({ input, form, commands, onOpen, onError, enabled = () => true }) {
     const host = element('div', 'slash-palette popover');
     const heading = element('div', 'slash-heading');
     const title = element('span', 'slash-title');
@@ -114,7 +114,7 @@
 
     function refresh() {
       const value = input.value;
-      if (document.activeElement !== input || input.readOnly || input.disabled || value === ignoredValue ||
+      if (!enabled() || document.activeElement !== input || input.readOnly || input.disabled || value === ignoredValue ||
           !value.startsWith(root.prefix) || /[\r\n/\\]/.test(value.slice(1))) {
         close();
         if (!value.startsWith(root.prefix)) pages.length = 1;

@@ -164,9 +164,12 @@ function createConnections({ dataDir, encrypt, decrypt }) {
     if (Object.hasOwn(cli, record.kind)) {
       const secured = await unseal(record);
       if (record.kind === 'aider-cli' && selected.id !== secured.model) throw new Error('Reconnect Aider to verify the configured model.');
-      return cli[record.kind].run({ ...turn, cwd:privateCwd, apiKey:secured.apiKey });
+      const nativeSession = info.nativeSessions === true && turn.nativeSession;
+      return cli[record.kind].run({ ...turn, cwd:privateCwd, apiKey:secured.apiKey, nativeSession: nativeSession
+        ? { ...nativeSession, ...(record.kind === 'aider-cli' && { root: path.join(dataDir, 'Native', 'Aider', record.id) }) }
+        : undefined });
     }
-    return hosted.streamTurn(await unseal(record), turn);
+    return hosted.streamTurn(await unseal(record), { ...turn, nativeSession: undefined });
   }
   async function usage({ onProvider } = {}) {
     await mutations;

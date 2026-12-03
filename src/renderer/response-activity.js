@@ -45,7 +45,7 @@ window.convokeResponseActivity = (() => {
   function statusOf(event, run) {
     if (event.status !== 'running') return event.status;
     const final = event.callId && run.events.find(item => item.type === 'provider_call_finished' && item.callId === event.callId);
-    const agent = run.agents?.find(item => item.id === event.agentId);
+    const agent = run.agents?.find(item => item.id === (event.agentId ?? 'lead'));
     if (final || run.status !== 'running' || ['completed', 'failed', 'cancelled', 'interrupted'].includes(agent?.status)) {
       return final?.status === 'failed' || agent?.status === 'failed' ? 'failed' : 'canceled';
     }
@@ -88,27 +88,22 @@ window.convokeResponseActivity = (() => {
     return result;
   }
 
-  function commandRow(run, key, event) {
+  function commandRow(run, key, event, nested = false) {
     const state = statusOf(event, run);
-    const base = state === 'running' ? 'Running a command' : 'Ran a command';
+    const base = nested ? 'Command' : state === 'running' ? 'Running a command' : 'Ran a command';
+    const command = typeof event.command === 'string' ? event.command : '';
+    const glyph = /^\s*(?:git|gh)\s/i.test(command) ? 'branch' : 'terminal';
     const body = node('div', 'response-activity-body');
-    body.append(node('pre', 'response-command', event.command));
+    if (command) body.append(node('pre', 'response-command', command));
     body.append(statusLine(state, event.exitCode, event.error));
     if (event.lastLine && event.lastLine !== event.error) {
       const output = node('div', 'response-command-result');
       output.append(node('div', 'response-command-output-label', 'Output'), node('pre', 'response-command-output', event.lastLine));
       body.append(output);
     }
-    const { details, text } = disclosure({ key, label: base, glyph: /^\s*(?:git|gh)\s/i.test(event.command) ? 'branch' : 'terminal', body });
-    if (typeof event.command === 'string' && event.command.length <= 100 && !/[\r\n]/.test(event.command)) {
-      const short = node('span', 'response-command-short');
-      short.append((state === 'running' ? 'Running ' : 'Ran '), node('code', '', event.command));
-      const fallback = node('span', '', base);
-      text.replaceChildren(fallback, short);
-      requestAnimationFrame(() => {
-        if (text.isConnected && short.scrollWidth <= details.clientWidth - 43) text.dataset.fits = '';
-      });
-    }
+    if (!nested) return disclosure({ key, label: base, glyph, body }).details;
+    const { details, text } = disclosure({ key, label: command.trim().split(/\r?\n/, 1)[0] || base, glyph, body });
+    if (command) text.title = command;
     return details;
   }
 
@@ -168,7 +163,7 @@ window.convokeResponseActivity = (() => {
     });
   }
 
-  function searchRow(run, key, event, openSource) {
+  function searchRow(run, key, event, openSource, label) {
     const state = statusOf(event, run);
     const body = node('div', 'response-activity-body');
     const requests = [];
@@ -192,14 +187,14 @@ window.convokeResponseActivity = (() => {
     if (list.childElementCount) body.append(list);
     else if (state === 'succeeded') body.append(node('p', '', 'No sources returned.'));
     if (state !== 'succeeded') body.append(statusLine(state, null, state === 'failed' ? event.text : undefined));
-    return disclosure({ key, label: state === 'running' ? 'Searching the web' : 'Search the web', glyph: 'globe', body,
+    return disclosure({ key, label: label || (state === 'running' ? 'Searching the web' : 'Searched the web'), glyph: 'globe', body,
       onOpen: () => { for (const [logo, host] of requests) sourceIcon(logo, host); },
     }).details;
   }
 
   const fileVerbs = {
     created: ['Created', 'file-plus'], edited: ['Edited', 'pencil'], deleted: ['Deleted', 'trash'],
-    renamed: ['Renamed', 'fork'], read: ['Read', 'file'],
+      renamed: ['Renamed', 'fork'], read: ['Read', 'file'],
   };
 
   function observedFile(file) {
@@ -240,14 +235,17 @@ window.convokeResponseActivity = (() => {
     }
     return [...groups].map(([group, entries]) => {
       const [action, kind] = group.split('/');
-      const [verb, glyph] = fileVerbs[action];
-      const names = entries.length > 1 ? `${entries.length} ${kind === 'directory' ? 'folders' : 'files'}` : fileName(entries[0].path);
+      const [verb, fileGlyph] = fileVerbs[action];
+      const glyph = kind === 'directory' ? (action === 'created' ? 'folder-plus' : 'folder') : fileGlyph;
+      const noun = kind === 'directory' ? 'folder' : 'file';
+      const names = entries.length > 1 ? `${integer.format(entries.length)} ${noun}s` : fileName(entries[0].path);
       const body = node('div', 'response-activity-body');
       const list = node('ul', 'response-file-list');
       const previews = [];
       for (const file of entries) {
         const path = file.from ? `${file.from} → ${file.path}` : file.path;
-        const item = node('li', '', path);
+        const item = node('li', 'response-file-list-item');
+        item.append(icon(glyph), node('span', '', path));
         if (kind === 'file' && (typeof file.patch === 'string' && file.patch || file.truncated === true)) previews.push([item, file]);
         list.append(item);
       }
@@ -263,7 +261,8 @@ window.convokeResponseActivity = (() => {
       }
       body.append(list);
       const { details } = disclosure({ key: key + '/' + group, label: `${verb} ${names}`,
-        glyph: kind === 'directory' ? 'folder' : glyph, body, onOpen: showPreviews });
+        glyph, body, onOpen: showPreviews });
+      details.classList.add('response-activity-group');
       if (details.open) showPreviews();
       return details;
     });
@@ -340,125 +339,168 @@ window.convokeResponseActivity = (() => {
     return Number.isFinite(parsed) ? parsed : undefined;
   }
 
-  function workLabel(startedAt, endedAt) {
-    if (startedAt === undefined || endedAt === undefined || endedAt < startedAt) return 'Activity';
-    const seconds = Math.floor((endedAt - startedAt) / 1000);
+  function workLabel(elapsed) {
+    if (elapsed == null) return 'Activity';
+    const seconds = Math.floor(elapsed / 1000);
     if (!seconds) return 'Worked for <1s';
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor(seconds / 60) % 60;
-    return `Worked for ${hours ? `${hours}h ` : ''}${hours || minutes ? `${minutes}m ` : ''}${seconds % 60}s`;
+    return 'Worked for ' + (hours ? hours + 'h ' : '') + (hours || minutes ? minutes + 'm ' : '') + seconds % 60 + 's';
+  }
+
+  function correctCommentary(section, text) {
+    const previous = section.text;
+    let start = 0;
+    while (start < previous.length && previous[start] === text[start]) start++;
+    let previousEnd = previous.length;
+    let nextEnd = text.length;
+    while (previousEnd > start && nextEnd > start && previous[previousEnd - 1] === text[nextEnd - 1]) {
+      previousEnd--;
+      nextEnd--;
+    }
+    // Preserve the unchanged portions before and after actions between commentary fragments.
+    let replacement = text.slice(start, nextEnd);
+    let offset = 0;
+    for (const row of section.rows) {
+      const end = offset + row.text.length;
+      if (end >= start && offset <= previousEnd) {
+        row.text = row.text.slice(0, Math.max(0, start - offset)) + replacement + row.text.slice(previousEnd - offset);
+        replacement = '';
+      }
+      offset = end;
+    }
+    section.text = text;
   }
 
   function timeline(run, agentId) {
-    const rows = new Map();
-    const finishedCalls = new Set((run?.events ?? [])
-      .filter(event => event.type === 'provider_call_finished' && event.callId).map(event => event.callId));
-    let active;
-    let fileGroup;
-    let replyGroup;
+    const rows = [];
+    const actions = new Map();
+    const reasoning = new Map();
+    const commentary = new Map();
     const entries = relevant(run, agentId, timelineType);
+    const finishedCalls = new Set((run?.events ?? [])
+      .filter(event => event.type === 'provider_call_finished' && event.callId != null).map(event => event.callId));
+    let currentCall;
+    let legacyReasoning;
     for (const [index, event] of entries.entries()) {
-      const call = event.callId ?? event.phase ?? '';
+      const call = event.callId ?? currentCall ?? event.phase ?? '';
+      const previous = rows.at(-1);
       if (reasoningTypes.has(event.type)) {
-        fileGroup = null;
-        const native = event.sectionId == null ? null : 'reasoning/' + JSON.stringify([call, event.sectionId]);
-        const continuing = event.type === 'reasoning_delta' || event.status === 'completed';
-        const id = native ?? (continuing && active?.call === call && active.legacy
-          ? active.id : 'reasoning/' + index);
-        let row = rows.get(id);
-        if (event.type === 'reasoning_status' && event.status === 'completed') {
-          if (row) {
-            row.finished = true;
-            row.updatedAt = event.updatedAt ?? event.at ?? row.updatedAt;
-          }
-          if (row === active) active = null;
+        const id = event.sectionId == null ? legacyReasoning : JSON.stringify([call, event.sectionId]);
+        let section = reasoning.get(id);
+        if (event.status === 'completed') {
+          if (section) section.finished = true;
+          if (id === legacyReasoning) legacyReasoning = null;
           continue;
         }
-        if (!row) {
-          row = { id, call, callId: event.callId, legacy: native == null, type: 'reasoning', at: event.at, text: '', status: '' };
-          rows.set(id, row);
-          replyGroup = null;
+        if (!section) {
+          section = { callId: event.callId ?? currentCall, finished: false, hasText: false };
+          reasoning.set(id ?? 'legacy/' + index, section);
+          if (event.sectionId == null) legacyReasoning = id ?? 'legacy/' + index;
         }
-        row.updatedAt = event.updatedAt ?? event.at ?? row.updatedAt;
-        if (!row.finished) active = row;
-        if (event.type === 'reasoning_delta' && event.text) row.text += event.text;
-        else if (event.text) row.status = event.text;
+        const row = previous?.section === section ? previous : { key: 'reasoning/' + index, type: 'reasoning', section, text: '' };
+        if (row !== previous) rows.push(row);
+        if (event.type === 'reasoning_delta') {
+          row.text += event.text ?? '';
+          section.hasText ||= Boolean(row.text.trim());
+        } else if (event.text) row.status = event.text;
         continue;
       }
-      if (event.type === 'text_delta' || commentaryTypes.has(event.type)) {
-        if (!event.text) continue;
-        active = null;
-        fileGroup = null;
-        if (event.type === 'text_delta') {
-          if (!replyGroup) {
-            replyGroup = { type: 'reply', at: event.at, text: '' };
-            rows.set('reply/' + index, replyGroup);
+      if (legacyReasoning) {
+        reasoning.get(legacyReasoning).finished = true;
+        legacyReasoning = null;
+      }
+      if (event.type === 'provider_call_started') {
+        currentCall = event.callId ?? 'legacy-call/' + index;
+      } else if (event.type === 'provider_call_finished') {
+        if (event.callId === currentCall || event.callId == null) {
+          if (currentCall != null) finishedCalls.add(currentCall);
+          currentCall = null;
+        }
+      } else if (event.type === 'text_delta' && event.text) {
+        if (previous?.type === 'reply' && previous.call === call) previous.text += event.text;
+        else rows.push({ key: 'reply/' + index, type: 'reply', call, text: event.text });
+      } else if (commentaryTypes.has(event.type) && event.text) {
+        const id = JSON.stringify([call, event.sectionId ?? index]);
+        if (!commentary.has(id)) commentary.set(id, { text: '', rows: [] });
+        const section = commentary.get(id);
+        let delta = event.text;
+        if (event.type === 'assistant_commentary') {
+          if (!event.text.startsWith(section.text)) {
+            correctCommentary(section, event.text);
+            continue;
           }
-          replyGroup.text += event.text;
-          replyGroup.updatedAt = event.updatedAt ?? event.at ?? replyGroup.updatedAt;
-        } else {
-          const id = 'commentary/' + JSON.stringify([call, event.sectionId ?? index]);
-          const previous = rows.get(id);
-          const text = event.type === 'assistant_commentary_delta' ? (previous?.text ?? '') + event.text : event.text;
-          if (!previous) replyGroup = null;
-          rows.set(id, { type: 'commentary', text, at: previous?.at ?? event.at,
-            updatedAt: event.updatedAt ?? event.at ?? previous?.updatedAt });
+          delta = event.text.slice(section.text.length);
         }
-        continue;
-      }
-      if (!activityTypes.has(event.type)) {
-        fileGroup = null;
-        if (event.type !== 'provider_call_finished' || !event.callId || event.callId === active?.call) active = null;
-        continue;
-      }
-      if (event.type === 'workspace_file' && event.path) {
-        if (!fileGroup) {
-          fileGroup = { type: 'reads', files: new Map(), at: event.at };
-          rows.set('read/' + index, fileGroup);
-          replyGroup = null;
+        if (!delta) continue;
+        const row = previous === section.rows.at(-1) && previous ? previous : { key: 'commentary/' + index, type: 'commentary', text: '' };
+        if (row !== previous) {
+          rows.push(row);
+          section.rows.push(row);
         }
-        fileGroup.updatedAt = event.at ?? fileGroup.updatedAt;
-        fileGroup.files.set(event.path, { action: 'read', path: event.path });
-        active = null;
-        continue;
+        row.text += delta;
+        section.text += delta;
+      } else if (event.type === 'workspace_file' && event.path) {
+        rows.push({ key: 'read/' + index, type: 'read', file: { action: 'read', path: event.path, kind: event.kind } });
+      } else if (activityTypes.has(event.type) && event.type !== 'workspace_file' &&
+          (event.type !== 'browser_opened' || event.url) && (event.type !== 'computer_activity' || event.title)) {
+        const eventId = event.commandId ?? event.searchId ?? event.activityId ?? event.id ?? index;
+        const id = event.type + '/' + JSON.stringify([call, eventId]);
+        const row = actions.get(id);
+        if (row) row.event = { ...row.event, ...event };
+        else {
+          const next = { key: id, type: event.type, event };
+          actions.set(id, next);
+          rows.push(next);
+        }
       }
-      const eventId = event.commandId ?? event.searchId ?? event.activityId ?? index;
-      const id = event.type + '/' + JSON.stringify([call, eventId]);
-      if (!rows.has(id)) {
-        active = null;
-        fileGroup = null;
-        replyGroup = null;
-      }
-      rows.set(id, { ...event, at: rows.get(id)?.at ?? event.at, updatedAt: event.updatedAt ?? event.at });
     }
+    const visibleRows = rows.filter(row => row.type === 'reasoning' ? row.text.trim() || !row.section.hasText :
+      row.type !== 'commentary' && row.type !== 'reply' || row.text.trim());
+    const worker = agentId != null && agentId !== 'lead';
     const firstCall = entries.find(event => event.type === 'provider_call_started');
     const lastCall = entries.findLast(event => event.type === 'provider_call_finished');
     const finalEvent = entries.at(-1);
-    const worker = agentId != null && agentId !== 'lead';
-    return { rows, active, finishedCalls, startedAt: timestamp(firstCall?.at) ?? timestamp(run?.createdAt),
-      endedAt: (worker ? timestamp(lastCall?.at) : timestamp(run?.finishedAt)) ??
-        timestamp(finalEvent?.updatedAt ?? finalEvent?.at) ?? timestamp(run?.finishedAt) };
+    const startedAt = (worker ? timestamp(firstCall?.at) : timestamp(run?.createdAt)) ??
+      timestamp(firstCall?.at ?? entries[0]?.at) ?? timestamp(run?.createdAt);
+    const endedAt = (worker ? timestamp(lastCall?.at) : timestamp(run?.finishedAt)) ??
+      timestamp(finalEvent?.updatedAt ?? finalEvent?.at) ?? timestamp(run?.finishedAt);
+    const elapsed = startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt ? endedAt - startedAt : null;
+    return { rows: visibleRows, finishedCalls, elapsed };
   }
 
-  function reconcileReply(rows, text) {
+  function reconcileLiveReply(rows, text) {
     let remainder = text ?? '';
-    for (const [index, row] of rows.entries()) {
+    if (!remainder.trim()) return '';
+    for (const row of rows) {
       if (row.type !== 'reply') continue;
-      if (index === rows.length - 1) {
+      if (row === rows.at(-1)) {
         row.text = remainder;
         return '';
       }
-      // Providers can return only the final answer or include earlier streamed text.
-      // Place a matching answer prefix in its recorded position and render it once.
       const streamed = row.text.trim();
-      if (!streamed) continue;
       const canonical = remainder.trimStart();
-      if (canonical.startsWith(streamed)) {
-        row.text = canonical.slice(0, streamed.length);
-        remainder = canonical.slice(streamed.length);
-      } else if (canonical.includes(streamed)) row.text = '';
+      if (canonical.startsWith(streamed)) remainder = canonical.slice(streamed.length);
+      else row.type = 'commentary';
     }
     return remainder;
+  }
+
+  function archiveRows(rows, text) {
+    let remaining = text?.trim() || '';
+    const lastReply = rows.findLast(row => row.type === 'reply');
+    return rows.filter(row => {
+      if (row.type !== 'reply') return true;
+      const streamed = row.text.trim();
+      if (remaining.startsWith(streamed)) {
+        remaining = remaining.slice(streamed.length).trimStart();
+        return false;
+      }
+      // A terminal stream is the answer even if the provider revised it when saving.
+      if (row === lastReply && (row === rows.at(-1) || remaining && streamed.startsWith(remaining))) return false;
+      row.type = 'commentary';
+      return true;
+    });
   }
 
   function activityToggle({ key, label, expandedLabel = label, live, defaultOpen, body }) {
@@ -488,100 +530,156 @@ window.convokeResponseActivity = (() => {
     return toggle;
   }
 
-  function reasoningRow(key, section, live, thinking, formatMarkup) {
-    const row = node('div', 'response-activity-row response-reasoning');
-    const fallback = thinking && section.status ? section.status : 'The provider reported thinking activity.';
-    const body = formatMarkup(section.text.trim() ? section.text : fallback);
-    const toggle = activityToggle({ key, label: thinking ? 'Reasoning' : 'Reasoned', live, defaultOpen: false, body });
-    if (thinking) toggle.dataset.thinking = 'true';
-    row.append(toggle, body);
+  function reasoningRow(key, row, live, finishedCalls, formatMarkup) {
+    const thinking = live && !row.section.finished && !finishedCalls.has(row.section.callId);
+    const body = formatMarkup(row.text.trim() ? row.text : row.status || 'The provider reported thinking activity.');
+    const { details } = disclosure({ key, label: thinking ? 'Reasoning…' : 'Reasoned', glyph: 'chart', body });
+    details.classList.add('response-reasoning');
+    if (thinking) details.dataset.thinking = 'true';
+    return details;
+  }
+
+  function activityGroup(key, label, glyph, children) {
+    const body = node('div', 'response-activity-branch');
+    body.append(...children);
+    const { details } = disclosure({ key, label, glyph, body });
+    details.classList.add('response-activity-group');
+    return details;
+  }
+
+  function toolRow(run, rowKey, event, openSource) {
+    if (event.type === 'web_search_activity') return searchRow(run, rowKey, event, openSource);
+    if (event.type === 'browser_opened') {
+      return searchRow(run, rowKey, { status: 'succeeded', sources: [{ url: event.url }] }, openSource, 'Opened a website');
+    }
+    const body = node('div', 'response-activity-body');
+    const status = statusOf(event, run);
+    if (event.type === 'mcp_tool_activity') {
+      if (event.server) body.append(node('p', '', event.server));
+      body.append(statusLine(status, null, event.error));
+      const label = event.listing ? 'Checked MCP tools' : (status === 'running' ? 'Using ' : 'Used ') + (event.tool || 'an MCP tool');
+      return disclosure({ key: rowKey, label, glyph: 'plug', body }).details;
+    }
+    const detail = event.displayName || event.app;
+    const label = detail ? event.title + ' · ' + detail : event.title;
+    if (event.screenshotId) return screenshotRow(rowKey, event, label);
+    if (status) body.append(statusLine(status, null, event.error));
+    if (event.verifiedPosition) {
+      const { x, y } = event.verifiedPosition;
+      if (Number.isFinite(x) && Number.isFinite(y)) body.append(node('p', '', 'Pointer at ' + x + ', ' + y));
+    }
+    if (body.childElementCount) return disclosure({ key: rowKey, label, glyph: 'computer', body }).details;
+    const row = node('div', 'response-activity-row');
+    const entry = node('span', 'response-activity-toggle');
+    entry.append(icon('computer'), node('span', 'response-activity-label', label));
+    row.append(entry);
     return row;
   }
 
-  function render({ run, agentId, key, live, text, openSource, formatMarkup, allAgentChanges = false }) {
-    const { rows, active, finishedCalls, startedAt, endedAt } = timeline(run, agentId);
-    const remainder = reconcileReply([...rows.values()], text);
+  const toolGroups = {
+    web_search_activity: ['Searched the web', 'globe'],
+    browser_opened: ['Opened websites', 'globe'],
+    mcp_tool_activity: ['Used MCP tools', 'plug'],
+    computer_activity: ['Used the computer', 'computer'],
+  };
+
+  function drawActivityRows(box, rows, { run, key, live, finishedCalls, formatMarkup, openSource }) {
+    let offset = 0;
+    while (offset < rows.length) {
+      const row = rows[offset];
+      const rowKey = key + '/' + row.key;
+      const type = row.type;
+      let boundary = offset + 1;
+      if (type === 'reasoning') {
+        box.append(reasoningRow(rowKey, row, live, finishedCalls, formatMarkup));
+      } else {
+        while (rows[boundary]?.type === type) boundary++;
+        const events = rows.slice(offset, boundary);
+        if (type === 'read') {
+          const files = new Map(events.map(item => [item.file.path, item.file]));
+          box.append(...fileRows(rowKey, [...files.values()]));
+        } else if (type === 'command_activity') {
+          if (events.length === 1) box.append(commandRow(run, rowKey, row.event));
+          else {
+            const running = events.some(item => statusOf(item.event, run) === 'running');
+            const commands = events.map(item => commandRow(run, key + '/' + item.key, item.event, true));
+            box.append(activityGroup(rowKey + '/commands', running ? 'Running commands' : 'Ran commands', 'terminal', commands));
+          }
+          const files = events.flatMap(item => Array.isArray(item.event.files) ? item.event.files : []);
+          box.append(...fileRows(rowKey, files));
+        } else if (events.length === 1) {
+          box.append(toolRow(run, rowKey, row.event, openSource));
+        } else {
+          const [label, glyph] = toolGroups[type];
+          const children = events.map(item => toolRow(run, key + '/' + item.key, item.event, openSource));
+          box.append(activityGroup(rowKey + '/tools', label, glyph, children));
+        }
+      }
+      offset = boundary;
+    }
+  }
+
+  function drawRows(box, rows, options) {
+    const { key, live, formatMarkup, reveal } = options;
+    // Reconciliation can consume a streamed reply completely, leaving no
+    // visible text to divide the surrounding activity.
+    const visible = rows.filter(row => row.type !== 'reply' && row.type !== 'commentary' || row.text.trim());
+    let start = 0;
+    let after = 'start';
+    function flushActivity(end) {
+      if (start === end) return;
+      const body = live ? node('div', 'response-activity-branch') : box;
+      drawActivityRows(body, visible.slice(start, end), options);
+      if (!live || !body.childElementCount) return;
+      const { details } = disclosure({ key: key + '/activity-after/' + after, label: 'Activity', glyph: 'chart', body });
+      details.classList.add('response-activity-batch');
+      box.append(details);
+    }
+    for (const [index, row] of visible.entries()) {
+      if (row.type !== 'reply' && row.type !== 'commentary') continue;
+      flushActivity(index);
+      const markup = reveal(row.key, formatMarkup(row.text));
+      if (row.type === 'commentary') markup.classList.add('response-commentary');
+      box.append(markup);
+      start = index + 1;
+      after = row.key;
+    }
+    flushActivity(visible.length);
+  }
+
+  function finalText(rows, text) {
+    return text?.trim() ? text : rows.findLast(row => row.type === 'reply')?.text ?? '';
+  }
+
+  function render({ run, agentId, key, live, text, openSource, formatMarkup, formatAnswer = formatMarkup, allAgentChanges = false }) {
     const box = node('div', 'response-activities');
     const reveal = window.convokeStreamingText.forTurn(key, live);
-    const segments = [];
-    let segment;
-    let nextStart = startedAt;
-    function appendActivity(rowKey, event, ...items) {
-      if (!items.length) return;
-      if (!segment) {
-        const first = timestamp(event.at);
-        const start = first === undefined ? nextStart : Math.min(nextStart ?? first, first);
-        segment = { key: rowKey, body: node('div', 'response-activity-segment'), start };
-        segments.push(segment);
-        box.append(segment.body);
-      }
-      const latest = timestamp(event.updatedAt ?? event.at);
-      if (latest !== undefined) segment.lastActivity = Math.max(segment.lastActivity ?? latest, latest);
-      segment.body.append(...items);
+    let answer = text;
+    if (live || !text?.trim()) {
+      const { rows, finishedCalls } = timeline(run, agentId);
+      if (live) {
+        answer = reconcileLiveReply(rows, text);
+        drawRows(box, rows, { run, key, live, finishedCalls, formatMarkup, openSource, reveal });
+      } else answer = finalText(rows, text);
     }
-    for (const [eventKey, event] of rows) {
-      const rowKey = key + '/' + eventKey;
-      if (event.type === 'reply' || event.type === 'commentary') {
-        if (event.text.trim()) {
-          if (segment) segment.end = timestamp(event.at) ?? segment.lastActivity;
-          nextStart = timestamp(event.updatedAt ?? event.at);
-          box.append(reveal(eventKey, formatMarkup(event.text)));
-          segment = null;
-        }
-      } else if (event.type === 'reasoning') {
-        const thinking = live && !event.finished && (event.legacy || !event.callId
-          ? event === active : !finishedCalls.has(event.callId));
-        appendActivity(rowKey, event, reasoningRow(rowKey, event, live, thinking, formatMarkup));
-        if (thinking) segment.thinking = true;
-      } else if (event.type === 'reads') {
-        const files = [...event.files.values()];
-        appendActivity(rowKey, event, ...fileRows(rowKey, files));
-      } else if (event.type === 'command_activity') {
-        const files = Array.isArray(event.files) ? event.files : [];
-        appendActivity(rowKey, event, commandRow(run, rowKey, event), ...fileRows(rowKey, files));
-      } else if (event.type === 'web_search_activity') {
-        appendActivity(rowKey, event, searchRow(run, rowKey, event, openSource));
-      } else if (event.type === 'browser_opened' && event.url) {
-        const row = searchRow(run, rowKey, { status: 'succeeded', sources: [{ url: event.url }] }, openSource);
-        row.querySelector('.response-activity-label').textContent = 'Opened a website';
-        appendActivity(rowKey, event, row);
-      } else if (event.type === 'computer_activity' && event.title) {
-        const detail = event.displayName || event.app;
-        const label = detail ? `${event.title} · ${detail}` : event.title;
-        const status = statusOf(event, run);
-        let row;
-        if (event.screenshotId) {
-          row = screenshotRow(rowKey, event, label);
-        } else if (status === 'failed' && event.error) {
-          const body = node('div', 'response-activity-body');
-          body.append(statusLine(status, null, event.error));
-          row = disclosure({ key: rowKey, label, glyph: 'computer', body }).details;
-        } else {
-          row = node('div', 'response-activity-row');
-          const entry = node('span', 'response-activity-toggle');
-          entry.append(icon('computer'), node('span', 'response-activity-label', label));
-          row.append(entry);
-        }
-        appendActivity(rowKey, event, row);
-      } else if (event.type === 'mcp_tool_activity') {
-        const body = node('div', 'response-activity-body');
-        body.append(node('p', '', event.server || ''), statusLine(statusOf(event, run), null, event.error));
-        const label = event.listing ? 'Checked MCP tools' : `${event.status === 'running' ? 'Using' : 'Used'} ${event.tool || 'an MCP tool'}`;
-        appendActivity(rowKey, event, disclosure({ key: rowKey, label, glyph: 'plug', body }).details);
-      }
-    }
-    for (const item of segments) {
-      const working = live && item === segment && !remainder.trim();
-      const label = working ? 'Working…' : workLabel(item.start, item.end ?? (item === segment ? endedAt : item.lastActivity));
-      const toggle = activityToggle({ key: item.key + '/activity', label, live: working, defaultOpen: working, body: item.body });
-      toggle.classList.add('response-activity-group-toggle');
-      if (working && item.thinking) toggle.dataset.thinking = 'true';
-      item.body.before(toggle);
-    }
-    if (remainder.trim()) box.append(reveal('remainder', formatMarkup(remainder)));
+    if (answer?.trim()) box.append(reveal('remainder', formatAnswer(answer)));
     const files = !live && fileSummary(key, run, agentId, allAgentChanges);
     if (files) box.append(files);
     return box.childElementCount ? box : null;
+  }
+
+  function historyInfo({ run, agentId, text }) {
+    const { rows, elapsed } = timeline(run, agentId);
+    return { hasWork: archiveRows(rows, finalText(rows, text)).length > 0, elapsed };
+  }
+
+  function history({ run, agentId, key, text, openSource, formatMarkup }) {
+    const { rows, elapsed } = timeline(run, agentId);
+    const work = archiveRows(rows, finalText(rows, text));
+    if (!work.length) return { body: null, elapsed };
+    const body = node('div', 'response-activities');
+    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, reveal: (_key, markup) => markup });
+    return { body, elapsed };
   }
 
   function count(value) { return Number.isFinite(value) && value >= 0 ? value : null; }
@@ -654,5 +752,5 @@ window.convokeResponseActivity = (() => {
     return line;
   }
 
-  return { render, signature, metadata };
+  return { render, signature, metadata, historyInfo, history, workLabel };
 })();

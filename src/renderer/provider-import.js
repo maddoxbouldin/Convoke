@@ -37,6 +37,10 @@
     list.setAttribute('aria-label', provider + ' conversations');
     const status = create('p', 'provider-import-status');
     status.setAttribute('role', 'status');
+    const linkChoice = create('label', 'provider-import-row');
+    const linkNative = Object.assign(create('input'), { type: 'checkbox', checked: true });
+    linkChoice.append(linkNative, create('span', '', 'Keep linked to ' + provider));
+    linkChoice.title = 'Continue the same session from either app.';
     const selectionLimit = create('p', 'provider-import-status', 'You can import up to 100 conversations at a time.');
     selectionLimit.setAttribute('role', 'status');
     selectionLimit.hidden = true;
@@ -48,7 +52,7 @@
     close.addEventListener('click', () => dialog.close());
     retry.addEventListener('click', () => void load());
     actions.append(retry, close, submit);
-    form.append(heading, description, list, selectionLimit, status, actions);
+    form.append(heading, description, list, linkChoice, selectionLimit, status, actions);
     dialog.append(form);
 
     const selected = new Set();
@@ -93,6 +97,8 @@
       list.hidden = rows.size === 0;
       submit.disabled = busy || selected.size === 0;
       submit.hidden = rows.size === 0;
+      linkChoice.hidden = rows.size === 0;
+      linkNative.disabled = busy;
       retry.disabled = busy;
     }
 
@@ -152,7 +158,7 @@
       setStatus('Importing conversations…');
       syncSelection();
       try {
-        const result = await window.convoke.importProviderConversations({ providerId, ids: [...selected] });
+        const result = await window.convoke.importProviderConversations({ providerId, ids: [...selected], linkNative: linkNative.checked });
         if (!dialog.open) return;
         for (const id of [...result.importedIds, ...result.alreadyImportedIds]) {
           if (rows.has(id)) rows.get(id).imported = true;

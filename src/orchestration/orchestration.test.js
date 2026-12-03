@@ -67,21 +67,44 @@ test('text-only collaboration skips worker worktree allocation in delegated and 
   assert.ok(calls.every(call => call.toolsDisabled && call.approveAction === undefined));
 });
 
-test('a loaded catalog starts greetings directly and uses less reasoning only for delegation planning', async () => {
+test('ordinary turns skip planning and delegated turns use less reasoning for the planner only', async () => {
   const available = structuredClone(catalog);
   available[0].models[0].reasoningModes = [{ id: 'low' }, { id: 'high' }];
   const options = { lead: { ...lead, reasoningMode: 'high' }, autoDelegate: true, providerCatalog: available };
   const { calls, run } = setup(({ sessionInfo }) => ({
     text: sessionInfo.phase === 'planning' ? '{"agents":[]}' : 'Reply',
   }), () => { throw new Error('Global provider discovery should not run when sending a message.'); });
-  await run({ ...options, text: 'Hello there!' });
-  await run({ ...options, text: 'Thanks. Please continue the earlier delegated work.' });
-  assert.deepEqual(calls.map(call => [call.sessionInfo.phase, call.reasoningMode]), [
-    ['direct', 'high'], ['planning', 'low'], ['direct', 'high'],
+  const ordinary = ['Hello there!', 'Summarize this draft.', 'Continue with the earlier findings.',
+    'Design, implement, and verify the full feature across the UI and backend.',
+    'Explain how to spawn two workers.', 'Summarize this example.\n> Ask two workers to help.',
+    'Review the quoted prompt.\n```\nAsk two workers to help.\n```'];
+  for (const text of ordinary) {
+    await run({ ...options, text });
+    assert.equal(calls.at(-1).sessionInfo.phase, 'direct', text);
+  }
+  const files = [{ id: 'draft', name: 'draft.txt' }];
+  await run({ ...options, text: '', attachments: files });
+  assert.equal(calls.length, ordinary.length + 1);
+  assert.ok(calls.every(call => call.sessionInfo.phase === 'direct' && call.reasoningMode === 'high'));
+  assert.equal(calls.at(-1).attachments[0].id, files[0].id);
+  await run({ ...options, text: 'Thanks. Please ask 2 sub-agents to review the draft.' });
+  assert.equal(calls.length, ordinary.length + 3);
+  assert.deepEqual(calls.slice(-2).map(call => [call.sessionInfo.phase, call.reasoningMode]), [
+    ['planning', 'low'], ['direct', 'high'],
   ]);
 });
 
-test('a planner recognizing an implicit desktop task assigns it to the lead even with a configured roster', async () => {
+test('implicit desktop tasks reach the lead through the direct route even with a configured roster', async () => {
+  const { run, calls, snapshots } = setup(() => ({ text: 'Finished' }));
+  const options = { desktopAllowed: true, autoDelegate: true, workers: [worker] };
+  await run({ ...options, text: 'Bring the spreadsheet I have open to the foreground.' });
+  await run({ ...options, text: 'Click the save button in the active window.' });
+  await run({ ...options, text: 'Open Task Manager.' });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['direct', 'direct', 'direct']);
+  assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead']);
+});
+
+test('the planner respects desktop intent on a mixed request and discards the proposed roster', async () => {
   const { run, calls, snapshots } = setup(({ sessionInfo, prompt }) => {
     if (sessionInfo.phase === 'planning') {
       assert.match(prompt, /"computerUse": true/);
@@ -89,9 +112,18 @@ test('a planner recognizing an implicit desktop task assigns it to the lead even
     }
     return { text: 'Finished' };
   });
-  await run({ text: 'Bring the spreadsheet I have open to the foreground.', desktopAllowed: true, autoDelegate: true, workers: [worker] });
+  await run({ text: 'Ask the team for a sanity check before bringing the spreadsheet forward.', desktopAllowed: true, autoDelegate: true, workers: [worker] });
   assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'direct']);
   assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead']);
+});
+
+test('configured workers can run without a planning call and a direct request skips the roster for one turn', async () => {
+  const { calls, run } = setup(() => ({ text: 'Done' }));
+  const options = { autoDelegate: true, workers: [worker] };
+  await run(options);
+  await run({ ...options, text: 'Please review this on your own. Do not delegate.' });
+  await run(options);
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['worker', 'synthesis', 'direct', 'worker', 'synthesis']);
 });
 
 test('local approvals derive movement-only scope from the current user request and keep control with the selected agent', async () => {
@@ -154,7 +186,7 @@ test('a plan can customize and add workers, preserve manual work, overlap execut
     onEvent({ type: 'text_delta', text: 'Final' });
     return { text: 'Final', usage: { inputTokens: 6, totalTokens: 9, reasoningTokens: 1 } };
   });
-  const result = await run({ workers: [worker, third], autoDelegate: true });
+  const result = await run({ text: 'Ask the team to review the draft and bring in another worker.', workers: [worker, third], autoDelegate: true });
   assert.equal(calls.length, 5);
   assert.match(calls[1].prompt, /Review the wording\.[\s\S]*Check clarity\./);
   assert.match(calls[2].prompt, /Check spelling/);
@@ -177,7 +209,7 @@ test('invalid planner output falls back to explicit workers without dispatching 
     ] }) };
     return { text: `Response ${index}` };
   });
-  const result = await run({ autoDelegate: true, workers: [worker] });
+  const result = await run({ text: 'Start another worker to review the draft.', autoDelegate: true, workers: [worker] });
   assert.deepEqual(calls.map(item => item.model), ['large', 'small', 'large']);
   assert.equal(events.some(event => event.event?.type === 'warning'), true);
   assert.deepEqual(result, { text: 'Response 3', usage: {} });
@@ -238,7 +270,7 @@ test('a lead failure reports terminal state and includes the usage from prior ca
     if (index === 1) return { text: '{"agents":[]}', usage: { totalTokens: 4 } };
     throw Object.assign(new Error('Provider unavailable'), { usage: { totalTokens: 1 } });
   });
-  await assert.rejects(run({ autoDelegate: true }), error => {
+  await assert.rejects(run({ text: 'Ask a worker to assess this draft.', autoDelegate: true }), error => {
     assert.equal(error.usage.totalTokens, 5);
     assert.equal(error.message, 'Provider unavailable');
     return true;

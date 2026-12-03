@@ -1,0 +1,179 @@
+'use strict';
+
+(() => {
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  }
+
+  function icon(name) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS(svg.namespaceURI, 'use');
+    svg.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-' + name);
+    svg.append(use);
+    return svg;
+  }
+
+  function iconButton(label, name) {
+    const button = element('button', 'icon-button composer-queue-icon');
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.append(icon(name));
+    return button;
+  }
+
+  function create({ onResume, onRemove, onSteer, onEdit, onError }) {
+    const box = element('section', 'composer-queue');
+    const notice = element('div', 'composer-queue-notice');
+    const list = element('ul', 'composer-queue-list');
+    const resume = element('button', 'tool-button composer-queue-resume', 'Resume queue');
+    const rows = new Map();
+    let resuming = false;
+    let canSteer = false;
+    let editingId;
+    let paused;
+    resume.type = 'button';
+    box.setAttribute('aria-label', 'Queued messages');
+    list.setAttribute('role', 'list');
+    const reason = element('span', 'composer-queue-reason');
+    reason.setAttribute('role', 'status');
+    notice.append(reason, resume);
+    box.append(notice, list);
+    box.hidden = true;
+
+    function focusComposer() {
+      box.closest('.composer-area, .agent-composer-area')?.querySelector('.composer textarea')?.focus();
+    }
+
+    resume.addEventListener('click', async () => {
+      if (resuming || !paused) return;
+      resuming = true;
+      resume.setAttribute('aria-disabled', 'true');
+      try { await onResume(); }
+      catch (error) { onError(error); }
+      finally {
+        resuming = false;
+        resume.removeAttribute('aria-disabled');
+      }
+    });
+
+    function updateRow(row) {
+      const { message, label, status, steer, remove, more, menu, pending } = row;
+      const attachmentCount = message.attachments?.length || 0;
+      const text = message.text || (attachmentCount > 1 ? `${attachmentCount} attachments` : 'Attachment');
+      if (label.textContent !== text) label.textContent = label.title = text;
+      const editing = message.id === editingId || message.editing === true;
+      const blocked = Boolean(message.sending || editing || pending);
+      const statusText = message.sending || pending === 'steer' ? 'Steering…' : editing ? 'Editing' : pending === 'remove' ? 'Removing…' : '';
+      if (status.textContent !== statusText) status.textContent = statusText;
+      status.hidden = !statusText;
+      row.item.classList.toggle('is-editing', editing);
+      const steerRestriction = (blocked || !onSteer) ? 'Steering is unavailable for this message'
+        : paused ? 'Resume the queue to steer'
+          : attachmentCount || !message.text?.trim() ? 'Steering supports text-only messages'
+            : !canSteer ? 'Steering requires an active turn' : '';
+      steer.title = steerRestriction || 'Send to the current turn';
+      steer.setAttribute('aria-description', steer.title);
+      steer.setAttribute('aria-disabled', String(Boolean(steerRestriction)));
+      remove.setAttribute('aria-disabled', String(blocked));
+      more.setAttribute('aria-disabled', String(blocked || !onEdit));
+      if (blocked && menu.matches(':popover-open')) menu.hidePopover();
+    }
+
+    function createRow(message) {
+      const item = element('li', 'composer-queue-item');
+      const label = element('span', 'composer-queue-text');
+      const status = element('span', 'composer-queue-status');
+      const preview = element('div', 'composer-queue-preview');
+      const actions = element('div', 'composer-queue-actions');
+      const steer = element('button', 'tool-button composer-queue-steer', 'Steer');
+      const remove = iconButton('Delete queued message', 'trash');
+      const more = iconButton('More queued message actions', 'ellipsis');
+      const menu = element('div', 'popover composer-queue-popover');
+      const edit = element('button', 'menu-choice');
+      preview.append(icon('chat'), label);
+      status.setAttribute('role', 'status');
+      steer.type = edit.type = 'button';
+      menu.setAttribute('popover', 'auto');
+      edit.autofocus = true;
+      edit.append(icon('pencil'), 'Edit message');
+      menu.append(edit);
+      more.popoverTargetElement = menu;
+      more.addEventListener('click', event => {
+        if (more.getAttribute('aria-disabled') === 'true') event.preventDefault();
+      });
+      menu.addEventListener('focusout', event => {
+        const nextFocus = event.relatedTarget;
+        if (nextFocus && nextFocus !== more && !menu.contains(nextFocus) && menu.matches(':popover-open')) menu.hidePopover();
+      });
+      actions.append(steer, remove, more, menu);
+      item.append(preview, status, actions);
+      const row = { message, item, label, status, steer, remove, more, menu, pending: null };
+
+      function action(button, kind, run, trigger = button) {
+        button.addEventListener('click', async () => {
+          if (trigger.getAttribute('aria-disabled') === 'true') return;
+          row.pending = kind;
+          updateRow(row);
+          try { await run(row.message); }
+          catch (error) { onError(error); }
+          finally {
+            row.pending = null;
+            updateRow(row);
+          }
+        });
+      }
+      action(steer, 'steer', entry => onSteer(entry.id));
+      action(remove, 'remove', entry => onRemove(entry.id));
+      action(edit, 'edit', onEdit, more);
+      return row;
+    }
+
+    function render(messages = [], queuePaused, fallback, options = {}) {
+      ({ canSteer = false, editingId } = options);
+      paused = queuePaused;
+      const focused = document.activeElement;
+      const detail = messages.length ? paused || fallback || '' : '';
+      const noticeText = paused && detail ? `Queue paused${typeof paused === 'string' ? `. ${paused}` : ''}` : detail;
+      notice.hidden = !noticeText;
+      if (reason.textContent !== noticeText) reason.textContent = noticeText;
+      resume.hidden = !paused;
+
+      const ids = new Set(messages.map(message => message.id));
+      let removedFocus = false;
+      for (const [id, row] of rows) {
+        if (ids.has(id)) continue;
+        removedFocus ||= row.item.contains(focused);
+        row.item.remove();
+        rows.delete(id);
+      }
+      messages.forEach((message, index) => {
+        let row = rows.get(message.id);
+        if (!row) {
+          row = createRow(message);
+          rows.set(message.id, row);
+        }
+        row.message = message;
+        updateRow(row);
+        const next = list.children[index] || null;
+        if (next === row.item) return;
+        if (row.item.parentNode) list.moveBefore(row.item, next);
+        else list.insertBefore(row.item, next);
+      });
+      box.hidden = !messages.length;
+      if (removedFocus || (focused === resume && (!paused || box.hidden))) {
+        const nextAction = list.querySelector('button[aria-disabled="false"]');
+        if (nextAction) nextAction.focus();
+        else focusComposer();
+      }
+    }
+
+    return { box, render };
+  }
+
+  window.convokeFollowUpQueue = { create };
+})();

@@ -2,12 +2,26 @@
 
 const os = require('node:os');
 const path = require('node:path');
-const { environment } = require('./process');
+const { randomUUID } = require('node:crypto');
+const { nativeIdPattern } = require('../native-conversations');
+const { environment, findCommand } = require('./process');
+const { screenshotResult } = require('./screenshot-result');
 
 const copilotOption = {
   kind: 'copilot-cli', label: 'GitHub Copilot CLI', group: 'Agent CLIs', authMode: 'cli',
   description: 'Connect your GitHub Copilot login. Sign in with copilot login, then check the connection.',
 };
+
+async function locateCopilot() {
+  if (process.env.CONVOKE_COPILOT_PATH) return findCommand([process.env.CONVOKE_COPILOT_PATH]);
+  const windows = process.platform === 'win32';
+  const folders = (process.env.PATH || '').split(path.delimiter)
+    .map(folder => folder.replace(/^"|"$/g, '')).filter(folder => path.isAbsolute(folder));
+  if (windows && process.env.APPDATA) folders.push(path.join(process.env.APPDATA, 'npm'));
+  return findCommand(folders.flatMap(folder => windows
+    ? [path.join(folder, 'copilot.exe'), path.join(folder, 'node_modules', '@github', 'copilot', 'npm-loader.js')]
+    : [path.join(folder, 'copilot')]));
+}
 
 function packagedRuntime() {
   if (process.platform !== 'win32' || !process.resourcesPath || !__dirname.includes('app.asar')) return undefined;
@@ -16,19 +30,25 @@ function packagedRuntime() {
     'prebuilds', platform, 'copilot-runtime.exe');
 }
 
+function copilotEnvironment(command = {}) {
+  const env = environment(command);
+  for (const key of Object.keys(env)) {
+    if (/^(COPILOT_PROVIDER_|COPILOT_PROVIDERS_CONFIG$|COPILOT_GITHUB_TOKEN$|GH_TOKEN$|GITHUB_TOKEN$)/i.test(key)) delete env[key];
+  }
+  return env;
+}
+
 async function withClient({ cwd, signal, timeout }, task) {
   const { CopilotClient, RuntimeConnection } = await import('@microsoft/copilot-sdk');
   const deadline = AbortSignal.timeout(timeout);
   const lifetime = signal ? AbortSignal.any([deadline, signal]) : deadline;
   lifetime.throwIfAborted();
-  const env = environment({});
-  for (const key of Object.keys(env)) {
-    if (/^(COPILOT_PROVIDER_|COPILOT_PROVIDERS_CONFIG$|COPILOT_GITHUB_TOKEN$|GH_TOKEN$|GITHUB_TOKEN$)/i.test(key)) delete env[key];
-  }
+  const env = copilotEnvironment();
+  const home = path.resolve(env.COPILOT_HOME || path.join(os.homedir(), '.copilot'));
   const client = new CopilotClient({
     mode: 'empty', github: { useLoggedInUser: true },
     runtime: RuntimeConnection.forSpawnedStdio({
-      baseDirectory: path.resolve(env.COPILOT_HOME || path.join(os.homedir(), '.copilot')),
+      baseDirectory: home,
       workingDirectory: cwd, path: packagedRuntime(), env,
     }),
   });
@@ -37,7 +57,7 @@ async function withClient({ cwd, signal, timeout }, task) {
   try {
     await client.start();
     lifetime.throwIfAborted();
-    const result = await task(client);
+    const result = await task(client, home);
     lifetime.throwIfAborted();
     return result;
   } finally {
@@ -57,7 +77,7 @@ async function discoverCopilot({ cwd }) {
         reasoningModes: (model.supportedReasoningEfforts ?? []).map(id => ({ id, label: id[0].toUpperCase() + id.slice(1) })),
         ...(model.defaultReasoningEffort && { defaultReasoningMode: model.defaultReasoningEffort }),
       }));
-      return { installed: true, authenticated: true, status: 'ready', models };
+      return { installed: true, authenticated: true, status: 'ready', nativeSessions: true, models };
     });
   } catch {
     return { installed: false, authenticated: false, status: 'unavailable', models: [],
@@ -65,19 +85,79 @@ async function discoverCopilot({ cwd }) {
   }
 }
 
-function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent }) {
-  return withClient({ cwd, signal, timeout: 540000 }, async client => {
-    const session = await client.createSession({
+function managedTools(mcp, signal) {
+  return (mcp?.tools || []).map(({ name, description, inputSchema }) => ({
+    name, description, parameters: inputSchema,
+    // Convoke's execute handler obtains the approval for each advertised action.
+    skipPermission: true,
+    async handler(input, invocation) {
+      const active = AbortSignal.any([signal, invocation.signal].filter(Boolean));
+      active.throwIfAborted();
+      const value = await mcp.execute(name, input, active);
+      const image = screenshotResult(name, value);
+      if (!image) return value;
+      return { resultType: 'success', textResultForLlm: image.text || '',
+        binaryResultsForLlm: [{ type: 'image', mimeType: image.mime, data: image.base64 }] };
+    },
+  }));
+}
+
+async function requireIdle(client, id) {
+  const { inUse } = await client.rpc.sessions.checkInUse({ sessionIds: [id] });
+  if (inUse.length) throw new Error('This Copilot chat is open in another client. Close it before continuing in Convoke.');
+}
+
+function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, registerNativeSteer, nativeSession, mcp, toolsDisabled }) {
+  return withClient({ cwd, signal, timeout: 540000 }, async (client, home) => {
+    const id = nativeSession && (nativeSession.id ?? randomUUID());
+    if (nativeSession && (typeof id !== 'string' || !nativeIdPattern.test(id))) throw new Error('Invalid Copilot session ID.');
+    if (nativeSession?.home && (!path.isAbsolute(nativeSession.home) || path.relative(nativeSession.home, home))) {
+      throw new Error('This chat belongs to another Copilot profile. Restore its Copilot home before continuing.');
+    }
+    if (nativeSession?.id) {
+      if (!(await client.rpc.sessions.hasEvents({ sessionId: id })).exists) throw new Error('The linked Copilot chat is missing from this profile.');
+      await requireIdle(client, id);
+    }
+    const bridge = nativeSession && !toolsDisabled ? mcp : undefined;
+    const definitions = managedTools(bridge, signal);
+    const instructions = [nativeSession?.instructions, bridge?.computerInstructions].filter(Boolean).join('\n\n');
+    const config = {
       model, workingDirectory: cwd, enableConfigDiscovery: false,
       ...(reasoningMode && { inference: { reasoningEffort: reasoningMode } }),
-      tools: { availableTools: [] }, permissions: { onRequest: () => ({ kind: 'denied-by-rules' }) },
+      ...(instructions && { systemMessage: { mode: 'append', content: instructions } }),
+      tools: { availableTools: definitions.map(tool => 'custom:' + tool.name), definitions },
+      permissions: { onRequest: () => ({ kind: 'denied-by-rules' }) },
       events: { streaming: true },
       state: { infiniteSessions: { enabled: false }, enableCrossSessionStore: false, skipEmbeddingRetrieval: true,
         embeddingCacheStorage: 'in-memory' },
-    });
+    };
+    const name = typeof nativeSession?.title === 'string' && nativeSession.title
+      .replace(/["\p{Cc}]+/gu, ' ').trim().slice(0, 100).trimEnd();
+    const session = nativeSession?.id
+      ? await client.resumeSession(id, { ...config, allowTranscriptRecovery: false })
+      : await client.createSession({ ...config, ...(nativeSession && { sessionId: id, name: name || 'Convoke chat' }) });
     const usage = {};
     let streamed = '';
+    let releaseSteer;
+    const pending = new Map();
+    function sendSteer({ id, text }) {
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        session.send({ prompt: text, mode: 'immediate', clientTurnId: id }).catch(error => {
+          pending.delete(id);
+          reject(error);
+        });
+      });
+    }
     session.on(event => {
+      if (event.type === 'user.message' && !event.agentId) {
+        const receipt = pending.get(event.data.clientTurnId);
+        if (receipt) {
+          pending.delete(event.data.clientTurnId);
+          if (event.data.delivery === 'steering') receipt.resolve(true);
+          else receipt.reject(new Error('Copilot could not confirm delivery to the active turn.'));
+        } else if (!releaseSteer) releaseSteer = registerNativeSteer?.(sendSteer);
+      }
       if (event.type === 'assistant.message_delta' && typeof event.data.deltaContent === 'string') {
         streamed += event.data.deltaContent;
         onEvent({ type: 'text_delta', text: event.data.deltaContent });
@@ -91,17 +171,24 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent }) {
       }
     });
     try {
-      const reply = await session.sendAndWait({ prompt }, 520000);
+      if (nativeSession) {
+        if (session.sessionId !== id) throw new Error('Copilot did not confirm the linked chat.');
+        if (nativeSession.id) await requireIdle(client, id);
+        await onEvent({ type: 'native_session', sessionId: id, home, cwd });
+      }
+      const reply = await session.sendAndWait({ prompt, ...(nativeSession?.messageId && { clientTurnId: nativeSession.messageId }) }, 520000);
       const text = reply?.data.content || streamed;
       if (!text) throw new Error('Copilot did not return a response.');
       if (text.startsWith(streamed) && text.length > streamed.length) onEvent({ type: 'text_delta', text: text.slice(streamed.length) });
       if (Number.isFinite(usage.inputTokens) && Number.isFinite(usage.outputTokens)) usage.totalTokens = usage.inputTokens + usage.outputTokens;
       return { text, usage };
     } finally {
+      releaseSteer?.();
+      for (const receipt of pending.values()) receipt.reject(new Error('The Copilot turn ended before steering was confirmed.'));
       await session.disconnect().catch(() => {});
-      await client.deleteSession(session.sessionId).catch(() => {});
+      if (!nativeSession) await client.deleteSession(session.sessionId).catch(() => {});
     }
   });
 }
 
-module.exports = { copilotOption, discoverCopilot, runCopilot };
+module.exports = { copilotOption, copilotEnvironment, discoverCopilot, locateCopilot, runCopilot };

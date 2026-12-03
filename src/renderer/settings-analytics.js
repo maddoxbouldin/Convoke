@@ -1,6 +1,7 @@
 'use strict';
 
 (() => {
+  const { usageRuns, usageCatalog } = window.convokeUsageData;
   const dayMs = 24 * 60 * 60 * 1000;
   const periods = [['lifetime', 'Lifetime'], ['30', '30 days'], ['7', '7 days'], ['this-month', 'This month'], ['last-month', 'Last month']];
   const number = new Intl.NumberFormat();
@@ -57,38 +58,33 @@
 
   function readHistory(snapshot) {
     const records = [];
-    for (const conversation of snapshot?.conversations ?? []) {
-      for (const lane of [conversation, ...(conversation.agentChats ?? [])]) {
-        for (const run of lane.runs ?? []) {
-          if (run.inherited) continue;
-          const runDay = localDay(run.finishedAt) ?? localDay(run.createdAt);
-          const calls = (run.events ?? []).filter(event => event.type === 'provider_call_finished');
-          if (calls.length) {
-            for (const call of calls) records.push(recordFor(call, localDay(call.at) ?? runDay, true));
-          } else if (run.status !== 'running') {
-            const roster = run.agents ?? [];
-            const agents = roster.map(agent => recordFor(agent, runDay)).filter(hasUsage);
-            const selections = [run.model, ...roster];
-            const providers = new Set(selections.map(selection => selection?.provider).filter(Boolean));
-            const models = new Set(selections.map(selection => selection?.model).filter(Boolean));
-            const provider = providers.size === 1 ? providers.values().next().value : undefined;
-            const model = provider && models.size === 1 ? models.values().next().value : undefined;
-            const aggregate = recordFor({ provider, model, usage: run.usage }, runDay);
-            // Older runs can store an aggregate alongside a partial agent breakdown.
-            // Count only the difference after including the individually attributed usage.
-            if (!agents.length) records.push(aggregate);
-            else {
-              records.push(...agents);
-              const remainder = { day: runDay, provider, model, call: false };
-              for (const [metric] of dailyMetrics) {
-                const known = agents.filter(agent => agent[metric] != null);
-                const sum = known.reduce((total, agent) => total + agent[metric], 0);
-                remainder[metric] = aggregate[metric] != null && (!known.length || aggregate[metric] - sum > 1e-9)
-                  ? aggregate[metric] - sum : null;
-              }
-              if (hasUsage(remainder)) records.push(remainder);
-            }
+    for (const run of usageRuns(snapshot)) {
+      const runDay = localDay(run.finishedAt) ?? localDay(run.createdAt);
+      const calls = (run.events ?? []).filter(event => event.type === 'provider_call_finished');
+      if (calls.length) {
+        for (const call of calls) records.push(recordFor(call, localDay(call.at) ?? runDay, true));
+      } else if (run.status !== 'running') {
+        const roster = run.agents ?? [];
+        const agents = roster.map(agent => recordFor(agent, runDay)).filter(hasUsage);
+        const selections = [run.model, ...roster];
+        const providers = new Set(selections.map(selection => selection?.provider).filter(Boolean));
+        const models = new Set(selections.map(selection => selection?.model).filter(Boolean));
+        const provider = providers.size === 1 ? providers.values().next().value : undefined;
+        const model = provider && models.size === 1 ? models.values().next().value : undefined;
+        const aggregate = recordFor({ provider, model, usage: run.usage }, runDay);
+        // Older runs can store an aggregate alongside a partial agent breakdown.
+        // Count only the difference after including the individually attributed usage.
+        if (!agents.length) records.push(aggregate);
+        else {
+          records.push(...agents);
+          const remainder = { day: runDay, provider, model, call: false };
+          for (const [metric] of dailyMetrics) {
+            const known = agents.filter(agent => agent[metric] != null);
+            const sum = known.reduce((total, agent) => total + agent[metric], 0);
+            remainder[metric] = aggregate[metric] != null && (!known.length || aggregate[metric] - sum > 1e-9)
+              ? aggregate[metric] - sum : null;
           }
+          if (hasUsage(remainder)) records.push(remainder);
         }
       }
     }
@@ -548,11 +544,12 @@
     const today = localDay(Date.now());
     const conversations = snapshot?.conversations;
     const providers = snapshot?.providers;
-    if (view.conversationSource === conversations && view.providerSource === providers && view.today === today) return;
+    const archive = snapshot?.usageArchive;
+    if (view.conversationSource === conversations && view.providerSource === providers && view.usageSource === archive && view.today === today) return;
 
     const records = readHistory(snapshot);
     const messages = readMessages(snapshot);
-    const catalog = providers ?? [];
+    const catalog = usageCatalog(snapshot);
     const historySignature = JSON.stringify([today, records]);
     const messagesSignature = JSON.stringify([...messages]);
     const catalogSignature = JSON.stringify(catalog.map(provider => [provider.id, provider.label,
@@ -575,6 +572,7 @@
     view.catalogSignature = catalogSignature;
     view.conversationSource = conversations;
     view.providerSource = providers;
+    view.usageSource = archive;
   }
 
   function hide(host) {
