@@ -82,7 +82,7 @@ test('linked Codex notices new desktop replies automatically and both import mod
   const external = codexItem('assistant', 'This exact reply came from Codex Desktop.\n\n' + preview,
     { id: 'desktop-final', phase: 'final_answer' });
   const newRecords = [
-    { timestamp: later, type: 'turn_context', payload: { model: 'gpt-codex-fixture' } },
+    { timestamp: later, type: 'turn_context', payload: { model: 'gpt-codex-fixture', effort: 'xhigh' } },
     codexItem('user', 'Another message sent from the actual Codex chat', { id: 'desktop-user' }), external,
   ];
   for (const file of [linkedFile, copiedFile]) fs.appendFileSync(file, '\n' + newRecords.map(record => JSON.stringify(record)).join('\n') + '\n');
@@ -94,6 +94,7 @@ test('linked Codex notices new desktop replies automatically and both import mod
     [newRecords[1].payload.content[0].text, external.payload.content[0].text]);
   const last = linked.messages.at(-1);
   assert.equal(last.participant.model, 'gpt-codex-fixture');
+  assert.equal(last.participant.reasoningMode, 'xhigh');
   assert.equal(linked.unreadCompletion, true);
   assert.equal((await media.resolve({ id: linked.id, messageId: last.id, reference }))?.mime, 'image/jpeg');
   await workspace.syncNativeConversation({ id: linked.id, providerId: 'codex' });
@@ -101,6 +102,146 @@ test('linked Codex notices new desktop replies automatically and both import mod
   assert.equal(copied.messages.length, 2);
   assert.equal(store.load().conversations.find(chat => chat.id === linked.id).messages.at(-1).id, last.id);
   await workspace.close();
+});
+
+test('whole Codex project import creates one destination and reuses a copied chat as a native reference', async t => {
+  const options = fixture(t);
+  const { dataDir, homes } = options;
+  const root = path.join(options.dir, 'Native project');
+  const cwd = path.join(root, 'Source');
+  fs.mkdirSync(cwd, { recursive: true });
+  const first = uuid(81);
+  const second = uuid(82);
+  const history = (id, text) => write(path.join(homes.codex, 'sessions', `rollout-${id}.jsonl`), [
+    codexMeta(id, { cwd }), codexItem('user', text), codexItem('assistant', 'Answer'),
+  ]);
+  const original = history(first, 'Existing copy');
+  history(second, 'New reference');
+  const providerProject = uuid(83);
+  write(path.join(homes.codex, '.codex-global-state.json'), [{
+    'local-projects': { [providerProject]: { id: providerProject, name: 'Native project', rootPaths: [root] } },
+    'thread-project-assignments': Object.fromEntries([first, second].map(id => [id, { projectKind: 'local', projectId: providerProject }])),
+  }]);
+  const store = createSessionStore(dataDir);
+  const workspace = createWorkspace({ store, dataDir, providerImport: createProviderImport(options) });
+  const unrelated = workspace.createProject({ name: 'Native project' }).projects[0];
+  const { projects: [project], conversations } = await workspace.listProviderConversations({ providerId: 'codex' });
+  assert.equal(project.conversationCount, 2);
+  const existing = conversations.find(row => row.preview === 'Existing copy');
+  const copied = await workspace.importProviderConversations({ providerId: 'codex', ids: [existing.id] });
+  const [copy] = copied.state.conversations;
+  workspace.renameConversation({ id: copy.id, title: 'My saved title' });
+  const messages = copy.messages.map(message => message.id);
+  const originalBefore = fs.readFileSync(original);
+  const request = { providerId: 'codex', providerProjectId: project.id, linkNative: true };
+  const [left, right] = await Promise.all([workspace.importProviderConversations(request), workspace.importProviderConversations(request)]);
+  const success = left.imported ? left : right;
+  const repeated = left.imported ? right : left;
+  assert.deepEqual([success.imported, success.skipped, success.moved, success.linked], [1, 0, 1, 1]);
+  assert.deepEqual([repeated.imported, repeated.skipped, repeated.moved, repeated.linked], [0, 0, 0, 0]);
+  assert.equal(success.project.id, repeated.project.id);
+  assert.notEqual(success.project.id, unrelated.id);
+  assert.equal(success.project.name, 'Native project (2)');
+  assert.equal(success.project.folder, fs.realpathSync.native(root));
+  const saved = store.load();
+  assert.equal(saved.projects.length, 2);
+  assert.equal(saved.conversations.length, 2);
+  assert(saved.conversations.every(chat => chat.projectId === success.project.id));
+  assert.deepEqual(saved.conversations.map(chat => chat.nativeSessions.codex.id).sort(), [first, second]);
+  const retained = saved.conversations.find(chat => chat.id === copy.id);
+  assert.equal(retained.title, 'My saved title');
+  assert.deepEqual(retained.messages.map(message => message.id), messages);
+  assert.equal(workspace.workbenchDirectory({ id: retained.id }), fs.realpathSync.native(cwd));
+  assert.deepEqual(fs.readFileSync(original), originalBefore);
+  await workspace.close();
+});
+
+test('whole Claude Code project import can keep local copies and link them on a later import', async t => {
+  const options = fixture(t);
+  const { dataDir, homes } = options;
+  const cwd = path.join(options.dir, 'Claude workspace');
+  fs.mkdirSync(cwd);
+  for (const number of [84, 85]) {
+    const id = uuid(number);
+    write(path.join(homes.claude, 'projects', 'fixture-bucket', `${id}.jsonl`), [
+      claudeItem(id, number, 'user', `Question ${number}`, { cwd }),
+    ]);
+  }
+  const store = createSessionStore(dataDir);
+  const workspace = createWorkspace({ store, dataDir, providerImport: createProviderImport(options) });
+  const { projects: [project] } = await workspace.listProviderConversations({ providerId: 'claude' });
+  const request = { providerId: 'claude', providerProjectId: project.id };
+  const copied = await workspace.importProviderConversations(request);
+  assert.equal(copied.imported, 2);
+  assert(copied.state.conversations.every(chat => chat.projectId === copied.project.id && !chat.nativeSessions));
+  const linked = await workspace.importProviderConversations({ ...request, linkNative: true });
+  assert.equal(linked.project.id, copied.project.id);
+  assert.deepEqual([linked.imported, linked.linked, linked.skipped], [0, 2, 0]);
+  assert(linked.state.conversations.every(chat => chat.projectId === copied.project.id && chat.nativeSessions.claude.adopted));
+  await workspace.close();
+});
+
+test('Codex imports keep each recorded model and reasoning pair and use the latest pair for the next reply', { timeout: 9000 }, async t => {
+  const options = fixture(t);
+  const { dataDir, homes } = options;
+  const sessionDir = path.join(homes.codex, 'sessions');
+  const firstModel = 'gpt-fixture-first';
+  const latestModel = 'gpt-fixture-latest';
+  const turn = (id, prompt, model, effort) => [
+    { timestamp, type: 'event_msg', payload: { type: 'task_started', turn_id: id } },
+    { timestamp, type: 'turn_context', payload: { turn_id: id, model, effort } },
+    codexItem('user', prompt),
+    codexItem('assistant', 'Answer to ' + prompt, { phase: 'final_answer' }),
+  ];
+  const linkedId = uuid(171);
+  const copyId = uuid(172);
+  write(path.join(sessionDir, `thread-${linkedId}.jsonl`), [
+    codexMeta(linkedId, { cwd: options.dir }),
+    ...turn('a1', 'Linked first prompt', firstModel, 'high'),
+    ...turn('a2', 'Linked latest prompt', latestModel, 'xhigh'),
+  ]);
+  write(path.join(sessionDir, `thread-${copyId}.jsonl`), [
+    codexMeta(copyId),
+    ...turn('b1', 'Copied first prompt', latestModel, 'medium'),
+    ...turn('b2', 'Copied latest prompt', latestModel),
+  ]);
+  const store = createSessionStore(dataDir);
+  const calls = [];
+  const workspace = createWorkspace({ store, dataDir, providerImport: createProviderImport(options),
+    providers: { list: async () => [{ id: 'codex', installed: true, authenticated: true, models: [
+      { id: firstModel, isDefault: true, reasoningModes: [{ id: 'high' }] },
+      { id: latestModel, reasoningModes: [{ id: 'medium' }, { id: 'xhigh' }], defaultReasoningMode: 'medium' },
+    ] }] },
+    orchestrator: { async run(input) { calls.push(input); return { text: 'Follow-up.' }; } },
+  });
+  try {
+    await workspace.refreshProviders();
+    const { conversations: listed } = await workspace.listProviderConversations({ providerId: 'codex' });
+    const cases = [
+      { preview: 'Linked first prompt', linkNative: true, nativeId: linkedId, efforts: [[firstModel, 'high'], [latestModel, 'xhigh']] },
+      { preview: 'Copied first prompt', linkNative: false, nativeId: undefined, efforts: [[latestModel, 'medium'], [latestModel, undefined]] },
+    ];
+    for (const { preview, linkNative, nativeId, efforts } of cases) {
+      const { id: sourceId } = listed.find(row => row.preview === preview);
+      const imported = await workspace.importProviderConversations({ providerId: 'codex', ids: [sourceId], linkNative });
+      const chat = imported.state.conversations.find(row => row.importedFrom.id === sourceId);
+      const messages = chat.messages.filter(message => message.role === 'assistant');
+      assert.deepEqual(messages.map(({ participant }) => [participant.model, participant.reasoningMode]), efforts);
+      const [model, reasoningMode] = efforts.at(-1);
+      const lead = { provider: 'codex', model, ...(reasoningMode && { reasoningMode }) };
+      assert.deepEqual(chat.settings.lead, lead);
+      assert.deepEqual(store.load().conversations.find(row => row.id === chat.id).settings.lead, lead);
+      assert.equal(chat.nativeSessions?.codex?.id, nativeId);
+      workspace.sendMessage({ id: chat.id, text: 'Continue this imported chat.', autoDelegate: false });
+      const turn = chat.runs.at(-1);
+      for (let attempt = 0; !turn.finishedAt && attempt < 100; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.ok(turn.finishedAt);
+      assert.deepEqual(calls.at(-1).lead, lead);
+      assert.equal(calls.at(-1).nativeSession?.id, nativeId);
+    }
+  } finally {
+    await workspace.close();
+  }
 });
 
 test('Codex catalog reads its title index, deduplicates archives and excludes Convoke and child thread records', async t => {
@@ -121,7 +262,7 @@ test('Codex catalog reads its title index, deduplicates archives and excludes Co
   write(path.join(homes.codex, 'session_index.jsonl'), [{ id: uuid(1), thread_name: 'Fixture title', updated_at: later }]);
   const importer = createProviderImport(options);
   const { conversations: [row], skipped } = await importer.list('codex');
-  assert.deepEqual(await importer.list('codex'), { conversations: [row], skipped: 0 });
+  assert.deepEqual(await importer.list('codex'), { conversations: [row], projects: [], skipped: 0 });
   assert.equal(skipped, 0);
   assert.deepEqual(row, { id: row.id, title: 'Fixture title', updatedAt: later, preview: 'Preserve β in code.' });
   const loaded = await importer.read('codex', [row.id, row.id], new Set());
@@ -130,6 +271,109 @@ test('Codex catalog reads its title index, deduplicates archives and excludes Co
   assert.equal(loaded.conversations[0].original, undefined);
   assert.deepEqual(loaded.conversations[0].messages.map(message => [message.role, message.text, message.createdAt]),
     [['user', 'Preserve β in code.', timestamp], ['assistant', 'This is visible.', later]]);
+});
+
+test('Codex project imports resolve current native assignments across active and archived conversations', async t => {
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const root = path.join(options.dir, 'Same folder for both projects');
+  const source = path.join(root, 'Source');
+  const projectId = uuid(10);
+  const otherProjectId = uuid(11);
+  const legacyId = uuid(12);
+  const session = (number, title, archive = false) => write(path.join(home, archive ? 'archived_sessions' : 'sessions',
+    `rollout-${uuid(number)}.jsonl`), [codexMeta(uuid(number), { cwd: source }), codexItem('user', title)]);
+  session(20, 'First project conversation');
+  session(21, 'Archived project conversation', true);
+  session(22, 'Other project conversation');
+  session(23, 'Standalone conversation');
+  session(24, 'Legacy assignment');
+  write(path.join(home, '.codex-global-state.json'), [{
+    'electron-renderer-content-owner': 'fixture-owner',
+    'app-server-project-id-by-legacy-project-id-by-host': { 'fixture-owner': { [legacyId]: projectId } },
+    'thread-project-assignments': { [uuid(24)]: { projectKind: 'local', projectId: legacyId } },
+  }]);
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec(`CREATE TABLE projects (id TEXT, name TEXT, position INTEGER);
+      CREATE TABLE project_roots (project_id TEXT, path TEXT, position INTEGER);
+      CREATE TABLE threads (id TEXT, project_id TEXT);`);
+    const projectInsert = db.prepare('INSERT INTO projects VALUES (?, ?, ?)');
+    const rootInsert = db.prepare('INSERT INTO project_roots VALUES (?, ?, ?)');
+    const threadInsert = db.prepare('INSERT INTO threads VALUES (?, ?)');
+    projectInsert.run(projectId, 'Fixture project', 0);
+    projectInsert.run(otherProjectId, 'Other project', 1);
+    rootInsert.run(projectId, root, 0);
+    rootInsert.run(otherProjectId, root, 0);
+    threadInsert.run(uuid(20), projectId);
+    threadInsert.run(uuid(21), projectId);
+    threadInsert.run(uuid(22), otherProjectId);
+    threadInsert.run(uuid(23), null);
+
+    const importer = createProviderImport(options);
+    const listing = await importer.list('codex');
+    const project = listing.projects.find(row => row.name === 'Fixture project');
+    assert.deepEqual(project, { id: project.id, name: 'Fixture project', cwd: root, conversationCount: 3 });
+    assert.equal(listing.conversations.find(row => row.title === 'Standalone conversation').providerProjectId, undefined);
+    const other = listing.conversations.find(row => row.title === 'Other project conversation');
+    assert.equal(other.providerProjectId, listing.projects.find(row => row.name === 'Other project').id);
+    const previouslyImported = listing.conversations.find(row => row.title === 'First project conversation');
+    session(25, 'Conversation added after listing');
+    threadInsert.run(uuid(25), projectId);
+
+    const result = await importer.read('codex', [other.id], new Set([previouslyImported.id]),
+      { providerProjectId: project.id, linkNative: true });
+    assert.deepEqual(result.project, { ...project, conversationCount: 4 });
+    assert.deepEqual(result.alreadyImportedIds, [previouslyImported.id]);
+    assert.deepEqual(result.conversations.map(row => row.original.id).sort(), [uuid(21), uuid(24), uuid(25)]);
+    assert.ok(result.conversations.every(row => row.original.cwd === source));
+    await assert.rejects(importer.read('claude', [], new Set(), { providerProjectId: project.id }), /no longer available/);
+  } finally { db.close(); }
+});
+
+test('older Codex profiles group registered workspace roots and respect projectless threads', async t => {
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const project = path.join(options.dir, 'Legacy folder');
+  write(path.join(home, '.codex-global-state.json'), [{
+    'electron-saved-workspace-roots': [project],
+    'electron-workspace-root-labels': { [project]: 'Named legacy workspace' },
+    'projectless-thread-ids': [uuid(30)],
+  }]);
+  for (const [id, cwd] of [[30, project], [31, path.join(project, 'Source')], [32, options.dir]]) {
+    write(path.join(home, 'sessions', `rollout-${uuid(id)}.jsonl`), [codexMeta(uuid(id), { cwd }), codexItem('user', 'Thread ' + id)]);
+  }
+  const listing = await createProviderImport(options).list('codex');
+  const [row] = listing.projects;
+  assert.deepEqual(row, { id: row.id, name: 'Named legacy workspace', cwd: project, conversationCount: 1 });
+  assert.deepEqual(listing.conversations.filter(item => item.providerProjectId === row.id).map(item => item.title), ['Thread 31']);
+});
+
+test('Claude Code imports an entire native project beyond individual selection and batch limits', async t => {
+  const options = fixture(t);
+  const cwd = path.join(options.dir, 'Claude project');
+  const bucket = cwd.replace(/[^a-z\d-]/gi, '-');
+  const root = path.join(options.homes.claude, 'projects');
+  for (let number = 1; number <= 101; number++) {
+    const id = uuid(number);
+    write(path.join(root, bucket, id + '.jsonl'), [claudeItem(id, 102 + number, 'user', 'x'.repeat(84 * 1024), { cwd })]);
+  }
+  const otherId = uuid(300);
+  write(path.join(root, 'other-bucket', otherId + '.jsonl'), [claudeItem(otherId, 301, 'user', 'Independent native bucket', { cwd })]);
+  const importer = createProviderImport(options);
+  const listing = await importer.list('claude');
+  const project = listing.projects.find(row => row.conversationCount === 101);
+  assert.equal(project.name, 'Claude project');
+  assert.equal(project.cwd, cwd);
+  assert.equal(listing.projects.length, 2);
+  const ids = listing.conversations.filter(row => row.providerProjectId === project.id).map(row => row.id);
+  await assert.rejects(importer.read('claude', ids, new Set()), /up to 100/);
+  const result = await importer.read('claude', undefined, new Set(), { providerProjectId: project.id, linkNative: true });
+  assert.deepEqual(result.project, project);
+  assert.equal(result.conversations.length, 101);
+  assert.equal(result.skipped, 0);
+  assert.ok(result.conversations.every(row => row.original.id !== otherId && row.original.cwd === cwd));
 });
 
 test('linked session lookup reads only the saved provider ID, even for Convoke-owned transcripts', async t => {
@@ -275,11 +519,20 @@ test('Claude imports readable turns through workspace state, with persistent ded
   const { dataDir, homes } = options;
   const project = path.join(homes.claude, 'projects', 'fixture-project');
   const session = uuid(1);
+  const recordedModel = 'claude-fixture-snapshot';
+  const pickerModel = 'claude-fixture';
+  const reply = claudeItem(session, 13, 'assistant', [{ type: 'thinking', thinking: 'Private chain' },
+    { type: 'text', text: 'Here is the outline.' }, { type: 'tool_use' }], { perTurnEffort: 'high', effort: 'low' });
+  reply.message.model = recordedModel;
+  const errorReply = claudeItem(session, 15, 'assistant', 'Provider error fixture.', { isApiErrorMessage: true, perTurnEffort: 'low' });
+  errorReply.message.model = recordedModel;
+  const syntheticReply = claudeItem(session, 16, 'assistant', 'Synthetic reply fixture.', { perTurnEffort: 'low' });
+  syntheticReply.message.model = '<synthetic>';
   write(path.join(project, `${session}.jsonl`), [
     claudeItem(session, 10, 'user', 'Make an outline.', { cwd: options.dir }),
     claudeItem(session, 11, 'user', 'Hidden context', { isMeta: true }),
     claudeItem(session, 12, 'user', [{ type: 'tool_result', content: 'Internal tool output' }]),
-    claudeItem(session, 13, 'assistant', [{ type: 'thinking', thinking: 'Private chain' }, { type: 'text', text: 'Here is the outline.' }, { type: 'tool_use' }]),
+    reply, errorReply, syntheticReply,
     claudeItem(session, 14, 'assistant', [{ type: 'text', text: 'Subagent output' }], { isSidechain: true }),
     { type: 'attachment', content: 'z'.repeat(530 * 1024) },
     { type: 'custom-title', sessionId: session, customTitle: 'My Outline' },
@@ -288,7 +541,10 @@ test('Claude imports readable turns through workspace state, with persistent ded
   const store = createSessionStore(dataDir);
   const updates = [];
   const calls = [];
-  const providers = { list: async () => [{ id: 'claude', installed: true, authenticated: true, models: [{ id: 'default' }] }] };
+  const providers = { list: async () => [{ id: 'claude', installed: true, authenticated: true, models: [
+    { id: 'default', resolvedModel: recordedModel, isDefault: true },
+    { id: pickerModel, resolvedModel: recordedModel, reasoningModes: [{ id: 'low' }, { id: 'high' }] },
+  ] }] };
   const orchestrator = { async run(input) { calls.push(input); return { text: 'Follow-up.' }; } };
   const optionsFor = () => ({ store, dataDir, providerImport: createProviderImport(options), providers, orchestrator, publish: state => updates.push(state) });
   let workspace = createWorkspace(optionsFor());
@@ -308,9 +564,14 @@ test('Claude imports readable turns through workspace state, with persistent ded
   assert.equal(updates.length, 1);
   const [chat] = success.state.conversations;
   assert.equal(success.state.activeConversationId, chat.id);
-  assert.equal(chat.settings.lead.provider, 'claude');
+  assert.deepEqual(chat.settings.lead, { provider: 'claude', model: recordedModel, reasoningMode: 'high' });
+  assert.deepEqual(chat.messages[1].participant,
+    { provider: 'claude', name: 'Claude', model: recordedModel, reasoningMode: 'high' });
+  for (const { participant } of chat.messages.slice(2)) assert.deepEqual(participant, { provider: 'claude', name: 'Claude' });
   assert.equal(chat.title, 'My Outline');
-  assert.deepEqual(chat.messages.map(({ role, text }) => [role, text]), [['user', 'Make an outline.'], ['assistant', 'Here is the outline.']]);
+  const visibleTurns = [['user', 'Make an outline.'], ['assistant', 'Here is the outline.'],
+    ['assistant', 'Provider error fixture.'], ['assistant', 'Synthetic reply fixture.']];
+  assert.deepEqual(chat.messages.map(({ role, text }) => [role, text]), visibleTurns);
   assert.equal(calls.length, 0);
   assert.equal(workspace.workbenchDirectory({ id: chat.id }), path.join(dataDir, 'Workspaces', chat.id));
   await workspace.close();
@@ -323,8 +584,9 @@ test('Claude imports readable turns through workspace state, with persistent ded
   await workspace.refreshProviders();
   workspace.sendMessage({ id: chat.id, text: 'Continue the outline.' });
   await workspace.close();
+  assert.deepEqual(calls[0].lead, { provider: 'claude', model: pickerModel, reasoningMode: 'high' });
   assert.equal(calls[0].cwd, path.join(dataDir, 'Workspaces', chat.id));
-  assert.deepEqual(calls[0].history.map(({ role, text }) => [role, text]), [['user', 'Make an outline.'], ['assistant', 'Here is the outline.']]);
+  assert.deepEqual(calls[0].history.map(({ role, text }) => [role, text]), visibleTurns);
 });
 
 test('import only opens enumerated IDs under the chosen provider and skips files changed after listing', async t => {

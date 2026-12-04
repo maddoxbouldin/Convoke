@@ -110,14 +110,14 @@ test('System permits a single override in the readable mode and legacy colors ca
   assert.throws(() => update({ foregroundColor: '#101010' }), /4\.5:1 contrast/);
 });
 
-test('Vanta defaults to 50% for existing users and saves its opacity and colors independently of the app palette', t => {
+test('appearance defaults to Dark with animation off and preserves saved choices', t => {
   const dataDir = sandbox(t);
-  const stored = { theme: 'dark', backgroundColor: '#102030', foregroundColor: '#efffff', fontFamily: 'Cascadia Code' };
-  const migrated = { ...stored, themePreset: 'default', backgroundAnimation: 'drift', backgroundAnimationOpacity: 50 };
+  const stored = { backgroundColor: '#102030', foregroundColor: '#efffff', fontFamily: 'Cascadia Code' };
+  const migrated = { ...stored, theme: 'dark', themePreset: 'default', backgroundAnimation: 'drift', backgroundAnimationOpacity: 50 };
   fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ appearance: stored }));
   const preferences = createPreferences({ dataDir });
   const update = values => preferences.update({ section: 'appearance', values }).appearance;
-  assert.deepEqual(preferences.get().appearance, { ...migrated, vantaEnabled: true, vantaColor: '', vantaBackgroundColor: '' });
+  assert.deepEqual(preferences.get().appearance, { ...migrated, vantaEnabled: false, vantaColor: '', vantaBackgroundColor: '' });
 
   const custom = { vantaEnabled: false, vantaColor: '#301d50', vantaBackgroundColor: '#301d50', backgroundAnimationOpacity: 0 };
   assert.deepEqual(update(custom), { ...migrated, ...custom });
@@ -132,11 +132,19 @@ test('Vanta defaults to 50% for existing users and saves its opacity and colors 
   assert.equal(update({ vantaEnabled: true }).vantaColor, custom.vantaColor);
   assert.deepEqual(update({ vantaColor: '', vantaBackgroundColor: '', backgroundAnimationOpacity: 100 }),
     { ...migrated, vantaEnabled: true, vantaColor: '', vantaBackgroundColor: '', backgroundAnimationOpacity: 100 });
+  assert.deepEqual(createPreferences({ dataDir }).get().appearance, preferences.get().appearance);
+  for (const theme of ['light', 'system']) {
+    const expected = update({ theme });
+    assert.equal(expected.theme, theme);
+    assert.deepEqual(createPreferences({ dataDir }).get().appearance, expected);
+  }
 });
 
 test('theme presets follow both color modes and preserve custom colors and animation choices', t => {
   const dataDir = sandbox(t);
   const preferences = createPreferences({ dataDir });
+  assert.equal(preferences.get().appearance.theme, 'dark');
+  assert.equal(preferences.get().appearance.vantaEnabled, false);
   assert.equal(preferences.get().appearance.backgroundAnimation, 'drift');
   assert.equal(preferences.get().appearance.backgroundAnimationOpacity, 50);
   const update = values => preferences.update({ section: 'appearance', values }).appearance;

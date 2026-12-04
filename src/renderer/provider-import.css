@@ -5,6 +5,10 @@
 
 #provider-import-dialog h2 { margin-top: 0; }
 .provider-import-description, .provider-import-status { margin-top: 8px; color: var(--dim); font-size: 13px; }
+
+.provider-import-modes { display: flex; gap: 6px; margin-top: 14px; }
+.provider-import-modes button[aria-pressed='true'] { border-color: var(--ink); background: var(--hover); }
+
 .provider-import-list {
   max-height: min(380px, 48vh);
   margin-top: 14px;
@@ -29,5 +33,10 @@
 .provider-import-row input { flex: 0 0 auto; margin: 0; accent-color: var(--ink); }
 .provider-import-row-details { display: grid; flex: 1; gap: 3px; min-width: 0; }
 .provider-import-title { font-weight: 600; overflow-wrap: anywhere; }
-.provider-import-row time, .provider-import-marker { color: var(--dim); font-size: 12px; }
+
+.provider-import-row time, .provider-import-marker, .provider-import-project-path { color: var(--dim); font-size: 12px; }
+.provider-import-marker { flex-shrink: 0; }
+.provider-import-project-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.provider-import-link-choice { margin-top: 5px; }
+.provider-import-status { overflow-wrap: anywhere; }
 .provider-import-dialog .dialog-error { color: var(--red); }

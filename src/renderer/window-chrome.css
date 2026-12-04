@@ -2,10 +2,10 @@ body { display: flex; flex-direction: column; }
 body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
 
 .window-chrome {
-  height: 32px;
-  flex: 0 0 32px;
+  flex: 0 0 41px;
   display: flex;
   align-items: stretch;
+  padding-inline-start: 5px;
   border-bottom: 1px solid var(--border);
   background: var(--sidebar-surface);
   color: var(--ink);
@@ -13,6 +13,8 @@ body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
   app-region: drag;
   user-select: none;
 }
+.window-sidebar-toggle { align-self: center; flex: none; margin-inline-end: 4px; }
+.window-sidebar-toggle svg { width: 16px; height: 16px; }
 .application-menu {
   display: flex;
   flex: none;
@@ -24,13 +26,13 @@ body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
 }
 .application-menu-anchor { position: relative; }
 .application-menu-trigger {
-  min-height: 28px;
-  padding: 0 8px;
+  min-height: 33px;
+  padding: 0 10px;
   border: 0;
   border-radius: 6px;
   color: var(--dim);
   background: transparent;
-  font-size: 12px;
+  font-size: 14px;
 }
 .application-menu-trigger:hover, .application-menu-trigger[aria-expanded="true"] { color: var(--ink); background: var(--hover); }
 .application-menu-anchor > .application-menu-popover {
@@ -71,16 +73,25 @@ body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
   font-weight: 650;
 }
 .window-computer-stop:hover { background: var(--active); }
+.window-actions { display: flex; flex: none; margin-inline-start: auto; }
+.window-workspace-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 6px;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+body:has(.app.showing-settings) .window-workspace-actions { display: none; }
 .window-controls {
   display: flex;
   flex: none;
   align-items: stretch;
-  margin-inline-start: auto;
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
 .window-control {
-  width: 44px;
+  width: 46px;
   display: grid;
   place-items: center;
   padding: 0;

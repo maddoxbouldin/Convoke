@@ -2,6 +2,7 @@
 
 (() => {
   const hosts = new WeakMap();
+  const expanders = new WeakMap();
   const availableModels = new WeakMap();
   const empty = [];
   const names = { claude: 'Claude', codex: 'Codex' };
@@ -131,6 +132,7 @@
       panel.inert = !value;
       panel.setAttribute('aria-hidden', String(!value));
     }
+    expanders.set(control, setOpen);
     if (expanded && initialWork) initialWork.push(() => setOpen(true));
     else setOpen(expanded);
     control.addEventListener('click', () => {
@@ -205,7 +207,7 @@
       }
       return list;
     };
-    wrap.append(line, expandable(line, buildModes, local.expanded.has(id), open => {
+    wrap.append(line, expandable(line, buildModes, selected || local.expanded.has(id), open => {
       if (open) local.expanded.add(id);
       else local.expanded.delete(id);
     }));
@@ -215,7 +217,9 @@
   function providerSection(group, options, local, draft) {
     const { id, label: name, providers } = group;
     const provider = providers[0];
+    const current = providers.some(entry => entry.id === options.selection?.provider);
     const section = node('section', 'cvp-provider');
+    section.toggleAttribute('data-current-provider', current);
     section.setAttribute('aria-label', name);
     const toggleGroup = button('cvp-provider-toggle');
     const identity = node('span', 'cvp-provider-identity');
@@ -232,6 +236,8 @@
       const models = modelOptions(provider);
       if (group.local) {
         const installed = providers.flatMap(source => modelOptions(source).map(model => ({ source, model })));
+        const currentIndex = installed.findIndex(({ source, model }) => source.id === options.selection?.provider && model.id === options.selection?.model);
+        if (currentIndex > 0) installed.unshift(installed.splice(currentIndex, 1)[0]);
         if (installed.length) contents.append(modelList(installed,
           ({ source, model }) => modelRow(source.id, model, options, local, source.label || source.id), draft));
         else contents.append(node('p', 'cvp-empty', 'No local models found.'));
@@ -251,14 +257,17 @@
         contents.append(modelList(featured, make, draft));
         if (models.some(model => !featuredSet.has(model))) {
           const key = id + '/older';
+          const currentOlder = current && models.find(model => model.id === options.selection?.model && !featuredSet.has(model));
           const toggle = button('cvp-more', 'More Models');
+          toggle.toggleAttribute('data-current-section', Boolean(currentOlder));
           toggle.append(node('span', 'cvp-chevron'));
           contents.append(toggle, expandable(toggle, () => {
-            const older = models.filter(model => !featuredSet.has(model));
+            const older = models.filter(model => !featuredSet.has(model) && model !== currentOlder);
+            if (currentOlder) older.unshift(currentOlder);
             const more = modelList(older, make);
             more.classList.add('cvp-older');
             return more;
-          }, local.expanded.has(key), open => {
+          }, Boolean(currentOlder) || local.expanded.has(key), open => {
             if (open) local.expanded.add(key);
             else local.expanded.delete(key);
           }, draft?.preparing ? draft.afterMount : null));
@@ -266,9 +275,7 @@
       }
       return contents;
     };
-    const open = local.groups.get(id) ?? (group.local
-      ? providers.some(entry => entry.id === options.selection?.provider)
-      : options.selection?.provider === id || !options.selection?.provider && id === options.providers?.[0]?.id);
+    const open = current || (local.groups.get(id) ?? (!group.local && !options.selection?.provider && id === options.providers?.[0]?.id));
     section.append(expandable(toggleGroup, build, open, expanded => local.groups.set(id, expanded),
       draft?.preparing ? draft.work : null));
     return section;
@@ -317,6 +324,14 @@
     if (local) local.draft = null;
   }
 
+  function revealCurrent(host) {
+    const provider = host.querySelector('[data-current-provider]');
+    if (!provider) return;
+    expanders.get(provider.querySelector('.cvp-provider-toggle'))?.(true);
+    expanders.get(provider.querySelector('[data-current-section]'))?.(true);
+    expanders.get(provider.querySelector('.cvp-model-line.selected'))?.(true);
+  }
+
   function render(host, options) {
     if (!host) return;
     const local = hostState(host);
@@ -325,7 +340,10 @@
     const selectionKey = JSON.stringify(options.selection);
     const draft = local.draft;
     local.draft = null;
-    if (matches(local, options, selectionKey) && host.firstChild) return;
+    if (matches(local, options, selectionKey) && host.firstChild) {
+      revealCurrent(host);
+      return;
+    }
     local.providers = options.providers;
     local.selectionKey = selectionKey;
     host.classList.add('cvp-picker');
@@ -334,6 +352,7 @@
       while (draft.work.length) draft.work.shift()(performance.now() + 4);
       host.replaceChildren(draft.root);
       for (const start of draft.afterMount.splice(0)) start();
+      revealCurrent(host);
       return;
     }
     const root = document.createDocumentFragment();

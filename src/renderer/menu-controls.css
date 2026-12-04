@@ -64,6 +64,7 @@ dialog, .popover, .cva-series-tooltip, .cva-day-tooltip { box-shadow: none; }
 .model-speed-control .speed-dropdown { gap: 4px; padding: 0 5px; color: inherit; }
 .model-speed-control .speed-dropdown .caret { width: var(--menu-chevron-size); height: var(--menu-chevron-size); }
 .speed-popover { right: 0; bottom: calc(100% + 6px); width: max-content; min-width: 126px; max-width: min(230px, 75vw); }
+#worker-speed > .speed-popover { left: 0; right: auto; }
 .speed-option .selected-icon { visibility: hidden; }
 .speed-option[aria-checked='true'] .selected-icon { visibility: visible; }
 .cvp-chevron {

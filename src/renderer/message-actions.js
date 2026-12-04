@@ -62,23 +62,22 @@ window.convokeMessageActions = (() => {
     return time;
   }
 
-  function confirmFork(editing = false) {
+  function confirmFork() {
     if (document.getElementById('fork-confirm-dialog')) return Promise.resolve(false);
     const dialog = node('dialog', 'fork-confirm-dialog');
     dialog.id = 'fork-confirm-dialog';
     dialog.setAttribute('aria-labelledby', 'fork-confirm-title');
     dialog.setAttribute('aria-describedby', 'fork-confirm-description');
     const content = node('div', 'dialog-form');
-    const title = node('h2', '', editing ? 'Send edit in a new chat?' : 'Fork conversation?');
+    const title = node('h2', '', 'Fork conversation?');
     title.id = 'fork-confirm-title';
-    const description = node('p', 'fork-confirm-description', editing
-      ? 'Send the edited message in a new chat using the earlier context.' : 'Start a new chat from this reply.');
+    const description = node('p', 'fork-confirm-description', 'Start a new chat from this reply.');
     description.id = 'fork-confirm-description';
     const controls = node('div', 'dialog-actions');
     const cancel = node('button', 'outline-button', 'Cancel');
     cancel.type = 'button';
     cancel.autofocus = true;
-    const confirm = node('button', 'primary-button', editing ? 'Fork and send' : 'Fork chat');
+    const confirm = node('button', 'primary-button', 'Fork chat');
     confirm.type = 'button';
     controls.append(cancel, confirm);
     content.append(title, description, controls);
@@ -209,7 +208,52 @@ window.convokeMessageActions = (() => {
     return panel;
   }
 
-  function messageLine(message, onEdit, form = null) {
+  function versionNavigator(message, onSelectVersion, showError) {
+    const { version, versionCount, versionGroupId } = message;
+    if (!onSelectVersion || versionCount < 2 || !Number.isSafeInteger(version) || !versionGroupId) return null;
+    const group = node('div', 'message-version-nav');
+    const label = `Message version ${version} of ${versionCount}`;
+    group.dataset.versionGroup = versionGroupId;
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', label);
+    const previous = action('Previous version', 'chevron-right', 'message-version-button message-version-previous');
+    const next = action('Next version', 'chevron-right', 'message-version-button message-version-next');
+    previous.hidden = version <= 1;
+    next.hidden = version >= versionCount;
+    const count = node('span', 'message-version-count', version);
+    count.title = label;
+    group.append(previous, count, next);
+
+    async function select(target, direction) {
+      const transcript = group.closest('.conversation-inner, .agent-conversation-messages');
+      const scroll = transcript?.closest('.conversation-scroll, .agent-conversation-scroll');
+      const top = group.getBoundingClientRect().top;
+      const focused = group.contains(document.activeElement);
+      previous.disabled = next.disabled = true;
+      showError(null);
+      try {
+        await onSelectVersion(target);
+        const replacement = transcript?.querySelector(`.message-version-nav[data-version-group="${CSS.escape(versionGroupId)}"]`);
+        if (!replacement || replacement === group || !replacement.isConnected) return;
+        if (scroll) scroll.scrollTop += replacement.getBoundingClientRect().top - top;
+        if (focused && document.activeElement === document.body) {
+          const button = replacement.querySelector(`.message-version-${direction}:not([hidden])`) ??
+            replacement.querySelector('button:not([hidden])');
+          button?.focus({ preventScroll: true });
+        }
+      } catch (error) {
+        showError(error);
+      } finally {
+        previous.disabled = next.disabled = false;
+      }
+    }
+
+    previous.addEventListener('click', () => { void select(version - 1, 'previous'); });
+    next.addEventListener('click', () => { void select(version + 1, 'next'); });
+    return group;
+  }
+
+  function messageLine(message, { onEdit, onSelectVersion } = {}, form = null) {
     const line = node('div', 'user-message-line user-message-layout');
     const bubble = form ?? node('div', 'user-bubble', message.text);
     if (message.attachments?.length) bubble.prepend(window.convokeAttachments.gallery(message.attachments));
@@ -229,6 +273,8 @@ window.convokeMessageActions = (() => {
     const time = timestamp(message.createdAt);
     if (time) controls.append(time);
     controls.append(copyButton(message.text, copyText, showError));
+    const versions = !form && versionNavigator(message, onSelectVersion, showError);
+    if (versions) controls.append(versions);
     line.append(content);
     if (onEdit) {
       const edit = action(form ? 'Focus message editor' : 'Edit message', 'pencil', 'icon-button user-message-edit');
@@ -243,12 +289,13 @@ window.convokeMessageActions = (() => {
   function closeEditor(editor, restore) {
     editors.delete(editor.key);
     if (!editor.article.isConnected) return;
-    const line = messageLine(editor.message, () => editMessage(editor.article, editor.message, editor.key, editor.onEdit));
+    const line = messageLine(editor.message, { ...editor.actions,
+      onEdit: () => editMessage(editor.article, editor.message, editor.key, editor.actions) });
     editor.article.replaceChildren(line);
     if (restore) line.querySelector('.user-message-edit')?.focus({ preventScroll: true });
   }
 
-  function editMessage(article, message, key, onEdit) {
+  function editMessage(article, message, key, actions) {
     const form = node('form', 'user-inline-editor');
     const input = node('textarea');
     input.rows = 2;
@@ -257,15 +304,15 @@ window.convokeMessageActions = (() => {
     const tools = node('div', 'user-inline-editor-actions');
     const cancel = node('button', 'outline-button', 'Cancel');
     cancel.type = 'button';
-    const send = node('button', 'primary-button', 'Fork and send…');
+    const send = node('button', 'primary-button', 'Confirm');
     send.type = 'submit';
     const error = node('p', 'message-action-error');
     error.setAttribute('role', 'alert');
     error.hidden = true;
     tools.append(cancel, send);
     form.append(input, error, tools);
-    const line = messageLine(message, () => input.focus({ preventScroll: true }), form);
-    const editor = { key, line, input, message, article, onEdit, pending: false };
+    const line = messageLine(message, { onEdit: () => input.focus({ preventScroll: true }) }, form);
+    const editor = { key, line, input, message, article, actions, pending: false };
     editors.set(key, editor);
     article.replaceChildren(line);
     input.focus({ preventScroll: true });
@@ -275,7 +322,7 @@ window.convokeMessageActions = (() => {
       const text = input.value.trim();
       send.disabled = editor.pending || !text || text === String(editor.message.text ?? '').trim();
       cancel.disabled = editor.pending;
-      send.textContent = editor.pending ? 'Sending…' : 'Fork and send…';
+      send.textContent = editor.pending ? 'Sending…' : 'Confirm';
       input.readOnly = editor.pending;
     };
     cancel.addEventListener('click', () => closeEditor(editor, true));
@@ -297,11 +344,7 @@ window.convokeMessageActions = (() => {
       error.hidden = true;
       sync();
       try {
-        if (!await confirmFork(true)) {
-          input.focus({ preventScroll: true });
-          return;
-        }
-        const result = await editor.onEdit(text);
+        const result = await editor.actions.onEdit(text);
         if (result !== false) closeEditor(editor, false);
       } catch (failure) {
         error.textContent = errorText(failure);
@@ -314,12 +357,12 @@ window.convokeMessageActions = (() => {
     sync();
   }
 
-  function reuseEditor(article, message, onEdit, editor) {
+  function reuseEditor(article, message, actions, editor) {
     const focused = editor.line.contains(document.activeElement) ? document.activeElement : null;
     const selection = focused === editor.input ? [editor.input.selectionStart, editor.input.selectionEnd, editor.input.selectionDirection] : null;
     editor.article = article;
     editor.message = message;
-    editor.onEdit = onEdit;
+    editor.actions = actions;
     article.append(editor.line);
     if (focused) queueMicrotask(() => {
       if (!article.isConnected || document.activeElement !== document.body) return;
@@ -328,14 +371,15 @@ window.convokeMessageActions = (() => {
     });
   }
 
-  function user({ message, key, onEdit }) {
+  function user({ message, key, onEdit, onSelectVersion }) {
     const article = node('article', 'message user');
     article.setAttribute('aria-label', 'Your message');
     if (message.id) article.dataset.messageId = message.id;
     if (message.runId) article.dataset.runId = message.runId;
     const editor = editors.get(key);
-    if (editor && onEdit) reuseEditor(article, message, onEdit, editor);
-    else article.append(messageLine(message, onEdit ? () => editMessage(article, message, key, onEdit) : null));
+    const actions = { onEdit, onSelectVersion };
+    if (editor && onEdit) reuseEditor(article, message, actions, editor);
+    else article.append(messageLine(message, { ...actions, onEdit: onEdit ? () => editMessage(article, message, key, actions) : null }));
     return article;
   }
 

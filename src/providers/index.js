@@ -8,7 +8,9 @@ const { locate, usageCommands, canceled } = require('./process');
 const codex = require('./codex');
 const { runWithMcpText } = require('./mcp-text');
 const { withDesktopTools } = require('./desktop-tools');
+const { withPeerMessagingTools } = require('./peer-tools');
 const { withWebSearch } = require('./web-search');
+const { withUserQuestionTool } = require('../user-question');
 const claude = require('./claude');
 const { realpath } = require('./workspace');
 const { knownImageModel } = require('./capabilities');
@@ -136,7 +138,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
   }
 
   async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
-    accessMode = 'ask', toolsDisabled = false, approveAction, sessionInfo, attachments = [], registerNativeSteer, nativeSession }) {
+    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, sessionInfo, attachments = [],
+    registerNativeSteer, takePendingSteers, preventSteerRestart, nativeSession }) {
     if (reasoningMode === 'default') reasoningMode = '';
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A nonempty prompt is required.');
@@ -179,16 +182,22 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const search = withWebSearch(mcpTurn, { accessMode, approveAction, toolsDisabled, signal: runSignal, onEvent, fetchImpl: webFetch });
       const computerEnabled = computerControl && !toolsDisabled && desktopDispatch && approveAction &&
         sessionInfo?.desktopAllowed === true && interactivePhases.has(sessionInfo.phase);
+      const peers = !toolsDisabled && ['worker', 'agent_chat'].includes(sessionInfo?.phase) && peerMessaging;
+      const ollama = catalog.local && provider === 'ollama' && !toolsDisabled &&
+        (requestQuestion || peers || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
+        ? await localModels?.modelCapabilities?.(provider, selected.id, runSignal) : undefined;
       let supportsDesktopImages = imageTransport && (selected.supportsImageInput ?? knownImageModel(catalog.kind || provider, selected.resolvedModel || selected.id));
       if (computerEnabled && catalog.local && selected.supportsImageInput == null) {
-        supportsDesktopImages = await localModels?.supportsImageInput?.(provider, selected.id, runSignal) === true;
+        supportsDesktopImages = ollama?.images ?? await localModels?.supportsImageInput?.(provider, selected.id, runSignal) === true;
       }
-      const managed = toolsDisabled ? search : withDesktopTools(search, {
+      const desktop = toolsDisabled ? search : withDesktopTools(search, {
         dispatch: desktopDispatch, approveAction, conversationId: sessionInfo?.conversationId, signal: runSignal, desktopTurnSignal,
         provider, model: selected.id, cwd,
         modelLabel: selected.label, sessionInfo, agentLabel: sessionInfo?.agentLabel, agentId: sessionInfo?.agentId, onEvent,
         computerControl: computerEnabled ? computerControl : false, supportsDesktopImages, retainActivityScreenshot,
       });
+      const questions = toolsDisabled ? desktop : withUserQuestionTool(desktop, requestQuestion, runSignal);
+      const managed = withPeerMessagingTools(questions, peers, runSignal);
       if (!Object.hasOwn(adapters, provider)) {
         const service = catalog.local ? localModels : connections;
         if (!service) throw new Error('Unsupported provider.');
@@ -200,14 +209,20 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         }));
         const link = !toolsDisabled && !catalog.local && catalog.nativeSessions === true && nativeSession
           ? { ...nativeSession } : null;
-        const directTools = link && catalog.kind === 'copilot-cli';
+        const collectSteers = takePendingSteers && (async () => {
+          const additional = await takePendingSteers();
+          if (link) return additional;
+          directions.push(...additional);
+          return [];
+        });
+        const directTools = (link && catalog.kind === 'copilot-cli') || (managed && ollama?.tools);
         const stagedHistory = link && catalog.kind === 'aider-cli';
         const nativeToolHistory = link && catalog.kind === 'gemini-cli';
         const invoke = (text, receive, image, instructions) => {
           const input = !link && directions.length ? text + '\n\nAdditional user instructions, in order\n' + JSON.stringify(directions) : text;
           return service.run({ provider, model: selected.id, reasoningMode, prompt: input,
             registerNativeSteer: rememberSteer, media: image ? [...(media || []), image] : media, signal: runSignal,
-            ...(directTools && { mcp: managed }),
+            preventSteerRestart, ...(directTools && { mcp: managed, takePendingSteers }),
             ...(link && { nativeSession: { ...link, deferCommit: Boolean(stagedHistory),
               instructions: [link.instructions, instructions].filter(Boolean).join('\n\n') } }),
             onEvent(event) {
@@ -223,7 +238,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         const input = stagedHistory ? [link.instructions, 'Current user request\n' + prompt].filter(Boolean).join('\n\n') : prompt;
         const result = managed && !directTools
           ? await runWithMcpText({ prompt: input, signal: runSignal, onEvent, mcp: managed, run: invoke,
-            supportsDesktopImages, native: Boolean(nativeToolHistory) })
+            supportsDesktopImages, native: Boolean(nativeToolHistory), takePendingSteers: collectSteers, preventSteerRestart })
           : await invoke(input, onEvent);
         if (!stagedHistory) return result;
         const { commitNative, ...reply } = result;
@@ -235,7 +250,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const command = commands.get(provider) || await locate(provider);
       if (!command) throw new Error(`Install the ${labels[provider]} CLI and refresh.`);
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
-        cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed, registerNativeSteer, nativeSession,
+        cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
+        registerNativeSteer, preventSteerRestart, nativeSession,
         onEvent: event => onEvent(event.type === 'native_session' ? { ...event, inputHash: digest(prompt.trim()) } : event) });
     } finally {
       try { await mcpTurn?.close(); } finally { lifetime.abort(); }

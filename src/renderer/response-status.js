@@ -21,6 +21,7 @@ window.convokeResponseStatus = (() => {
 
     const agent = run.agents?.find(item => item.id === agentId);
     if (status === 'planning' || agent?.status === 'planning') return 'Planning this turn…';
+    if (run.pendingQuestion?.agentId === agentId) return 'Waiting for your answer…';
     const approvals = run.approvals?.filter(item => item.agentId === agentId) ?? [];
     if (approvals.some(item => item.status === 'pending' && item.kind === 'computer_start')) return 'Waiting for your PC Control approval…';
     if (approvals.some(item => item.status === 'pending')) return 'Waiting for your approval…';
@@ -44,6 +45,7 @@ window.convokeResponseStatus = (() => {
 
     const tools = new Map();
     let modelActivity = '';
+    let completedStep = false;
     let reasoningSection;
     for (const event of next) {
       let toolLabel = toolLabels.get(event.type);
@@ -53,26 +55,34 @@ window.convokeResponseStatus = (() => {
         if (event.type === 'computer_activity' && event.title === 'Capturing the desktop') toolLabel = 'Capturing the desktop…';
         if (event.type === 'computer_activity' && event.title === 'Starting PC Control') toolLabel = 'Starting PC Control…';
         if (event.status === 'running') tools.set(id, toolLabel);
-        else tools.delete(id);
+        else {
+          tools.delete(id);
+          completedStep = true;
+        }
         modelActivity = '';
       } else if (event.type === 'reasoning_status' && event.status === 'started' ||
           event.type === 'reasoning_delta' && event.text?.trim()) {
-        modelActivity = 'Reasoning…';
+        modelActivity = 'Thinking…';
         reasoningSection = event.sectionId;
       } else if (event.type === 'reasoning_status' && event.status === 'completed') {
-        if (modelActivity === 'Reasoning…' && event.sectionId === reasoningSection) modelActivity = '';
+        if (modelActivity === 'Thinking…' && event.sectionId === reasoningSection) {
+          modelActivity = '';
+          completedStep = true;
+        }
       } else if (event.type === 'text_delta' && event.text?.trim()) {
         modelActivity = 'Streaming a response…';
       } else if (event.type === 'assistant_commentary_delta' && event.text?.trim()) {
         modelActivity = 'Streaming an update…';
       } else if (event.type === 'assistant_commentary' || event.type === 'workspace_file' || event.type === 'action_approval') {
         modelActivity = '';
+        completedStep = true;
       }
     }
     if (tools.size) return [...tools.values()].at(-1);
     if (modelActivity) return modelActivity;
     if (call?.phase === 'synthesis') return 'Combining sub-agent reports…';
-    return call ? 'Waiting for the model…' : 'Starting this turn…';
+    if (!call) return 'Starting this turn…';
+    return completedStep ? 'Preparing the next part…' : 'Preparing a reply…';
   }
 
   function render(text, mark) {

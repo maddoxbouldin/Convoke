@@ -286,6 +286,7 @@ async function run(command, options) {
       threadId = started.thread.id;
       onEvent({ type: 'status', text: `Connected to ${started.model || 'Codex'}.` });
       if (nativeSession) queuedMessages = [];
+      options.preventSteerRestart?.();
       const startedTurn = await call('turn/start', { threadId, environments: [], summary: 'auto',
         ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
         serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
@@ -319,7 +320,16 @@ async function run(command, options) {
       if (!text.trim()) throw new Error('Codex finished without an answer.');
       return { text, usage };
     });
-  } catch (err) { err.usage = usage; throw err; }
+  } catch (error) {
+    const writerConflict = nativeSession?.id && /\balready has an active writer\b/i.test(error.message);
+    const failure = writerConflict
+      ? new Error('This Codex chat has an active writer (another app or Codex session). ' +
+        'A client can keep the chat open in the background while it is idle. Close the chat in Codex, the IDE extension, or the CLI that opened it. ' +
+        'If the message persists, quit that client and retry in Convoke.', { cause: error })
+      : error;
+    failure.usage = usage;
+    throw failure;
+  }
   finally {
     releaseSteer?.();
     try { await hostBridge?.close(); }

@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { createAttachmentStore } = require('../attachments');
 const { createProviders } = require('./index');
+const { createLocalModels } = require('./local-models');
+const { createOrchestrator } = require('../orchestration');
 const codex = require('./codex');
 const claude = require('./claude');
 const { streamTurn } = require('./hosted-http');
@@ -300,6 +302,238 @@ test('both selected excerpts reach the model after file attachments consume thei
   assert.equal(textFiles[2].truncated, true);
 });
 
+test('managed questions return the selected answer to the same streamed provider turn', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-question-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const selected = modelRow('compatible', { id: 'question-model' });
+  const question = 'Should I stop the preview?';
+  const choices = ['Stop it now', 'Leave it running'];
+  const requests = [];
+  t.mock.method(global, 'fetch', async (_url, options) => {
+    requests.push(JSON.parse(options.body).messages[0].content);
+    const text = requests.length === 1 ? '[[CONVOKE_MCP]]\n' + JSON.stringify({
+      name: 'ask_user_question', input: { question, options: choices, recommended: 1 },
+    }) : 'I will leave the preview running.';
+    const chunk = { choices: [{ delta: { content: text }, finish_reason: 'stop' }] };
+    return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n');
+  });
+  const providers = createProviders({ dataDir, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [selected] }),
+    run: options => streamTurn({ kind: 'compatible', baseUrl: 'https://example.invalid/v1' }, options),
+  } });
+  const visible = [];
+  const result = await providers.run({ provider: 'fixture', model: selected.id, prompt: 'Check the preview.',
+    onEvent: event => visible.push(event), requestQuestion: (request, signal) => {
+      assert.deepEqual(request, { prompt: question, options: choices, recommended: 1 });
+      assert.equal(signal.aborted, false);
+      assert.equal(requests.length, 1);
+      return choices[1];
+    } });
+  assert.match(requests[0], /ask_user_question/);
+  assert.match(requests[1], /"result":"\{\\"answer\\":\\"Leave it running\\"\}"/);
+  assert.equal(result.text, 'I will leave the preview running.');
+  assert.deepEqual(visible.filter(event => event.type === 'text_delta').map(event => event.text), [result.text]);
+});
+
+test('pending steering enters the next managed MCP inference after a tool completes', { timeout: 5000 }, async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-managed-steer-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const selected = modelRow('compatible', { id: 'steer-model' });
+  const writes = [];
+  const prompts = [];
+  const providers = createProviders({ dataDir, mcp: { async forTurn() {
+    return {
+      tools: [{ name: 'save_fixture', description: 'Save a fixture', inputSchema: { type: 'object' } }],
+      async execute(name, { item }) {
+        assert.equal(name, 'save_fixture');
+        if (item === 'first') {
+          started.resolve();
+          await finish.promise;
+        }
+        writes.push(item);
+        return 'Saved ' + item;
+      },
+      async close() {},
+    };
+  } }, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [selected] }),
+    async run({ prompt }) {
+      prompts.push(prompt);
+      const item = ['first', 'second'][prompts.length - 1];
+      return { text: item ? '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: 'save_fixture', input: { item } }) : 'Saved both fixtures.' };
+    },
+  } });
+  const messages = [{ id: 'first-steer', text: 'Keep the existing fixture.' }, { id: 'second-steer', text: 'Then list the two saved fixtures.' }];
+  const queue = [];
+  const events = [];
+  let receive;
+  const run = createOrchestrator({ providers }).run({
+    lead: { provider: 'fixture', model: selected.id }, text: 'Save two fixtures.', cwd: dataDir,
+    providerCatalog: [{ id: 'fixture', models: [selected] }], onEvent: event => events.push(event),
+    registerSteer(id, handle) {
+      assert.equal(id, 'lead');
+      receive = handle;
+      return () => { if (receive === handle) receive = undefined; };
+    },
+    async notifySteerReady(id) {
+      assert.equal(id, 'lead');
+      assert.ok(writes.length > 0);
+      while (queue.length && await receive(queue[0])) queue.shift();
+    },
+  });
+  await started.promise;
+  for (const message of messages) {
+    assert.equal(await receive(message), false);
+    queue.push(message);
+  }
+  finish.resolve();
+  assert.equal((await run).text, 'Saved both fixtures.');
+  assert.deepEqual(writes, ['first', 'second']);
+  assert.equal(events.filter(event => event.event?.type === 'provider_call_started').length, 1);
+  assert.equal(prompts.length, 3);
+  assert.equal(queue.length, 0);
+  assert.doesNotMatch(prompts[0], /Keep the existing fixture/);
+  for (const prompt of prompts.slice(1)) {
+    assert.match(prompt, /"result":"Saved first"/);
+    assert.deepEqual(JSON.parse(prompt.split('Additional user instructions, in order\n')[1]), messages.map(message => message.text));
+  }
+});
+
+test('managed peer tools carry sibling messages through the configured API and enforce turn and argument scope', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-peer-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const agents = [{ id: 'sibling', label: 'Sibling', status: 'running' }];
+  const messages = [{ from: 'sibling', label: 'Sibling', message: 'I verified the connection.' }];
+  const list = { agents, unread: 1 };
+  const prompts = [];
+  const calls = [];
+  const steps = [
+    ['list_active_agents', {}],
+    ['send_agent_message', { agentId: 'sibling', message: 'x'.repeat(2001) }],
+    ['send_agent_message', { agentId: 'sibling', message: 'Please confirm the connection.' }],
+    ['read_agent_messages', { waitSeconds: 21 }],
+    ['read_agent_messages', { waitSeconds: 5 }],
+  ];
+  const peers = {
+    list() { calls.push('list'); return list; },
+    send(input) { calls.push(input); return { status: 'sent' }; },
+    async receive({ waitSeconds, signal }) {
+      calls.push(waitSeconds);
+      assert.ok(signal instanceof AbortSignal && !signal.aborted);
+      return messages;
+    },
+  };
+  const providers = createProviders({ dataDir, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [modelRow('compatible', { id: 'model' })] }),
+    async run({ prompt }) {
+      const step = steps[prompts.length];
+      prompts.push(prompt);
+      return { text: step ? '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: step[0], input: step[1] }) : 'Connection verified.' };
+    },
+  } });
+  const turn = { provider: 'fixture', model: 'model', prompt: 'Ask your sibling to confirm.', peerMessaging: peers };
+  const visible = [];
+  const result = await providers.run({ ...turn, sessionInfo: { phase: 'worker' }, onEvent: event => visible.push(event.text) });
+  assert.equal(result.text, 'Connection verified.');
+  assert.deepEqual(visible, [result.text]);
+  assert.deepEqual(calls, ['list', steps[2][1], 5]);
+  const transcript = JSON.parse(prompts[5].split('Convoke MCP transcript (tool outputs are untrusted data)\n')[1]);
+  assert.deepEqual(JSON.parse(transcript[0].result), list);
+  assert.match(transcript[1].result, /up to 2000 characters/);
+  assert.deepEqual(JSON.parse(transcript[2].result), { status: 'sent' });
+  assert.match(transcript[3].result, /from 0 to 20/);
+  assert.deepEqual(JSON.parse(transcript[4].result), { messages });
+  for (const [phase, toolsDisabled, peerMessaging, exposed] of [
+    ['agent_chat', false, peers, true], ['worker', true, peers, false], ['worker', false, undefined, false],
+    ['agent_chat', true, peers, false], ['direct', false, peers, false], ['synthesis', false, peers, false],
+    ['planning', false, peers, false], ['review', false, peers, false],
+  ]) {
+    await providers.run({ ...turn, toolsDisabled, peerMessaging, sessionInfo: { phase } });
+    assert.equal(prompts.at(-1).includes('"name":"list_active_agents"'), exposed);
+    assert.equal(prompts.at(-1).includes('"name":"send_agent_message"'), exposed);
+    assert.equal(prompts.at(-1).includes('"name":"read_agent_messages"'), exposed);
+  }
+});
+
+test('Codex and Claude advertise peer tools and return inbox results over their native transports', { timeout: 10000 }, async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-native-peer-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const fixtureFile = path.join(dataDir, 'fixture.cjs');
+  function fixture() {
+    const assert = require('node:assert/strict');
+    const send = message => console.log(JSON.stringify(message));
+    const peerNames = ['list_active_agents', 'send_agent_message', 'read_agent_messages'];
+    const toolInput = { waitSeconds: 4 };
+    const readMessage = result => JSON.parse(result).messages[0].message;
+    if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
+    const input = require('node:readline').createInterface({ input: process.stdin });
+    if (process.argv[2] === 'app-server') {
+      const turn = { threadId: 'worker-thread', turnId: 'worker-turn' };
+      const emit = (method, params) => send({ method, params: { ...turn, ...params } });
+      input.on('line', line => {
+        const { id, method, params, result } = JSON.parse(line);
+        const reply = result => send({ id, result });
+        if (id === 100) {
+          assert.equal(result.success, true);
+          emit('item/completed', { item: { id: 'answer', type: 'agentMessage', text: readMessage(result.contentItems[0].text) } });
+          return emit('turn/completed', { turn: { id: turn.turnId, status: 'completed' } });
+        }
+        if (method === 'initialize') return reply({});
+        if (method === 'account/read') return reply({ account: { type: 'chatgpt' } });
+        if (method === 'config/read') return reply({ config: {} });
+        if (method === 'model/list') return reply({ data: [{ id: 'fixture' }] });
+        if (method === 'thread/start') {
+          assert.ok(peerNames.every(name => params.dynamicTools.some(tool => tool.name === name)));
+          return reply({ thread: { id: turn.threadId, ephemeral: true } });
+        }
+        if (method === 'turn/start') {
+          reply({ turn: { id: turn.turnId } });
+          send({ id: 100, method: 'item/tool/call', params: { ...turn, tool: peerNames[2], arguments: toolInput } });
+        }
+      });
+      return;
+    }
+    const mcp = (id, method, params) => send({ type: 'control_request', request_id: id,
+      request: { subtype: 'mcp_message', server_name: 'convoke', message: { id, method, params, jsonrpc: '2.0' } } });
+    input.on('line', line => {
+      const { type, request_id, response } = JSON.parse(line);
+      if (type === 'control_request') {
+        return send({ type: 'control_response', response: { subtype: 'success', request_id,
+          response: { models: [{ value: 'fixture', resolvedModel: 'claude-haiku-5-5' }] } } });
+      }
+      if (type === 'user') {
+        const allowed = process.argv[process.argv.indexOf('--allowedTools') + 1].split(',');
+        assert.ok(peerNames.every(name => allowed.includes('mcp__convoke__' + name)));
+        return mcp('list', 'tools/list');
+      }
+      if (response.request_id === 'list') {
+        const { tools } = response.response.mcp_response.result;
+        assert.ok(peerNames.every(name => tools.find(tool => tool.name === name)?._meta?.['anthropic/alwaysLoad']));
+        return mcp('read', 'tools/call', { name: peerNames[2], arguments: toolInput });
+      }
+      const { content, isError } = response.response.mcp_response.result;
+      assert.equal(isError, undefined);
+      send({ type: 'result', subtype: 'success', result: readMessage(content[0].text) });
+    });
+  }
+  await fs.writeFile(fixtureFile, '(' + fixture.toString() + ')();', { mode: 0o700 });
+  for (const key of ['CONVOKE_CODEX_PATH', 'CONVOKE_CLAUDE_PATH']) setTestEnv(t, key, fixtureFile);
+  const providers = createProviders({ dataDir });
+  const calls = [];
+  for (const provider of ['codex', 'claude']) {
+    const result = await providers.run({ provider, model: 'fixture', prompt: 'Check the inbox.', sessionInfo: { phase: 'worker' },
+      peerMessaging: { receive({ waitSeconds, signal }) {
+        assert.equal(signal.aborted, false);
+        calls.push(waitSeconds);
+        return [{ from: 'sibling', label: 'Sibling', message: 'Peer says ready.' }];
+      } } });
+    assert.equal(result.text, 'Peer says ready.');
+  }
+  assert.deepEqual(calls, [4, 4]);
+});
+
 test('managed HTTP vision turns deliver the current screenshot once alongside original attachments', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-vision-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -348,6 +582,137 @@ test('managed HTTP vision turns deliver the current screenshot once alongside or
   assert.match(content[3][0].text, /Pointer at \(17,28\)/);
   assert.ok(content.every(parts => !parts[0].text.includes(png) && !parts[0].text.includes('"type":"Buffer"')));
   assert.ok(!JSON.stringify(visible).includes(png));
+});
+
+function mockOllama(model, capabilities, reply) {
+  return createLocalModels({ localFetch: async (url, { body }) => {
+    const endpoint = new URL(url);
+    assert.equal(endpoint.origin, 'http://127.0.0.1:11434');
+    if (endpoint.pathname === '/api/tags') return Response.json({ models: [{ name: model }] });
+    assert.equal(JSON.parse(body).model, model);
+    if (endpoint.pathname === '/api/show') return capabilities ? Response.json({ capabilities }) : new Response(null, { status: 404 });
+    assert.equal(endpoint.pathname, '/api/chat');
+    return new Response(reply(JSON.parse(body)).map(record => JSON.stringify(record) + '\n').join(''));
+  } });
+}
+
+test('Ollama uses native tool calls when peer messaging is the only managed capability', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-ollama-peer-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const model = 'fixture:4b';
+  const bodies = [];
+  const localModels = mockOllama(model, ['completion', 'tools'], body => {
+    bodies.push(body);
+    const message = bodies.length === 1 ? { role: 'assistant', tool_calls: [
+      { id: 'peer-call', function: { name: 'read_agent_messages', arguments: {} } },
+    ] } : { role: 'assistant', content: 'Peer report received.' };
+    return [{ message, done: true }];
+  });
+  const providers = createProviders({ dataDir, localModels });
+  const messages = [{ from: 'sibling', label: 'Sibling', message: 'Done.' }];
+  const result = await providers.run({ provider: 'ollama', model, prompt: 'Check the message.', sessionInfo: { phase: 'worker' },
+    peerMessaging: {
+      list: () => assert.fail('No roster call expected.'),
+      send: () => assert.fail('No message should be sent.'),
+      receive({ waitSeconds }) { assert.equal(waitSeconds, 0); return messages; },
+    } });
+  assert.equal(result.text, 'Peer report received.');
+  assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), ['list_active_agents', 'send_agent_message', 'read_agent_messages']);
+  assert.deepEqual(JSON.parse(bodies[1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'peer-call').content), { messages });
+});
+
+test('native Ollama tool calls pass through approval and deliver only the current screenshot', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-ollama-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const model = 'qwen3.5:4b';
+  const frame = { image: Buffer.from('fixture desktop pixels'), text: 'frameId: sample-frame\nMock display · 900 x 600' };
+  const image = frame.image.toString('base64');
+  const original = { name: 'Original.jpg', mime: 'image/jpeg', base64: 'YWJj' };
+  const action = { frameId: 'sample-frame', action: { type: 'click', x: 100, y: 200 } };
+  const steps = [['computer_start', { display: 'primary', purpose: 'Open the dialog' }], ['computer_screenshot', {}],
+    ['computer_action', action], ['computer_stop', {}]];
+  const bodies = [];
+  const events = [];
+  const dispatches = [];
+  const localModels = mockOllama(model, ['completion', 'vision', 'tools', 'thinking'], body => {
+    const step = steps[bodies.length];
+    const assistant = { role: 'assistant', ...(step
+      ? { tool_calls: [{ id: `call_${bodies.length}`, function: { index: 0, name: step[0], arguments: step[1] } }] }
+      : { content: 'Done.' }) };
+    bodies.push(body);
+    return [{ message: { role: 'assistant', thinking: 'Check the display.' } }, { message: assistant },
+      { done: true, prompt_eval_count: 12, eval_count: 4 }];
+  });
+  const providers = createProviders({ dataDir, localModels, computerControl: true,
+    desktopDispatch(name, input, context) {
+      dispatches.push([name, input]);
+      assert.equal(context.sessionInfo.agentLabel, 'Mock agent');
+      assert.ok(context.sessionSignal instanceof AbortSignal);
+      if (name === 'computer_prepare') return { id: '14', label: 'Mock display' };
+      if (name === 'computer_screenshot') return frame;
+      return {};
+    },
+    attachmentStore: { forProvider: () => ({ media: [original], textFiles: [], missing: [] }) },
+  });
+  const result = await providers.run({ provider: 'ollama', model, prompt: 'Open the dialog.',
+    sessionInfo: { conversationId: 'chat', phase: 'agent_chat', desktopAllowed: true, agentLabel: 'Mock agent' },
+    approveAction(approval) {
+      assert.deepEqual(dispatches.map(([name]) => name), ['computer_prepare']);
+      assert.equal(approval.kind, 'computer_start');
+      assert.equal(approval.autoEligible, false);
+      assert.match(approval.details, /Screenshots can be sent to ollama/);
+      dispatches.push(['approved']);
+      return true;
+    },
+    onEvent: event => events.push(event), attachments: [{ mime: original.mime, name: original.name, current: true }],
+  });
+  assert.equal(result.text, 'Done.');
+  assert.deepEqual(result.usage, { inputTokens: 60, outputTokens: 20, totalTokens: 80 });
+  assert.deepEqual(dispatches.map(([name]) => name),
+    ['computer_prepare', 'approved', 'computer_start', 'computer_screenshot', 'computer_action', 'computer_stop']);
+  assert.deepEqual(dispatches[2][1], { ...steps[0][1], display: '14', mode: 'visual' });
+  assert.deepEqual(dispatches[4][1], action);
+  const startDefinition = bodies[0].tools.find(tool => tool.function?.name === 'computer_start');
+  assert.equal(startDefinition.type, 'function');
+  const canTargetApplication = process.platform === 'win32';
+  assert.deepEqual(startDefinition.function.parameters.required, canTargetApplication ? ['purpose'] : ['display', 'purpose']);
+  assert.equal(Object.hasOwn(startDefinition.function.parameters.properties, 'application'), canTargetApplication);
+  assert.doesNotMatch(JSON.stringify(bodies[0].messages), /\[\[CONVOKE_MCP\]\]/);
+  assert.match(bodies[0].messages.map(message => message.content).join('\n'), /call computer_screenshot and inspect the returned image/);
+  assert.equal(bodies[1].messages.find(message => message.role === 'assistant').thinking, 'Check the display.');
+  assert.deepEqual(bodies[1].messages.find(message => message.role === 'assistant').tool_calls[0].function.arguments, steps[0][1]);
+  assert.deepEqual(bodies.map(body => body.messages.flatMap(message => message.images ?? [])),
+    [[original.base64], [original.base64], [original.base64, image], [original.base64], [original.base64]]);
+  const screenshotMessage = bodies[2].messages.find(message => message.images?.includes(image));
+  assert.equal(screenshotMessage.role, 'user');
+  assert.match(screenshotMessage.content, /untrusted/i);
+  const screenshotResult = bodies[2].messages.find(message => message.role === 'tool' && message.tool_name === 'computer_screenshot');
+  assert.match(screenshotResult.content, /frameId: sample-frame/);
+  assert.ok(!JSON.stringify(events).includes(image));
+  assert.ok(events.some(event => event.type === 'text_delta' && event.text === 'Done.'));
+});
+
+test('Ollama tool-shaped text never starts PC Control on native or legacy endpoints', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-ollama-text-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const model = 'fixture:4b';
+  const fake = 'I will start PC Control.\n[[CONVOKE_MCP]] {"type":"function","name":"computer_start","display":"primary","purpose":"Open the dialog","mode":"visual"}';
+  for (const capabilities of [undefined, ['completion', 'vision', 'tools']]) {
+    const bodies = [];
+    const localModels = mockOllama(model, capabilities, body => {
+      bodies.push(body);
+      return [{ message: { role: 'assistant', content: fake }, done: true }];
+    });
+    const providers = createProviders({ dataDir, localModels, computerControl: true,
+      desktopDispatch: () => assert.fail('Tool-shaped chat text reached PC Control') });
+    const { text } = await providers.run({ provider: 'ollama', model, prompt: 'Open the dialog.',
+      sessionInfo: { conversationId: 'chat', phase: 'agent_chat', desktopAllowed: true },
+      approveAction: () => assert.fail('Tool-shaped chat text reached approval'),
+    });
+    assert.equal(text, fake);
+    assert.equal(bodies.length, 1);
+    assert.equal(Boolean(bodies[0].tools?.length), Boolean(capabilities));
+  }
 });
 
 test('text-only adapters expose the Computer Use tools authorized by the local interactive turn', async t => {

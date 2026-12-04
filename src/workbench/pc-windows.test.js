@@ -117,6 +117,35 @@ test('discovery lists only eligible windows on the selected monitor and checks p
   assert.deepEqual(f.titlesRead, [1, 90]);
 });
 
+test('application targeting finds Unreal on its actual display and rejects ambiguous and ineligible windows', async () => {
+  const f = fixture();
+  const secondary = { id: 'secondary' };
+  const secondaryRect = { x: 0, y: 0, width: 1600, height: 900 };
+  const session = createWindowsSession(f.backend, item => item.id === secondary.id ? secondaryRect : rect);
+  const target = f.add(2, { app: 'UnrealEditor.exe', title: 'Wendigo - Unreal Editor', frame: [20, 30, 1500, 820], monitor: 2 });
+  f.add(3, { app: 'UnrealEditor.exe', title: 'Restricted - Unreal Editor', elevated: 1 });
+  f.add(4, { app: 'editor.exe', title: 'Unreal Engine notes' });
+  const resolve = application => session.resolveApplication({ application, displays: [display, secondary] });
+  const match = resolve('Unreal Engine');
+  assert.equal(match.displayId, secondary.id);
+  assert.equal(match.title, target.title);
+  assert.equal(match.app, target.app.toLowerCase());
+  assert.deepEqual(f.focuses, []);
+  await assert.rejects(session.activate({ id: match.id, display }), /current window ID/);
+  assert.equal((await session.activate({ id: match.id, display: secondary })).focused, true);
+  assert.deepEqual(f.focuses, [2]);
+  const beforeMove = resolve('UnrealEditor.exe');
+  target.frame = [-150, 30, 1500, 820];
+  await assert.rejects(session.activate({ id: beforeMove.id, display: secondary }), /changed or is no longer eligible/);
+  assert.throws(() => resolve('Unreal Engine'), /no eligible open window/);
+  assert.deepEqual(f.focuses, [2]);
+  target.frame = [20, 30, 1500, 820];
+  f.add(5, { app: 'UnrealEditor.exe', title: 'Second Project - Unreal Editor' });
+  assert.throws(() => resolve('Unreal Editor'), /More than one eligible window/);
+  assert.equal(resolve('Second Project - Unreal Editor').displayId, display.id);
+  assert.throws(() => resolve('Calculator'), /no eligible open window/);
+});
+
 test('unfocused windows minimize independently, returning success only after each selected target becomes iconic', async () => {
   const f = fixture();
   const first = f.add(11), second = f.add(12);

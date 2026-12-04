@@ -5,7 +5,7 @@
   const minimumContrast = 4.5;
   const defaults = {
     light: { backgroundColor: '#fcfbf9', foregroundColor: '#232321' },
-    dark: { backgroundColor: '#171818', foregroundColor: '#ececea' },
+    dark: { backgroundColor: '#111216', foregroundColor: '#ececea' },
   };
   const presets = {
     default: { label: 'Convoke default', ...defaults },

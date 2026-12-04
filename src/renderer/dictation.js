@@ -2,11 +2,16 @@
 
 (() => {
   const rate = 16000;
+  const segmentTarget = 5 * rate;
+  const segmentLimit = 7 * rate;
+  const pauseLength = .18 * rate;
+  const overlapLength = .65 * rate;
+  const recordingLimit = 300 * rate;
   const labels = {
     idle: 'Start dictation',
     requesting: 'Starting microphone…',
     recording: 'Stop recording and transcribe',
-    transcribing: 'Transcribing recording…',
+    transcribing: 'Finishing transcription…',
   };
 
   function microphoneError(error) {
@@ -22,15 +27,8 @@
     for (const track of stream?.getTracks() || []) track.stop();
   }
 
-  async function makeWav(blob) {
-    if (!blob.size) throw new Error('The recording was empty. Try speaking for a moment before stopping.');
-    // decodeAudioData resamples to the context rate without connecting to an audio output.
-    const decoder = new OfflineAudioContext(1, 1, rate);
-    const decoded = await decoder.decodeAudioData(await blob.arrayBuffer());
-    const frames = decoded.length;
-    if (!frames) throw new Error('The recording was empty.');
-    const channels = Array.from({ length: decoded.numberOfChannels }, (_, i) => decoded.getChannelData(i));
-    const bytes = new Uint8Array(44 + frames * 2);
+  function makeWav(samples) {
+    const bytes = new Uint8Array(44 + samples.length * 2);
     const view = new DataView(bytes.buffer);
     function tag(offset, text) {
       for (let i = 0; i < text.length; i++) bytes[offset + i] = text.charCodeAt(i);
@@ -47,23 +45,65 @@
     view.setUint16(32, 2, true);
     view.setUint16(34, 16, true);
     tag(36, 'data');
-    view.setUint32(40, frames * 2, true);
-    let hasAudio = false;
-    for (let i = 0; i < frames; i++) {
-      let sample = 0;
-      for (const channel of channels) sample += channel[i];
-      sample = Math.max(-1, Math.min(1, sample / channels.length));
-      const pcm = Math.round(sample * (sample < 0 ? 32768 : 32767));
-      if (pcm) hasAudio = true;
-      view.setInt16(44 + i * 2, pcm, true);
-    }
-    if (!hasAudio) throw new Error('The recording contained no sound. Check your microphone and try again.');
+    view.setUint32(40, samples.length * 2, true);
+    new Int16Array(bytes.buffer, 44).set(samples);
     return bytes;
+  }
+
+  function createSegments(onChunk) {
+    let frames = 0;
+    let pending = [];
+    let overlap = 0;
+    let quiet = 0;
+    function emit(forced) {
+      if (frames <= overlap) return;
+      const chunk = new Int16Array(frames);
+      let offset = 0;
+      for (const samples of pending) {
+        chunk.set(samples, offset);
+        offset += samples.length;
+      }
+      onChunk(makeWav(chunk), overlap > 0);
+      const tail = forced ? chunk.slice(-overlapLength) : null;
+      pending = tail ? [tail] : [];
+      frames = overlap = tail?.length ?? 0;
+      quiet = 0;
+    }
+    function add(samples) {
+      if (!samples.length) return;
+      pending.push(samples);
+      frames += samples.length;
+      let energy = 0;
+      for (const sample of samples) energy += sample * sample;
+      quiet = energy <= samples.length * 220 ** 2 ? quiet + samples.length : 0;
+      if (quiet >= pauseLength && frames >= segmentTarget) emit(false);
+      else if (frames >= segmentLimit) emit(true);
+    }
+    return { add, finish: () => emit(false) };
+  }
+
+  function joinTranscript(previous, next, overlapped) {
+    next = next.trim();
+    if (!previous || !next) return previous || next;
+    if (!overlapped) return previous + ' ' + next;
+    const previousWords = previous.split(/\s+/);
+    const nextWords = next.split(/\s+/);
+    const comparable = word => word.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    for (let size = Math.min(previousWords.length, nextWords.length, 5); size > 0; size--) {
+      const start = previousWords.length - size;
+      if (!nextWords.slice(0, size).every((word, i) => comparable(word) && comparable(word) === comparable(previousWords[start + i]))) continue;
+      const left = previousWords.at(-1);
+      const right = nextWords[size - 1];
+      if (/[.,:;?!]$/.test(right) && !/[.,:;?!]$/.test(left)) previousWords[previousWords.length - 1] = left + right.at(-1);
+      return [...previousWords, ...nextWords.slice(size)].join(' ');
+    }
+    return previous + ' ' + next;
   }
 
   function attach({ input, button, icon, onState = () => {}, onError = () => {},
     prepare = () => window.convoke.prepareDictation?.(),
-    transcribe = payload => window.convoke.transcribeAudio(payload) }) {
+    transcribe = payload => window.convoke.transcribeAudio(payload),
+    cancelAudio = payload => window.convoke.cancelDictationAudio?.(payload) }) {
     let current = null;
     let state = 'idle';
     let disposed = false;
@@ -88,18 +128,21 @@
       onState(next);
     }
 
-    function release(session) {
-      if (session.recorder?.state === 'recording') {
-        try { session.recorder.stop(); } catch { /* The input may have just disconnected. */ }
-      }
+    function releaseAudio(session) {
       stopTracks(session.stream);
-      session.chunks.length = 0;
+      session.stream = null;
+      session.capture?.port.close();
+      session.capture = null;
+      if (session.context) void session.context.close().catch(() => {});
+      session.context = null;
+      session.flush?.();
     }
 
     function end(session, error) {
       if (current !== session) return;
       current = null;
-      release(session);
+      releaseAudio(session);
+      if (session.requestId) void Promise.resolve(cancelAudio({ requestId: session.requestId })).catch(() => {});
       setState('idle');
       if (error && error.name !== 'AbortError') onError(error);
     }
@@ -109,52 +152,66 @@
     }
 
     async function capture(session) {
-      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext || !window.AudioWorkletNode) {
         throw new Error('Microphone recording is unavailable in this window.');
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false }).catch(error => {
-        throw microphoneError(error);
-      });
-      if (session !== current) {
-        stopTracks(stream);
+      const context = new AudioContext({ sampleRate: rate });
+      session.context = context;
+      const module = context.audioWorklet.addModule(new URL('./dictation-worklet.js', document.baseURI));
+      const microphone = navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
+        if (session !== current) stopTracks(stream);
         check(session);
-      }
-      session.stream = stream;
-      const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(type => MediaRecorder.isTypeSupported(type));
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      session.recorder = recorder;
-      recorder.ondataavailable = event => {
-        if (session === current && event.data.size) session.chunks.push(event.data);
+        session.stream = stream;
+        return stream;
+      }, error => { throw microphoneError(error); });
+      const [stream] = await Promise.all([microphone, module]);
+      check(session);
+      const tracks = stream.getAudioTracks();
+      if (!tracks.some(track => track.readyState === 'live')) throw new Error('The microphone did not become available.');
+      for (const track of tracks) track.addEventListener('ended', () => {
+        if (session === current && !session.finishing) void finish().catch(() => {});
+      }, { once: true });
+      const captureNode = new AudioWorkletNode(context, 'convoke-dictation', { channelCount: 1, channelCountMode: 'explicit' });
+      captureNode.onprocessorerror = () => session.interrupt(new Error('The microphone recording was interrupted.'));
+      captureNode.port.onmessage = ({ data }) => {
+        if (data === null) return session.flush?.();
+        if (session !== current || session.samples >= recordingLimit) return;
+        const samples = data.subarray(0, recordingLimit - session.samples);
+        session.samples += samples.length;
+        session.segments.add(samples);
+        if (session.samples >= recordingLimit) void finish().catch(() => {});
       };
-      session.stopped = new Promise(resolve => {
-        recorder.onstop = () => {
-          stopTracks(stream);
-          resolve();
-          if (current === session && !session.finishing) finish().catch(() => {});
-        };
-      });
-      recorder.onerror = event => {
-        const error = event.error || new Error('The microphone recording was interrupted.');
-        session.interrupt(error);
-        end(session, error);
-      };
-      if (!stream.getAudioTracks().some(track => track.readyState === 'live')) {
-        throw new Error('The microphone did not become available.');
-      }
-      const started = new Promise(resolve => recorder.addEventListener('start', resolve, { once: true }));
-      recorder.start();
-      await started;
+      session.capture = captureNode;
+      // Connect to a muted sink so the audio graph runs without monitor playback.
+      const silent = context.createGain();
+      silent.gain.value = 0;
+      context.createMediaStreamSource(stream).connect(captureNode).connect(silent).connect(context.destination);
+      await context.resume();
       check(session);
       setState('recording');
-      // Verify or install the local model while the user is speaking.
       void Promise.resolve().then(prepare).catch(() => {});
     }
 
+    function queueChunk(session, wav, overlapped) {
+      session.processing = session.processing.then(async () => {
+        check(session);
+        const requestId = session.requestId = crypto.randomUUID();
+        try {
+          const result = await transcribe({ wav, requestId });
+          check(session);
+          session.text = joinTranscript(session.text, typeof result?.text === 'string' ? result.text : '', overlapped);
+        } finally { session.requestId = null; }
+      });
+      void session.processing.catch(error => session.interrupt(error));
+    }
+
     function start() {
-      const session = { chunks: [] };
+      const session = { samples: 0, text: '', processing: Promise.resolve() };
+      session.segments = createSegments((wav, overlap) => queueChunk(session, wav, overlap));
       session.interruption = new Promise((_, reject) => { session.interrupt = reject; });
       current = session;
       setState('requesting');
+      session.interruption.catch(error => end(session, error));
       session.ready = Promise.race([capture(session), session.interruption]);
       session.ready.catch(error => end(session, error));
       return session.ready;
@@ -164,21 +221,22 @@
       await session.ready;
       check(session);
       setState('transcribing');
-      if (session.recorder.state === 'recording') session.recorder.stop();
-      await session.stopped;
+      await new Promise(resolve => {
+        const timer = setTimeout(() => session.flush(), 750);
+        session.flush = () => { clearTimeout(timer); session.flush = null; resolve(); };
+        session.capture.port.postMessage('flush');
+      });
       check(session);
-      const wav = await makeWav(new Blob(session.chunks, { type: session.recorder.mimeType }));
-      session.chunks.length = 0;
+      releaseAudio(session);
+      session.segments.finish();
+      await session.processing;
       check(session);
-      const result = await transcribe({ wav });
-      check(session);
-      const text = typeof result?.text === 'string' ? result.text.trim() : '';
-      if (!text) throw new Error('No speech was recognized. Try again.');
+      if (!session.text) throw new Error('No speech was recognized. Try again.');
       // Read the latest draft after transcription, including any edits made while waiting.
       const space = input.value && !/\s$/.test(input.value) ? ' ' : '';
-      input.value += space + text;
+      input.value += space + session.text;
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      return text;
+      return session.text;
     }
 
     function finish() {
@@ -230,5 +288,6 @@
     };
   }
 
-  window.convokeDictation = { attach };
+  if (typeof module === 'object') module.exports = { createSegments, makeWav, joinTranscript };
+  else window.convokeDictation = { attach };
 })();

@@ -21,6 +21,7 @@ const { createTranscriber } = require('./dictation');
 const { createAttachmentStore, referencedAttachments } = require('./attachments');
 const { createActivityScreenshots } = require('./activity-screenshots');
 const { createReplyMedia, scheme: replyMediaScheme } = require('./reply-media');
+const { openLocalLink } = require('./local-links');
 const { createSpeechOutput } = require('./speech-output');
 const { agentUrl } = require('./providers/desktop-tools');
 const { calculatorKey } = require('./workbench/calculator');
@@ -232,6 +233,7 @@ function registerIpc() {
   const methods = [
     'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'setConversationPinned',
     'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'resolveActionApproval',
+    'selectMessageVersion',
     'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'resumeQueue', 'removeQueuedMessage',
     'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
   ];
@@ -390,13 +392,15 @@ function registerIpc() {
     window.webContents[command]();
   };
   actions.prepareDictation = async () => { await dictation.prepare(); };
-  actions.transcribeAudio = ({ wav } = {}) => dictation.transcribe(wav);
+  actions.transcribeAudio = ({ wav, requestId } = {}) => dictation.transcribe(wav, { requestId });
+  actions.cancelDictationAudio = ({ requestId } = {}) => dictation.cancel(requestId);
   actions.readAloud = ({ text } = {}) => speechOutput.speak(text);
   actions.stopReadAloud = () => speechOutput.stop();
   actions.copyText = ({ text }) => {
     if (typeof text !== 'string' || text.length > 8_000_000) throw new Error('This message cannot be copied.');
     clipboard.writeText(text);
   };
+  actions.openLocalLink = ({ reference } = {}) => openLocalLink(reference, shell);
   actions.openExternal = async ({ url }) => {
     const link = new URL(url);
     if (!['https:', 'http:'].includes(link.protocol) || link.username || link.password) {
@@ -460,7 +464,7 @@ function createWindow() {
   window = new BrowserWindow({
     title: 'Convoke',
     width: 1450, height: 940, minWidth: 780, minHeight: 570, show: false,
-    frame: false, backgroundColor: '#fcfbf9', icon,
+    frame: false, backgroundColor: effectiveAppearance().backgroundColor, icon,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false,
@@ -485,7 +489,10 @@ function createWindow() {
   window.webContents.on('did-start-navigation', event => {
     if (event.isMainFrame && !event.isSameDocument) workbench.browserViewport({ bounds: null });
   });
-  window.webContents.on('render-process-gone', () => workbench.browserViewport({ bounds: null }));
+  window.webContents.on('render-process-gone', () => {
+    dictation.cancelAll();
+    workbench.browserViewport({ bounds: null });
+  });
   window.once('ready-to-show', () => window?.show());
   window.once('closed', () => {
     window = undefined;
@@ -529,7 +536,7 @@ if (!app.requestSingleInstanceLock()) {
         return value.result;
       },
     });
-    localModels = createLocalModels({ catalogFetch: (url, options) => net.fetch(url, options), onProgress: detail => {
+    localModels = createLocalModels({ catalogFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }), onProgress: detail => {
       if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:local-progress', detail);
     } });
     if (['win32', 'darwin'].includes(process.platform)) {
@@ -622,6 +629,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
+    dictation.cancelAll();
     speechOutput.stop();
     clearTimeout(quotaPoll);
     if (!workspace || shutdown === 'done') return;

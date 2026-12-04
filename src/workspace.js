@@ -3,8 +3,9 @@ const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
 const path = require('node:path');
 const { makeBranch } = require('./conversation-branch');
+const { savedVersions, allRuns, splitHistory, versionGroup, withVersionMetadata } = require('./message-versions');
 const { liveRuns: liveUsageRuns, usageCatalog } = require('./renderer/usage-data');
-const { buildUsageArchive, describeChatUsage } = require('./usage-archive');
+const { buildUsageArchive, describeChatUsage, pickRun } = require('./usage-archive');
 const { prepareConversationLogRemoval } = require('./conversation-logs');
 const { createProviderImport } = require('./provider-import');
 const { containsReplyMediaReference } = require('./reply-media');
@@ -15,6 +16,7 @@ const { requestsComputerUse, wasComputerTurn } = require('./orchestration/comput
 const { requestsSolo } = require('./orchestration/delegation-turn');
 const { compactProviderHandoff } = require('./orchestration/context');
 const { nativeProviders, nativeLabels, nativeIdPattern, digest, externalMessages } = require('./native-conversations');
+const { normalizeQuestion } = require('./user-question');
 
 const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex' };
 const ACTIVE_AGENT_STATES = new Set(['queued', 'planning', 'running']);
@@ -105,6 +107,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   const openingNative = new Set();
   const pendingNativeForks = new Set();
   const startedText = new WeakMap();
+  const versionSummaries = new WeakMap();
   const approvals = createActionApprovals({ change, dataDir, reportError });
 
   function getProviderState() {
@@ -117,9 +120,28 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       queuedMessageEdits.has(entry) ? { ...entry, editing: true } : entry) };
   }
 
+  function publicLane(lane) {
+    const queued = queueWithEdits(lane);
+    if (!lane.messageVersions?.length) return queued;
+    const { messageVersions, ...visible } = queued;
+    const alternateRuns = [];
+    const alternateAttachmentIds = new Set();
+    for (const history of savedVersions(lane)) {
+      let summary = versionSummaries.get(history);
+      if (!summary) {
+        const attachments = history.messages.flatMap(message => (message.attachments ?? []).map(entry => entry.id));
+        summary = { runs: history.runs.filter(run => !run.inherited).map(pickRun).filter(Boolean), attachments };
+        versionSummaries.set(history, summary);
+      }
+      alternateRuns.push(...summary.runs);
+      for (const id of summary.attachments) alternateAttachmentIds.add(id);
+    }
+    return { ...visible, messages: withVersionMetadata(lane), alternateRuns, alternateAttachmentIds: [...alternateAttachmentIds] };
+  }
+
   function conversationWithEdits(conversation) {
-    const main = queueWithEdits(conversation);
-    const agentChats = conversation.agentChats?.map(queueWithEdits);
+    const main = publicLane(conversation);
+    const agentChats = conversation.agentChats?.map(publicLane);
     return agentChats?.some((lane, index) => lane !== conversation.agentChats[index]) ? { ...main, agentChats } : main;
   }
 
@@ -288,20 +310,25 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return change();
   }
 
-  function importedIdsFor(providerId) {
-    const known = new Set();
+  function importedChatsFor(providerId) {
+    const known = new Map();
+    const storeMatch = (id, chat) => { if (!known.has(id)) known.set(id, chat); };
     for (const chat of saved.conversations) {
-      if (chat.importedFrom?.providerId === providerId) known.add(chat.importedFrom.id);
       const link = nativeLink(chat, providerId);
-      if (link) known.add(digest(providerId + ':' + link.id.toLowerCase()));
+      if (link) known.set(digest(providerId + ':' + link.id.toLowerCase()), chat);
+      if (chat.importedFrom?.providerId === providerId) storeMatch(chat.importedFrom.id, chat);
+      for (const version of savedVersions(chat)) {
+        const original = nativeLink(version, providerId);
+        if (original) storeMatch(digest(providerId + ':' + original.id.toLowerCase()), chat);
+      }
     }
     return known;
   }
 
   async function listProviderConversations({ providerId } = {}) {
-    const { conversations, skipped } = await providerImport.list(providerId);
-    const imported = importedIdsFor(providerId);
-    return { conversations: conversations.map(item => ({ ...item, imported: imported.has(item.id) })), skipped };
+    const { conversations, projects, skipped } = await providerImport.list(providerId);
+    const imported = importedChatsFor(providerId);
+    return { conversations: conversations.map(item => ({ ...item, imported: imported.has(item.id) })), projects, skipped };
   }
 
   function nativeLink(conversation, providerId) {
@@ -388,28 +415,25 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return externalMessages(conversation, providerId, nativeId, messages).map(message => ({
       id: randomUUID(), role: message.role, text: message.text, createdAt: message.createdAt,
       nativeSource: message.nativeSource,
-      ...(message.role === 'assistant' && { participant: { provider: providerId, name: label, model: message.model },
+      ...(message.role === 'assistant' && { participant: { provider: providerId, name: label, model: message.model,
+        ...(message.reasoningMode && { reasoningMode: message.reasoningMode }) },
         ...(cwd && { mediaCwd: cwd }) }),
     }));
   }
 
-  async function linkImportedConversation({ id } = {}) {
-    const conversation = conversationFor(id);
-    const original = conversation.importedFrom;
-    if (!original || !Object.hasOwn(PROVIDER_LABELS, original.providerId)) throw new Error('This chat has no provider original.');
-    const providerId = original.providerId;
-    if (nativeLink(conversation, providerId)) return getState();
-    guardNativeIdle(conversation);
-    const source = await providerImport.original(providerId, original.id);
+  async function readImportedOriginal(providerId, sourceId) {
+    const source = await providerImport.original(providerId, sourceId);
     const linked = await providerImport.linked(providerId, { id: source.nativeId, home: source.home });
     if (!linked) throw new Error('The original provider session is no longer available.');
-    guardNativeIdle(conversation);
-    if (conversationFor(id) !== conversation) throw new Error('This chat changed while Convoke read the original.');
-    if (nativeLink(conversation, providerId)) return getState();
+    return { source, linked };
+  }
+
+  function importedLinkPatch(conversation, providerId, { source, linked }) {
     const incoming = nativeMessages(conversation, providerId, source.nativeId, linked.messages, linked.cwd);
+    const messages = [...conversation.messages];
     const existing = new Map();
     const key = message => JSON.stringify([message.role, message.text.trim(), message.createdAt]);
-    for (const [index, message] of conversation.messages.entries()) {
+    for (const [index, message] of messages.entries()) {
       if (message.runId || message.nativeSource) continue;
       const value = key(message);
       if (!existing.has(value)) existing.set(value, []);
@@ -422,16 +446,32 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (index === undefined) additions.push(message);
       else {
         last = Math.max(index, last);
-        conversation.messages[index].nativeSource = message.nativeSource;
-        if (message.mediaCwd) conversation.messages[index].mediaCwd = message.mediaCwd;
+        messages[index] = { ...messages[index], nativeSource: message.nativeSource,
+          ...(message.mediaCwd && { mediaCwd: message.mediaCwd }) };
       }
     }
-    if (last === -1 && conversation.messages.length) throw new Error('Convoke could not match the copied chat with its original.');
-    (conversation.nativeSessions ??= {})[providerId] = {
-      id: source.nativeId, home: source.home, cwd: linked.cwd, adopted: true, lastMessageId: conversation.messages[last]?.id,
-    };
-    conversation.messages.push(...additions);
-    return change();
+    if (last === -1 && messages.length) throw new Error('Convoke could not match the copied chat with its original.');
+    return { messages: messages.concat(additions), nativeSessions: { ...conversation.nativeSessions, [providerId]: {
+      id: source.nativeId, home: source.home, cwd: linked.cwd || source.cwd, adopted: true, lastMessageId: messages[last]?.id,
+    } } };
+  }
+
+  async function linkImportedConversation({ id } = {}) {
+    const conversation = conversationFor(id);
+    const original = conversation.importedFrom;
+    if (!original || !Object.hasOwn(PROVIDER_LABELS, original.providerId)) throw new Error('This chat has no provider original.');
+    const { providerId } = original;
+    if (nativeLink(conversation, providerId)) return getState();
+    guardNativeIdle(conversation);
+    const source = await readImportedOriginal(providerId, original.id);
+    guardNativeIdle(conversation);
+    if (conversationFor(id) !== conversation) throw new Error('This chat changed while Convoke read the original.');
+    if (nativeLink(conversation, providerId)) return getState();
+    const patch = importedLinkPatch(conversation, providerId, source);
+    store.save({ ...saved, conversations: saved.conversations.map(chat => chat === conversation ? { ...chat, ...patch } : chat) });
+    Object.assign(conversation, patch);
+    announce(true);
+    return getState();
   }
 
   async function mergeNativeConversation({ id, providerId, continueHere }, observed) {
@@ -517,48 +557,118 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
   }
 
-  async function importProviderConversations({ providerId, ids, linkNative = false } = {}) {
+  function importedProject(providerId, source) {
+    const existing = saved.projects.find(project => project.importedFrom?.providerId === providerId && project.importedFrom.id === source.id);
+    if (existing) return existing;
+    const baseName = source.name.trim().slice(0, 120) || PROVIDER_LABELS[providerId] + ' project';
+    let name = baseName;
+    const taken = new Set(saved.projects.map(project => project.name.toLowerCase()));
+    for (let number = 2; taken.has(name.toLowerCase()); number++) {
+      const suffix = ` (${number})`;
+      name = baseName.slice(0, 120 - suffix.length).trimEnd() + suffix;
+    }
+    const project = { id: randomUUID(), name, createdAt: new Date().toISOString(), importedFrom: { providerId, id: source.id } };
+    if (source.cwd && path.isAbsolute(source.cwd)) {
+      try {
+        if (fs.statSync(source.cwd).isDirectory()) project.folder = fs.realpathSync.native(source.cwd);
+      } catch { /* The provider project can still be imported while its folder is unavailable. */ }
+    }
+    return project;
+  }
+
+  function canMoveImportedConversation(conversation) {
+    return canSyncNative(conversation) && !(conversation.agentChats ?? []).some(lane => lane.runs.some(run => run.status === 'running'));
+  }
+
+  async function importProviderConversations({ providerId, ids, linkNative = false, providerProjectId } = {}) {
     if (closing) throw new Error('Convoke is closing.');
-    const result = await providerImport.read(providerId, ids, importedIdsFor(providerId), { linkNative: linkNative === true });
+    const initial = importedChatsFor(providerId);
+    const result = await providerImport.read(providerId, ids, initial, { linkNative: linkNative === true, providerProjectId });
     if (closing) throw new Error('Convoke is closing.');
-    const latest = importedIdsFor(providerId);
-    const alreadyImportedIds = result.alreadyImportedIds;
-    let skipped = result.skipped;
+    const originals = new Map();
+    if (result.project && linkNative === true) {
+      for (const id of result.alreadyImportedIds) {
+        const chat = initial.get(id);
+        if (chat?.importedFrom?.id !== id || nativeLink(chat, providerId) || !canMoveImportedConversation(chat)) continue;
+        try { originals.set(id, await readImportedOriginal(providerId, id)); }
+        catch { /* A removed or unreadable original can remain a local copy. */ }
+        if (closing) throw new Error('Convoke is closing.');
+      }
+    }
+    const known = importedChatsFor(providerId);
+    const project = result.project && importedProject(providerId, result.project);
+    const alreadyImportedIds = [...result.alreadyImportedIds];
+    let skipped = result.skipped - (project ? alreadyImportedIds.length : 0);
     const added = [];
     for (const item of result.conversations) {
-      if (latest.has(item.id)) {
+      if (known.has(item.id)) {
         alreadyImportedIds.push(item.id);
-        skipped += 1;
+        if (project && item.original) {
+          const source = { ...item.original, nativeId: item.original.id };
+          originals.set(item.id, { source, linked: { cwd: source.cwd, messages: item.messages } });
+        } else if (!project) skipped += 1;
         continue;
       }
-      latest.add(item.id);
       const conversation = makeConversation();
       delete conversation.nativeSessions;
       Object.assign(conversation, {
         title: item.title, titleEdited: true, createdAt: item.createdAt, updatedAt: item.updatedAt,
+        ...(project && { projectId: project.id }),
         importedFrom: { providerId, id: item.id },
-        messages: item.messages.map(({ role, text, createdAt, model }) => ({ id: randomUUID(), role, text, createdAt,
-          ...(role === 'assistant' && { participant: { provider: providerId, name: PROVIDER_LABELS[providerId], ...(model && { model }) },
+        messages: item.messages.map(({ role, text, createdAt, model, reasoningMode }) => ({ id: randomUUID(), role, text, createdAt,
+          ...(role === 'assistant' && { participant: { provider: providerId, name: PROVIDER_LABELS[providerId],
+            ...(model && { model }), ...(reasoningMode && { reasoningMode }) },
             ...(item.cwd && { mediaCwd: item.cwd }) }) })),
       });
       if (item.original) {
         conversation.messages = nativeMessages({ messages: [], runs: [] }, providerId, item.original.id, item.messages, item.original.cwd);
         conversation.nativeSessions = { [providerId]: { ...item.original, adopted: true, lastMessageId: conversation.messages.at(-1)?.id } };
       }
-      conversation.settings.lead = { provider: providerId, model: '' };
+      conversation.settings.lead = { provider: providerId, model: item.model || '',
+        ...(item.model && item.reasoningMode && { reasoningMode: item.reasoningMode }) };
       added.push(conversation);
     }
-    if (added.length) {
+    const updates = new Map();
+    let moved = 0;
+    let linked = 0;
+    if (project) {
+      for (const id of alreadyImportedIds) {
+        const chat = known.get(id);
+        if (!chat || !canMoveImportedConversation(chat)) { skipped += 1; continue; }
+        const patch = updates.get(chat) ?? {};
+        if (chat.projectId !== project.id && !patch.projectId) {
+          patch.projectId = project.id;
+          moved += 1;
+        }
+        if (linkNative === true && chat.importedFrom?.id === id && !nativeLink(chat, providerId) && !patch.nativeSessions) {
+          const original = originals.get(id);
+          if (!original) skipped += 1;
+          else {
+            try {
+              Object.assign(patch, importedLinkPatch(chat, providerId, original));
+              linked += 1;
+            } catch { skipped += 1; }
+          }
+        }
+        if (Object.keys(patch).length) updates.set(chat, patch);
+      }
+    }
+    const newProject = project && !saved.projects.includes(project);
+    if (added.length || updates.size || newProject) {
       added.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       const conversations = [...added, ...saved.conversations];
-      const activeConversationId = saved.activeConversationId ?? added[0].id;
-      store.save({ ...saved, conversations, activeConversationId });
+      const activeConversationId = saved.activeConversationId ?? added[0]?.id ?? null;
+      const projects = newProject ? [...saved.projects, project] : saved.projects;
+      const snapshot = updates.size ? conversations.map(chat => updates.has(chat) ? { ...chat, ...updates.get(chat) } : chat) : conversations;
+      store.save({ ...saved, projects, conversations: snapshot, activeConversationId });
+      saved.projects = projects;
       saved.conversations = conversations;
       saved.activeConversationId = activeConversationId;
+      for (const [chat, patch] of updates) Object.assign(chat, patch);
       announce(true);
     }
     return { state: getState(), imported: added.length, skipped,
-      importedIds: added.map(chat => chat.importedFrom.id), alreadyImportedIds };
+      importedIds: added.map(chat => chat.importedFrom.id), alreadyImportedIds, ...(project && { project, moved, linked }) };
   }
 
   function selectConversation({ id, markRead }) {
@@ -627,7 +737,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       for (const cwd of cwds) roots[provider].add(sessionRoot(provider, cwd));
     }
     for (const lane of [conversation, ...(conversation.agentChats || [])]) {
-      for (const run of lane.runs) {
+      for (const run of allRuns(lane)) {
         if (run.inherited) continue;
         for (const [provider, stored] of Object.entries(run.archiveRoots || {})) {
           for (const root of [].concat(stored)) {
@@ -824,7 +934,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (provider.authenticated === false) throw new Error(provider.message || 'Connect ' + name + ' and refresh providers.');
     const models = provider.models.filter(item => !item.creditOnly);
     const chosen = selection.model
-      ? models.find(item => item.id === selection.model)
+      ? models.find(item => item.id === selection.model) ?? models.find(item => item.id !== 'default' && item.resolvedModel === selection.model)
       : models.find(item => item.isDefault) ?? models.find(item => item.id === 'default') ?? models[0];
     if (!chosen) throw new Error('Choose an available ' + name + ' model.');
     const { reasoningMode } = selection;
@@ -841,16 +951,23 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const provider = conversation.importedFrom?.providerId;
     if (!Object.hasOwn(PROVIDER_LABELS, provider)) return conversation.branchOf && conversation.forkWorkspace || null;
     const link = nativeLink(conversation, provider);
-    return link?.adopted === true ? link : null;
+    if (link?.adopted === true) return link;
+    for (const history of savedVersions(conversation)) {
+      const original = nativeLink(history, provider);
+      if (original?.adopted === true) return original;
+    }
+    return null;
   }
 
   function workingDirectory(conversation) {
     const project = projectFor(conversation.projectId);
-    if (project?.folder) {
+    const link = importedWorkspaceLink(conversation);
+    const useRecordedFolder = project?.importedFrom?.providerId &&
+      project.importedFrom.providerId === conversation.importedFrom?.providerId && path.isAbsolute(link?.cwd || '');
+    if (project?.folder && !useRecordedFolder) {
       if (!fs.statSync(project.folder, { throwIfNoEntry: false })?.isDirectory()) throw new Error('The linked project folder is unavailable.');
       return project.folder;
     }
-    const link = importedWorkspaceLink(conversation);
     if (link) {
       const { cwd } = link;
       if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
@@ -980,7 +1097,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       try {
         const knownWorktrees = [];
         for (const chat of [conversation, ...(conversation.agentChats || [])]) {
-          for (const turn of chat.runs) {
+          for (const turn of allRuns(chat)) {
             const agent = turn.agents.find(candidate => candidate.id === worker.id && candidate.worktree);
             if (agent) knownWorktrees.push(agent.worktree);
           }
@@ -1029,8 +1146,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         ...details,
         ...(!details.collaboration && { registerSteer(agentId, handler) {
           live.steer.set(agentId, handler);
+          void scheduleSteers(conversation, run, agentId);
           return () => { if (live.steer.get(agentId) === handler) live.steer.delete(agentId); };
-        } }),
+        }, notifySteerReady(agentId) {
+          return scheduleSteers(conversation, run, agentId);
+        }, requestQuestion: (question, signal) => requestLiveQuestion(conversation, lane, run, live, question, signal) }),
         desktopAllowed: !details.collaboration,
         ...(!details.collaboration && { withWorkerWorktree }),
         requestAction: options => approvals.request({ ...options, conversationId: conversation.id, scope, run,
@@ -1070,8 +1190,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           record(run, event);
         },
       }).finally(async () => {
+        live.finishing = true;
         live.steer.clear();
-        await Promise.allSettled(live.deliveries);
+        await Promise.allSettled([...live.steerPumps.values()].map(pump => pump.promise));
       });
       if (run.status !== 'running') return;
       run.status = result.requiresInput ? 'waiting_for_input' : 'completed';
@@ -1100,8 +1221,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       liveRuns.delete(run.id);
       const lanes = lane === conversation ? [conversation, ...(conversation.agentChats || [])] : [lane, conversation];
       for (const target of lanes) {
-        if (!target.queuedMessages?.length || (target !== lane && target.queuedMessages[0].afterRunId !== run.id)) continue;
-        if (closing || controller.signal.aborted || run.status === 'failed') {
+        const next = nextFollowUp(target);
+        if (!next || (target !== lane && next.afterRunId !== run.id)) continue;
+        if (target.queuePaused || closing || controller.signal.aborted || run.status === 'failed') {
+          for (const entry of target.queuedMessages) {
+            if (entry.steeringRunId === run.id || entry.afterRunId === run.id) clearPendingSteer(entry);
+          }
           target.queuePaused ||= closing ? 'Convoke closed before these messages were sent.'
             : controller.signal.aborted ? 'The turn was stopped.' : 'The previous turn failed.';
         } else drainQueue(conversation, target);
@@ -1121,94 +1246,131 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       (lane !== conversation ? busyAssignment(conversation, agentId) : undefined);
   }
 
-  function liveSteering(conversation, lane, run) {
-    const live = liveRuns.get(run?.id);
-    const agentId = lane === conversation ? 'lead' : lane.id;
-    const handler = live && !live.collaboration && !live.controller.signal.aborted && live.steer.get(agentId);
-    return handler ? { live, agentId, handler } : null;
-  }
-
   function followUpResult(mode, reason) {
     return { ...getState(), followUpResult: { mode, ...(reason && { reason }) } };
   }
 
-  function submitFollowUp(conversation, lane, run, mode, text, attachments) {
+  function followUpMessageId(lane, clientMessageId) {
+    if (clientMessageId === undefined) return randomUUID();
+    if (typeof clientMessageId !== 'string' || !nativeIdPattern.test(clientMessageId) ||
+        lane?.messages.some(message => message.id === clientMessageId) || lane?.queuedMessages?.some(message => message.id === clientMessageId)) {
+      throw new Error('Choose a unique ID for this follow-up message.');
+    }
+    return clientMessageId;
+  }
+
+  function submitFollowUp(conversation, lane, run, mode, text, attachments, clientMessageId) {
     if (!['steer', 'queue'].includes(mode)) throw new Error('Choose Steer or Queue for this follow-up.');
-    const entry = { id: randomUUID(), text, createdAt: new Date().toISOString(), afterRunId: run.id,
+    const entry = { id: followUpMessageId(lane, clientMessageId), text, createdAt: new Date().toISOString(), afterRunId: run.id,
       ...(attachments.length && { attachments }) };
-    const steering = mode === 'steer' && !attachments.length && liveSteering(conversation, lane, run);
+    const question = mode === 'steer' && !attachments.length && liveQuestion(conversation, lane, run);
+    if (question) return answerLiveQuestion(conversation, lane, run, question, entry);
     (lane.queuedMessages ??= []).push(entry);
     try {
-      if (steering) return deliverQueuedSteer(conversation, lane, run, entry, steering);
+      if (mode === 'steer') return requestSteer(conversation, lane, run, entry);
       change();
     } catch (error) {
       lane.queuedMessages.pop();
       throw error;
     }
-    return followUpResult('queue', mode === 'steer' && (attachments.length
-      ? 'Queued so the next turn can open your attachments.' : 'Queued because this step cannot receive live input.'));
+    return followUpResult('queue');
   }
 
-  function queuedSteerBlock(conversation, lane, entry) {
-    if (entry.attachments?.length) return 'This message needs a separate turn to open its attachments.';
+  function queuedSteerBlock(conversation, lane) {
     if (lane.queuePaused) return lane.queuePaused;
     if (conversation.archived || isShared(conversation)) return 'Restore this private chat before sending queued messages.';
     return '';
   }
 
-  function deliverQueuedSteer(conversation, lane, run, entry, { live, agentId, handler }, requireSameHandler = false) {
-    const { text } = entry;
-    entry.sending = true;
-    try { change(); }
-    catch (error) { delete entry.sending; throw error; }
+  function clearPendingSteer(entry) {
+    delete entry.sending;
+    delete entry.steeringRunId;
+    delete entry.steeringAt;
+  }
 
-    // Keep the durable queue entry until the provider acknowledges delivery. The run
-    // waits for these receipts before publishing its final answer or draining the queue.
-    const delivery = (async () => {
-      let delivered;
-      try {
-        const previous = live.steeringTails.get(agentId);
-        if (previous) await previous.catch(() => {});
-        const current = live.steer.get(agentId);
-        const eligible = !requireSameHandler || (current === handler && !queuedSteerBlock(conversation, lane, entry));
-        if (current && eligible && !live.controller.signal.aborted) {
-          delivered = await deliverSteer(current, { id: entry.id, text }, live.controller.signal);
-        }
-      }
-      catch {
-        lane.queuePaused = 'Live delivery could not be confirmed. Review the message before resuming.';
-      }
-      delete entry.sending;
-      if (!delivered) {
-        change();
-        return followUpResult('queue', lane.queuePaused || 'Queued because the current step cannot be interrupted safely.');
-      }
-      lane.queuedMessages = lane.queuedMessages.filter(item => item !== entry);
-      const direct = lane === conversation || lane.runs.includes(run);
-      lane.messages.push({ id: entry.id, role: 'user', text, createdAt: entry.createdAt, followUpMode: 'steer',
-        ...(direct ? { runId: run.id } : { sourceRunId: run.id }) });
-      const at = new Date().toISOString();
-      run.events.push({ type: 'user_steered', agentId, messageId: entry.id, at });
-      if (direct && agentId === 'lead' && run.nativeSession) run.nativeSession.steerHashes.push(digest(text.trim()));
-      conversation.updatedAt = at;
-      change();
-      return followUpResult('steer');
-    })();
-    live.deliveries.add(delivery);
-    live.steeringTails.set(agentId, delivery);
-    function finished() {
-      live.deliveries.delete(delivery);
-      if (live.steeringTails.get(agentId) === delivery) live.steeringTails.delete(agentId);
+  function nextFollowUp(lane, runId) {
+    let pending;
+    for (const entry of lane.queuedMessages ?? []) {
+      if (entry.sending && (!runId || entry.steeringRunId === runId) &&
+          (!pending || entry.steeringAt < pending.steeringAt)) pending = entry;
     }
-    delivery.then(finished, finished);
-    return delivery;
+    return pending ?? (!runId ? lane.queuedMessages?.[0] : undefined);
+  }
+
+  function requestSteer(conversation, lane, run, entry) {
+    const previousRun = entry.afterRunId;
+    entry.sending = true;
+    entry.steeringRunId = run?.id;
+    entry.steeringAt = new Date().toISOString();
+    if (run) entry.afterRunId = run.id;
+    try { change(); }
+    catch (error) { clearPendingSteer(entry); entry.afterRunId = previousRun; throw error; }
+    if (run) void scheduleSteers(conversation, run, lane === conversation ? 'lead' : lane.id);
+    else drainQueue(conversation, lane);
+    return followUpResult('steering');
+  }
+
+  function scheduleSteers(conversation, run, agentId) {
+    const live = liveRuns.get(run.id);
+    if (!live || live.finishing || live.collaboration || live.controller.signal.aborted || !live.steer.has(agentId)) return Promise.resolve();
+    const running = live.steerPumps.get(agentId);
+    if (running) {
+      running.ready = true;
+      return running.promise;
+    }
+    const pump = { ready: true };
+    pump.promise = Promise.resolve().then(async () => {
+      try {
+        const lane = agentId === 'lead' ? conversation : conversation.agentChats?.find(item => item.id === agentId);
+        if (!lane) return;
+        while (pump.ready && !live.finishing && !live.controller.signal.aborted) {
+          pump.ready = false;
+          while (!live.finishing && !live.controller.signal.aborted && !queuedSteerBlock(conversation, lane)) {
+            const handler = live.steer.get(agentId);
+            const entry = nextFollowUp(lane, run.id);
+            if (!handler || !entry || entry.attachments?.length) break;
+            if (!await attemptSteer(conversation, lane, run, live, agentId, handler, entry)) break;
+          }
+        }
+      } finally { live.steerPumps.delete(agentId); }
+    });
+    live.steerPumps.set(agentId, pump);
+    pump.promise.catch(reportError);
+    return pump.promise;
+  }
+
+  async function attemptSteer(conversation, lane, run, live, agentId, handler, entry) {
+    const { id, text, createdAt } = entry;
+    const steeredAt = new Date().toISOString();
+    const boundary = { type: 'user_steer_pending', agentId, messageId: id, at: steeredAt };
+    run.events.push(boundary);
+    let delivered;
+    try { delivered = await deliverSteer(handler, { id, text }, live.controller.signal); }
+    catch {
+      clearPendingSteer(entry);
+      lane.queuePaused = 'Live delivery could not be confirmed. Review the message before resuming.';
+    }
+    if (!delivered) {
+      run.events.splice(run.events.indexOf(boundary), 1);
+      if (lane.queuePaused) change();
+      return false;
+    }
+    lane.queuedMessages = lane.queuedMessages.filter(item => item !== entry);
+    const direct = lane === conversation || lane.runs.includes(run);
+    lane.messages.push({ id, role: 'user', text, createdAt, followUpMode: 'steer', steeredAt,
+      ...(direct ? { runId: run.id } : { sourceRunId: run.id }) });
+    const at = new Date().toISOString();
+    run.events.push({ type: 'user_steered', agentId, messageId: id, at });
+    if (direct && agentId === 'lead' && run.nativeSession) run.nativeSession.steerHashes.push(digest(text.trim()));
+    conversation.updatedAt = at;
+    change();
+    return true;
   }
 
   function drainQueue(conversation, lane) {
     if (closing || lane.queuePaused || !lane.queuedMessages?.length || lane.runs.some(run => run.status === 'running')) return;
-    if (lane.runs.at(-1)?.status === 'waiting_for_input') return;
-    const next = lane.queuedMessages[0];
-    if (next.sending || queuedMessageEdits.has(next)) return;
+    const next = nextFollowUp(lane);
+    if ((!next.sending && lane.runs.at(-1)?.status === 'waiting_for_input') || queuedMessageEdits.has(next)) return;
     // A queued main turn may dispatch any worker, including one selected during
     // planning. Let a parent and direct worker finish before reusing their checkout.
     const otherLanes = lane === conversation ? conversation.agentChats || [] : [conversation];
@@ -1221,13 +1383,15 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       lane.queuePaused = 'Restore this private chat before sending queued messages.';
       return;
     }
-    lane.queuedMessages.shift();
-    const patch = { id: conversation.id, text: next.text, attachments: next.attachments };
+    const index = lane.queuedMessages.indexOf(next);
+    lane.queuedMessages.splice(index, 1);
+    const patch = { id: conversation.id, text: next.text, attachments: next.attachments, ...(next.sending && { clientMessageId: next.id }) };
     try {
       if (lane === conversation) sendMessage(patch);
       else sendAgentMessage({ ...patch, agentId: lane.id });
     } catch (error) {
-      lane.queuedMessages.unshift(next);
+      clearPendingSteer(next);
+      lane.queuedMessages.splice(index, 0, next);
       lane.queuePaused = error.message;
     }
   }
@@ -1244,7 +1408,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const conversation = conversationFor(id);
     const lane = queueLane(conversation, agentId);
     delete lane.queuePaused;
-    drainQueue(conversation, lane);
+    const run = activeLaneRun(conversation, lane, lane.id);
+    if (run) void scheduleSteers(conversation, run, lane === conversation ? 'lead' : lane.id);
+    else drainQueue(conversation, lane);
     return change();
   }
 
@@ -1291,12 +1457,17 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function steerQueuedMessage(request) {
     const { conversation, lane, entry } = queuedMessageFor(request);
     if (queuedMessageEdits.has(entry)) throw new Error('Finish editing this message before steering.');
-    const reason = queuedSteerBlock(conversation, lane, entry);
+    const reason = queuedSteerBlock(conversation, lane);
     if (reason) return followUpResult('queue', reason);
     const run = activeLaneRun(conversation, lane, lane.id);
-    const steering = liveSteering(conversation, lane, run);
-    if (!steering) return followUpResult('queue', 'Queued because this step cannot receive live input.');
-    return deliverQueuedSteer(conversation, lane, run, entry, steering, true);
+    const question = !entry.attachments?.length && liveQuestion(conversation, lane, run);
+    if (question) {
+      const index = lane.queuedMessages.indexOf(entry);
+      lane.queuedMessages.splice(index, 1);
+      try { return answerLiveQuestion(conversation, lane, run, question, { ...entry, steeredAt: new Date().toISOString() }); }
+      catch (error) { lane.queuedMessages.splice(index, 0, entry); throw error; }
+    }
+    return requestSteer(conversation, lane, run, entry);
   }
 
   function removeQueuedMessage(request) {
@@ -1307,7 +1478,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return change();
   }
 
-  function sendMessage(patch, participant = null) {
+  function sendMessage(patch, participant = null, edit = null) {
     if (closing) throw new Error('Convoke is closing.');
     const fresh = patch.id === null;
     const conversation = fresh ? makeConversation(patch.projectId) : conversationFor(patch.id);
@@ -1319,8 +1490,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const running = conversation.runs.findLast(run => run.status === 'running');
     if (running) {
       if (shared || !patch.followUpMode || liveRuns.get(running.id)?.collaboration) throw new Error('This conversation already has a running turn.');
-      return submitFollowUp(conversation, conversation, running, patch.followUpMode, text, attachments);
+      return submitFollowUp(conversation, conversation, running, patch.followUpMode, text, attachments, patch.clientMessageId);
     }
+    const userMessageId = edit?.userMessageId ?? followUpMessageId(conversation, patch.clientMessageId);
     const settings = settingsFor(conversation, patch);
     const lead = readySelection(settings.lead);
     if (!shared && nativeLink(conversation, lead.provider)?.handedOff) {
@@ -1331,8 +1503,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const leadOnly = computerTurn || requestsSolo(text);
     const workers = participant ? [] : leadOnly ? settings.workers : settings.workers.map(worker => ({ ...worker, ...readySelection(worker) }));
     const cwd = workingDirectory(conversation);
-    if (!participant || fresh) conversation.settings = { ...settings, lead, workers };
-    const requestTitle = !conversation.messages.length && !conversation.titleEdited;
+    if (!edit && (!participant || fresh)) conversation.settings = { ...settings, lead, workers };
+    const requestTitle = !edit && !conversation.messages.length && !conversation.titleEdited;
     if (requestTitle) conversation.title = topicTitle(text || attachments[0]?.name);
     const previous = saved.activeConversationId;
     if (fresh) {
@@ -1340,8 +1512,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (previous === null) saved.activeConversationId = conversation.id;
     }
     try {
-      return startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant,
-        collaboration: shared, autoDelegate: !participant && settings.autoDelegate, requestTitle: !participant && requestTitle });
+      return startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant, userMessageId,
+        collaboration: shared, autoDelegate: !participant && settings.autoDelegate, requestTitle: !participant && requestTitle,
+        ...(edit && { runSettings: { ...settings, lead, workers } }) });
     } catch (error) {
       if (fresh) {
         saved.conversations.shift();
@@ -1447,14 +1620,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return { ...worker, serviceTier: saved.serviceTier || undefined };
   }
 
-  function sendAgentMessage({ id, agentId, text, attachments = [], followUpMode }) {
+  function sendAgentMessage({ id, agentId, text, attachments = [], followUpMode, clientMessageId }, edit = null) {
     if (closing) throw new Error('Convoke is closing.');
     const conversation = conversationFor(id);
     if (conversation.archived) throw new Error('Restore this archived conversation before sending a message.');
     if (isShared(conversation)) throw new Error('Use the main conversation or Live Room to message collaborators.');
     const message = attachments.length && !text?.trim() ? '' : requiredString(text, 'Message', 200_000);
     let lane = conversation.agentChats?.find(chat => chat.id === agentId);
-    const worker = workerFor(conversation, agentId);
+    const worker = edit?.worker ?? workerFor(conversation, agentId);
     if (!worker) throw new Error('This sub-agent could not be found.');
     const running = activeLaneRun(conversation, lane, agentId);
     if (running && followUpMode) {
@@ -1463,37 +1636,113 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           instructions: worker.instructions || '', title: topicTitle(message || attachments[0]?.name), messages: [], runs: [] };
         (conversation.agentChats ??= []).push(lane);
       }
-      return submitFollowUp(conversation, lane, running, followUpMode, message, attachments);
+      return submitFollowUp(conversation, lane, running, followUpMode, message, attachments, clientMessageId);
     }
     if (running) throw new Error('This agent chat already has a running turn.');
+    const userMessageId = edit?.userMessageId ?? followUpMessageId(lane, clientMessageId);
     const workerContext = [];
     const requests = new Map(conversation.messages.filter(item => item.role === 'user' && item.followUpMode !== 'steer').map(item => [item.runId, item.text]));
     for (const run of conversation.runs) {
       if (wasComputerTurn(run)) continue;
+      if (edit?.before && (!run.finishedAt || run.finishedAt >= edit.before)) continue;
       const agent = run.agents.find(item => item.id === agentId && item.role === 'worker');
       if (!agent) continue;
       workerContext.push({ request: requests.get(run.id), assignment: agent.instructions, status: agent.status, output: agent.text });
     }
-    const selection = readySelection(withWorkerSpeed(conversation.settings, worker));
+    const selection = readySelection(edit?.worker ?? withWorkerSpeed(conversation.settings, worker));
     const directWorker = { id: agentId, label: worker.label, instructions: worker.instructions || '', ...selection };
     const cwd = workingDirectory(conversation);
     if (!lane) {
       lane = { messages: [], runs: [], title: topicTitle(message || attachments[0]?.name) };
       (conversation.agentChats ??= []).push(lane);
     }
-    Object.assign(lane, directWorker);
-    if (!directWorker.serviceTier) delete lane.serviceTier;
-    if (!directWorker.reasoningMode) delete lane.reasoningMode;
-    if (!conversation.messages.length && !conversation.titleEdited && conversation.title === 'New conversation') {
+    if (!edit) {
+      Object.assign(lane, directWorker);
+      if (!directWorker.serviceTier) delete lane.serviceTier;
+      if (!directWorker.reasoningMode) delete lane.reasoningMode;
+    }
+    if (!edit && !conversation.messages.length && !conversation.titleEdited && conversation.title === 'New conversation') {
       conversation.title = lane.title;
     }
-    return startTurn(conversation, lane, { text: message, attachments, cwd, directWorker, workerContext });
+    return startTurn(conversation, lane, { text: message, attachments, cwd, directWorker, workerContext, userMessageId });
   }
 
-  function answerQuestion({ id, agentId, runId, text } = {}) {
+  function liveQuestion(conversation, lane, run) {
+    const live = liveRuns.get(run?.id);
+    const question = live?.question;
+    const agentId = lane === conversation ? 'lead' : lane.id;
+    return question?.data.agentId === agentId && !question.signal.aborted && run.status === 'running' && !closing &&
+      !conversation.archived && !isShared(conversation) ? question : null;
+  }
+
+  async function requestLiveQuestion(conversation, lane, run, live, { agentId, prompt, options, recommended }, signal) {
+    if (closing || conversation.archived || isShared(conversation) || run.status !== 'running' ||
+        agentId !== (lane === conversation ? 'lead' : lane.id)) throw new Error('This turn cannot ask the user a live question.');
+    if (live.question) throw new Error('Wait for the user to answer the existing question.');
+    const normalized = normalizeQuestion({ question: prompt, options, recommended });
+    if (!normalized?.options) throw new Error('Enter a question and two or three distinct answer choices.');
+    const active = signal ? AbortSignal.any([signal, live.controller.signal]) : live.controller.signal;
+    active.throwIfAborted();
+    const data = { ...normalized, id: randomUUID(), agentId };
+    return new Promise((resolve, reject) => {
+      const clear = () => { delete live.question; delete run.pendingQuestion; };
+      const aborted = () => {
+        clear();
+        announce(true);
+        reject(active.reason);
+      };
+      const pending = { data, signal: active, resolve(answer) {
+        active.removeEventListener('abort', aborted);
+        delete live.question;
+        resolve(answer);
+      } };
+      live.question = pending;
+      run.pendingQuestion = data;
+      run.events.push({ type: 'user_question', agentId, question: data, at: new Date().toISOString() });
+      active.addEventListener('abort', aborted, { once: true });
+      try { change(); }
+      catch (error) {
+        active.removeEventListener('abort', aborted);
+        run.events.pop();
+        clear();
+        reject(error);
+      }
+    });
+  }
+
+  function answerLiveQuestion(conversation, lane, run, question, { id, text, createdAt, steeredAt }) {
+    if (liveQuestion(conversation, lane, run) !== question) throw new Error('That question no longer needs an answer.');
+    const { agentId, id: questionId, prompt } = question.data;
+    const previousUpdate = conversation.updatedAt;
+    const at = new Date().toISOString();
+    lane.messages.push({ id, text, createdAt, role: 'user', runId: run.id, followUpMode: 'steer', inReplyToQuestion: prompt,
+      ...(steeredAt && { steeredAt }) });
+    run.events.push({ type: 'user_steered', agentId, messageId: id, questionId, at });
+    delete run.pendingQuestion;
+    conversation.updatedAt = at;
+    try { commit(); }
+    catch (error) {
+      lane.messages.pop();
+      run.events.pop();
+      run.pendingQuestion = question.data;
+      conversation.updatedAt = previousUpdate;
+      throw error;
+    }
+    question.resolve(text);
+    announce(true);
+    return followUpResult('steer');
+  }
+
+  function answerQuestion({ id, agentId, runId, questionId, text } = {}) {
     const conversation = conversationFor(id);
     const lane = queueLane(conversation, agentId);
     const run = lane.runs.at(-1);
+    if (questionId !== undefined) {
+      const question = liveQuestion(conversation, lane, run);
+      if (!question || run.id !== runId || question.data.id !== questionId) throw new Error('That question no longer needs an answer.');
+      return answerLiveQuestion(conversation, lane, run, question,
+        { id: randomUUID(), text: requiredString(text, 'Answer', 200_000), createdAt: new Date().toISOString() });
+    }
     const message = lane.messages.findLast(item => item.role === 'assistant' && item.runId === runId && item.question);
     if (!runId || run?.id !== runId || run.status !== 'waiting_for_input' || !message) {
       throw new Error('That question no longer needs an answer.');
@@ -1509,8 +1758,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       (providerByRun.get(message.runId) || message.participant?.provider));
     const previousProvider = previous && (providerByRun.get(previous.runId) || previous.participant.provider);
     const switched = lane === conversation && !details.collaboration && previousProvider && providerId && previousProvider !== providerId;
-    const history = lane.messages.map(({ role, text, attachments, participant, runId }) => ({ role, text,
+    const history = lane.messages.map(({ role, text, attachments, participant, runId, inReplyToQuestion }) => ({ role, text,
       ...(computerTurns.has(runId) && { computerUse: true }),
+      ...(inReplyToQuestion && { inReplyToQuestion }),
       ...(switched && role === 'assistant' && { provider: providerByRun.get(runId) || participant?.provider }),
       ...(participant && { speaker: participant.name }), ...(!details.collaboration && attachments?.length && { attachments }) }));
     const priorWorkers = lane === conversation && !details.collaboration ? priorDispatchedWorkers(conversation) : [];
@@ -1521,17 +1771,17 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       ...(switched && { contextCompaction: { status: 'running', from: previousProvider } }),
     };
     const accessPolicy = details.collaboration ? DEFAULT_ACCESS_SETTINGS : saved.accessSettings ?? readAccessSettings(conversation.settings);
-    if (lane === conversation) run.settings = structuredClone({ ...conversation.settings, ...accessPolicy });
+    if (lane === conversation) run.settings = structuredClone({ ...(details.runSettings ?? conversation.settings), ...accessPolicy });
     const previousUpdate = conversation.updatedAt;
     conversation.updatedAt = now;
-    const userMessageId = randomUUID();
+    const userMessageId = details.userMessageId ?? randomUUID();
     lane.messages.push({ id: userMessageId, role: 'user', text: details.text, createdAt: now, runId: run.id,
       ...(details.participant && { participant: details.participant }),
       ...(details.attachments?.length && { attachments: details.attachments }) });
     lane.runs.push(run);
     const controller = new AbortController();
     const live = { controller, accessPolicy,
-      collaboration: details.collaboration, steer: new Map(), deliveries: new Set(), steeringTails: new Map() };
+      collaboration: details.collaboration, steer: new Map(), steerPumps: new Map() };
     liveRuns.set(run.id, live);
     try { change(); }
     catch (error) {
@@ -1582,8 +1832,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return getState();
   }
 
-  function newBranch(original, options, editing = false) {
-    const branch = makeBranch(original, options, editing);
+  function newBranch(original, options) {
+    const branch = makeBranch(original, options);
     branch.pinned = false;
     if (getNativePreferences().nativeSessions !== false) branch.nativeSessions = {};
     const inheritedWorkspace = importedWorkspaceLink(original);
@@ -1627,35 +1877,93 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return pending;
   }
 
-  function editMessage(options) {
+  function editableVersion({ id, agentId, messageId }) {
     if (closing) throw new Error('Convoke is closing.');
-    const text = requiredString(options.text, 'Message', 200_000);
-    const original = conversationFor(options.id);
-    const origin = !options.agentId || options.agentId === 'lead' ? original : original.agentChats?.find(chat => chat.id === options.agentId);
-    const selected = origin?.messages.find(message => message.id === options.messageId && message.role === 'user');
-    if (selected?.text?.trim() === text) throw new Error('Change the message before sending it in a new chat.');
-    const attachments = selected?.attachments;
-    const branch = newBranch(original, options, true);
-    const agentId = branch.branchOf.agentId;
-    if (agentId && !branch.messages.length && !branch.agentChats.find(chat => chat.id === agentId).messages.length) {
-      branch.title = topicTitle(text);
+    const conversation = conversationFor(id);
+    const lane = queueLane(conversation, agentId);
+    const index = lane.messages.findIndex(message => message.id === messageId && message.role === 'user');
+    if (index < 0) throw new Error('Choose a user message to edit.');
+    if (conversation.archived) throw new Error('Restore this archived conversation before editing messages.');
+    if (isShared(conversation)) throw new Error('End the Live Room before changing message versions.');
+    requireIdle(conversation);
+    if ([conversation, ...(conversation.agentChats ?? [])].some(item => item.queuedMessages?.length)) {
+      throw new Error('Send or remove the queued messages before changing message versions.');
     }
-    const previous = saved.activeConversationId;
-    saved.conversations.unshift(branch);
-    saved.activeConversationId = branch.id;
+    if (Object.values(conversation.nativeSessions ?? {}).some(link => openingNative.has(link))) {
+      throw new Error('Wait for the provider session to open before changing message versions.');
+    }
+    return { conversation, lane, message: lane.messages[index], index };
+  }
+
+  function replaceVersion(lane, group, editions, prefix, next, main) {
+    const { messages, runs, messageVersions, nativeSessions } = lane;
+    lane.messages = [...prefix.messages, ...next.messages];
+    lane.runs = [...prefix.runs, ...next.runs];
+    lane.messageVersions = [...(messageVersions ?? []).filter(item => item.id !== group.id), { ...group, editions }];
+    if (main) lane.nativeSessions = next.nativeSessions;
+    return () => {
+      Object.assign(lane, { messages, runs, messageVersions });
+      if (main) lane.nativeSessions = nativeSessions;
+    };
+  }
+
+  function editMessage(options = {}) {
+    const text = requiredString(options.text, 'Message', 200_000);
+    const { conversation, lane, message, index } = editableVersion(options);
+    if (message.text.trim() === text) throw new Error('Change the message before confirming.');
+    const main = lane === conversation;
+    const run = lane.runs.find(item => item.id === message.runId);
+    const group = versionGroup(lane, message, index);
+    const { prefix, tail } = splitHistory(lane, group.after);
+    if (main) tail.nativeSessions = conversation.nativeSessions;
+    const userMessageId = randomUUID();
+    const editions = group.editions.map(edition => edition.messageId === message.id ? { ...edition, history: tail } : edition);
+    editions.push({ messageId: userMessageId });
+    // A steered message shares a run with earlier user inputs. Replay only those
+    // inputs before asking for a new answer to the edited message.
+    const earlierInputs = lane.messages.slice(prefix.messages.length, index).map(row => {
+      const { runId, followUpMode, ...input } = row;
+      return input;
+    });
+    const next = { messages: earlierInputs, runs: [],
+      ...(main && getNativePreferences().nativeSessions !== false && { nativeSessions: {} }) };
+    const restore = replaceVersion(lane, group, editions, prefix, next, main);
+    const patch = { id: conversation.id, text, attachments: message.attachments };
     try {
-      return agentId ? sendAgentMessage({ id: branch.id, agentId, text, attachments }) : sendMessage({ id: branch.id, text, attachments });
+      return main ? sendMessage({ ...patch, lead: run?.model, workers: run?.settings?.workers, autoDelegate: run?.settings?.autoDelegate },
+        null, { userMessageId }) : sendAgentMessage({ ...patch, agentId: lane.id }, {
+        userMessageId, before: message.createdAt, worker: { id: lane.id, label: lane.label, instructions: lane.instructions,
+          ...selectionFor(run?.model ?? lane, lane.provider) },
+      });
     } catch (error) {
-      saved.conversations = saved.conversations.filter(item => item !== branch);
-      saved.activeConversationId = previous;
+      restore();
       throw error;
     }
+  }
+
+  function selectMessageVersion(options = {}) {
+    const { conversation, lane, message, index } = editableVersion(options);
+    const group = versionGroup(lane, message, index);
+    const next = Number.isSafeInteger(options.version) ? group.editions[options.version - 1] : undefined;
+    if (!next) throw new Error('That message version is unavailable.');
+    if (next.messageId === message.id) return getState();
+    if (!next.history) throw new Error('That message version is unavailable.');
+    const main = lane === conversation;
+    const { prefix, tail } = splitHistory(lane, group.after);
+    if (main) tail.nativeSessions = conversation.nativeSessions;
+    const editions = group.editions.map(edition => {
+      if (edition.messageId === message.id) return { ...edition, history: tail };
+      return edition === next ? { messageId: next.messageId } : edition;
+    });
+    const restore = replaceVersion(lane, group, editions, prefix, next.history, main);
+    try { return change(); }
+    catch (error) { restore(); throw error; }
   }
 
   function exportData({ id, includeUsage }) {
     const conversation = conversationFor(id);
     return { format: 'Convoke conversation', version: 1, project: projectFor(conversation.projectId), conversation,
-      ...(includeUsage === true && { usage: describeChatUsage(conversation, usageCatalog(getState())) }) };
+      ...(includeUsage === true && { usage: describeChatUsage(conversationWithEdits(conversation), usageCatalog(getState())) }) };
   }
 
   function inConvokeData(folder) {
@@ -1665,10 +1973,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   function storedOnlyInConvoke(chat) {
-    if (chat.importedFrom || Object.keys(chat.nativeSessions ?? {}).some(provider => {
-      const link = nativeLink(chat, provider);
+    if (chat.importedFrom || [chat, ...savedVersions(chat)].some(history => Object.keys(history.nativeSessions ?? {}).some(provider => {
+      const link = nativeLink(history, provider);
       return link && !(link.kind === 'aider-cli' && inConvokeData(link.home));
-    })) return false;
+    }))) return false;
     const external = Object.fromEntries(Object.entries(conversationLogRoots(chat)).map(([provider, roots]) =>
       [provider, [...roots].filter(folder => !inConvokeData(folder))]));
     // Older unlinked conversations can still have full Convoke session logs
@@ -1695,7 +2003,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function importUsage(archive) {
     if (closing) throw new Error('Convoke is closing.');
-    const live = new Set([...liveUsageRuns(saved.conversations)].map(run => run.id));
+    const live = new Set([...liveUsageRuns(getState().conversations)].map(run => run.id));
     const runs = new Map((saved.usageArchive?.runs ?? []).map(run => [run.id, run]));
     let added = 0;
     let updated = 0;
@@ -1721,14 +2029,17 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     for (const conversation of saved.conversations) {
       for (const lane of [conversation, ...(conversation.agentChats || [])]) {
         if (!lane.queuedMessages?.length) continue;
-        for (const entry of lane.queuedMessages) delete entry.sending;
-        lane.queuePaused ||= 'Convoke closed before these messages were sent.';
+        const pendingSteer = lane.queuedMessages.some(entry => entry.sending);
+        for (const entry of lane.queuedMessages) clearPendingSteer(entry);
+        lane.queuePaused ||= pendingSteer ? 'Convoke closed while a steer was pending. Review the queue before resuming.'
+          : 'Convoke closed before these messages were sent.';
         changed = true;
       }
       const runs = [conversation, ...(conversation.agentChats || [])].flatMap(chat => chat.runs);
       for (const run of runs) {
         if (run.status !== 'running') continue;
         changed = true;
+        delete run.pendingQuestion;
         run.status = 'cancelled';
         run.error = 'Convoke closed before this run finished.';
         run.finishedAt = new Date().toISOString();
@@ -1763,7 +2074,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     getState, refreshProviders, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker, sendRemoteText,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,
     renameConversation, renameProject, setConversationPinned, updateSettings, updateAccessSettings, sendMessage, sendAgentMessage,
-    forkConversation, editMessage, cancelRun, resumeQueue, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
+    forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
     editQueuedMessage, steerQueuedMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,
     workbenchDirectory, replyMediaDirectory, resolveActionApproval, exportUsage, importUsage, close,
   };

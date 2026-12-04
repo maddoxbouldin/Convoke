@@ -36,6 +36,7 @@ function server() {
     if (msg.method === 'thread/read') return reply({ thread: { ...thread, cwd: originalCwd } });
     if (msg.method === 'thread/turns/list') return reply({ data: [{ status: mode === 'busy' ? 'inProgress' : 'completed' }] });
     if (msg.method === 'thread/resume') {
+      if (mode === 'writer-resume') return error(`thread ${id} already has an active writer`);
       bridge = Object.values(msg.params.config.mcp_servers).find(entry => entry.url);
       if (mode === 'wrong-id') thread.id = '01910000-0000-7000-8000-000000000002';
       if (mode === 'wrong-policy') permissions.sandbox.type = 'workspaceWrite';
@@ -43,6 +44,7 @@ function server() {
     }
     if (msg.method === 'turn/start') {
       if (mode === 'turn-error') return error('Cannot start turn');
+      if (mode === 'writer-start') return error(`thread-store conflict: thread ${id} already has an active writer`);
       // These notifications may arrive alongside the turn/start receipt.
       if (mode === 'resume') emit('item/agentMessage/delta', { itemId: 'old', turnId: 'old-turn', delta: 'Do not replay' });
       emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 56 }, last: { totalTokens: 6 } } });
@@ -235,6 +237,23 @@ test('Codex rejects overlapping resumes and profile changes before writing', asy
   const wrong = await setup(t, 'resume', { id, home: path.join(f.cwd, 'another-profile') });
   await assert.rejects(wrong.invoke, /another Codex profile/);
   assert.ok(!(await wrong.requests()).some(r => ['thread/resume', 'turn/start'].includes(r.method)));
+});
+
+test('linked Codex ownership conflicts explain the retained writer without starting a replacement chat', async t => {
+  for (const mode of ['writer-resume', 'writer-start']) {
+    const fixture = await setup(t, mode, { id });
+    await assert.rejects(fixture.invoke, error => {
+      assert.match(error.message, /active writer \(another app or Codex session\)/);
+      assert.match(error.message, /background while it is idle/);
+      assert.match(error.message, /quit that client and retry in Convoke/);
+      assert.match(error.cause.message, /already has an active writer/);
+      return true;
+    });
+    const requests = await fixture.requests();
+    const expectedStarts = mode === 'writer-start' ? 1 : 0;
+    assert.equal(requests.filter(request => request.method === 'turn/start').length, expectedStarts);
+    assert.ok(!requests.some(request => ['thread/start', 'thread/fork', 'thread/archive'].includes(request.method)));
+  }
 });
 
 test('Codex keeps the link through turn failures and missing optional project support', async t => {

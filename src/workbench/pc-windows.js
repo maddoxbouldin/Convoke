@@ -99,9 +99,22 @@ function sameWindow(original, current) {
   return current && ['pid', 'thread', 'className', 'app', 'creation', 'title'].every(key => original[key] === current[key]);
 }
 
+function applicationKey(value) {
+  return value.normalize('NFKC').toLowerCase().replace(/\.exe$/, '').replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+const unrealNames = new Set(['unreal', 'unrealengine', 'unrealengineeditor', 'unrealeditor', 'ue4editor', 'ue5editor']);
+const unrealExecutables = new Set(['unrealeditor', 'ue4editor', 'ue5editor']);
+
 function createWindowsSession(backend, rectForDisplay) {
   // The map belongs to one approved lease. Each new list invalidates its previous targets.
   const targets = new Map();
+  function register(hwnd, target, display, rect) {
+    const id = randomUUID();
+    const item = { id, title: target.title.slice(0, 256), app: target.app };
+    targets.set(id, { hwnd, target, item, displayId: display.id, rect });
+    return item;
+  }
   function list({ display, signal }) {
     signal?.throwIfAborted();
     targets.clear();
@@ -110,12 +123,38 @@ function createWindowsSession(backend, rectForDisplay) {
     for (const hwnd of backend.handles()) {
       const target = backend.candidate(hwnd, rect);
       if (!target) continue;
-      const id = randomUUID();
-      const item = { id, title: target.title.slice(0, 256), app: target.app };
-      targets.set(id, { hwnd, target, item, displayId: display.id, rect });
+      const item = register(hwnd, target, display, rect);
       windows.push({ ...item, minimized: target.minimized, focused: target.focused });
     }
     return { windows };
+  }
+
+  function resolveApplication({ application, displays, signal }) {
+    signal?.throwIfAborted();
+    const key = applicationKey(application);
+    if (!key) throw new Error('Enter an application name, executable, or window title.');
+    const executable = /\.exe$/i.test(application);
+    const unreal = !executable && unrealNames.has(key);
+    const allowTitleMatch = !executable && !unreal;
+    targets.clear();
+    const monitors = displays.map(display => ({ display, rect: rectForDisplay(display) }));
+    const exact = [], partial = [];
+    for (const hwnd of backend.handles()) {
+      for (const { display, rect } of monitors) {
+        signal?.throwIfAborted();
+        const target = backend.candidate(hwnd, rect);
+        if (!target) continue;
+        const app = applicationKey(target.app), title = applicationKey(target.title);
+        const match = { hwnd, target, display, rect };
+        if (app === key || unreal && unrealExecutables.has(app) || allowTitleMatch && title === key) exact.push(match);
+        else if (allowTitleMatch && key.length >= 3 && title.includes(key)) partial.push(match);
+      }
+    }
+    const matches = exact.length ? exact : partial;
+    if (matches.length > 1) throw new Error('More than one eligible window matches that application. Use its exact window title.');
+    if (!matches.length) throw new Error('That application has no eligible open window on a single display. Open or move its window, then try again.');
+    const { hwnd, target, display, rect } = matches[0];
+    return { ...register(hwnd, target, display, rect), displayId: display.id };
   }
   function takeTarget(id, display, signal) {
     signal?.throwIfAborted();
@@ -176,7 +215,7 @@ function createWindowsSession(backend, rectForDisplay) {
     }
     return { ...entry.item, visible: !state.minimized, focused: state.focused, restored: wasMinimized && !state.minimized };
   }
-  return { list, minimize, activate };
+  return { list, resolveApplication, minimize, activate };
 }
 
 module.exports = { createWindowsBackend, createWindowsSession };

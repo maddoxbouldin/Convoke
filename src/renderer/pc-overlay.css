@@ -19,6 +19,20 @@ html, body { height: 100%; margin: 0; overflow: hidden; background: transparent;
 .display-border { opacity: .65; }
 .edge-glow { position: absolute; }
 
+@media (prefers-reduced-motion: no-preference) {
+  .edge-glow { animation: edge-breathe 4s ease-in-out .35s infinite; }
+  .edge-top, .edge-bottom { --edge-y: .67; }
+  .edge-left, .edge-right { --edge-x: .67; }
+  .edge-top { transform-origin: center top; }
+  .edge-bottom { transform-origin: center bottom; }
+  .edge-left { transform-origin: left center; }
+  .edge-right { transform-origin: right center; }
+  @keyframes edge-breathe {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(var(--edge-x, 1), var(--edge-y, 1)); }
+  }
+}
+
 .edge-top {
   inset: 0 0 auto;
   height: 30px;

@@ -13,6 +13,7 @@
         for (const run of lane.runs ?? []) {
           if (!run.inherited) yield run;
         }
+        yield* (lane.alternateRuns ?? []);
       }
     }
   }

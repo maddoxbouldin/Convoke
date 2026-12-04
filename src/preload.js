@@ -3,9 +3,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 const methods = [
   'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'setConversationPinned',
   'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'chooseFolder',
+  'selectMessageVersion',
   'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'openOriginalConversation', 'syncNativeConversation', 'resumeQueue', 'removeQueuedMessage',
   'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
-  'exportConversation', 'exportAllConversations', 'exportUsage', 'importUsage', 'openExternal', 'copyText', 'prepareDictation', 'transcribeAudio', 'readAloud', 'stopReadAloud',
+  'exportConversation', 'exportAllConversations', 'exportUsage', 'importUsage', 'openExternal', 'copyText', 'prepareDictation', 'transcribeAudio', 'cancelDictationAudio', 'readAloud', 'stopReadAloud',
   'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow', 'editWindow',
   'getComputerControlState', 'stopComputerControl',
   'archiveConversation', 'deleteConversation', 'resolveActionApproval',
@@ -42,5 +43,16 @@ api.onLiveRoomState = callback => subscribe('convoke:live-room-state', callback)
 api.onLiveRoomInvite = callback => subscribe('convoke:live-room-invite', callback);
 api.onLiveRoomError = callback => subscribe('convoke:live-room-error', callback);
 api.onRemoteControlState = callback => subscribe('convoke:remote-control-state', callback);
+
+let localLinkError;
+api.onLocalLinkError = callback => { localLinkError = callback; };
+window.addEventListener('click', event => {
+  if (!event.isTrusted || event.defaultPrevented) return;
+  const button = event.target.closest?.('button[data-local-markdown-path]');
+  if (!button) return;
+  event.preventDefault();
+  void ipcRenderer.invoke('convoke:openLocalLink', { reference: button.dataset.localMarkdownPath })
+    .catch(error => localLinkError?.(error.message));
+});
 
 contextBridge.exposeInMainWorld('convoke', api);

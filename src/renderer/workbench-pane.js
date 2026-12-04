@@ -3,8 +3,8 @@
 window.convokeWorkbench = (() => {
   const api = window.convoke;
   const initialOrder = ['files', 'git', 'agents', 'terminals', 'browsers', 'remote-control'];
-  const tabNames = { files: 'Files', git: 'Git', agents: 'Agents', terminals: 'Terminals', browsers: 'Browser', 'remote-control': 'Remote Control' };
-  const tabIcons = { files: 'folder', git: 'branch', agents: 'agents', terminals: 'terminal', browsers: 'browser', 'remote-control': 'phone' };
+  const tabNames = { chats: 'Chats', files: 'Files', git: 'Git', agents: 'Agents', terminals: 'Terminals', browsers: 'Browser', 'remote-control': 'Remote Control' };
+  const tabIcons = { chats: 'chat', files: 'folder', git: 'branch', agents: 'agents', terminals: 'terminal', browsers: 'browser', 'remote-control': 'phone' };
   const remoteStartupMessages = {
     listening: 'Opening the phone connection…',
     'starting-relay': 'Connecting to the Internet relay…',
@@ -13,20 +13,14 @@ window.convokeWorkbench = (() => {
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const buttons = new Map();
   const panels = new Map();
+  const boards = new Map();
   const animations = new Map();
   const selectedTerminals = new Map();
   const pending = new Set();
-  let order = storedOrder();
-  let selected = 'files';
+  const { order, leftTools } = storedLayout();
   let docked = new Set();
   let layoutConversationId;
-  let host;
-  let strip;
-  let showUnderline;
   let live;
-  let returnHint;
-  let returnSlot;
-  let returnIndex = null;
   let terminalView;
   let browserView;
   let gitView;
@@ -44,17 +38,24 @@ window.convokeWorkbench = (() => {
   let viewportSignature;
   let viewportRequest;
 
-  function storedOrder() {
+  function storedLayout() {
     try {
-      const saved = JSON.parse(localStorage.getItem('convoke.workbenchOrder'));
-      if (Array.isArray(saved)) return [...new Set([...saved.filter(id => initialOrder.includes(id)), ...initialOrder])];
+      const saved = JSON.parse(localStorage.getItem('convoke.workbenchLayout'));
+      const oldOrder = saved?.order ?? JSON.parse(localStorage.getItem('convoke.workbenchOrder'));
+      const order = Array.isArray(oldOrder) ? oldOrder.filter(id => initialOrder.includes(id)) : [];
+      const left = Array.isArray(saved?.leftTools) ? saved.leftTools.filter(id => initialOrder.includes(id)) : [];
+      return { order: [...new Set([...order, ...initialOrder])], leftTools: new Set(left) };
     } catch { /* Preferences may be unavailable. */ }
-    return [...initialOrder];
+    return { order: [...initialOrder], leftTools: new Set() };
   }
 
-  function saveOrder() {
-    try { localStorage.setItem('convoke.workbenchOrder', JSON.stringify(order)); }
+  function saveLayout() {
+    try { localStorage.setItem('convoke.workbenchLayout', JSON.stringify({ order, leftTools: [...leftTools] })); }
     catch { /* Preferences may be unavailable. */ }
+  }
+
+  function sideFor(id) {
+    return id === 'chats' || leftTools.has(id) ? 'left' : 'right';
   }
 
   function node(tag, className, text) {
@@ -119,24 +120,37 @@ window.convokeWorkbench = (() => {
     void Promise.resolve().then(operation).catch(error => message(notice, error)).finally(() => pending.delete(key));
   }
 
+  function mountBoard(side, host, label, selected) {
+    host.classList.add('workbench');
+    host.dataset.side = side;
+    const strip = node('div', 'workbench-tabs');
+    strip.id = 'workbench-tabs-' + side;
+    strip.setAttribute('role', 'tablist');
+    strip.setAttribute('aria-label', label);
+    const hint = node('span', 'workbench-return-hint', 'Move to right panel');
+    hint.hidden = true;
+    hint.setAttribute('aria-hidden', 'true');
+    const slot = node('span', 'workbench-tab workbench-return-slot');
+    slot.hidden = true;
+    slot.setAttribute('aria-hidden', 'true');
+    const underline = window.convokeTabUnderline(strip);
+    strip.append(hint, slot);
+    host.prepend(strip);
+    boards.set(side, { side, host, strip, hint, slot, underline, selected, returnIndex: null });
+  }
+
   function mount() {
-    host = document.getElementById('workspace-panel');
+    const left = document.getElementById('sidebar-workbench');
+    const right = document.getElementById('workspace-panel');
+    const chatsPanel = document.getElementById('workbench-panel-chats');
     const filesSection = document.getElementById('workspace-files')?.closest('.workspace-panel-section');
     const agentsSection = document.getElementById('workspace-agents')?.closest('.workspace-panel-section');
-    if (!host || !filesSection || !agentsSection) return false;
-    host.classList.add('workbench');
-    strip = node('div', 'workbench-tabs');
-    showUnderline = window.convokeTabUnderline(strip);
-    strip.setAttribute('role', 'tablist');
-    strip.setAttribute('aria-label', 'Workspace tools');
-    returnHint = node('span', 'workbench-return-hint', 'Move to sidebar');
-    returnHint.hidden = true;
-    returnHint.setAttribute('aria-hidden', 'true');
-    returnSlot = node('span', 'workbench-tab workbench-return-slot');
-    returnSlot.hidden = true;
-    returnSlot.setAttribute('aria-hidden', 'true');
+    if (!left || !right || !chatsPanel || !filesSection || !agentsSection) return false;
+    mountBoard('left', left, 'Left panel tabs', 'chats');
+    mountBoard('right', right, 'Right panel tabs', 'files');
     live = node('p', 'sr-only');
     live.setAttribute('role', 'status');
+    right.after(live);
     terminalView = makeTerminalView();
     browserView = makeBrowserView();
     gitView = makeGitView();
@@ -145,12 +159,13 @@ window.convokeWorkbench = (() => {
       files: filesSection, git: gitView.root, agents: agentsSection, terminals: terminalView.root,
       browsers: browserView.root, 'remote-control': remoteView.root,
     };
-    for (const id of initialOrder) {
-      const panel = node('div', 'workbench-tab-panel');
+    for (const id of ['chats', ...initialOrder]) {
+      const panel = id === 'chats' ? chatsPanel : node('div');
+      panel.classList.add('workbench-tab-panel');
       panel.id = 'workbench-panel-' + id;
       panel.setAttribute('role', 'tabpanel');
       panel.setAttribute('aria-labelledby', 'workbench-tab-' + id);
-      panel.append(children[id]);
+      if (id !== 'chats') panel.append(children[id]);
       panels.set(id, panel);
       const tab = button(tabNames[id], tabIcons[id], event => {
         if (ignoredClick === id && event.detail > 0) return;
@@ -158,17 +173,17 @@ window.convokeWorkbench = (() => {
       }, 'workbench-tab', true);
       tab.id = 'workbench-tab-' + id;
       tab.dataset.tool = id;
-      tab.title = tabNames[id] + ' · Drag into the main tabs or a pane to dock. Ctrl+Alt+Left, Down or Right also docks.';
       tab.setAttribute('role', 'tab');
       tab.setAttribute('aria-controls', panel.id);
       tab.addEventListener('keydown', event => tabKey(event, id));
-      tab.addEventListener('pointerdown', event => startDrag(event, id));
-      tab.addEventListener('lostpointercapture', event => finishDrag(event, true));
-      tab.addEventListener('dragstart', event => event.preventDefault());
+      if (id !== 'chats') {
+        tab.title = tabNames[id] + ' · Drag to another panel or use Ctrl+Shift+Left or Right.';
+        tab.addEventListener('pointerdown', event => startDrag(event, id));
+        tab.addEventListener('lostpointercapture', event => finishDrag(event, true));
+        tab.addEventListener('dragstart', event => event.preventDefault());
+      }
       buttons.set(id, tab);
     }
-    strip.append(...order.map(id => buttons.get(id)), returnHint, returnSlot);
-    host.replaceChildren(strip, ...panels.values(), live);
     document.addEventListener('pointermove', moveDrag);
     document.addEventListener('pointerup', event => finishDrag(event));
     document.addEventListener('pointercancel', event => finishDrag(event, true));
@@ -205,38 +220,50 @@ window.convokeWorkbench = (() => {
     return true;
   }
 
-  function sideOrder() {
-    return order.filter(id => !docked.has(id));
+  function sideOrder(side, includeDocked = false) {
+    const ids = order.filter(id => sideFor(id) === side && (includeDocked || !docked.has(id)));
+    if (side === 'left') ids.unshift('chats');
+    return ids;
   }
 
   function syncSidePanels() {
-    const ids = sideOrder();
-    if (!ids.includes(selected)) selected = ids[0];
-    host.classList.toggle('workbench-browser-open', selected === 'browsers');
-    host.classList.toggle('workbench-terminal-open', selected === 'terminals');
-    for (const [id, tab] of buttons) {
-      const panel = panels.get(id);
-      const isDocked = docked.has(id);
-      tab.hidden = isDocked;
-      tab.setAttribute('aria-selected', String(selected === id));
-      tab.tabIndex = selected === id ? 0 : -1;
-      panel.hidden = !isDocked && selected !== id;
-      if (isDocked) {
-        panel.removeAttribute('role');
-        panel.removeAttribute('aria-labelledby');
-      } else {
-        panel.setAttribute('role', 'tabpanel');
-        panel.setAttribute('aria-labelledby', tab.id);
-        if (panel.parentElement !== host) host.insertBefore(panel, live);
+    const focused = document.activeElement;
+    for (const board of boards.values()) {
+      const { side, host, strip, hint, slot, underline } = board;
+      const ids = sideOrder(side);
+      if (!ids.includes(board.selected)) board.selected = ids[0];
+      host.classList.toggle('workbench-browser-open', board.selected === 'browsers');
+      host.classList.toggle('workbench-terminal-open', board.selected === 'terminals');
+      let next = strip.firstElementChild;
+      for (const id of sideOrder(side, true)) {
+        const tab = buttons.get(id);
+        const panel = panels.get(id);
+        const isDocked = docked.has(id);
+        if (next === slot) next = slot.nextElementSibling;
+        if (next !== tab) strip.insertBefore(tab, next);
+        next = tab.nextElementSibling;
+        tab.hidden = isDocked;
+        tab.setAttribute('aria-selected', String(board.selected === id));
+        tab.tabIndex = board.selected === id ? 0 : -1;
+        panel.hidden = !isDocked && board.selected !== id;
+        if (isDocked) {
+          panel.removeAttribute('role');
+          panel.removeAttribute('aria-labelledby');
+        } else {
+          panel.setAttribute('role', 'tabpanel');
+          panel.setAttribute('aria-labelledby', tab.id);
+          if (panel.parentElement !== host) host.append(panel);
+        }
       }
+      host.hidden = !ids.length && hint.hidden && slot.hidden;
+      underline(buttons.get(board.selected));
     }
-    host.hidden = !ids.length && returnHint.hidden;
-    showUnderline(buttons.get(selected));
+    if (focused !== document.activeElement && focused?.matches('.workbench-tab:not([hidden])')) focused.focus({ preventScroll: true });
   }
 
   function setDockedTools(ids, conversationId) {
     layoutConversationId = conversationId;
-    if (!strip || (docked.size === ids.size && [...docked].every(id => ids.has(id)))) return;
+    if (!boards.size || (docked.size === ids.size && [...docked].every(id => ids.has(id)))) return;
     if (drag && ids.has(drag.id)) cancelDrag();
     if (drag) drag.geometry = null;
     const remoteWasVisible = remoteControlMayBeVisible();
@@ -247,7 +274,7 @@ window.convokeWorkbench = (() => {
   }
 
   function getTool(id) {
-    const panel = panels.get(id);
+    const panel = id !== 'chats' && panels.get(id);
     if (panel) return { label: tabNames[id], panel, icon: () => glyph(tabIcons[id]) };
   }
 
@@ -257,7 +284,7 @@ window.convokeWorkbench = (() => {
       window.convokeAgentTabs?.openTool(id, focus);
       return;
     }
-    selected = id;
+    boards.get(sideFor(id)).selected = id;
     syncSidePanels();
     if (focus) buttons.get(id).focus({ preventScroll: true });
     void syncBrowserViewport();
@@ -268,51 +295,64 @@ window.convokeWorkbench = (() => {
 
   function tabKey(event, id) {
     const direction = { ArrowLeft: 0, ArrowDown: 1, ArrowRight: 2 }[event.key];
+    const side = sideFor(id);
+    if (event.ctrlKey && event.shiftKey && (direction === 0 || direction === 2) && id !== 'chats') {
+      event.preventDefault();
+      const targetSide = direction === 0 ? 'left' : 'right';
+      if (side !== targetSide) moveAcrossPanels(id, { side: targetSide, index: sideOrder(targetSide).length });
+      return;
+    }
     if (event.ctrlKey && event.altKey && direction !== undefined) {
+      if (id === 'chats') return;
       event.preventDefault();
       window.convokeAgentTabs?.dockTool(id, { pane: direction });
       return;
     }
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
-    const ids = sideOrder();
+    const ids = sideOrder(side);
     const index = ids.indexOf(id);
     const offset = event.key === 'ArrowLeft' ? -1 : 1;
     if (event.altKey && event.key.startsWith('Arrow')) {
-      const target = Math.max(0, Math.min(ids.length - 1, index + offset));
+      if (id === 'chats') return;
+      const target = Math.max(side === 'left' ? 1 : 0, Math.min(ids.length - 1, index + offset));
       if (index === target) return;
-      const left = tabPositions();
-      moveTab(id, target);
-      settleOrder(left);
+      const left = tabPositions(side);
+      moveTab(id, { side, index: target });
+      settleOrder(boards.get(side), left, true);
       return;
     }
     const next = event.key === 'Home' ? ids[0] : event.key === 'End' ? ids.at(-1) : ids[(index + offset + ids.length) % ids.length];
     selectTab(next, true);
   }
 
-  function tabPositions() {
-    return new Map(sideOrder().map(id => [id, buttons.get(id).getBoundingClientRect().left]));
+  function tabPositions(side) {
+    return new Map(sideOrder(side).map(id => [id, buttons.get(id).getBoundingClientRect().left]));
   }
 
-  function moveTab(id, target) {
-    const ids = sideOrder();
-    ids.splice(ids.indexOf(id), 1);
-    ids.splice(target, 0, id);
-    let index = 0;
-    order = order.map(name => docked.has(name) ? name : ids[index++]);
+  function moveTab(id, { side, index }) {
+    const ids = sideOrder(side).filter(name => name !== id);
+    if (side === 'left') leftTools.add(id);
+    else leftTools.delete(id);
+    order.splice(order.indexOf(id), 1);
+    const next = ids[index];
+    const previous = ids[index - 1];
+    const insertion = next && next !== 'chats' ? order.indexOf(next)
+      : previous && previous !== 'chats' ? order.indexOf(previous) + 1 : order.length;
+    order.splice(insertion, 0, id);
+    saveLayout();
   }
 
   function placeReturnedTool(id, target) {
-    if (target === null || !docked.has(id)) return;
-    const ids = sideOrder();
-    const from = order.indexOf(id);
-    const previous = order.slice(0, from).filter(name => !docked.has(name)).length;
-    if (!ids.length || target === previous) return;
-    order.splice(from, 1);
-    const destination = target < ids.length ? order.indexOf(ids[target]) : order.indexOf(ids.at(-1)) + 1;
-    order.splice(destination, 0, id);
-    strip.append(...order.map(name => buttons.get(name)), returnHint, returnSlot);
-    saveOrder();
+    if (target && docked.has(id)) moveTab(id, target);
+  }
+
+  function moveAcrossPanels(id, target) {
+    const previous = tabPositions(target.side);
+    moveTab(id, target);
+    selectTab(id, true);
+    for (const [name, left] of previous) animatePosition(name, left - buttons.get(name).getBoundingClientRect().left);
+    live.textContent = tabNames[id] + ' moved to the ' + target.side + ' panel.';
   }
 
   function animatePosition(id, delta) {
@@ -325,19 +365,17 @@ window.convokeWorkbench = (() => {
     animations.set(id, motion);
   }
 
-  function settleOrder(position, reordered = true) {
-    const focused = strip.contains(document.activeElement) ? document.activeElement : null;
-    strip.classList.remove('reordering-workbench-tabs');
-    for (const [id, element] of buttons) {
+  function settleOrder(board, position, reordered) {
+    board.strip.classList.remove('reordering-workbench-tabs');
+    for (const id of sideOrder(board.side)) {
+      const element = buttons.get(id);
       animations.get(id)?.cancel();
       element.style.translate = '';
       element.classList.remove('dragging');
     }
-    if (reordered) strip.append(...order.map(id => buttons.get(id)), returnHint, returnSlot);
+    if (reordered) syncSidePanels();
     for (const [id, left] of position) animatePosition(id, left - buttons.get(id).getBoundingClientRect().left);
-    if (focused) focused.focus({ preventScroll: true });
-    if (reordered) saveOrder();
-    showUnderline(buttons.get(selected));
+    board.underline(buttons.get(board.selected));
   }
 
   function startDrag(event, id) {
@@ -345,40 +383,62 @@ window.convokeWorkbench = (() => {
     const tab = buttons.get(id);
     const bounds = tab.getBoundingClientRect();
     drag = {
-      id, tab, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+      id, tab, side: sideFor(id), pointerId: event.pointerId, x: event.clientX, y: event.clientY,
       holdX: event.clientX - bounds.left, holdY: event.clientY - bounds.top,
     };
     tab.setPointerCapture(event.pointerId);
   }
 
-  function onRail(x, y, bounds = strip.getBoundingClientRect()) {
+  function onRail(x, y, bounds) {
     return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
   }
 
-  function previewReturn(active, x, y) {
-    if (!strip) return null;
-    const ids = sideOrder();
-    const hostHidden = !ids.length && !active;
-    if (host.hidden !== hostHidden) host.hidden = hostHidden;
-    const bounds = strip.getBoundingClientRect();
-    const target = active && onRail(x, y, bounds)
-      ? Math.floor((x - bounds.left) * (ids.length + 1) / bounds.width)
-      : null;
-    returnHint.hidden = !(active && !ids.length && target === null);
-    if (returnIndex !== target) {
-      const positions = active && !reducedMotion.matches ? tabPositions() : new Map();
-      for (const id of ids) animations.get(id)?.cancel();
-      returnIndex = target;
-      returnSlot.hidden = target === null;
-      strip.classList.toggle('workbench-return-target', target !== null);
-      if (target !== null) strip.insertBefore(returnSlot, buttons.get(ids[target]) ?? returnHint);
-      for (const [id, left] of positions) animatePosition(id, left - buttons.get(id).getBoundingClientRect().left);
+  function previewReturn(active, x, y, sourceSide) {
+    let destination = null;
+    for (const board of boards.values()) {
+      const { side, host, strip, hint, slot } = board;
+      const ids = sideOrder(side);
+      const sidebar = side === 'left' ? host.closest('.sidebar') : null;
+      const available = active && sourceSide !== side && !sidebar?.closest('.sidebar-collapsed');
+      if (host.hidden !== (!ids.length && !available)) host.hidden = !ids.length && !available;
+      const bounds = available ? strip.getBoundingClientRect() : null;
+      const overRail = bounds?.width && onRail(x, y, bounds);
+      const overSidebar = available && sidebar && onRail(x, y, sidebar.getBoundingClientRect());
+      let target = null;
+      if ((overRail || overSidebar) && strip.checkVisibility({ visibilityProperty: true })) {
+        if (!board.returnTrack || board.returnTrack.width !== bounds.width) {
+          board.returnTrack = {
+            width: bounds.width,
+            centers: ids.map(id => {
+              const tab = buttons.get(id);
+              return tab.offsetLeft + tab.offsetWidth / 2;
+            }),
+          };
+        }
+        const localX = x - bounds.left + strip.scrollLeft;
+        const insertBefore = overRail ? board.returnTrack.centers.findIndex(center => localX < center) : -1;
+        target = Math.max(side === 'left' ? 1 : 0, insertBefore < 0 ? ids.length : insertBefore);
+        destination = { side, index: target };
+      } else {
+        board.returnTrack = undefined;
+      }
+      hint.hidden = !(available && !ids.length && target === null);
+      if (board.returnIndex !== target) {
+        const positions = !reducedMotion.matches ? tabPositions(side) : new Map();
+        for (const id of ids) animations.get(id)?.cancel();
+        board.returnIndex = target;
+        slot.hidden = target === null;
+        strip.classList.toggle('workbench-return-target', target !== null);
+        if (target !== null) strip.insertBefore(slot, buttons.get(ids[target]) ?? hint);
+        for (const [id, left] of positions) animatePosition(id, left - buttons.get(id).getBoundingClientRect().left);
+      }
     }
-    return target;
+    return destination;
   }
 
   function paintDrag(x, y, previewDock = true) {
-    const { tab, id } = drag;
+    const { tab, id, side } = drag;
+    const { strip } = boards.get(side);
     if (!drag.started) {
       drag.started = true;
       for (const animation of animations.values()) animation.cancel();
@@ -401,21 +461,31 @@ window.convokeWorkbench = (() => {
       }
       drag.stayed = false;
       drag.ghost.style.transform = 'translate3d(' + (x - drag.holdX) + 'px,' + (y - drag.holdY) + 'px,0)';
-      if (previewDock) window.convokeAgentTabs?.previewToolDrop(x, y);
+      drag.sideTarget = previewReturn(true, x, y, side);
+      if (drag.sideTarget) window.convokeAgentTabs?.clearToolDrop();
+      else if (previewDock) window.convokeAgentTabs?.previewToolDrop(x, y);
       return false;
     }
 
     if (drag.geometry?.width !== bounds.width) {
-      const ids = sideOrder();
-      drag.geometry = { width: bounds.width, tabWidth: tab.offsetWidth, ids, lefts: ids.map(name => buttons.get(name).offsetLeft) };
+      const ids = sideOrder(side);
+      const lefts = ids.map(name => buttons.get(name).offsetLeft);
+      const centers = ids.map((name, index) => lefts[index] + buttons.get(name).offsetWidth / 2);
+      drag.geometry = { width: bounds.width, tabWidth: tab.offsetWidth, ids, lefts, centers };
       drag.target = undefined;
     }
-    const { ids, tabWidth, lefts } = drag.geometry;
+    const { ids, tabWidth, lefts, centers } = drag.geometry;
     const from = ids.indexOf(id);
-    const center = x - drag.holdX + tabWidth / 2;
-    const target = Math.max(0, Math.min(ids.length - 1, Math.floor((center - bounds.left) * ids.length / bounds.width)));
+    const center = x - drag.holdX + tabWidth / 2 - bounds.left;
+    let target = side === 'left' ? 1 : 0;
+    for (let index = target + 1; index < centers.length; index++) {
+      if (center < (centers[index - 1] + centers[index]) / 2) break;
+      target = index;
+    }
     if (!drag.stayed) {
       if (drag.ghost) drag.ghost.hidden = true;
+      previewReturn(false);
+      drag.sideTarget = null;
       window.convokeAgentTabs?.clearToolDrop();
       tab.classList.remove('chat-tab-source');
       tab.classList.add('dragging');
@@ -467,17 +537,20 @@ window.convokeWorkbench = (() => {
     ignoredClick = item.id;
     setTimeout(() => { ignoredClick = null; }, 0);
     if (!item.started) return;
-    const target = !cancel && !stayed ? window.convokeAgentTabs?.toolDropTarget(event.clientX, event.clientY) : null;
-    const left = tabPositions();
-    const reordered = stayed && item.target !== sideOrder().indexOf(item.id);
-    if (reordered) moveTab(item.id, item.target);
+    const sideTarget = !cancel && !stayed ? item.sideTarget : null;
+    const target = !cancel && !stayed && !sideTarget ? window.convokeAgentTabs?.toolDropTarget(event.clientX, event.clientY) : null;
+    const left = tabPositions(item.side);
+    const reordered = stayed && item.target !== sideOrder(item.side).indexOf(item.id);
+    if (reordered) moveTab(item.id, { side: item.side, index: item.target });
     item.ghost?.remove();
     item.tab.classList.remove('chat-tab-source');
+    previewReturn(false);
     window.convokeAgentTabs?.clearToolDrop();
     document.documentElement.classList.remove('docking-chat-tab');
-    settleOrder(left, reordered);
-    if (target) window.convokeAgentTabs?.dockTool(item.id, target);
-    if (stayed) live.textContent = tabNames[item.id] + ' moved to position ' + (sideOrder().indexOf(item.id) + 1) + '.';
+    settleOrder(boards.get(item.side), left, reordered);
+    if (sideTarget) moveAcrossPanels(item.id, sideTarget);
+    else if (target) window.convokeAgentTabs?.dockTool(item.id, target);
+    else if (reordered) live.textContent = tabNames[item.id] + ' moved to position ' + (sideOrder(item.side).indexOf(item.id) + 1) + '.';
     void syncBrowserViewport();
   }
 
@@ -987,7 +1060,8 @@ window.convokeWorkbench = (() => {
     let bounds = null;
     let conversationId = null;
     if (browserView.active && scope?.id && scope.id === layoutConversationId && !browserView.draft &&
-      !document.documentElement.classList.contains('docking-chat-tab') && browserView.viewport.checkVisibility()) {
+      !document.documentElement.classList.contains('docking-chat-tab') && browserView.viewport.checkVisibility({ visibilityProperty: true }) &&
+      !browserView.viewport.closest('.sidebar-collapsed .sidebar, .showing-settings .sidebar')) {
       const overlays = document.querySelectorAll('dialog[open], .popover:not([hidden]), select:open, [popover]:popover-open, [data-browser-overlay]:not([hidden])');
       if (![...overlays].some(overlay => overlay.checkVisibility({ visibilityProperty: true }))) {
         const viewport = browserView.viewport;
@@ -998,7 +1072,7 @@ window.convokeWorkbench = (() => {
         const y = clip ? Math.max(rect.top, clip.top) : rect.top;
         const width = (clip ? Math.min(rect.right, clip.left + paneScroller.clientWidth) : rect.right) - x;
         const height = (clip ? Math.min(rect.bottom, clip.top + paneScroller.clientHeight) : rect.bottom) - y;
-        if (width > 0 && height > 0) {
+        if (x >= 0 && width > 0 && height > 0) {
           bounds = { x, y, width, height };
           conversationId = scope.id;
         }
@@ -1020,6 +1094,10 @@ window.convokeWorkbench = (() => {
   function watchBrowserViewport() {
     new ResizeObserver(syncBrowserViewport).observe(browserView.viewport);
     new MutationObserver(syncBrowserViewport).observe(document.body, { subtree: true, attributeFilter: ['hidden', 'open'] });
+    new MutationObserver(syncBrowserViewport).observe(document.getElementById('app'), { attributeFilter: ['class'] });
+    document.getElementById('sidebar').addEventListener('transitionend', event => {
+      if (event.target === event.currentTarget && event.propertyName === 'translate') void syncBrowserViewport();
+    });
     window.addEventListener('resize', syncBrowserViewport);
     let scrollFrame = 0;
     document.addEventListener('scroll', () => {
@@ -1126,7 +1204,7 @@ window.convokeWorkbench = (() => {
   }
 
   function remoteControlMayBeVisible() {
-    return selected === 'remote-control' || docked.has('remote-control');
+    return toolMayBeVisible('remote-control');
   }
 
   function remoteControlChanged(change) {
@@ -1599,7 +1677,7 @@ window.convokeWorkbench = (() => {
   }
 
   function render(next) {
-    if (!strip && !mount()) return;
+    if (!boards.size && !mount()) return;
     renderRemoteControlScope(next.conversation);
     const nextScope = {
       id: next.conversation?.id ?? null,
@@ -1629,11 +1707,16 @@ window.convokeWorkbench = (() => {
   }
 
   function toolsMayBeVisible() {
-    return selected === 'terminals' || selected === 'browsers' || docked.has('terminals') || docked.has('browsers');
+    return toolMayBeVisible('terminals') || toolMayBeVisible('browsers');
+  }
+
+  function toolMayBeVisible(id) {
+    return docked.has(id) || boards.get(sideFor(id))?.selected === id;
   }
 
   return {
     render, syncBrowserViewport, getTool, setDockedTools, previewReturn, placeReturnedTool, selectTab,
+    showChats: () => selectTab('chats'),
     showTerminal(conversationId, terminalId) {
       selectedTerminals.set(conversationId, terminalId);
       selectTab('terminals', true);

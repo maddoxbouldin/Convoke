@@ -7,8 +7,8 @@ const SHORTCUTS = require('./renderer/shortcut-bindings');
 const palette = require('./renderer/appearance-palette');
 
 const defaults = {
-  appearance: { theme: 'system', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
-    vantaEnabled: true, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
+  appearance: { theme: 'dark', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
+    vantaEnabled: false, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
     vantaColor: '', vantaBackgroundColor: '' },
   personalization: { replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer',
     nativeSessions: true, groupNativeSessions: true, showSidebarAgents: false },

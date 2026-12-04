@@ -132,7 +132,7 @@ window.convokeAttachments = (() => {
     return strip;
   }
 
-  function attach({ input, button, key, onChange, onError }) {
+  function attach({ input, anchor = input, button, key, onChange, onError }) {
     const filePicker = element('input');
     filePicker.type = 'file';
     filePicker.multiple = true;
@@ -140,7 +140,7 @@ window.convokeAttachments = (() => {
     filePicker.hidden = true;
     input.before(filePicker);
     const host = element('div', 'composer-attachments');
-    input.before(host);
+    anchor.before(host);
     const review = element('section', 'attachment-selection-review');
     review.id = 'attachment-selection-review-' + ++nextReviewId;
     review.setAttribute('aria-label', 'Text selections');

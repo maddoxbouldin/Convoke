@@ -13,6 +13,8 @@ const { capture, communicate } = require('./process');
 const { reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel } = require('./capabilities');
 const { scopedPath } = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
+const { questionToolName } = require('../user-question');
+const { isPeerMessagingTool } = require('./peer-tools');
 
 const transportArgs = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
   '--include-partial-messages', '--restricted', '--safe-mode',
@@ -201,7 +203,8 @@ async function commandMessage(message, options) {
     case 'tools/list': {
       const available = [...(commandAvailable(options) ? [commandTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
-        ...(options.mcp?.computerInstructions && name.startsWith('computer_') && { _meta: { 'anthropic/alwaysLoad': true } }) })) };
+        ...((name === questionToolName || isPeerMessagingTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
+          { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
     }
     case 'tools/call':

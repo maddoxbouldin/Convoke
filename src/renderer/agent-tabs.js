@@ -79,14 +79,17 @@ window.convokeAgentTabs = (() => {
     return lane?.runs?.findLast(run => working.has(run.status));
   }
 
-  function busyAgent(tab) {
-    return Boolean(activeRun(tab?.lane) || tab?.reports?.some(({ run, agent }) =>
-      run.status === 'running' && agent.role === 'worker' && working.has(agent.status)));
+  function runningAgent(tab) {
+    return activeRun(tab?.lane) ?? tab?.reports?.findLast(({ run, agent }) =>
+      run.status === 'running' && agent.role === 'worker' && working.has(agent.status))?.run;
   }
+
+  function busyAgent(tab) { return Boolean(runningAgent(tab)); }
 
   function buildTabs(conversation) {
     const mainRun = activeRun(conversation) ?? conversation?.runs?.at(-1);
-    const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainRun?.status }]]);
+    const mainStatus = mainRun?.pendingQuestion?.agentId === 'lead' ? 'waiting_for_input' : mainRun?.status;
+    const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainStatus }]]);
     const update = (id, data) => {
       if (!id || id === mainId || id === 'lead') return;
       entries.set(id, { ...entries.get(id), ...data, id });
@@ -116,7 +119,9 @@ window.convokeAgentTabs = (() => {
       const report = tab?.reports?.at(-1);
       const lastDirect = lane.runs?.at(-1);
       const mainIsNewer = report && (!lastDirect || report.run.createdAt > lastDirect.createdAt);
-      update(id, { ...lane, lane, status: running?.status ?? (working.has(tab?.status) || mainIsNewer ? tab.status : status ?? tab?.status) });
+      const currentStatus = running?.pendingQuestion?.agentId === id ? 'waiting_for_input'
+        : running?.status ?? (working.has(tab?.status) || mainIsNewer ? tab.status : status ?? tab?.status);
+      update(id, { ...lane, lane, status: currentStatus });
     }
     for (const tool of layout.tools) {
       const entry = workbenchTab(tool);
@@ -184,11 +189,11 @@ window.convokeAgentTabs = (() => {
     tabElements.get(tab.id).button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
-  function returnTool(id, position = null) {
+  function returnTool(id, destination = null) {
     const tab = tabs.get(id);
     if (!tab?.tool) return;
     const workbench = window.convokeWorkbench;
-    workbench?.placeReturnedTool(tab.tool, position);
+    workbench?.placeReturnedTool(tab.tool, destination);
     layout.tools.delete(tab.tool);
     layout.order.splice(layout.order.indexOf(id), 1);
     tabs.delete(id);
@@ -338,10 +343,10 @@ window.convokeAgentTabs = (() => {
   }
 
   function showDrag(x, y, scroll = true) {
-    const returnIndex = tabs.get(drag.id)?.tool ? window.convokeWorkbench?.previewReturn(true, x, y) ?? null : null;
+    const returnTarget = tabs.get(drag.id)?.tool ? window.convokeWorkbench?.previewReturn(true, x, y) ?? null : null;
     const rail = tabList.getBoundingClientRect();
-    const onRail = returnIndex === null && containsPoint(rail, x, y);
-    const target = onRail || returnIndex !== null ? -1 : dropIndex(x, y);
+    const onRail = returnTarget === null && containsPoint(rail, x, y);
+    const target = onRail || returnTarget !== null ? -1 : dropIndex(x, y);
     const left = onRail ? rail.left : 0;
     const right = onRail ? rail.right : window.innerWidth;
     const ghostX = Math.max(left, Math.min(x - drag.offsetX, right - drag.width));
@@ -366,7 +371,7 @@ window.convokeAgentTabs = (() => {
         if (tabList.scrollLeft !== before) showDrag(x, y);
       });
     }
-    return { returnIndex, orderIndex, target };
+    return { returnTarget, orderIndex, target };
   }
 
   function paintDrag(x, y, scroll) {
@@ -414,11 +419,11 @@ window.convokeAgentTabs = (() => {
       endDrag();
       return;
     }
-    const { returnIndex, orderIndex, target } = paintDrag(event.clientX, event.clientY, false);
+    const { returnTarget, orderIndex, target } = paintDrag(event.clientX, event.clientY, false);
     const { id, button, ghost } = drag;
-    if (returnIndex !== null) {
+    if (returnTarget !== null) {
       endDrag();
-      returnTool(id, returnIndex);
+      returnTool(id, returnTarget);
       return;
     }
     if (orderIndex >= 0) {
@@ -621,7 +626,8 @@ window.convokeAgentTabs = (() => {
     const key = JSON.stringify([chatKey, id]);
     writeDraft(input, drafts.get(key));
     const record = { id, key, section, transcript, messages, input, description, modelText, speed, send, stop, mic, error,
-      addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '' };
+      addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '', optimisticSteers: new Map() };
+    record.steeringStatus = window.convokeFollowUpQueue.steeringStatus();
     record.work = window.convokeConversationWork.create();
     record.queue = window.convokeFollowUpQueue.create({
       onResume: () => context.onResumeQueue(id),
@@ -696,7 +702,8 @@ window.convokeAgentTabs = (() => {
     const run = activeRun(tab?.lane);
     const busy = busyAgent(tab);
     const edit = record.queueEdit;
-    const awaitingReply = tab?.lane?.runs?.at(-1)?.status === 'waiting_for_input';
+    const awaitingReply = run?.pendingQuestion?.agentId === record.id || tab?.lane?.runs?.at(-1)?.status === 'waiting_for_input';
+    const queue = busy && context.getFollowUpMode() === 'queue';
     const label = tab?.label || 'sub-agent';
     const speechReady = record.dictation?.recording || record.dictation?.state === 'transcribing';
     const hasDraft = Boolean(record.input.value.trim()) || record.attachments.ids().length > 0 || speechReady;
@@ -705,8 +712,8 @@ window.convokeAgentTabs = (() => {
     record.cancelEdit.disabled = Boolean(edit?.saving);
     record.input.readOnly = Boolean(edit?.claiming || edit?.saving);
     record.input.placeholder = edit ? 'Edit queued message…'
-      : busy ? context.getFollowUpMode() === 'queue' ? 'Queue a follow-up…' : 'Steer ' + label + '…'
-      : awaitingReply ? 'Reply to the question…' : 'Message ' + label + '…';
+      : awaitingReply ? queue ? 'Use Steer to answer the question…' : 'Reply to the question…'
+      : busy ? queue ? 'Queue a follow-up…' : 'Steer ' + label + '…' : 'Message ' + label + '…';
     record.input.setAttribute('aria-label', edit ? 'Edit queued message' : awaitingReply ? 'Reply to ' + label + '’s question' : 'Message ' + label);
     record.attachments.enabled(!edit && !archived && !record.pending);
     record.attachmentDraft.hidden = Boolean(edit);
@@ -714,7 +721,7 @@ window.convokeAgentTabs = (() => {
     record.send.disabled = edit
       ? archived || edit.claiming || edit.saving || (!record.input.value.trim() && !edit.hasAttachments) || !context.onEditQueue
       : archived || !hasDraft || record.attachments.busy || record.pending || record.dictation?.state === 'requesting' || !context.onSend;
-    record.mic.disabled = Boolean(edit) || archived || busy || record.pending;
+    record.mic.disabled = Boolean(edit) || archived || record.pending || record.dictation?.state === 'transcribing';
     const pendingLabel = record.dictation?.busy ? 'Transcribing and sending…' : 'Sending…';
     const readyLabel = edit ? (edit.saving ? 'Saving queued message…' : 'Save queued message') : context.composerSendLabel(busy);
     record.send.title = record.pending ? pendingLabel : readyLabel;
@@ -746,11 +753,12 @@ window.convokeAgentTabs = (() => {
     record.error.textContent = error?.message || (error ? String(error) : '');
   }
 
-  function refreshQueue(record) {
+  function refreshQueue(record, steering) {
     const tab = tabs.get(record.id);
     const lane = tab?.lane;
     if (!lane?.queuedMessages?.length) record.followUpReason = undefined;
-    record.queue.render(lane?.queuedMessages, lane?.queuePaused, record.followUpReason, {
+    const { pendingIds } = steering ?? window.convokeFollowUpQueue.timelineSteers(lane, record.optimisticSteers.values());
+    record.queue.render(lane?.queuedMessages?.filter(entry => !pendingIds.has(entry.id)), lane?.queuePaused, record.followUpReason, {
       canSteer: Boolean(context.onSteerQueue && busyAgent(tab) && !lane?.queuePaused && !context.conversation?.archived),
       editingId: record.queueClaim?.id,
     });
@@ -853,10 +861,20 @@ window.convokeAgentTabs = (() => {
   async function steerQueuedMessage(record, messageId) {
     if (!context.onSteerQueue) return;
     showPaneError(record, null);
-    const { followUpResult } = await context.onSteerQueue(record.id, messageId);
-    if (agentPanes.get(record.id) !== record) return;
-    record.followUpReason = followUpResult?.reason;
-    refreshQueue(record);
+    const tab = tabs.get(record.id);
+    const entry = tab?.lane?.queuedMessages?.find(item => item.id === messageId);
+    if (entry) {
+      record.optimisticSteers.set(messageId, { id: messageId, fromQueue: true });
+      paintAgentPane(record, tab);
+      record.transcript.scrollTop = record.transcript.scrollHeight;
+    }
+    try {
+      const { followUpResult } = await context.onSteerQueue(record.id, messageId);
+      if (agentPanes.get(record.id) === record) record.followUpReason = followUpResult?.reason;
+    } finally {
+      record.optimisticSteers.delete(messageId);
+      if (agentPanes.get(record.id) === record && tabs.has(record.id)) paintAgentPane(record, tabs.get(record.id));
+    }
   }
 
   async function sendMessage(record, followUpMode = context.getFollowUpMode()) {
@@ -870,6 +888,7 @@ window.convokeAgentTabs = (() => {
     showPaneError(record, null);
     syncComposer(record);
     let sentDraft;
+    let clientMessageId;
     try {
       if (voice?.busy) {
         try { await voice.finish(); }
@@ -883,7 +902,14 @@ window.convokeAgentTabs = (() => {
       record.history.reset();
       record.input.value = '';
       drafts.delete(record.key);
-      const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode);
+      const tab = tabs.get(record.id);
+      if (busyAgent(tab) && followUpMode === 'steer') {
+        clientMessageId = crypto.randomUUID();
+        record.optimisticSteers.set(clientMessageId, { id: clientMessageId });
+        paintAgentPane(record, tab);
+        record.transcript.scrollTop = record.transcript.scrollHeight;
+      }
+      const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode, clientMessageId);
       if (agentPanes.get(record.id) === record) {
         record.followUpReason = followUpResult?.reason;
         refreshQueue(record);
@@ -897,7 +923,11 @@ window.convokeAgentTabs = (() => {
       showPaneError(record, error);
     } finally {
       record.pending = false;
-      if (agentPanes.get(record.id) === record) syncComposer(record);
+      if (clientMessageId) record.optimisticSteers.delete(clientMessageId);
+      if (agentPanes.get(record.id) === record) {
+        if (clientMessageId && tabs.has(record.id)) paintAgentPane(record, tabs.get(record.id));
+        else syncComposer(record);
+      }
     }
   }
 
@@ -916,7 +946,7 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  function makeResponse(record, tab, text, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt) {
+  function makeResponse(record, tab, text, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt, steers = []) {
     const agent = reportAgent ?? run?.agents?.find(item => item.id === tab.id) ?? run?.agents?.[0];
     const status = reportAgent?.status ?? run?.status;
     const article = make('article', 'message assistant');
@@ -936,9 +966,10 @@ window.convokeAgentTabs = (() => {
     if (metadata) heading.append(metadata);
     if (reportAgent) heading.append(make('span', 'agent-report-label', reviewing ? 'Action review' : 'Report to lead'));
     const statusIcon = context.statusTag?.(status, agent?.serviceTier || run?.model?.serviceTier);
-    const liveStatus = window.convokeResponseStatus.label(run, tab.id, status);
+    const pendingQuestion = run?.status === 'running' && run.pendingQuestion?.agentId === tab.id ? run.pendingQuestion : null;
+    const liveStatus = pendingQuestion ? '' : window.convokeResponseStatus.label(run, tab.id, status);
     const awaitingReply = !reportAgent && status === 'waiting_for_input' && tab.lane?.runs?.at(-1)?.id === run?.id;
-    if (!liveStatus && !awaitingReply && statusIcon && (working.has(status) || finished.has(status))) heading.append(statusIcon);
+    if (!liveStatus && !pendingQuestion && !awaitingReply && statusIcon && (working.has(status) || finished.has(status))) heading.append(statusIcon);
     article.append(heading);
     if (reviewing) {
       const approval = run.approvals?.find(item => item.id === agent.approvalId);
@@ -955,32 +986,33 @@ window.convokeAgentTabs = (() => {
       article.append(prompt);
     }
     if (run && finished.has(status)) {
-      const work = record.work.renderTurn?.(activityKey, { run, agentId: tab.id, text }, context);
+      const work = record.work.renderTurn?.(activityKey, { run, agentId: tab.id, text, steers }, context);
       if (work) article.append(work);
     }
 
     const activity = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
-      text, openSource: context.openSource, formatMarkup: context.formatMarkup,
+      text, steers, openSource: context.openSource, formatMarkup: context.formatMarkup,
       formatAnswer: text => context.formatReplyMarkup(text,
         { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id }) });
     if (activity) article.append(activity);
+    const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id));
+    if (checklist) article.append(checklist);
+    const error = agent?.error ?? (reviewing ? undefined : run?.error);
+    if (error) article.append(make('p', 'message-failure', error));
+    if (liveStatus && !error && !(liveStatus === 'Thinking…' && activity?.querySelector('.response-thinking-label[data-active]'))) {
+      article.append(window.convokeResponseStatus.render(liveStatus, statusIcon));
+    }
     const answerQuestion = context.onAnswerQuestion;
-    if (awaitingReply && sourceMessage?.question && answerQuestion && !context.conversation?.archived) {
+    const question = pendingQuestion ?? (awaitingReply && sourceMessage?.question);
+    if (question && answerQuestion && !context.conversation?.archived) {
       const choices = window.convokeAgentQuestion?.render({
-        question: sourceMessage.question,
-        onAnswer: text => answerQuestion(tab.id, run.id, text),
+        question, showPrompt: Boolean(pendingQuestion),
+        onAnswer: text => answerQuestion(tab.id, run.id, text, pendingQuestion?.id),
         onError: error => {
           if (agentPanes.get(tab.id) === record) showPaneError(record, error);
         },
       });
       if (choices) article.append(choices);
-    }
-    const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id));
-    if (checklist) article.append(checklist);
-    const error = agent?.error ?? (reviewing ? undefined : run?.error);
-    if (error) article.append(make('p', 'message-failure', error));
-    if (liveStatus && !error && !(liveStatus === 'Reasoning…' && activity?.querySelector('.response-thinking-label[data-active]'))) {
-      article.append(window.convokeResponseStatus.render(liveStatus, statusIcon));
     }
     if (!text && !error && status === 'cancelled') article.append(make('p', 'thinking', 'Cancelled.'));
     if (text && !working.has(status) && (sourceMessage || reportAgent && finished.has(status))) {
@@ -1013,7 +1045,7 @@ window.convokeAgentTabs = (() => {
     return article;
   }
 
-  function reportRows(record, tab, report) {
+  function reportRows(record, tab, report, steers) {
     const { run, agent } = report;
     const events = (run.events ?? []).filter(event => event.agentId === agent.id);
     const assignments = events.filter(event => event.type === 'agent_assignment' && event.senderAgentId === 'lead' && event.text?.trim());
@@ -1029,7 +1061,7 @@ window.convokeAgentTabs = (() => {
     const lastActivity = events.findLast(event => event.type === 'provider_call_finished' || event.type === 'text_delta' ||
       event.type === 'agent_status' && finished.has(event.status));
     const at = lastActivity?.updatedAt ?? lastActivity?.at ?? run.finishedAt ?? assignments.at(-1)?.at ?? run.createdAt;
-    rows.push({ at, model: agent, node: makeResponse(record, tab, agent.text, run, agent, null, at) });
+    rows.push({ at, model: agent, node: makeResponse(record, tab, agent.text, run, agent, null, at, steers) });
     return rows;
   }
 
@@ -1037,6 +1069,8 @@ window.convokeAgentTabs = (() => {
     const { lane, reports = [] } = tab;
     const messages = lane?.messages ?? [];
     const runs = lane?.runs ?? [];
+    const steering = window.convokeFollowUpQueue.timelineSteers(lane, record.optimisticSteers.values());
+    const hasPendingSteer = steering.pendingIds.size > 0;
     record.section.querySelector('.agent-composer-area').hidden = tab.role === 'reviewer';
     const settings = context.conversation?.settings;
     const configured = settings?.workers?.find(worker => worker.id === tab.id);
@@ -1056,36 +1090,41 @@ window.convokeAgentTabs = (() => {
     }
     context.renderAgentSpeed?.(record.speed, selection);
     syncComposer(record);
-    refreshQueue(record);
+    refreshQueue(record, steering);
     record.slash.refresh();
-    const signature = JSON.stringify([context.conversation?.archived, tab.label, tab.provider, messages, runs,
+    const signature = JSON.stringify([context.conversation?.archived, tab.label, tab.provider, messages, runs, [...steering.byRun], hasPendingSteer,
       reports.map(({ agent, run }) => [agent.status, agent.text, agent.label, agent.provider, agent.model, agent.reasoningMode, agent.usage, agent.instructions, agent.error,
-        run.id, run.status, run.error, run.createdAt, run.finishedAt, window.convokeResponseStatus.label(run, tab.id, agent.status),
+        run.id, run.status, run.error, run.createdAt, run.finishedAt, run.pendingQuestion, window.convokeResponseStatus.label(run, tab.id, agent.status),
         run.events?.filter(event => event.agentId === tab.id)])]);
     if (signature === record.signature) return;
     record.signature = signature;
 
     const byRun = new Map(runs.map(run => [run.id, run]));
+    const anchors = new Set([...reports.map(report => report.run.id),
+      ...messages.filter(message => message.followUpMode !== 'steer' && byRun.has(message.runId)).map(message => message.runId)]);
+    const visibleMessages = messages.filter(message => message.followUpMode !== 'steer' || !anchors.has(message.runId ?? message.sourceRunId));
     const replied = new Set(messages.filter(message => message.role === 'assistant').map(message => message.runId));
-    const lastUserByRun = new Map(messages.filter(message => message.role === 'user').map(message => [message.runId, message]));
+    const lastUserByRun = new Map(visibleMessages.filter(message => message.role === 'user').map(message => [message.runId, message]));
     const shouldFollow = record.transcript.scrollHeight - record.transcript.scrollTop - record.transcript.clientHeight < 85;
-    const rows = reports.flatMap(report => reportRows(record, tab, report));
-    for (const message of messages) {
+    const rows = reports.flatMap(report => reportRows(record, tab, report, steering.byRun.get(report.run.id)));
+    for (const message of visibleMessages) {
       const run = byRun.get(message.runId);
+      const steers = steering.byRun.get(run?.id);
       if (message.role === 'user') {
         const model = run?.model || run?.agents?.find(agent => agent.id === tab.id);
-        const edit = context.onEdit;
+        const { onEdit, onSelectVersion } = context;
         rows.push({ at: message.createdAt, model, node: window.convokeMessageActions.user({
           message,
           key: JSON.stringify([chatKey, tab.id, message.id]),
-          onEdit: edit ? text => edit(tab.id, message.id, text) : null,
+          onEdit: onEdit ? text => onEdit(tab.id, message.id, text) : null,
+          onSelectVersion: onSelectVersion ? version => onSelectVersion(tab.id, message.id, version) : null,
         }) });
         if (run && !replied.has(run.id) && lastUserByRun.get(run.id) === message) {
           const agent = run.agents?.find(item => item.id === tab.id) ?? run.agents?.[0];
-          rows.push({ at: run.finishedAt ?? message.createdAt, model, node: makeResponse(record, tab, agent?.text, run) });
+          rows.push({ at: run.finishedAt ?? message.createdAt, model, node: makeResponse(record, tab, agent?.text, run, null, null, undefined, steers) });
         }
       } else if (message.role === 'assistant') {
-        rows.push({ at: message.createdAt, model: run?.model, node: makeResponse(record, tab, message.text, run, null, message) });
+        rows.push({ at: message.createdAt, model: run?.model, node: makeResponse(record, tab, message.text, run, null, message, undefined, steers) });
       }
     }
     const children = [];
@@ -1096,12 +1135,13 @@ window.convokeAgentTabs = (() => {
       if (row.model) priorModel = row.model;
       children.push(row.node);
     }
+    if (hasPendingSteer) children.push(record.steeringStatus);
     if (!children.length) {
       const empty = make('div', 'agent-conversation-empty');
       empty.append(make('h2', '', tab.label));
       children.push(empty);
     }
-    record.messages.classList.toggle('empty', !rows.length);
+    record.messages.classList.toggle('empty', !rows.length && !hasPendingSteer);
     record.messages.replaceChildren(...children);
     if (shouldFollow) record.transcript.scrollTop = record.transcript.scrollHeight;
   }

@@ -7,11 +7,11 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --default-window: #171818;
+  --default-window: #111216;
   --default-ink: #ececea;
   --window: var(--default-window);
   --ink: var(--default-ink);
-  --sidebar: #1b1c1c;
+  --sidebar: #151619;
   --panel: #1e2020;
   --surface: #232525;
   --dim: #b6b8b6;
@@ -46,7 +46,7 @@
 .drop-target { background: var(--hover); outline-color: var(--muted); }
 .chat-drop-zones { background: color-mix(in srgb, var(--window) 86%, transparent); }
 .window-control { color: var(--dim); }
-.send-button:not(.stop-button), .primary-button, .brand-mark { background: var(--ink); color: var(--on-ink); }
+.send-button:not(.stop-button), .primary-button { background: var(--ink); color: var(--on-ink); }
 .send-button:not(.stop-button):hover, .primary-button:hover { background: color-mix(in srgb, var(--ink), var(--window) calc(16% * var(--palette-blend, 1))); }
 .send-button:not(.stop-button):disabled { background: var(--active); color: var(--muted); }
 .send-button.stop-button { background: var(--active); color: var(--ink); border: 1px solid var(--border); }
@@ -57,7 +57,7 @@
 :root[data-theme="dark"] .workbench-diff-hunk { color: #8bbce2; }
 :root[data-theme="dark"] dialog::backdrop { background: #0006; }
 
-.app.showing-settings .workspace-header, .app.showing-settings .workspace-body { display: none; }
+.app.showing-settings .workspace-body { display: none; }
 .sidebar-settings { display: flex; padding: 0 0 9px; }
 .sidebar-settings-button[aria-pressed="true"] { background: var(--active); color: var(--ink); }
 .sidebar-settings-button svg { width: 17px; height: 17px; }

@@ -114,6 +114,61 @@ test('the current display is preferred and the visible status counts only verifi
   service.dispose();
 });
 
+test('application targeting approves the exact window on its monitor before focusing it and starting the overlay', { skip: process.platform !== 'win32' }, async () => {
+  const secondary = { ...display, id: '84', label: 'Unreal monitor', primary: false };
+  const window = { id: 'target', displayId: secondary.id, title: 'Wendigo - Unreal Editor', app: 'UnrealEditor.exe' };
+  const { calls, connection, service } = fixture({ listDisplays: () => [display, secondary], createWindowSession: () => ({
+    resolveApplication({ application, displays }) {
+      assert.deepEqual(displays, [display, secondary]);
+      if (application !== 'Unreal Engine') throw new Error('No eligible window');
+      return window;
+    },
+    activate({ id, display: approved }) {
+      assert.equal(id, window.id);
+      assert.equal(approved.id, secondary.id);
+      calls.push(['focus', approved.id]);
+      return { ...window, focused: true, visible: true };
+    },
+  }) }, { currentDisplay: () => display.id });
+  const args = { application: 'Unreal Engine', purpose: 'Check the Unreal viewport.' };
+  const denied = connection({ approved: false });
+  await assert.rejects(denied.tools.execute('computer_start', args), /declined/);
+  assert.deepEqual(calls.map(([name]) => name), ['approval']);
+  assert.match(calls[0][1].title, /UnrealEditor\.exe.*Unreal monitor/);
+  assert.match(calls[0][1].details, /Wendigo - Unreal Editor/);
+  const { tools } = connection();
+  await assert.rejects(tools.execute('computer_start', { ...args, application: 'Missing' }), /No eligible window/);
+  await assert.rejects(tools.execute('computer_start', { ...args, display: 'current' }), /Choose one application or display/);
+  assert.equal(calls.length, 1);
+  const started = JSON.parse(await tools.execute('computer_start', args));
+  assert.deepEqual(calls.map(([name]) => name), ['approval', 'approval', 'focus', 'show']);
+  assert.equal(started.display.id, secondary.id);
+  assert.equal(started.application.focused, true);
+  assert.equal(calls.at(-1)[1].displayId, secondary.id);
+  await tools.execute('computer_screenshot', {});
+  assert.deepEqual(calls.at(-1), ['capture', secondary.id]);
+  service.dispose();
+});
+
+test('a named application must be visible before PC Control starts and unconfirmed focus is reported', { skip: process.platform !== 'win32' }, async () => {
+  const target = { id: 'target', displayId: display.id, title: 'Target', app: 'editor.exe' };
+  let visible = false;
+  const { calls, connection, service } = fixture({ createWindowSession: () => ({
+    resolveApplication: () => target,
+    activate: () => ({ ...target, visible, focused: false }),
+  }) });
+  const { tools } = connection();
+  const startTarget = () => tools.execute('computer_start', { application: 'Target', purpose: 'Check the editor.' });
+  await assert.rejects(startTarget(), /did not restore the selected application/);
+  assert.equal(service.state()?.active ?? false, false);
+  assert.ok(!calls.some(([name]) => name === 'show'));
+  visible = true;
+  const started = JSON.parse(await startTarget());
+  assert.equal(started.application.focused, false);
+  assert.match(started.focusNotice, /select the named window before interacting/);
+  service.dispose();
+});
+
 test('emergency stop cancels in-flight input, keeps other agents out until it settles, and revokes the turn', async () => {
   let release;
   const { service, calls, connection } = fixture({ async act({ signal }) {

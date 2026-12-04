@@ -7,22 +7,19 @@
 .app {
   --sidebar-default-width: 234px;
   --sidebar-width: var(--sidebar-preferred-width, var(--sidebar-default-width));
-  --workspace-header-height: 42px;
   --workspace-tabs-height: 37px;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   transition: --sidebar-expansion 210ms cubic-bezier(.22, .65, .32, 1);
 }
 .app, .app.sidebar-collapsed {
   grid-template-columns: calc(var(--sidebar-width) * var(--sidebar-expansion)) minmax(0, 1fr);
 }
 .app.sidebar-collapsed { --sidebar-expansion: 0; }
-.app > .workspace-header { grid-area: 1 / 2 / 2 / -1; height: var(--workspace-header-height); }
-.workspace-header-actions { display: flex; align-items: center; flex: 0 0 auto; gap: 8px; }
 .notification-anchor, .notification-button { position: relative; }
 .notification-button { width: 34px; height: 34px; }
 .notification-button[aria-expanded="true"] { color: var(--ink); background: var(--hover); }
 .notification-dot { position: absolute; inset: 4px 4px auto auto; width: 8px; height: 8px; border-radius: 50%; background: light-dark(#2673d1, #65a7fa); }
-.notification-popover { top: calc(100% + 8px); right: 0; width: min(320px, calc(100vw - 24px)); padding: 8px; box-shadow: none; }
+.notification-popover { z-index: 12; top: calc(100% + 8px); right: 0; width: min(320px, calc(100vw - 160px)); padding: 8px; box-shadow: none; }
 .notification-popover h2 { padding: 5px 7px; font-size: 13px; font-weight: 650; }
 .notification-list { max-height: min(325px, 50vh); overflow: auto; scrollbar-width: thin; list-style: none; margin: 0; padding: 2px 0 0; }
 .notification-row { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: center; gap: 3px 8px; width: 100%; min-width: 0; border: 0; border-radius: 6px; padding: 7px; color: var(--ink); background: transparent; text-align: left; }
@@ -33,10 +30,9 @@
 .notification-row > time, .notification-empty { color: var(--muted); font-size: 11.5px; }
 .notification-empty { padding: 7px; }
 .app > .sidebar { grid-area: 1 / 1 / -1 / 2; }
-.app:not(.showing-settings) .sidebar-heading { min-height: var(--workspace-tabs-height); }
-.app > .main { grid-area: 2 / 2; }
+.app > .main { grid-area: 1 / 2; }
 .chat-header { flex: none; background: var(--sidebar-surface); }
-.chat-header > .breadcrumbs { min-height: 32px; padding: 0 12px; }
+.chat-header > .breadcrumbs { min-height: 34px; padding: 4px 12px 0; }
 .chat-header > .chat-tabs { background: transparent; }
 #agent-tabs { min-height: var(--workspace-tabs-height); }
 .app .sidebar, .app.sidebar-collapsed .sidebar { display: flex; width: var(--sidebar-width); }
@@ -80,9 +76,6 @@
 @media (width > 720px) {
   .sidebar { position: relative; }
 }
-.brand { gap: 5px; font-size: 18px; font-weight: 685; letter-spacing: -.035em; }
-.brand-mark { width: 29px; height: 29px; margin-left: -1px; border: 0; border-radius: 6px; background: transparent; color: var(--ink); }
-.brand-mark svg { width: 24px; height: 24px; stroke-width: 1.65; }
 .new-chat { background: transparent; border-color: transparent; box-shadow: none; margin-bottom: 6px; }
 .new-chat:hover { background: var(--hover); border-color: var(--border); }
 .new-chat .key-hint { opacity: 0; transition: opacity 130ms ease; }
@@ -186,7 +179,6 @@
 @media (max-width: 720px) {
   .app, .app.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
   .app { --sidebar-width: min(234px, 76vw); }
-  .app > .workspace-header { grid-column: 1 / -1; }
   .app > .sidebar { grid-area: auto; }
   .app > .main { grid-column: 1; }
   .sidebar-resize-handle { display: none; }

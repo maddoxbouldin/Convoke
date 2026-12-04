@@ -6,7 +6,7 @@ window.convokeReplyMedia = {
   format(source, openExternal, turn) {
     if (!(turn?.runId || turn?.messageId) || !window.convoke?.replyMedia) return markdown.render(source, openExternal);
     const images = [];
-    const markup = markdown.render(source, openExternal, 0, (reference, label) => {
+    const markup = markdown.render(source, openExternal, 0, (reference, label, localLink) => {
       const local = !/^[a-z][a-z0-9+.-]*:/i.test(reference) || /^(?:[a-z]:[\\/]|file:\/\/)/i.test(reference);
       if (!local || !/\.(?:png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(reference)) return null;
 
@@ -15,7 +15,7 @@ window.convokeReplyMedia = {
       frame.className = 'reply-media';
       const caption = document.createElement('span');
       caption.className = 'reply-media-caption';
-      caption.textContent = label || reference.split(/[\\/]/).at(-1);
+      caption.append(localLink ?? (label || reference.split(/[\\/]/).at(-1)));
       frame.append(caption);
 
       const media = window.convoke.replyMedia({ ...turn, reference });

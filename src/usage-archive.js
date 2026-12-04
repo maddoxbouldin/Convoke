@@ -47,7 +47,7 @@ function* chatSelections(chat) {
     yield lane.settings?.safetyReviewer;
     yield* (lane.settings?.workers ?? []);
     for (const message of lane.messages ?? []) yield message.participant;
-    for (const run of lane.runs ?? []) yield* runSelections(run);
+    for (const run of [...(lane.runs ?? []), ...(lane.alternateRuns ?? [])]) yield* runSelections(run);
   }
 }
 
@@ -147,4 +147,4 @@ async function writeUsageArchive(file, { runs, ...metadata }) {
   return writeJsonArchive(file, { metadata, collectionKey: 'runs', items: runs });
 }
 
-module.exports = { buildUsageArchive, describeChatUsage, readUsageArchive, writeUsageArchive };
+module.exports = { buildUsageArchive, describeChatUsage, pickRun, readUsageArchive, writeUsageArchive };

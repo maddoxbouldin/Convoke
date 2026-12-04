@@ -264,9 +264,9 @@ window.convokeVanta = (() => {
     const backgroundHex = hex('vantaBackgroundColor');
     const opacity = preferences.backgroundAnimationOpacity ?? palette.defaultAnimationOpacity;
     layer.style.setProperty('--vanta-effect-opacity', String(opacity / 100));
-    const next = preferences.vantaEnabled === false ? null : {
+    const next = preferences.vantaEnabled === true ? {
       style, colorHex, backgroundHex, color: parseInt(colorHex.slice(1), 16), backgroundColor: parseInt(backgroundHex.slice(1), 16),
-    };
+    } : null;
     if (next?.style !== desired?.style || next?.color !== desired?.color || next?.backgroundColor !== desired?.backgroundColor) {
       desired = next;
       releaseEffect();

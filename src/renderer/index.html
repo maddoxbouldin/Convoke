@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -117,6 +117,7 @@
     <symbol id="i-window-close" viewBox="0 0 16 16"><path d="m3.5 3.5 9 9m0-9-9 9"/></symbol>
   </svg>
   <header class="window-chrome" aria-label="Convoke window">
+    <button class="icon-button window-sidebar-toggle" id="show-sidebar" type="button" title="Show sidebar" aria-label="Show sidebar" aria-controls="sidebar" aria-expanded="false" hidden><svg aria-hidden="true"><use href="#i-sidebar"></use></svg></button>
     <nav class="application-menu" id="application-menu" aria-label="Application menu">
       <div class="application-menu-anchor">
         <button class="application-menu-trigger" id="file-menu-button" type="button" data-application-menu="file" aria-haspopup="menu" aria-expanded="false" aria-controls="file-menu">File</button>
@@ -136,18 +137,8 @@
       <span class="window-computer-status" id="window-computer-status" role="status"></span>
       <button class="window-computer-stop" id="window-computer-stop" type="button" aria-label="Stop Computer Use">Stop</button>
     </div>
-    <div class="window-controls" id="window-controls" role="group" aria-label="Window controls" hidden>
-      <button class="window-control" id="window-minimize" type="button" title="Minimize window" aria-label="Minimize window"><svg aria-hidden="true"><use href="#i-window-minimize"></use></svg></button>
-      <button class="window-control" id="window-maximize" type="button" title="Maximize window" aria-label="Maximize window"><svg aria-hidden="true"><use href="#i-window-maximize"></use></svg></button>
-      <button class="window-control window-control-close" id="window-close" type="button" title="Close window" aria-label="Close window"><svg aria-hidden="true"><use href="#i-window-close"></use></svg></button>
-    </div>
-  </header>
-  <div class="app" id="app">
-    <header class="workspace-header">
-      <div class="workspace-heading">
-        <button class="icon-button show-sidebar" id="show-sidebar" type="button" title="Show sidebar" aria-label="Show sidebar"><svg><use href="#i-sidebar"></use></svg></button>
-      </div>
-      <div class="workspace-header-actions">
+    <div class="window-actions">
+      <div class="window-workspace-actions">
         <button class="outline-button live-room-button" id="live-room-button" type="button" aria-haspopup="dialog" aria-controls="live-room-dialog" hidden><svg aria-hidden="true"><use href="#i-agents"></use></svg><span>Live room</span></button>
         <div class="notification-anchor">
           <button class="icon-button notification-button" id="notification-button" type="button" title="Notifications" aria-label="Notifications" aria-expanded="false" aria-controls="notification-popover">
@@ -159,32 +150,40 @@
           </section>
         </div>
       </div>
-    </header>
-    <aside class="sidebar" id="sidebar" aria-label="Workspace">
-      <div class="sidebar-heading">
-        <div class="brand"><span class="brand-mark" aria-hidden="true"><svg><use href="#i-mark"></use></svg></span><span>Convoke</span></div>
-        <button class="icon-button sidebar-toggle" id="hide-sidebar" type="button" title="Hide sidebar" aria-label="Hide sidebar"><svg><use href="#i-sidebar"></use></svg></button>
+      <div class="window-controls" id="window-controls" role="group" aria-label="Window controls" hidden>
+        <button class="window-control" id="window-minimize" type="button" title="Minimize window" aria-label="Minimize window"><svg aria-hidden="true"><use href="#i-window-minimize"></use></svg></button>
+        <button class="window-control" id="window-maximize" type="button" title="Maximize window" aria-label="Maximize window"><svg aria-hidden="true"><use href="#i-window-maximize"></use></svg></button>
+        <button class="window-control window-control-close" id="window-close" type="button" title="Close window" aria-label="Close window"><svg aria-hidden="true"><use href="#i-window-close"></use></svg></button>
       </div>
-      <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
-      <div class="sidebar-scroll">
-        <section id="pinned-section" aria-labelledby="pinned-title" hidden>
-          <div class="sidebar-section-heading"><h2 id="pinned-title">Pinned chats</h2></div>
-          <div class="sidebar-list" id="pinned-list"></div>
-        </section>
-        <section aria-labelledby="projects-title">
-          <div class="sidebar-section-heading"><h2 id="projects-title">Projects</h2><button class="icon-button compact" id="new-project" type="button" title="Create project" aria-label="Create project"><svg><use href="#i-plus"></use></svg></button></div>
-          <div class="sidebar-list" id="project-list"></div>
-        </section>
-        <section aria-labelledby="chats-title">
-          <div class="sidebar-section-heading">
-            <h2 id="chats-title">Chats</h2>
-            <div class="sidebar-library-actions">
-              <button type="button" class="icon-button compact" id="search-chats" aria-label="Search chats" title="Search chats (Ctrl+Shift+F)"><svg><use href="#i-search"></use></svg></button>
-              <button type="button" class="icon-button compact" id="archived-chats" aria-label="Archived chats" title="Archived chats"><svg><use href="#i-archive"></use></svg></button>
-            </div>
+    </div>
+  </header>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar" aria-label="Workspace">
+      <div class="sidebar-heading"><span>Convoke</span><button class="icon-button" id="hide-sidebar" type="button" title="Hide sidebar" aria-label="Hide sidebar" aria-controls="sidebar" aria-expanded="true"><svg aria-hidden="true"><use href="#i-sidebar"></use></svg></button></div>
+      <div class="sidebar-workbench" id="sidebar-workbench">
+        <div id="workbench-panel-chats">
+          <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
+          <div class="sidebar-scroll">
+            <section id="pinned-section" aria-labelledby="pinned-title" hidden>
+              <div class="sidebar-section-heading"><h2 id="pinned-title">Pinned chats</h2></div>
+              <div class="sidebar-list" id="pinned-list"></div>
+            </section>
+            <section aria-labelledby="projects-title">
+              <div class="sidebar-section-heading"><h2 id="projects-title">Projects</h2><button class="icon-button compact" id="new-project" type="button" title="Create project" aria-label="Create project"><svg><use href="#i-plus"></use></svg></button></div>
+              <div class="sidebar-list" id="project-list"></div>
+            </section>
+            <section aria-labelledby="chats-title">
+              <div class="sidebar-section-heading">
+                <h2 id="chats-title">Chats</h2>
+                <div class="sidebar-library-actions">
+                  <button type="button" class="icon-button compact" id="search-chats" aria-label="Search chats" title="Search chats (Ctrl+Shift+F)"><svg><use href="#i-search"></use></svg></button>
+                  <button type="button" class="icon-button compact" id="archived-chats" aria-label="Archived chats" title="Archived chats"><svg><use href="#i-archive"></use></svg></button>
+                </div>
+              </div>
+              <div class="sidebar-list" id="chat-list"></div>
+            </section>
           </div>
-          <div class="sidebar-list" id="chat-list"></div>
-        </section>
+        </div>
       </div>
       <footer class="sidebar-footer" id="provider-usage-footer"></footer>
       <div class="sidebar-settings"><button type="button" class="icon-button sidebar-settings-button" id="open-settings" aria-label="Settings" aria-pressed="false" title="Settings"><svg aria-hidden="true"><use href="#i-settings"></use></svg></button></div>

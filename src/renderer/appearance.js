@@ -15,8 +15,8 @@ window.convokeAppearance = (() => {
   function apply(next) {
     preferences = next ?? {};
     loaded ||= next != null;
-    const dark = preferences.theme === 'dark' || (!preferences.theme || preferences.theme === 'system') && system.matches;
-    const mode = dark ? 'dark' : 'light';
+    const theme = preferences.theme ?? 'dark';
+    const mode = theme === 'system' ? (system.matches ? 'dark' : 'light') : theme;
     root.dataset.theme = mode;
     const base = palette.presetFor(preferences, mode);
     const colors = palette.forMode(preferences, mode);

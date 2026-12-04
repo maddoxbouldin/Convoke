@@ -1,10 +1,28 @@
 'use strict';
 
 const markdown = (() => {
-  const inlinePattern = /\\(?<escaped>[\\`*_~[\]()])|(?<ticks>`+)(?<code>[^\n]+?)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]*)\](?<linkOpen>\\?\()(?:\\?<(?<angle>[^>\n]+?)\\?>|(?<target>[^)\n]+?))\\?\)|(?<emphasis>\*\*|__|~~|\*|_)(?=\S)(?<emphasized>[^\n]+?)\k<emphasis>| {2}\n/g;
+  const inlinePattern = /\\(?<escaped>[\\`*_~[\]()])|(?<ticks>`+)(?<code>[^\n]+?)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]*)\](?<linkOpen>\\?\()(?:\\?<(?<angle>[^>\n]+?)(?<angleEnd>\\?)>|(?<target>[^)\n]+?))(?<linkEnd>\\?)\)|(?<emphasis>\*\*|__|~~|\*|_)(?=\S)(?<emphasized>[^\n]+?)\k<emphasis>| {2}\n/g;
 
   function linkReference(groups) {
-    return (groups.angle ?? groups.target).trim().replace(/\\([.<>()[\]])/g, '$1');
+    const reference = (groups.angle ?? groups.target).trim();
+    const end = groups.angle === undefined ? groups.linkEnd : groups.angleEnd;
+    if (/^\/?[a-z]:(?:\\|$)/i.test(reference) && groups.linkOpen === '(') return reference + end;
+    return reference.replace(/\\([.<>()[\]])/g, '$1');
+  }
+
+  function localLink(reference, label) {
+    const button = element('button', label);
+    button.type = 'button';
+    button.className = 'markdown-local-link';
+    button.dataset.localMarkdownPath = reference;
+    button.title = reference;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    svg.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-file');
+    svg.append(use);
+    button.prepend(svg);
+    return button;
   }
 
   function element(tag, text) {
@@ -28,9 +46,12 @@ const markdown = (() => {
       else if (code !== undefined) fragment.append(element('code', code));
       else if (label !== undefined) {
         const reference = linkReference(match.groups);
-        const preview = media?.(reference, label);
+        const local = !image && label && /^(?:\/?[a-z]:[\\/]|file:\/\/(?:localhost)?\/[a-z]:\/)/i.test(reference)
+          ? localLink(reference, label) : null;
+        const preview = media?.(reference, label, local);
         const external = !image && label && linkOpen === '(' && /^https?:\/\/[^\s]+$/i.test(reference);
         if (preview) fragment.append(preview);
+        else if (local) fragment.append(local);
         else if (external && openExternal) {
           const link = element('a', label);
           link.href = reference;

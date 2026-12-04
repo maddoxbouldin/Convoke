@@ -35,7 +35,7 @@ window.convokeResponseActivity = (() => {
 
   function timelineType(type) {
     return activityTypes.has(type) || reasoningTypes.has(type) || commentaryTypes.has(type) ||
-      ['text_delta', 'provider_call_started', 'provider_call_finished'].includes(type);
+      ['text_delta', 'provider_call_started', 'provider_call_finished', 'user_question', 'agent_peer_message'].includes(type);
   }
 
   function signature(run, agentId) {
@@ -375,11 +375,15 @@ window.convokeResponseActivity = (() => {
 
   function workLabel(elapsed) {
     if (elapsed == null) return 'Activity';
+    return 'Worked for ' + durationLabel(elapsed);
+  }
+
+  function durationLabel(elapsed) {
     const seconds = Math.floor(elapsed / 1000);
-    if (!seconds) return 'Worked for <1s';
+    if (!seconds) return '<1s';
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor(seconds / 60) % 60;
-    return 'Worked for ' + (hours ? hours + 'h ' : '') + (hours || minutes ? minutes + 'm ' : '') + seconds % 60 + 's';
+    return (hours ? hours + 'h ' : '') + (hours || minutes ? minutes + 'm ' : '') + seconds % 60 + 's';
   }
 
   function correctCommentary(section, text) {
@@ -406,16 +410,54 @@ window.convokeResponseActivity = (() => {
     section.text = text;
   }
 
-  function timeline(run, agentId) {
+  function timelineEntries(run, agentId, steers) {
+    if (!steers.length) return relevant(run, agentId, timelineType);
+    const isReceipt = type => type === 'user_steer_pending' || type === 'user_steered';
+    const entries = relevant(run, agentId, type => timelineType(type) || isReceipt(type));
+    const receipts = new Map();
+    const anchors = new Map();
+    for (const event of entries) {
+      if (event.type === 'user_steered') receipts.set(event.messageId, event);
+      if (event.type === 'user_steer_pending' || event.type === 'user_steered' && event.questionId) anchors.set(event.messageId, event);
+    }
+    const located = new Map();
+    const notes = [];
+    for (const message of steers) {
+      const receipt = receipts.get(message.id);
+      const at = message.createdAt ?? receipt?.at;
+      const note = { type: 'user_steered', message, at, time: timestamp(at) ?? Infinity };
+      const anchor = anchors.get(message.id) ?? (receipt?.at && at === receipt.at ? receipt : null);
+      if (anchor) located.set(anchor, note);
+      else notes.push(note);
+    }
+    notes.sort((left, right) => left.time - right.time);
+    const merged = [];
+    let next = 0;
+    for (const event of entries) {
+      const time = timestamp(event.at);
+      while (next < notes.length && notes[next].time < time) merged.push(notes[next++]);
+      const note = located.get(event);
+      if (note) merged.push(note);
+      else if (!isReceipt(event.type)) merged.push(event);
+    }
+    return merged.concat(notes.slice(next));
+  }
+
+  function timeline(run, agentId, steers = []) {
     const rows = [];
     const actions = new Map();
     const reasoning = new Map();
     const commentary = new Map();
-    const entries = relevant(run, agentId, timelineType);
-    const finishedCalls = new Set((run?.events ?? [])
-      .filter(event => event.type === 'provider_call_finished' && event.callId != null).map(event => event.callId));
+    const entries = timelineEntries(run, agentId, steers);
     let currentCall;
     let legacyReasoning;
+    let activeReasoning;
+    function finishReasoning(section, at) {
+      if (!section || section.finished) return;
+      section.finished = true;
+      const endedAt = timestamp(at);
+      if (section.startedAt !== undefined && endedAt >= section.startedAt) section.elapsed = endedAt - section.startedAt;
+    }
     for (const [index, event] of entries.entries()) {
       const call = event.callId ?? currentCall ?? event.phase ?? '';
       const previous = rows.at(-1);
@@ -423,14 +465,17 @@ window.convokeResponseActivity = (() => {
         const id = event.sectionId == null ? legacyReasoning : JSON.stringify([call, event.sectionId]);
         let section = reasoning.get(id);
         if (event.status === 'completed') {
-          if (section) section.finished = true;
+          finishReasoning(section, event.at);
+          if (section === activeReasoning) activeReasoning = null;
           if (id === legacyReasoning) legacyReasoning = null;
           continue;
         }
         if (!section) {
-          section = { callId: event.callId ?? currentCall, finished: false, hasText: false };
+          finishReasoning(activeReasoning, event.at);
+          section = { id: id ?? 'legacy/' + index, startedAt: timestamp(event.at), finished: false, hasText: false };
+          activeReasoning = section;
           reasoning.set(id ?? 'legacy/' + index, section);
-          if (event.sectionId == null) legacyReasoning = id ?? 'legacy/' + index;
+          legacyReasoning = event.sectionId == null ? id ?? 'legacy/' + index : null;
         }
         const row = previous?.section === section ? previous : { key: 'reasoning/' + index, type: 'reasoning', section, text: '' };
         if (row !== previous) rows.push(row);
@@ -440,17 +485,25 @@ window.convokeResponseActivity = (() => {
         } else if (event.text) row.status = event.text;
         continue;
       }
-      if (legacyReasoning) {
-        reasoning.get(legacyReasoning).finished = true;
-        legacyReasoning = null;
+      if (event.type === 'agent_peer_message') {
+        if (agentId && agentId !== 'lead' && (event.direction === 'sent' || event.direction === 'received') &&
+            typeof event.text === 'string' && event.text.trim()) {
+          rows.push({ key: 'peer/' + (event.id ?? index), type: 'peer', event });
+        }
+        continue;
       }
+      finishReasoning(activeReasoning, event.at);
+      if (activeReasoning && event.type === 'user_steered') reasoning.delete(activeReasoning.id);
+      activeReasoning = null;
+      legacyReasoning = null;
       if (event.type === 'provider_call_started') {
         currentCall = event.callId ?? 'legacy-call/' + index;
       } else if (event.type === 'provider_call_finished') {
-        if (event.callId === currentCall || event.callId == null) {
-          if (currentCall != null) finishedCalls.add(currentCall);
-          currentCall = null;
-        }
+        if (event.callId === currentCall || event.callId == null) currentCall = null;
+      } else if (event.type === 'user_steered') {
+        rows.push({ key: 'steer/' + event.message.id, type: 'steer', message: event.message });
+      } else if (event.type === 'user_question' && event.question?.prompt) {
+        rows.push({ key: 'question/' + event.question.id, type: 'question', question: event.question });
       } else if (event.type === 'text_delta' && event.text) {
         if (previous?.type === 'reply' && previous.call === call) previous.text += event.text;
         else rows.push({ key: 'reply/' + index, type: 'reply', call, text: event.text });
@@ -489,6 +542,7 @@ window.convokeResponseActivity = (() => {
         }
       }
     }
+    if (run?.status !== 'running') finishReasoning(activeReasoning, run?.finishedAt);
     const visibleRows = rows.filter(row => row.type === 'reasoning' ? row.text.trim() || !row.section.hasText :
       row.type !== 'commentary' && row.type !== 'reply' || row.text.trim());
     const worker = agentId != null && agentId !== 'lead';
@@ -500,7 +554,7 @@ window.convokeResponseActivity = (() => {
     const endedAt = (worker ? timestamp(lastCall?.at) : timestamp(run?.finishedAt)) ??
       timestamp(finalEvent?.updatedAt ?? finalEvent?.at) ?? timestamp(run?.finishedAt);
     const elapsed = startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt ? endedAt - startedAt : null;
-    return { rows: visibleRows, finishedCalls, elapsed };
+    return { rows: visibleRows, elapsed };
   }
 
   function reconcileLiveReply(rows, text) {
@@ -572,18 +626,20 @@ window.convokeResponseActivity = (() => {
     return '';
   }
 
-  function reasoningRow(key, row, live, finishedCalls, formatMarkup) {
-    const thinking = live && !row.section.finished && !finishedCalls.has(row.section.callId);
+  function reasoningRow(key, row, live, formatMarkup) {
+    const { finished, elapsed } = row.section;
+    const thinking = live && !finished;
     const text = reasoningText(row);
+    const completedLabel = elapsed >= 1000 ? 'Thought for ' + durationLabel(elapsed) : 'Thought';
     if (!text) {
-      const label = node('p', 'response-thinking-label', 'Thinking');
+      const label = node('p', 'response-thinking-label', thinking ? 'Thinking' : completedLabel);
       if (thinking) {
         label.dataset.active = '';
         label.setAttribute('role', 'status');
       }
       return label;
     }
-    const { details } = disclosure({ key, label: thinking ? 'Reasoning' : 'Reasoned', glyph: 'brain', body: formatMarkup(text) });
+    const { details } = disclosure({ key, label: thinking ? 'Thinking' : completedLabel, glyph: 'brain', body: formatMarkup(text) });
     details.classList.add('response-reasoning');
     if (thinking) details.dataset.thinking = 'true';
     return details;
@@ -633,7 +689,7 @@ window.convokeResponseActivity = (() => {
     computer_activity: ['Used the computer', 'computer'],
   };
 
-  function drawActivityRows(box, rows, { run, key, live, finishedCalls, formatMarkup, openSource }) {
+  function drawActivityRows(box, rows, { run, key, live, formatMarkup, openSource }) {
     let offset = 0;
     while (offset < rows.length) {
       const row = rows[offset];
@@ -641,7 +697,7 @@ window.convokeResponseActivity = (() => {
       const type = row.type;
       let boundary = offset + 1;
       if (type === 'reasoning') {
-        box.append(reasoningRow(rowKey, row, live, finishedCalls, formatMarkup));
+        box.append(reasoningRow(rowKey, row, live, formatMarkup));
       } else {
         while (rows[boundary]?.type === type) boundary++;
         const events = rows.slice(offset, boundary);
@@ -669,8 +725,17 @@ window.convokeResponseActivity = (() => {
     }
   }
 
+  function peerMessage({ direction, peerLabel, text }) {
+    const row = node('div', 'response-peer-message');
+    const heading = node('p', 'response-peer-message-heading');
+    const label = (direction === 'sent' ? 'Message to ' : 'Message from ') + (peerLabel || 'another agent');
+    heading.append(icon('chat'), node('span', '', label));
+    row.append(heading, node('p', 'response-peer-message-text', text));
+    return row;
+  }
+
   function drawRows(box, rows, options) {
-    const { key, live, finishedCalls, formatMarkup, reveal } = options;
+    const { run, key, live, formatMarkup, reveal } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
     const visible = rows.filter(row => row.type !== 'reply' && row.type !== 'commentary' || row.text.trim());
@@ -686,9 +751,24 @@ window.convokeResponseActivity = (() => {
       box.append(details);
     }
     for (const [index, row] of visible.entries()) {
+      if (row.type === 'steer' || row.type === 'question' || row.type === 'peer') {
+        flushActivity(index);
+        if (row.type === 'steer') {
+          const message = window.convokeMessageActions.user({ message: row.message, key: key + '/' + row.key });
+          message.classList.add('response-steer-message');
+          box.append(message);
+        } else if (row.type === 'peer') {
+          box.append(peerMessage(row.event));
+        } else if (!live || run?.pendingQuestion?.id !== row.question.id) {
+          box.append(node('p', 'response-question-prompt', row.question.prompt));
+        }
+        start = index + 1;
+        after = row.key;
+        continue;
+      }
       if (row.type === 'reasoning' && !reasoningText(row)) {
         flushActivity(index);
-        box.append(reasoningRow(key + '/' + row.key, row, live, finishedCalls, formatMarkup));
+        box.append(reasoningRow(key + '/' + row.key, row, live, formatMarkup));
         start = index + 1;
         after = row.key;
         continue;
@@ -708,15 +788,15 @@ window.convokeResponseActivity = (() => {
     return text?.trim() ? text : rows.findLast(row => row.type === 'reply')?.text ?? '';
   }
 
-  function render({ run, agentId, key, live, text, openSource, formatMarkup, formatAnswer = formatMarkup, allAgentChanges = false }) {
+  function render({ run, agentId, key, live, text, steers, openSource, formatMarkup, formatAnswer = formatMarkup, allAgentChanges = false }) {
     const box = node('div', 'response-activities');
     const reveal = window.convokeStreamingText.forTurn(key, live);
     let answer = text;
     if (live || !text?.trim()) {
-      const { rows, finishedCalls } = timeline(run, agentId);
+      const { rows } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
-        drawRows(box, rows, { run, key, live, finishedCalls, formatMarkup, openSource, reveal });
+        drawRows(box, rows, { run, key, live, formatMarkup, openSource, reveal });
       } else answer = finalText(rows, text);
     }
     if (answer?.trim()) box.append(reveal('remainder', formatAnswer(answer)));
@@ -725,13 +805,13 @@ window.convokeResponseActivity = (() => {
     return box.childElementCount ? box : null;
   }
 
-  function historyInfo({ run, agentId, text }) {
-    const { rows, elapsed } = timeline(run, agentId);
+  function historyInfo({ run, agentId, text, steers }) {
+    const { rows, elapsed } = timeline(run, agentId, steers);
     return { hasWork: archiveRows(rows, finalText(rows, text)).length > 0, elapsed };
   }
 
-  function history({ run, agentId, key, text, openSource, formatMarkup }) {
-    const { rows, elapsed } = timeline(run, agentId);
+  function history({ run, agentId, key, text, steers, openSource, formatMarkup }) {
+    const { rows, elapsed } = timeline(run, agentId, steers);
     const work = archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');

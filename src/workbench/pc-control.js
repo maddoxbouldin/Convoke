@@ -1,6 +1,6 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 
 const approvalDuration = 5 * 60_000;
 const actionLimit = 120;
@@ -10,6 +10,7 @@ function createPcControl({ input, overlay, duration = approvalDuration, currentD
   let current;
   let state = null;
   const stoppedTurns = new WeakSet();
+  const preparedApps = new WeakMap();
 
   function identity({ sessionInfo, sessionSignal, desktopTurnSignal = sessionSignal } = {}) {
     if (sessionInfo?.desktopAllowed !== true || !sessionInfo.conversationId || !sessionInfo.runId ||
@@ -97,13 +98,27 @@ function createPcControl({ input, overlay, duration = approvalDuration, currentD
     }
     if (name === 'computer_prepare') {
       if (current) throw new Error('An agent already has Computer Use. Wait for it to finish.');
-      return summary(displayFor(args.display));
+      preparedApps.delete(owner);
+      if (!args.application) return summary(displayFor(args.display));
+      if (context.sessionInfo.desktopPointerOnly === true) throw new Error(movementOnlyError);
+      if (!input.createWindowSession) throw new Error('Application targeting is unavailable on this device.');
+      const windows = input.createWindowSession();
+      const displays = input.listDisplays();
+      const target = windows.resolveApplication({ application: args.application, displays, signal: context.signal ?? owner });
+      const display = displayFor(target.displayId, displays);
+      const token = randomUUID();
+      preparedApps.set(owner, { application: args.application, display, token, target, windows });
+      return { ...summary(display), application: { app: target.app, title: target.title }, targetToken: token };
     }
     if (name === 'computer_start') {
       if (current) throw new Error('An agent already has Computer Use. Wait for it to finish.');
       const display = displayFor(args.display);
       const worker = context.sessionInfo.agentId !== 'lead';
       const pointerOnly = context.sessionInfo.desktopPointerOnly === true;
+      const prepared = preparedApps.get(owner);
+      preparedApps.delete(owner);
+      if (args.application && (pointerOnly || !prepared || prepared.token !== args.targetToken || prepared.application !== args.application ||
+          prepared.display.id !== display.id)) throw new Error('The application target changed. Request Computer Use again.');
       const lease = { owner, turn: context.desktopTurnSignal ?? owner, display, pointerOnly, allowsImages: !pointerOnly && context.supportsDesktopImages === true,
         agentName: worker ? context.sessionInfo.agentLabel || 'Sub-agent' : null, modelName: context.modelName || 'Convoke agent',
         controller: new AbortController(), actions: 0, movements: 0, minimized: 0 };
@@ -114,11 +129,14 @@ function createPcControl({ input, overlay, duration = approvalDuration, currentD
       owner.addEventListener('abort', lease.ended, { once: true });
       try {
         return await exclusive(lease, context, async signal => {
+          const application = args.application && await prepared.windows.activate({ id: prepared.target.id, display, signal });
+          if (application && application.visible !== true) throw new Error('Windows did not restore the selected application. Open its window and retry Computer Use.');
           await overlay.show({ displayId: display.id, agentName: lease.agentName, modelName: lease.modelName, cursor: null });
           signal.throwIfAborted();
           publish(lease, true);
           const number = summary(display);
           return { display: number, coordinateSpace: 'image pixels from the top left', mode: pointerOnly ? 'pointer_only' : 'visual',
+            ...(application && { application, ...(application.focused !== true && { focusNotice: 'Windows did not confirm focus. Inspect the approved display and select the named window before interacting with it.' }) }),
             message: pointerOnly ? 'Pointer movement only. Use the display dimensions for requested coordinates or a movement demonstration.'
               : lease.allowsImages ? 'For a visible UI task, call computer_screenshot now and inspect the image. Each computer_action requires the frameId from a fresh screenshot.'
                 : 'This model cannot receive screenshots. Use the available direct window tools for window management.' };

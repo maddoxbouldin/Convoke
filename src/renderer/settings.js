@@ -319,7 +319,7 @@
     const groupBox = group(host, 'Animated background');
     const form = element('form', 'settings-color-form');
     const { animationStyles, defaultAnimation, defaultAnimationOpacity } = window.convokePalette;
-    const animation = select([['off', 'Off'], ...Object.entries(animationStyles)], defaultAnimation);
+    const animation = select([['off', 'Off'], ...Object.entries(animationStyles)], 'off');
     animation.setAttribute('aria-label', 'Background animation');
     const opacity = Object.assign(element('input', 'settings-animation-opacity-slider'), {
       type: 'range', min: '0', max: '100', step: '1',
@@ -362,7 +362,7 @@
       const changed = colors.some(color => draft[color.key] !== (saved[color.key] || ''));
       const invalid = colors.filter(color => draft[color.key] && !window.convokePalette.isHexColor(draft[color.key]));
       for (const color of colors) color.refresh(defaults[color.key], invalid.includes(color), saving);
-      if (!saving) animation.value = saved.vantaEnabled === false ? 'off' : saved.backgroundAnimation || defaultAnimation;
+      if (!saving) animation.value = saved.vantaEnabled === true ? saved.backgroundAnimation || defaultAnimation : 'off';
       animation.disabled = saving;
       if (!opacityDraft) opacity.value = String(saved.backgroundAnimationOpacity ?? defaultAnimationOpacity);
       opacity.disabled = animation.value === 'off';
@@ -417,7 +417,7 @@
     const system = window.matchMedia('(prefers-color-scheme: dark)');
     const palette = window.convokePalette;
     function getMode() {
-      const theme = preferences.appearance?.theme || 'system';
+      const theme = preferences.appearance?.theme ?? 'dark';
       return theme === 'system' ? (system.matches ? 'dark' : 'light') : theme;
     }
 
@@ -437,7 +437,7 @@
       return control;
     });
     function updateTheme() {
-      for (const control of themeButtons) control.setAttribute('aria-pressed', String(control.dataset.theme === (preferences.appearance?.theme || 'system')));
+      for (const control of themeButtons) control.setAttribute('aria-pressed', String(control.dataset.theme === (preferences.appearance?.theme ?? 'dark')));
     }
     picker.append(...themeButtons);
     updateTheme();

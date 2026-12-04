@@ -14,8 +14,14 @@
 :root[data-vanta-background] {
   --vanta-window-tint: calc(100% - 24% * var(--palette-blend, 1));
   --vanta-panel-tint: calc(100% - 22% * var(--palette-blend, 1));
-  --vanta-window-surface: color-mix(in srgb, var(--window) var(--vanta-window-tint), transparent);
-  --sidebar-surface: color-mix(in srgb, var(--sidebar) var(--vanta-panel-tint), transparent);
+  --vanta-window-surface: color-mix(in srgb, var(--vanta-window-color, var(--window)) var(--vanta-window-tint), transparent);
+  --sidebar-surface: color-mix(in srgb, var(--vanta-sidebar-color, var(--sidebar)) var(--vanta-panel-tint), transparent);
+}
+
+:root[data-theme="dark"][data-vanta-background]:not([data-custom-palette]) {
+  /* The static dark colors already include the tint from the animation's backdrop. */
+  --vanta-window-color: #171818;
+  --vanta-sidebar-color: #1b1c1c;
 }
 
 :root[data-vanta-background] body { isolation: isolate; }

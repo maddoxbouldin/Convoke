@@ -8,7 +8,7 @@ const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 
 const sources = {
-  codex: { homeEnv: 'CODEX_HOME', roots: [['sessions', 3], ['archived_sessions', 0]], records: /"type"\s*:\s*"(?:session_meta|turn_context|task_started|message|user_message|agent_message)"/ },
+  codex: { homeEnv: 'CODEX_HOME', roots: [['sessions', 3], ['archived_sessions', 0]], records: /"type"\s*:\s*"(?:session_meta|turn_context|task_started|task_complete|turn_started|turn_complete|turn_aborted|message|user_message|agent_message)"/ },
   claude: { homeEnv: 'CLAUDE_CONFIG_DIR', roots: [['projects', 1]], records: /"type"\s*:\s*"(?:user|assistant|custom-title|ai-title|summary)"/ },
 };
 const nativeIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -33,8 +33,21 @@ function compact(value, length) {
   return line.length > length ? line.slice(0, length - 1).trimEnd() + '…' : line;
 }
 
+function recordedModel(value) {
+  return typeof value === 'string' && value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? value.trim() || undefined : undefined;
+}
+
+function recordedEffort(value) {
+  const mode = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return /^[a-z0-9_-]{1,48}$/.test(mode) ? mode : undefined;
+}
+
 function idFor(providerId, nativeId) {
   return createHash('sha256').update(providerId + ':' + nativeId.toLowerCase()).digest('hex');
+}
+
+function projectIdFor(providerId, nativeId) {
+  return createHash('sha256').update(JSON.stringify([providerId, 'project', nativeId])).digest('hex');
 }
 
 function historyVersion(file, stat) {
@@ -141,8 +154,16 @@ function claudeMessage(record) {
     record.sourceToolAssistantUUID || record.message?.role !== record.type) return undefined;
   const text = blockText(record.message.content, ['text']);
   if (!text || record.type === 'user' && /^(?:<local-command-(?:caveat|stdout|stderr)>|<command-name>)/.test(text)) return undefined;
-  return { role: record.type, text, createdAt: date(record.timestamp), itemId: record.uuid,
-    ...(record.type === 'assistant' && typeof record.message.model === 'string' && { model: record.message.model.slice(0, 300) }) };
+  const message = { role: record.type, text, createdAt: date(record.timestamp), itemId: record.uuid };
+  if (record.type === 'assistant') {
+    const model = recordedModel(record.message.model);
+    message.apiError = record.isApiErrorMessage === true || model === '<synthetic>';
+    if (model && !message.apiError) {
+      message.model = model;
+      message.reasoningMode = recordedEffort(record.perTurnEffort) ?? recordedEffort(record.effort);
+    }
+  }
+  return message;
 }
 
 function claudeTitle(record) {
@@ -161,6 +182,139 @@ async function codexIndex(home) {
     }
     return index;
   } finally { await handle.close(); }
+}
+
+function absoluteDirectory(value) {
+  return typeof value === 'string' && !value.includes('\0') && path.isAbsolute(value) ? path.resolve(value) : undefined;
+}
+
+function pathKey(directory) {
+  return process.platform === 'win32' ? directory.toLowerCase() : directory;
+}
+
+async function codexProjectDatabase(home) {
+  const entries = await directoryEntries(home).catch(() => []);
+  const files = entries.filter(entry => entry.isFile() && /^state_\d+\.sqlite$/.test(entry.name))
+    .sort((a, b) => Number(b.name.slice(6, -7)) - Number(a.name.slice(6, -7)));
+  for (const file of files) {
+    const filename = path.join(home, file.name);
+    let db;
+    try {
+      const resolved = await fs.realpath(filename);
+      if (path.relative(filename, resolved) !== '' || !isInside(home, resolved)) continue;
+      const { DatabaseSync } = require('node:sqlite');
+      db = new DatabaseSync(resolved, { readOnly: true });
+      db.exec('BEGIN');
+      const projects = db.prepare('SELECT id, name FROM projects ORDER BY position').all();
+      const roots = db.prepare('SELECT project_id, path FROM project_roots ORDER BY position').all();
+      const assignments = db.prepare('SELECT id, project_id FROM threads WHERE project_id IS NOT NULL').all();
+      db.exec('COMMIT');
+      return { projects, roots, assignments };
+    } catch {
+      // Older Codex state databases do not have project tables.
+    } finally { db?.close(); }
+  }
+  return null;
+}
+
+async function codexDesktopState(home) {
+  const opened = await openHistory(path.join(home, '.codex-global-state.json'), home).catch(() => null);
+  if (!opened) return {};
+  const { handle, stat } = opened;
+  try {
+    if (stat.size > maxRecord) return {};
+    return JSON.parse(await handle.readFile('utf8')) || {};
+  } catch { return {}; }
+  finally { await handle.close(); }
+}
+
+async function codexProjects(home) {
+  const [db, state] = await Promise.all([codexProjectDatabase(home), codexDesktopState(home)]);
+  const projects = new Map();
+  function addProject(id, name, roots = []) {
+    if (typeof id !== 'string' || !id || projects.has(id)) return;
+    const directories = roots.map(absoluteDirectory).filter(Boolean);
+    const cwd = directories[0];
+    projects.set(id, { id: projectIdFor('codex', id), name: compact(name, 120) || path.basename(cwd || '') || cwd || 'Codex project',
+      cwd, directories, conversationCount: 0 });
+  }
+
+  const roots = new Map();
+  for (const { project_id, path: directory } of db?.roots || []) {
+    if (!roots.has(project_id)) roots.set(project_id, []);
+    roots.get(project_id).push(directory);
+  }
+  for (const { id, name } of db?.projects || []) addProject(id, name, roots.get(id));
+
+  const owner = state['electron-renderer-content-owner'];
+  const aliases = state['app-server-project-id-by-legacy-project-id-by-host']?.[owner];
+  const projectKey = id => projects.has(id) ? id : projects.has(aliases?.[id]) ? aliases[id] : id;
+  for (const project of Object.values(state['local-projects'] || {})) {
+    if (project && projectKey(project.id) === project.id) {
+      addProject(project.id, project.name, Array.isArray(project.rootPaths) ? project.rootPaths : []);
+    }
+  }
+
+  // Older desktop versions listed registered workspace roots as projects.
+  if (!db) {
+    const setting = name => state['electron-owner-value:' + name + ':' + owner] ?? state[name];
+    const savedRoots = setting('electron-saved-workspace-roots');
+    const labels = setting('electron-workspace-root-labels');
+    for (const raw of Array.isArray(savedRoots) ? savedRoots : []) {
+      const directory = absoluteDirectory(raw);
+      if (!directory || [...projects.values()].some(project => project.directories.some(root => pathKey(root) === pathKey(directory)))) continue;
+      addProject('root:' + pathKey(directory), labels?.[raw], [directory]);
+    }
+  }
+
+  const assigned = new Map((db?.assignments || []).filter(({ id }) => typeof id === 'string')
+    .map(({ id, project_id }) => [id.toLowerCase(), project_id]));
+  const legacyAssignments = new Map(Object.entries(state['thread-project-assignments'] || {}).map(([id, entry]) => [id.toLowerCase(), entry]));
+  const projectlessIds = state['projectless-thread-ids'];
+  const projectless = new Set(Array.isArray(projectlessIds) ? projectlessIds.filter(id => typeof id === 'string').map(id => id.toLowerCase()) : []);
+  return source => {
+    const id = source.nativeId.toLowerCase();
+    if (assigned.has(id)) return projects.get(assigned.get(id));
+    if (projectless.has(id)) return undefined;
+    const legacy = legacyAssignments.get(id);
+    if (legacy) return legacy.projectKind === 'local' ? projects.get(projectKey(legacy.projectId)) : undefined;
+    if (db || !source.cwd) return undefined;
+
+    let best;
+    let depth = -1;
+    for (const project of projects.values()) {
+      for (const root of project.directories) {
+        if (root.length < depth || !isInside(root, source.cwd)) continue;
+        if (root.length > depth) {
+          depth = root.length;
+          best = project;
+        } else if (best !== project) best = undefined;
+      }
+    }
+    return best;
+  };
+}
+
+function claudeProjects(home) {
+  const root = path.join(home, 'projects');
+  const projects = new Map();
+  return source => {
+    const parts = path.relative(root, source.file).split(path.sep);
+    if (parts.length !== 2 || parts[0] === '..') return undefined;
+    const bucket = parts[0];
+    const key = pathKey(path.join(root, bucket));
+    let project = projects.get(key);
+    if (!project) {
+      project = { id: projectIdFor('claude', key), name: bucket, conversationCount: 0 };
+      projects.set(key, project);
+    }
+    const cwd = absoluteDirectory(source.cwd);
+    if (cwd && (!project.cwd || pathKey(cwd.replace(/[^a-z\d-]/gi, '-')) === pathKey(bucket))) {
+      project.cwd = cwd;
+      project.name = path.basename(cwd) || cwd;
+    }
+    return project;
+  };
 }
 
 function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
@@ -250,15 +404,20 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     const source = sources[providerId];
     const home = await providerHome(providerId);
     const found = new Map();
+    const projects = new Map();
     let skipped = 0;
-    if (!home) { catalog.set(providerId, found); return { conversations: [], skipped }; }
+    if (!home) {
+      catalog.set(providerId, found);
+      return { conversations: [], projects: [], skipped };
+    }
     const files = [];
     for (const [name, depth] of source.roots) {
       const directory = path.join(home, name);
       const entry = await fs.lstat(directory).catch(error => { if (error.code !== 'ENOENT') throw error; });
       if (entry?.isDirectory()) await collectFiles(directory, depth, files);
     }
-    const index = providerId === 'codex' ? await codexIndex(home) : new Map();
+    const [index, projectFor] = providerId === 'codex' ? await Promise.all([codexIndex(home), codexProjects(home)]) :
+      [new Map(), claudeProjects(home)];
     for (let i = 0; i < files.length; i += 6) {
       const results = await Promise.allSettled(files.slice(i, i + 6).map(file => inspect(providerId, { file, home }, index)));
       for (const result of results) {
@@ -267,10 +426,19 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
         if (row && (!found.has(row.id) || found.get(row.id).updatedAt < row.updatedAt)) found.set(row.id, row);
       }
     }
+    const conversations = [...found.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(row => {
+      const project = projectFor(row);
+      if (project) {
+        project.conversationCount += 1;
+        projects.set(project.id, project);
+        row.providerProjectId = project.id;
+      }
+      const { id, title, preview, updatedAt, providerProjectId } = row;
+      return { id, title, preview, updatedAt, ...(providerProjectId && { providerProjectId }) };
+    });
     catalog.set(providerId, found);
-    const conversations = [...found.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(({ id, title, preview, updatedAt }) => ({ id, title, preview, updatedAt }));
-    return { conversations, skipped };
+    const projectList = [...projects.values()].map(({ id, name, cwd, conversationCount }) => ({ id, name, cwd, conversationCount }));
+    return { conversations, projects: projectList, skipped };
   }
 
   function validate(providerId) {
@@ -290,21 +458,33 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     const messages = [];
     const itemIds = new Set();
     let bytes = 0;
-    let model;
+    let turnSelection;
+    let answered = false;
     try {
       if (stat.ino !== source.inode || stat.dev !== source.device) return null;
       for await (const record of records(handle, { end: stat.size, matcher: sources[providerId].records })) {
         if (providerId === 'codex') {
           if (record.type === 'turn_context') {
-            const selected = record.payload?.model;
-            model = typeof selected === 'string' && selected.length <= 300 ? selected.trim() || undefined : undefined;
-          } else if (record.type === 'event_msg' && record.payload?.type === 'task_started') {
-            model = undefined;
+            const model = recordedModel(record.payload?.model);
+            turnSelection = model ? { model, reasoningMode: recordedEffort(record.payload?.effort) } : undefined;
+            answered = false;
+          } else if (record.type === 'event_msg' && ['task_started', 'task_complete', 'turn_started', 'turn_complete', 'turn_aborted'].includes(record.payload?.type)) {
+            turnSelection = undefined;
+            answered = false;
           }
         }
         const message = providerId === 'codex' ? codexMessage(record) : claudeMessage(record);
         if (!message || message.itemId && itemIds.has(message.itemId)) continue;
-        if (providerId === 'codex' && message.role === 'assistant' && model) message.model = model;
+        if (providerId === 'codex') {
+          if (message.role === 'assistant') {
+            Object.assign(message, turnSelection);
+            answered = true;
+          } else if (answered) {
+            // Older rollouts may omit task boundaries between visible turns.
+            turnSelection = undefined;
+            answered = false;
+          }
+        }
         if (message.itemId) itemIds.add(message.itemId);
         const size = Buffer.byteLength(message.text);
         if (size > maxMessageBytes || (bytes += size) > maxTranscriptBytes) return null;
@@ -312,17 +492,29 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
       }
     } finally { await handle.close(); }
     const recordedRoles = new Set(messages.filter(message => !message.fallback).map(message => message.role));
-    const transcript = messages.filter(message => !message.fallback || !recordedRoles.has(message.role))
-      .map(({ role, text, createdAt, model, itemId }) => ({ role, text, createdAt: createdAt || source.createdAt, model,
+    const visible = messages.filter(message => !message.fallback || !recordedRoles.has(message.role));
+    const transcript = visible.map(({ role, text, createdAt, model, reasoningMode, itemId }) =>
+      ({ role, text, createdAt: createdAt || source.createdAt, model, ...(reasoningMode && { reasoningMode }),
         ...(retainNativeIds && { itemId }) }));
     if (!(retainNativeIds && source.forkedFrom) && !transcript.some(message => message.role === 'user')) return null;
+    const latest = visible.findLast(message => message.role === 'assistant' && !message.apiError);
     return { id: source.id, title: source.title, createdAt: source.createdAt, updatedAt: source.updatedAt, messages: transcript, bytes,
+      ...(latest?.model && { model: latest.model, ...(latest.reasoningMode && { reasoningMode: latest.reasoningMode }) }),
       ...(includeVersion && { version: historyVersion(source.file, stat) }) };
   }
 
-  async function read(providerId, ids, importedIds, { linkNative = false } = {}) {
+  async function read(providerId, ids, importedIds, { linkNative = false, providerProjectId } = {}) {
     validate(providerId);
-    if (!Array.isArray(ids) || ids.length > maxSelection || ids.some(id => typeof id !== 'string' || !importIdPattern.test(id))) {
+    let project;
+    if (providerProjectId !== undefined) {
+      if (typeof providerProjectId !== 'string' || !importIdPattern.test(providerProjectId)) {
+        throw new Error('Choose a project from the import list.');
+      }
+      const listing = await list(providerId);
+      project = listing.projects.find(item => item.id === providerProjectId);
+      if (!project) throw new Error('This project is no longer available in the provider profile.');
+      ids = listing.conversations.filter(row => row.providerProjectId === providerProjectId).map(row => row.id);
+    } else if (!Array.isArray(ids) || ids.length > maxSelection || ids.some(id => typeof id !== 'string' || !importIdPattern.test(id))) {
       throw new Error('Choose up to ' + maxSelection + ' conversations from the import list.');
     }
     const known = catalog.get(providerId);
@@ -334,12 +526,12 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
       if (importedIds.has(id)) { alreadyImportedIds.push(id); skipped += 1; continue; }
       const row = known?.get(id);
       const item = row && await transcript(providerId, row, { retainNativeIds: linkNative }).catch(() => null);
-      if (!item || bytes + item.bytes > maxBatchBytes) { skipped += 1; continue; }
+      if (!item || !project && bytes + item.bytes > maxBatchBytes) { skipped += 1; continue; }
       bytes += item.bytes;
       conversations.push({ ...item, ...(row.cwd && { cwd: row.cwd }),
         ...(linkNative && { original: { id: row.nativeId, home: row.home, cwd: row.cwd } }) });
     }
-    return { conversations, skipped, alreadyImportedIds };
+    return { conversations, skipped, alreadyImportedIds, ...(project && { project }) };
   }
 
   async function original(providerId, id) {

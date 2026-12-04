@@ -68,15 +68,14 @@
       if (label.textContent !== text) label.textContent = label.title = text;
       const editing = message.id === editingId || message.editing === true;
       const blocked = Boolean(message.sending || editing || pending);
-      const statusText = message.sending || pending === 'steer' ? 'Steering…' : editing ? 'Editing' : pending === 'remove' ? 'Removing…' : '';
+      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…' : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
       row.item.classList.toggle('is-editing', editing);
       const steerRestriction = (blocked || !onSteer) ? 'Steering is unavailable for this message'
         : paused ? 'Resume the queue to steer'
-          : attachmentCount || !message.text?.trim() ? 'Steering supports text-only messages'
-            : !canSteer ? 'Steering requires an active turn' : '';
-      steer.title = steerRestriction || 'Send to the current turn';
+          : !canSteer ? 'Steering requires an active turn' : '';
+      steer.title = steerRestriction || 'Send as soon as the model can accept this message';
       steer.setAttribute('aria-description', steer.title);
       steer.setAttribute('aria-disabled', String(Boolean(steerRestriction)));
       remove.setAttribute('aria-disabled', String(blocked));
@@ -175,5 +174,35 @@
     return { box, render };
   }
 
-  window.convokeFollowUpQueue = { create };
+  function timelineSteers(lane, optimistic = []) {
+    const byRun = new Map();
+    const seen = new Set();
+    const queued = new Set();
+    const pendingIds = new Set();
+    for (const message of lane?.messages ?? []) {
+      seen.add(message.id);
+      const runId = message.runId ?? message.sourceRunId;
+      if (message.followUpMode !== 'steer' || !runId) continue;
+      const rows = byRun.get(runId) ?? [];
+      rows.push(message.steeredAt ? { ...message, createdAt: message.steeredAt } : message);
+      byRun.set(runId, rows);
+    }
+    for (const entry of lane?.queuedMessages ?? []) {
+      queued.add(entry.id);
+      if (entry.sending && !seen.has(entry.id)) pendingIds.add(entry.id);
+    }
+    for (const entry of optimistic) {
+      if (seen.has(entry.id) || queued.has(entry.id) && !entry.fromQueue) continue;
+      pendingIds.add(entry.id);
+    }
+    return { byRun, pendingIds };
+  }
+
+  function steeringStatus() {
+    const status = element('p', 'response-steering-status', 'Steering…');
+    status.setAttribute('role', 'status');
+    return status;
+  }
+
+  window.convokeFollowUpQueue = { create, timelineSteers, steeringStatus };
 })();

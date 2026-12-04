@@ -46,7 +46,7 @@ test('Hub search admits public chat GGUFs with an Ollama manifest and verifies p
         { ...metadata, id: 'Example/Gated', gated: 'auto' }, { ...metadata, id: 'Example/NoTemplate', gguf: {} },
         { ...metadata, id: '../invalid' }, { ...metadata, id: 'Example/Sharded' }]);
     }
-    if (u.pathname === '/v2/Example/Sharded/manifests/Q4_K_M') return new Response(null, { status: 400 });
+    if (u.pathname.startsWith('/v2/Example/Sharded/manifests/')) return new Response(null, { status: 400 });
     assert.equal(u.pathname, '/v2/' + repo + '/manifests/Q4_K_M');
     return Response.json({ layers: [{ mediaType: 'application/vnd.ollama.image.model', size: 123456 }] });
   };
@@ -61,11 +61,48 @@ test('Hub search admits public chat GGUFs with an Ollama manifest and verifies p
   assert.deepEqual(result.models.map(m => m.id), [id]);
   assert.equal(result.models[0].bytes, 123456);
   await assert.rejects(s.pull({ id: 'hf.co/Example/Sharded:Q4_K_M' }), /catalog/);
-  assert.deepEqual(await s.pull({ id }), { id });
+  assert.deepEqual(await s.pull({ id }), { id: id.toLowerCase() });
   offline = true;
   const fallback = await s.browse({ source: 'huggingface', query: 'Fixture' });
   assert.match(fallback.source, /Offline/);
   assert.deepEqual(fallback.models.map(m => m.id), [id]);
+});
+
+test('Hub search accepts pasted model references and verifies available quantizations', async () => {
+  const repo = 'Example/Vision-GGUF';
+  const metadata = { id: repo, private: false, gated: false, pipeline_tag: 'image-text-to-text',
+    gguf: { chat_template: 'template', architecture: 'qwen' } };
+  const requested = [];
+  const service = createLocalModels({ hardware, catalogFetch: async url => {
+    const u = new URL(url);
+    requested.push(u.pathname);
+    if (u.pathname === '/api/models') return Response.json([metadata]);
+    if (u.pathname === '/api/models/' + repo) return Response.json(metadata);
+    if (u.pathname === '/api/models/Example/Private') return new Response(null, { status: 401 });
+    if (u.pathname === '/v2/' + repo + '/manifests/latest' || u.pathname === '/v2/' + repo + '/manifests/IQ3_M') {
+      return Response.json({ layers: [
+        { mediaType: 'application/vnd.ollama.image.model', size: 1000 },
+        { mediaType: 'application/vnd.ollama.image.projector', size: 500 }
+      ] });
+    }
+    return new Response(null, { status: 400 });
+  } });
+
+  const browse = query => service.browse({ source: 'huggingface', query });
+  const result = await browse('Vision');
+  assert.deepEqual(requested, ['/api/models', '/v2/' + repo + '/manifests/Q4_K_M', '/v2/' + repo + '/manifests/latest']);
+  assert.equal(result.models[0].id, 'hf.co/' + repo + ':latest');
+  assert.equal(result.models[0].quantization, 'Hub default');
+  assert.equal(result.models[0].input, 'Text, Image');
+  assert.equal(result.models[0].bytes, 1500);
+
+  requested.length = 0;
+  const explicit = await browse('hf.co/' + repo + ':iq3_m');
+  assert.deepEqual(requested, ['/api/models/' + repo, '/v2/' + repo + '/manifests/IQ3_M']);
+  assert.equal(explicit.models[0].id, 'hf.co/' + repo + ':IQ3_M');
+  assert.equal((await browse('https://huggingface.co/' + repo + '?foo=bar')).models[0].id, result.models[0].id);
+  assert.deepEqual((await browse('https://huggingface.co/Example/Private')).models, []);
+  assert.deepEqual((await browse('hf.co/' + repo + ':nonexistent')).models, []);
 });
 
 test('installed inventory excludes cloud aliases, embedding models and unsupported endpoints', async t => {
@@ -144,13 +181,17 @@ test('a streamed pull reports real layer bytes, verifies the install, and makes 
 
 test('interruption, missing post-pull inventory and cancellation never report an install',async t => {
   const events = [];
-  let pulling, mode = 'truncated';
+  let pulling, verifying, mode = 'truncated';
   const started = new Promise(resolve => { pulling = resolve; });
+  const verification = new Promise(resolve => { verifying = resolve; });
   const s = await fixture(t,(req,res) => {
-    if (req.url.endsWith('/api/tags')) return json(res,{models:[]});
+    if (req.url.endsWith('/api/tags')) {
+      if (mode === 'verifying') return verifying(() => json(res, { models: [{ name: 'gemma3:4b' }] }));
+      return json(res,{models:[]});
+    }
     res.write('{"status":"pulling manifest"}\n');
     if (mode === 'stalled') { pulling(); return; }
-    res.end(mode === 'finished' ? '{"status":"success"}' : '');
+    res.end(mode === 'truncated' ? '' : '{"status":"success"}');
   },{onProgress:e=>events.push(e)});
   const id = 'gemma3:4b';
   await assert.rejects(s.pull({id}),/disconnected/);
@@ -162,6 +203,14 @@ test('interruption, missing post-pull inventory and cancellation never report an
   await assert.rejects(s.pull({id}),/already downloading/);
   assert.equal(s.cancel({id}),true);
   await assert.rejects(pending,/cancelled/);
+  assert.equal(events.at(-1).stage,'cancelled');
+
+  mode = 'verifying';
+  const pendingVerification = s.pull({id});
+  const completeVerification = await verification;
+  assert.equal(s.cancel({id}),true);
+  completeVerification();
+  await assert.rejects(pendingVerification,/cancelled/);
   assert.equal(events.at(-1).stage,'cancelled');
   assert.ok(!events.some(e=>e.stage==='done'));
 });

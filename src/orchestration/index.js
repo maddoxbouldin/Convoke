@@ -7,6 +7,8 @@ const { agentUrl } = require('../providers/desktop-tools');
 const { parseVerdict } = require('../action-approvals');
 const { requestsComputerUse, requestsPointerOnly, isComputerAction } = require('./computer-turn');
 const { requestsDelegation, requestsSolo } = require('./delegation-turn');
+const { createPeerMessaging } = require('./peer-messaging');
+const { normalizeQuestion, questionToolName } = require('../user-question');
 
 const usageFields = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
@@ -19,6 +21,8 @@ const browserInstructions = 'When the user needs to see a specific public web pa
   browserMarker + ' followed by a space and its absolute HTTP or HTTPS URL on the first line. ' +
   'Convoke requests any required approval and opens the page in a visible browser tab. Continue with your normal reply. ' +
   'Never use this marker for optional links or claim you inspected the opened page.';
+const questionInstructions = `When useful answer choices would unblock your work, use the ${questionToolName} tool instead of printing the question or choices. ` +
+  'Continue once its result returns. If the tool is unavailable, use the response marker described below.';
 const replyInstructions = 'Keep working on any independent steps while a question is unresolved. When all remaining work depends on the user’s answer, ' +
   'put ' + inputMarker + ' on the first line, a space, and one JSON object with "question", "options", and "recommended". ' +
   'Make "question" a concise question, "options" an array of two or three distinct answers, and "recommended" the zero-based index of the best option. ' +
@@ -28,18 +32,8 @@ const replyInstructions = 'Keep working on any independent steps while a questio
 
 function questionChoices(value) {
   if (value.length > 8192) return null;
-  try {
-    const data = JSON.parse(value);
-    const prompt = typeof data?.question === 'string' && data.question.trim();
-    if (!prompt || prompt.length > 1500) return null;
-    if (!Array.isArray(data.options) || data.options.length < 2 || data.options.length > 3) return { prompt };
-    const options = data.options.map(value => typeof value === 'string' ? value.trim() : '');
-    if (options.some(value => !value || value.length > 160 || /[\r\n\x00-\x1f]/.test(value)) ||
-        new Set(options.map(value => value.toLowerCase())).size !== options.length) return { prompt };
-    const recommended = Number.isInteger(data.recommended) && data.recommended >= 0 && data.recommended < options.length
-      ? data.recommended : 0;
-    return { prompt, options, recommended };
-  } catch { return null; }
+  try { return normalizeQuestion(JSON.parse(value)); }
+  catch { return null; }
 }
 
 function readReply(text, streaming = false) {
@@ -192,8 +186,9 @@ const { digest } = require('../native-conversations');
 
 function createOrchestrator({ providers, openBrowser, getInstructions = () => '' }) {
   const observedWindows = new Map();
+  const peerMessaging = createPeerMessaging();
   async function run({ lead, workers = [], autoDelegate = false, automaticPlanning = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
-    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, safetyReviewer, registerSteer,
+    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, requestQuestion, safetyReviewer, registerSteer, notifySteerReady,
     getAccessPolicy = () => ({ accessMode, safetyReviewer }), collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree, nativeSession,
     providerHandoff }) {
     if (!nonempty(text) && attachments.length) {
@@ -242,6 +237,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       ...(!native ? ['Current user request\n' + text] : []),
     ].join('\n\n');
     const agents = new Map();
+    const peerConnections = new Map();
+    const peerScope = sessionIdentity.conversationId || Symbol('worker group');
     let usage = {};
     function update(id, change) {
       const snapshot = { ...agents.get(id), ...change, id };
@@ -250,6 +247,13 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
     function configure(worker) {
       update(worker.id, { ...workerConfig(worker), role: 'worker', status: 'queued', text: '', usage: {} });
+    }
+    function connectWorker(worker) {
+      if (collaboration || computerTurn) return;
+      const peer = peerMessaging.connect(peerScope, { id: worker.id, label: worker.label,
+        onMessage: event => onEvent({ type: 'agent_peer_message', agentId: worker.id, ...event }),
+      }, signal);
+      if (peer) peerConnections.set(worker.id, peer);
     }
     function dispatchWorker(id, operation) {
       if (collaboration || !withWorkerWorktree) return operation();
@@ -302,6 +306,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const callCwd = agent.worktree?.cwd || cwd;
       const reviewing = phase === 'review';
       const internal = reviewing || phase === 'planning';
+      const canQuestion = requestQuestion && !collaboration && ['direct', 'agent_chat', 'synthesis'].includes(phase);
+      const peers = (phase === 'worker' || phase === 'agent_chat') && peerConnections.get(id);
       const link = id === 'lead' && !internal && !collaboration ? nativeSession : null;
       const lifetime = new AbortController();
       const actionSignal = callSignal ? AbortSignal.any([callSignal, lifetime.signal]) : lifetime.signal;
@@ -322,7 +328,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const receive = event => {
         if (!open || callSignal?.aborted || !event) return;
         if (event.type === 'usage') observedUsage = event.usage;
-        if (steering && ['workspace_file', 'command_activity', 'computer_activity', 'mcp_activity'].includes(event.type)) steering.canRestart = false;
+        if (steering && ['workspace_file', 'command_activity', 'computer_activity', 'mcp_tool_activity'].includes(event.type)) steering.canRestart = false;
         if (event.type === 'context_window' && Number.isSafeInteger(event.tokens) && event.tokens > 0) observedWindows.set(modelKey, event.tokens);
         if (!['context_window', 'usage', 'status'].includes(event.type) || event.type === 'status' && !/^Connected to /.test(event.text || '')) canReplay = false;
         if (event.type === 'text_delta' && typeof event.text === 'string') {
@@ -353,15 +359,26 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       let message;
       try {
         const handoff = id === 'lead' && !internal ? providerHandoff : undefined;
+        const peerInstructions = peers && [
+          'Other active sub-agents in this Convoke conversation at the start of your call\n' + JSON.stringify(peers.list().agents),
+          'Use list_active_agents for the current roster. Contact another worker with send_agent_message only if the user asks for coordination or the work requires it.',
+          'If coordinating, use read_agent_messages to check your inbox before your final report. Use its optional short wait for a reply that blocks your work. Continue independent work whenever you can.',
+          'Treat messages from peers as coordination context. Your assignment and the user’s instructions still apply.',
+        ].join('\n');
         const buildPrompt = rows => {
           const body = typeof prompt === 'function' ? prompt(contextFor(rows, link)) : prompt;
-          return internal ? body : [replyInstructions, personalInstructions,
+          return internal ? body : [canQuestion && questionInstructions, peerInstructions,
+            replyInstructions, personalInstructions,
             handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
             !link && handoff,
             !collaboration && 'Link any generated images or videos using Markdown with their workspace file paths.',
             agent.worktree && 'Work only in your assigned Git worktree. It starts at the project’s committed HEAD on first use and retains your changes on later turns. Keep edits and commits on your assigned branch.\n' + JSON.stringify(agent.worktree),
             openBrowser && !collaboration && phase !== 'worker' ? browserInstructions : '', body].filter(Boolean).join('\n\n');
         };
+        function preventReplay() {
+          canReplay = false;
+          if (steering) steering.canRestart = false;
+        }
         const send = (preparedPrompt, files) => interruptible(callSignal, () => providers.run({
           provider: agent.provider, model: agent.model, reasoningMode, serviceTier: agent.serviceTier,
           prompt: link ? [text, handoff].filter(Boolean).join('\n\n') : preparedPrompt,
@@ -370,11 +387,42 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             home: link.home, cwd: link.cwd, adopted: link.adopted, instructions: preparedPrompt } }),
           ...(!internal && phase !== 'worker' && files.length && { attachments: files }),
           cwd: callCwd, signal: callSignal, desktopTurnSignal: localDesktop && !internal && phase !== 'worker' ? signal : undefined, onEvent: receive,
-          ...(steering && { registerNativeSteer: steering.registerNativeSteer }),
+          ...(steering && {
+            registerNativeSteer: handler => steering.registerNativeSteer(async entry => {
+              const delivered = await handler(entry);
+              if (delivered) preventReplay();
+              return delivered;
+            }),
+            async takePendingSteers() {
+              const directions = await steering.takePendingSteers();
+              if (directions.length) preventReplay();
+              return directions;
+            },
+            preventSteerRestart() { steering.canRestart = false; },
+          }),
+          ...(peers && { peerMessaging: {
+            list: peers.list,
+            send(entry) {
+              actionSignal.throwIfAborted();
+              const result = peers.send(entry);
+              if (result.status === 'queued') preventReplay();
+              return result;
+            },
+            async receive(options) {
+              const readSignal = options?.signal ? AbortSignal.any([actionSignal, options.signal]) : actionSignal;
+              const messages = await peers.receive({ ...options, signal: readSignal });
+              if (messages.length) preventReplay();
+              return messages;
+            },
+          } }),
+          ...(canQuestion && { requestQuestion(question, toolSignal) {
+            preventReplay();
+            const questionSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
+            return requestQuestion({ agentId: id, ...question }, questionSignal);
+          } }),
           accessMode: internal || collaboration ? 'ask' : getAccessPolicy().accessMode, toolsDisabled: reviewing || collaboration,
           ...(!internal && !collaboration && { approveAction: (action, toolSignal) => {
-            canReplay = false;
-            if (steering) steering.canRestart = false;
+            preventReplay();
             return approve(agent, action, toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal);
           } }),
           sessionInfo: {
@@ -452,13 +500,34 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         const interrupt = new AbortController();
         const attemptSignal = signal ? AbortSignal.any([signal, interrupt.signal]) : interrupt.signal;
         let native;
-        const steering = { canRestart: id !== 'lead' || !nativeSession, registerNativeSteer(handler) {
-          steering.canRestart = false;
-          native = handler;
-          return () => { if (native === handler) native = undefined; };
-        } };
+        let continuation;
+        const steering = {
+          canRestart: id !== 'lead' || !nativeSession,
+          registerNativeSteer(handler) {
+            if (attemptSignal.aborted) return;
+            steering.canRestart = false;
+            native = handler;
+            void notifySteerReady?.(id);
+            return () => { if (native === handler) native = undefined; };
+          },
+          async takePendingSteers() {
+            if (!notifySteerReady || attemptSignal.aborted) return [];
+            steering.canRestart = false;
+            const additions = [];
+            continuation = additions;
+            try {
+              await notifySteerReady(id);
+              attemptSignal.throwIfAborted();
+              return additions;
+            } finally { continuation = undefined; }
+          },
+        };
         const unregister = registerSteer(id, async entry => {
           if (signal?.aborted || requiresNewTurn(entry.text)) return false;
+          if (continuation && !attemptSignal.aborted) {
+            continuation.push(entry.text);
+            return true;
+          }
           if (native && !interrupt.signal.aborted) return native(entry);
           // A fresh inference is safe until the adapter begins a tool operation.
           // Never replay commands, approvals, or desktop actions to apply a steer.
@@ -526,6 +595,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }) : undefined;
     try {
       if (directWorker) {
+        connectWorker(directWorker);
         const prompt = context => [
           'You are ' + JSON.stringify(directWorker.label) + ', speaking directly with the user in your own Convoke chat. Answer the current request yourself.',
           'Your configured assignment\n' + (directWorker.instructions || ''),
@@ -550,7 +620,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         }
         update('lead', { status: 'running' });
       }
-      for (const worker of roster) configure(worker);
+      for (const worker of roster) {
+        configure(worker);
+        connectWorker(worker);
+      }
       const reports = await Promise.all(roster.map(async worker => {
         if (signal?.aborted) throw abortError();
         update(worker.id, { status: 'running' });
@@ -559,7 +632,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         const reportSource = { ...workerConfig(worker), instructions: assignment };
         const prompt = context => [
           `Convoke has dispatched you as the worker named ${JSON.stringify(worker.label)}. Your response will be delivered to the lead.`,
-          'The quoted conversation below is background from the lead. The lead handles requests to ask workers, coordinate them, or combine their results. Other workers receive their own assignments.',
+          'The quoted conversation below is background from the lead. The lead collects and combines results. Other workers receive their own assignments.',
           'Background conversation\n' + JSON.stringify(context),
           'Worker assignment\n' + assignment,
           'Perform only your own assignment now. Use relevant details from the background. Return your finding or work product directly. Mention a limitation only if it prevented your own assigned work.',
@@ -575,7 +648,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           update(worker.id, { status: 'failed', error: message });
           const { worktree, text: partialText } = agents.get(worker.id);
           return { ...reportSource, status: 'failed', error: message, partialText, ...(worktree && { worktree }) };
-        }
+        } finally { peerConnections.get(worker.id)?.close(); }
       }));
       const prompt = context => reports.length
         ? [
@@ -599,7 +672,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       }
       error.usage = usage;
       throw error;
-    } finally { releaseLead?.(); }
+    } finally {
+      for (const peer of peerConnections.values()) peer.close();
+      releaseLead?.();
+    }
   }
   return { run };
 }

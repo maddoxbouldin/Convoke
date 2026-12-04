@@ -56,6 +56,39 @@ test('direct turns use the selected model once and stream the lead response', as
   assert.deepEqual(finish.usage, result.usage);
 });
 
+test('registering native steering wakes pending delivery on the same provider call', async () => {
+  let live;
+  const queued = { id: 'pending', text: 'Keep the examples.' };
+  const delivered = Promise.withResolvers();
+  let pending;
+  const { run, calls } = setup(async ({ preventSteerRestart, registerNativeSteer }) => {
+    preventSteerRestart();
+    assert.equal(await live(queued), false);
+    pending = queued;
+    const release = registerNativeSteer(entry => {
+      delivered.resolve(entry);
+      return true;
+    });
+    assert.equal(await delivered.promise, queued);
+    release();
+    return { text: 'I kept the examples.' };
+  });
+  const result = await run({
+    registerSteer(id, handler) {
+      assert.equal(id, 'lead');
+      live = handler;
+      return () => { if (live === handler) live = undefined; };
+    },
+    async notifySteerReady(id) {
+      assert.equal(id, 'lead');
+      if (pending && await live(pending)) pending = undefined;
+    },
+  });
+  assert.equal(result.text, 'I kept the examples.');
+  assert.equal(calls.length, 1);
+  assert.equal(pending, undefined);
+});
+
 test('text-only collaboration skips worker worktree allocation in delegated and direct chats', async () => {
   const { calls, run } = setup(() => ({ text: 'Done' }));
   let allocations = 0;
@@ -64,7 +97,79 @@ test('text-only collaboration skips worker worktree allocation in delegated and 
   await run({ ...options, directWorker: worker });
   assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['worker', 'synthesis', 'agent_chat']);
   assert.equal(allocations, 0);
-  assert.ok(calls.every(call => call.toolsDisabled && call.approveAction === undefined));
+  assert.ok(calls.every(call => call.toolsDisabled && call.approveAction === undefined && call.peerMessaging === undefined));
+});
+
+test('parallel sub-agents can discover siblings and exchange messages during their existing calls', { timeout: 3000 }, async () => {
+  const checker = { ...worker, id: 'checker', label: 'Checker' };
+  const { calls, events, run } = setup(async ({ peerMessaging, prompt, sessionInfo }) => {
+    if (sessionInfo.agentId === worker.id) {
+      assert.match(prompt, /Contact another worker .* only if the user asks for coordination or the work requires it/);
+      assert.deepEqual(peerMessaging.list(), { agents: [{ id: checker.id, label: checker.label, status: 'running' }], unread: 0 });
+      assert.equal(peerMessaging.send({ agentId: worker.id, message: 'Self' }).status, 'unavailable');
+      assert.equal(peerMessaging.send({ agentId: 'lead', message: 'Lead' }).status, 'unavailable');
+      assert.equal(peerMessaging.send({ agentId: checker.id, message: 'Which heading did you check?' }).status, 'queued');
+      const [answer] = await peerMessaging.receive({ waitSeconds: 1 });
+      assert.equal(answer?.from, checker.id);
+      assert.equal(answer.message, 'I checked the introduction.');
+      return { text: 'Used peer finding.' };
+    }
+    if (sessionInfo.agentId === checker.id) {
+      const [incoming] = await peerMessaging.receive({ waitSeconds: 1 });
+      assert.equal(incoming?.from, worker.id);
+      assert.equal(incoming.message, 'Which heading did you check?');
+      assert.equal(peerMessaging.send({ agentId: worker.id, message: 'I checked the introduction.' }).status, 'queued');
+      assert.deepEqual(await peerMessaging.receive(), []);
+      return { text: 'Sent evidence.' };
+    }
+    assert.equal(peerMessaging, undefined);
+    assert.match(prompt, /Used peer finding/);
+    assert.match(prompt, /Sent evidence/);
+    return { text: 'Reconciled reports.' };
+  });
+  const result = await run({ workers: [worker, checker] });
+  assert.equal(result.text, 'Reconciled reports.');
+  assert.equal(calls.length, 3);
+  const messages = events.filter(event => event.type === 'agent_peer_message');
+  assert.deepEqual(messages.map(({ agentId, direction, peerId }) => [agentId, direction, peerId]), [
+    [worker.id, 'sent', checker.id], [checker.id, 'received', worker.id],
+    [checker.id, 'sent', worker.id], [worker.id, 'received', checker.id],
+  ]);
+  assert.equal(messages[0].id, messages[1].id);
+  assert.notEqual(messages[0].id, messages[2].id);
+  assert.deepEqual(calls[0].peerMessaging.list(), { agents: [], unread: 0 });
+  assert.throws(() => calls[0].peerMessaging.send({ agentId: checker.id, message: 'After completion' }), { name: 'AbortError' });
+});
+
+test('direct sub-agent chats share peers only with the same private conversation', { timeout: 3000 }, async () => {
+  const checker = { ...worker, id: 'checker', label: 'Checker' };
+  const outsider = { ...worker, id: 'outside', label: 'Outside' };
+  const { promise: ready, resolve: started } = Promise.withResolvers();
+  const { promise: readyToReceive, resolve: confirmReceiver } = Promise.withResolvers();
+  const { calls, run } = setup(async ({ peerMessaging, sessionInfo }) => {
+    if (sessionInfo.agentId === worker.id) {
+      started();
+      const receiver = await readyToReceive;
+      assert.deepEqual(peerMessaging.list().agents.map(agent => agent.id), [checker.id]);
+      assert.equal(peerMessaging.send({ agentId: outsider.id, message: 'Private note' }).status, 'unavailable');
+      assert.equal(peerMessaging.send({ agentId: receiver, message: 'Same conversation' }).status, 'queued');
+      return { text: 'Sent.' };
+    }
+    if (sessionInfo.agentId === checker.id) {
+      confirmReceiver(checker.id);
+      const [entry] = await peerMessaging.receive({ waitSeconds: 1 });
+      return { text: entry?.message || 'No message' };
+    }
+    assert.deepEqual(peerMessaging.list(), { agents: [], unread: 0 });
+    assert.equal(peerMessaging.send({ agentId: worker.id, message: 'Cross conversation' }).status, 'unavailable');
+    return { text: 'Isolated.' };
+  });
+  const first = run({ directWorker: worker, sessionIdentity: { conversationId: 'shared-private-chat' } });
+  await ready;
+  assert.equal((await run({ directWorker: outsider, sessionIdentity: { conversationId: 'another-chat' } })).text, 'Isolated.');
+  const second = run({ directWorker: checker, sessionIdentity: { conversationId: 'shared-private-chat' } });
+  assert.deepEqual((await Promise.all([first, second])).map(result => result.text), ['Sent.', 'Same conversation']);
+  assert.equal(calls.length, 3);
 });
 
 test('ordinary turns skip planning and delegated turns use less reasoning for the planner only', async () => {
@@ -147,6 +252,7 @@ test('local approvals derive movement-only scope from the current user request a
   await run({ ...options, directWorker: worker, text: 'Move the pointer to (21, 28).' });
   assert.equal(calls.at(-1).sessionInfo.phase, 'agent_chat');
   assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly, true);
+  assert.equal(calls.at(-1).peerMessaging, undefined);
   await run({ text: 'Move the pointer to (21, 28).', desktopAllowed: true, collaboration: true });
   assert.equal(calls.at(-1).sessionInfo.desktopAllowed, false);
   assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly, undefined);

@@ -24,10 +24,10 @@
     const turnViews = new Map();
 
     function renderTurn(key, record, { openSource, formatMarkup }) {
-      const { run, agentId, text } = record;
+      const { run, agentId, text, steers } = record;
       if (!run) return null;
       const activity = window.convokeResponseActivity;
-      const revision = JSON.stringify([run.status, run.finishedAt, run.events?.length, run.events?.at(-1)?.updatedAt]);
+      const revision = JSON.stringify([run.status, run.finishedAt, run.events?.length, run.events?.at(-1)?.updatedAt, steers]);
       const previous = turnViews.get(key);
       const unchanged = previous?.revision === revision && previous.agentId === agentId && previous.text === text;
       const info = unchanged ? previous.info : activity.historyInfo(record);
@@ -55,7 +55,7 @@
       function populate() {
         if (populated) return;
         populated = true;
-        const { body: work } = activity.history({ run, agentId, text, key: key + '/work', openSource, formatMarkup });
+        const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, formatMarkup });
         if (work) body.append(...work.childNodes);
       }
       if (box.open) populate();

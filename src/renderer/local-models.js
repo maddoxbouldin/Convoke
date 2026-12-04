@@ -10,8 +10,11 @@
       <button type="button" class="icon-button" aria-label="Close model finder" data-part="close"><svg><use href="#i-close"></use></svg></button></header>
     <div class="lf-grid">
       <section class="lf-results" aria-label="Search the model library">
-        <label class="lf-library">Model source <select data-part="library"><option value="ollama">Ollama library</option><option value="huggingface">Hugging Face GGUF</option></select></label>
-        <div class="lf-search"><svg><use href="#i-search"></use></svg><input data-part="search" type="search" aria-label="Search local models" placeholder="Search models, families, or use cases" autocomplete="off"></div>
+        <div class="lf-library" role="group" aria-label="Model source">
+          <button type="button" data-part="ollama" aria-pressed="true">Ollama library</button>
+          <button type="button" data-part="huggingface" aria-pressed="false">Hugging Face</button>
+        </div>
+        <div class="lf-search"><svg><use href="#i-search"></use></svg><input data-part="search" type="search" aria-label="Search the Ollama library" placeholder="Search models, families, or use cases" autocomplete="off"></div>
         <div class="lf-filters"><label><input data-part="fits" type="checkbox"> Fits this device</label><span data-part="count" aria-live="polite"></span></div>
         <div class="lf-scroll" data-part="results"></div>
       </section>
@@ -22,7 +25,7 @@
   document.body.appendChild(dialog);
   const el = Object.fromEntries([...dialog.querySelectorAll('[data-part]')].map(node => [node.dataset.part, node]));
   const tasks = new Map();
-  let catalog = null, local = null, selected = '', timer, request = 0, searching = false;
+  let source = 'ollama', catalog = null, local = null, selected = '', timer, request = 0, searching = false, searchError = '';
 
   function node(tag, cls, text) {
     const element = document.createElement(tag);
@@ -47,8 +50,14 @@
       'deepseek-r1': 'DeepSeek R1', 'mistral-small3.2': 'Mistral Small 3.2', 'gpt-oss': 'GPT-OSS', 'phi4-mini': 'Phi-4 Mini' })[family] || family;
   }
   const current = () => catalog?.models.find(m => m.id === selected);
-  const isInstalled = id => local?.models.some(m => m.id === id || (id.endsWith(':latest') && m.id === id.slice(0,-7))
-    || (id.startsWith('hf.co/') && m.id.toLowerCase() === id.toLowerCase()));
+  function isInstalled(id) {
+    if (!local) return false;
+    if (id.startsWith('hf.co/')) {
+      const key = id.toLowerCase().replace(/:latest$/, '');
+      return local.models.some(m => m.id.toLowerCase().replace(/:latest$/, '') === key);
+    }
+    return local.models.some(m => m.id === id || (id.endsWith(':latest') && m.id === id.slice(0, -7)));
+  }
   async function select(id) {
     selected = id;
     renderList();
@@ -57,7 +66,7 @@
     const sourceCatalog = catalog;
     if (!m || m.repo || (m.arch && m.parameters && m.quantization)) return;
     try {
-      const { model } = await api.localBrowse({ detail: id, source: el.library.value });
+      const { model } = await api.localBrowse({ detail: id, source });
       if (catalog !== sourceCatalog || !model) return;
       Object.assign(m, model);
       if (selected === id) renderDetail();
@@ -66,7 +75,11 @@
   function renderList() {
     const list = el.results;
     list.replaceChildren();
-    if (!catalog) return;
+    if (!catalog || searchError) {
+      el.count.textContent = searching ? 'Searching…' : '';
+      if (searchError) list.append(node('p', 'lf-error', searchError));
+      return;
+    }
     const all = catalog.models.filter(m => !el.fits.checked || m.fit.rank < 2);
     const suggested = el.search.value.trim() ? [] : catalog.recommendations;
     const recommended = suggested.map(id => all.find(m => m.id === id)).filter(Boolean);
@@ -87,13 +100,19 @@
       list.append(node('h3','lf-section-title', el.search.value.trim() ? 'Search results' : 'Browse the catalog'));
       remaining.forEach(row);
     }
-    el.count.textContent = searching ? 'Searching…' : all.length + (all.length === 1 ? ' variant' : ' variants');
-    if (!all.length) list.append(node('p','lf-empty', searching ? 'Searching the library…' : 'No variants match. Try another search or clear the fit filter.'));
+    el.count.textContent = all.length + (all.length === 1 ? ' variant' : ' variants');
+    if (!all.length) {
+      const message = el.fits.checked && catalog.models.length
+        ? 'No variants fit this device. Clear the fit filter to see all results.'
+        : source === 'huggingface' ? 'No compatible GGUF models found. Try a model name or repository ID.'
+          : 'No variants match. Try another search.';
+      list.append(node('p', 'lf-empty', message));
+    }
   }
   function renderDetail() {
     const box = el.detail, m = current();
     box.replaceChildren();
-    if (!m) { box.append(node('p','lf-empty',catalog ? 'Select a model to see its specifications.' : 'Loading the model library…')); return; }
+    if (!m) return;
     const heading = node('div', 'lf-model-heading');
     heading.append(node('h3', '', title(m.family)), node('span', 'lf-variant', m.id.split(':')[1]));
     box.append(heading, node('code','lf-id',m.id), node('p','lf-description',m.description));
@@ -141,13 +160,21 @@
     } catch (err) { report(err.message); }
     finally { el.refresh.disabled = false; }
   }
-  async function search() {
-    const n = ++request, q = el.search.value.trim();
+  function showSearchPending() {
     searching = true;
-    el.count.textContent = 'Searching…';
+    searchError = '';
+    catalog = null;
+    renderList();
+    renderDetail();
+  }
+  async function search() {
+    clearTimeout(timer);
+    if (!dialog.open) return;
+    const n = ++request, query = el.search.value.trim(), library = source;
+    if (!searching) showSearchPending();
     try {
-      const data = await api.localBrowse({ query: q, source: el.library.value });
-      if (n !== request || q !== el.search.value.trim()) return;
+      const data = await api.localBrowse({ query, source: library });
+      if (n !== request || !dialog.open) return;
       searching = false;
       catalog = data;
       for (const task of data.active || []) if (task) tasks.set(task.id,task);
@@ -158,11 +185,13 @@
       el.hardware.title = [hw.cpu, ...hw.gpus.map(card => card.name), gib(hw.freeRam) + ' currently available RAM'].filter(Boolean).join(' · ');
       el.source.textContent = data.source;
       const visible = data.models.filter(m => !el.fits.checked || m.fit.rank < 2);
-      const preferred = q ? visible[0]?.id : data.recommendations.find(id => visible.some(m => m.id === id));
+      const preferred = query ? visible[0]?.id : data.recommendations.find(id => visible.some(m => m.id === id));
       await select(visible.some(m => m.id === selected) ? selected : preferred || visible[0]?.id || '');
     } catch (err) {
-      if (n !== request) return;
-      searching = false; el.count.textContent = ''; el.results.replaceChildren(node('p','lf-error',err.message));
+      if (n !== request || !dialog.open) return;
+      searching = false;
+      searchError = err.message;
+      renderList();
     }
   }
   async function install(id) {
@@ -183,23 +212,34 @@
   el.search.addEventListener('input',() => {
     clearTimeout(timer);
     ++request;
-    searching = true; el.count.textContent = 'Searching…';
+    showSearchPending();
     timer = setTimeout(search,280);
   });
-  el.library.addEventListener('change',() => {
-    clearTimeout(timer);
-    catalog = null; selected = '';
-    el.source.textContent = el.library.selectedOptions[0].textContent;
-    renderList(); renderDetail();
-    void search();
-  });
+  for (const library of ['ollama', 'huggingface']) {
+    el[library].addEventListener('click', () => {
+      if (source === library) return;
+      source = library;
+      selected = '';
+      const huggingFace = source === 'huggingface';
+      el.ollama.setAttribute('aria-pressed', String(!huggingFace));
+      el.huggingface.setAttribute('aria-pressed', String(huggingFace));
+      el.search.setAttribute('aria-label', huggingFace ? 'Search Hugging Face' : 'Search the Ollama library');
+      el.search.placeholder = huggingFace ? 'Search model names or paste a Hub URL' : 'Search models, families, or use cases';
+      el.source.textContent = el[library].textContent;
+      void search();
+    });
+  }
   el.fits.addEventListener('change',() => {
     if (el.fits.checked && current()?.fit.rank >= 2) select(catalog.models.find(m => m.fit.rank < 2)?.id || '');
     else renderList();
   });
   el.close.addEventListener('click',() => dialog.close());
   el.refresh.addEventListener('click',discover);
-  dialog.addEventListener('close',() => { clearTimeout(timer); ++request; });
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    clearTimeout(timer);
+    ++request;
+  });
   window.ConvokeLocalModels = { open() {
     if (!dialog.open) dialog.showModal();
     el.search.focus();

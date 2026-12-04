@@ -38,11 +38,8 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .app { height: 100%; display: grid; grid-template-columns: 248px minmax(0, 1fr); }
 .app.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
 .app.sidebar-collapsed .sidebar { display: none; }
-.sidebar { --sidebar-action-inset: 3px; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--sidebar-surface); border-right: 1px solid var(--border); padding: 0 13px; }
-.sidebar-heading { display: flex; align-items: center; justify-content: space-between; min-height: 60px; padding: 0 var(--sidebar-action-inset) 0 3px; }
-.brand { display: flex; align-items: center; gap: 9px; font-weight: 660; letter-spacing: -.035em; font-size: 17px; }
-.brand-mark { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 8px; background: var(--ink); color: #f6f3ed; }
-.brand-mark svg { width: 17px; height: 17px; stroke-width: 1.45; }
+.sidebar { --sidebar-action-inset: 3px; --sidebar-padding: 13px; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--sidebar-surface); border-right: 1px solid var(--border); padding: 0 var(--sidebar-padding); }
+.sidebar-heading { display: flex; flex: none; align-items: center; justify-content: space-between; min-height: 41px; padding: 6px var(--sidebar-action-inset) 0 3px; font-size: 18px; font-weight: 685; letter-spacing: -.035em; }
 .icon-button { display: inline-grid; place-items: center; width: 33px; height: 33px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--muted); }
 .icon-button:hover { background: var(--hover); color: var(--ink); }
 .icon-button.compact { width: 26px; height: 26px; }
@@ -83,11 +80,7 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .provider-dot.off, .provider-dot.checking { background: #938d82; }
 .provider-dot.checking, .activity-dot.running { animation: pulse 1.5s ease-in-out infinite; }
 .main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.workspace-header { padding: 0 16px; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--sidebar-surface); }
-.workspace-heading, .breadcrumbs { min-width: 0; display: flex; align-items: center; gap: 8px; }
-.show-sidebar { display: none; }
-.sidebar-collapsed .show-sidebar { display: inline-grid; margin-left: -8px; }
-.breadcrumbs { font-size: 13px; }
+.breadcrumbs { min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .breadcrumbs .current-title, .breadcrumbs .crumb-project { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .breadcrumbs .current-title { font-weight: 650; }
 .breadcrumbs .crumb-project { color: var(--muted); max-width: 200px; }
@@ -246,6 +239,16 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .thinking .activity-dot { color: var(--green); }
 .markdown { min-width: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .markdown > * + * { margin-top: 8px; }
+.markdown-local-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: inherit;
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
+.markdown-local-link svg { width: 1em; height: 1em; margin-inline-end: .3em; vertical-align: -.16em; }
 .markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 { line-height: 1.3; }
 .markdown h1 { font-size: 1.45em; }
 .markdown h2 { font-size: 1.3em; }
@@ -300,8 +303,6 @@ dialog::backdrop { background: #29231f52; }
 @media (max-width: 720px) {
   .app, .app.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
   .sidebar { z-index: 8; position: absolute; top: 0; left: 0; bottom: 0; width: min(245px, 82vw); box-shadow: 10px 0 25px #3a32221e; }
-  .show-sidebar { display: inline-grid; margin-left: -8px; }
-  .workspace-header { padding: 0 12px; }
   .conversation-inner { padding: 18px 14px 12px; }
   .composer-area { padding-left: 10px; padding-right: 10px; }
   .user-bubble { max-width: 88%; }

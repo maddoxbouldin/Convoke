@@ -16,9 +16,9 @@
 
     function restore() {
       if (!history) return;
-      const { draft, caret } = history;
+      const recalled = input.value === history.entries[history.index];
       reset();
-      write(draft, caret);
+      if (recalled) write('', 0);
     }
 
     input.addEventListener('input', reset);
@@ -30,11 +30,11 @@
       const caret = input.selectionStart;
       if (caret !== input.selectionEnd) return;
       if (!history) {
-        if (!older || caret !== 0) return;
+        if (!older || input.value !== '') return;
         const entries = messages().filter(text => typeof text === 'string' && text.trim());
         if (!entries.length) return;
-        history = { entries, index: entries.length, draft: input.value, caret };
-      } else if (caret !== 0 && caret !== input.value.length) {
+        history = { entries, index: entries.length };
+      } else if (input.value !== history.entries[history.index] || caret !== 0 && caret !== input.value.length) {
         return;
       }
 

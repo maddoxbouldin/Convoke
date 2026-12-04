@@ -107,7 +107,7 @@ async function requireIdle(client, id) {
   if (inUse.length) throw new Error('This Copilot chat is open in another client. Close it before continuing in Convoke.');
 }
 
-function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, registerNativeSteer, nativeSession, mcp, toolsDisabled }) {
+function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, registerNativeSteer, preventSteerRestart, nativeSession, mcp, toolsDisabled }) {
   return withClient({ cwd, signal, timeout: 540000 }, async (client, home) => {
     const id = nativeSession && (nativeSession.id ?? randomUUID());
     if (nativeSession && (typeof id !== 'string' || !nativeIdPattern.test(id))) throw new Error('Invalid Copilot session ID.');
@@ -139,8 +139,10 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
     const usage = {};
     let streamed = '';
     let releaseSteer;
+    let finished = false;
     const pending = new Map();
     function sendSteer({ id, text }) {
+      if (finished || signal?.aborted) return false;
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         session.send({ prompt: text, mode: 'immediate', clientTurnId: id }).catch(error => {
@@ -150,13 +152,17 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
       });
     }
     session.on(event => {
+      if (event.type === 'session.idle' && !event.agentId) {
+        finished = true;
+        releaseSteer?.();
+      }
       if (event.type === 'user.message' && !event.agentId) {
         const receipt = pending.get(event.data.clientTurnId);
         if (receipt) {
           pending.delete(event.data.clientTurnId);
           if (event.data.delivery === 'steering') receipt.resolve(true);
           else receipt.reject(new Error('Copilot could not confirm delivery to the active turn.'));
-        } else if (!releaseSteer) releaseSteer = registerNativeSteer?.(sendSteer);
+        } else if (!finished && !releaseSteer) releaseSteer = registerNativeSteer?.(sendSteer);
       }
       if (event.type === 'assistant.message_delta' && typeof event.data.deltaContent === 'string') {
         streamed += event.data.deltaContent;
@@ -176,6 +182,7 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
         if (nativeSession.id) await requireIdle(client, id);
         await onEvent({ type: 'native_session', sessionId: id, home, cwd });
       }
+      preventSteerRestart?.();
       const reply = await session.sendAndWait({ prompt, ...(nativeSession?.messageId && { clientTurnId: nativeSession.messageId }) }, 520000);
       const text = reply?.data.content || streamed;
       if (!text) throw new Error('Copilot did not return a response.');

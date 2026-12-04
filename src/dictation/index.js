@@ -44,6 +44,7 @@ function recognize(runtime, audio, signal) {
 }
 
 function createTranscriber() {
+  const active = new Map();
   let preparing;
   function prepare() {
     if (!preparing) {
@@ -54,15 +55,36 @@ function createTranscriber() {
     }
     return preparing;
   }
-  async function transcribe(wav, { signal } = {}) {
-    signal?.throwIfAborted();
-    const audio = readWav(wav);
-    if (!audio.bytes) return { text: '' };
-    const runtime = await prepare();
-    signal?.throwIfAborted();
-    return recognize(runtime, audio, signal);
+  async function transcribe(wav, { requestId, signal } = {}) {
+    const controller = requestId === undefined ? null : new AbortController();
+    if (controller) {
+      if (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(requestId) || active.has(requestId)) {
+        throw new Error('Invalid dictation request.');
+      }
+      if (active.size >= 4) throw new Error('Wait for the current dictation to finish.');
+      active.set(requestId, controller);
+      signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    }
+    try {
+      signal?.throwIfAborted();
+      const audio = readWav(wav);
+      if (!audio.bytes) return { text: '' };
+      const runtime = await prepare();
+      signal?.throwIfAborted();
+      return await recognize(runtime, audio, signal);
+    } finally {
+      if (controller) active.delete(requestId);
+    }
   }
-  return { transcribe, prepare };
+
+  function cancel(requestId) {
+    active.get(requestId)?.abort();
+  }
+
+  function cancelAll() {
+    for (const controller of active.values()) controller.abort();
+  }
+  return { transcribe, prepare, cancel, cancelAll };
 }
 
 module.exports = { createTranscriber };

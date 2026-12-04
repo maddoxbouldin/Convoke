@@ -10,9 +10,14 @@ function addUsage(total, usage) {
   }
 }
 
+function userInstructions(values) {
+  return values.length ? '\n\nAdditional user instructions, in order\n' + JSON.stringify(values) : '';
+}
+
 // Text-only provider connections retain their own authentication, model
 // selection, stream parser and usage reporting on every continuation.
-async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDesktopImages = false, native = false }) {
+async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDesktopImages = false, native = false,
+  takePendingSteers, preventSteerRestart }) {
   const instructions = [
     'Convoke provides MCP tools through the following response protocol.',
     'When you need one, reply with ' + marker + ' on the first line and exactly one JSON object on the following lines.',
@@ -22,11 +27,15 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
     JSON.stringify(mcp.tools),
   ].join('\n');
   const messages = [];
+  const directions = [];
   const usage = {};
   const maxCalls = mcp.tools.some(tool => tool.name === 'computer_start') ? 32 : 8;
   let nextImage;
   for (let attempt = 0; attempt <= maxCalls; attempt++) {
     signal?.throwIfAborted();
+    const additions = attempt && takePendingSteers ? await takePendingSteers() : [];
+    signal?.throwIfAborted();
+    directions.push(...additions);
     let output = '';
     let forwarding = false;
     const receive = event => {
@@ -43,9 +52,9 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
     let result;
     try {
       if (native) {
-        const input = messages.length ? nativeToolResult + '\n' + JSON.stringify(messages.at(-1)) + imageNote : prompt;
+        const input = messages.length ? nativeToolResult + '\n' + JSON.stringify(messages.at(-1)) + imageNote + userInstructions(additions) : prompt;
         result = await run(input, receive, nextImage, instructions);
-      } else result = await run([instructions, prompt + transcript + imageNote].join('\n\n'), receive, nextImage);
+      } else result = await run([instructions, prompt + userInstructions(directions) + transcript + imageNote].join('\n\n'), receive, nextImage);
     }
     catch (error) { addUsage(usage, error.usage); error.usage = usage; throw error; }
     nextImage = undefined;
@@ -57,6 +66,7 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
       return { ...result, text, usage };
     }
     if (attempt === maxCalls) throw Object.assign(new Error('The model reached the MCP call limit for this response.'), { usage });
+    preventSteerRestart?.();
     let request;
     let value;
     try {
