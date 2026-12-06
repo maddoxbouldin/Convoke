@@ -255,8 +255,7 @@ window.convokeAgentTabs = (() => {
     return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
   }
 
-  function dropIndex(x, y) {
-    const area = paneArea.getBoundingClientRect();
+  function dropIndex(x, y, area = paneArea.getBoundingClientRect()) {
     if (!containsPoint(area, x, y)) return -1;
     return Math.floor((x - area.left) * positions.length / area.width);
   }
@@ -343,21 +342,22 @@ window.convokeAgentTabs = (() => {
   }
 
   function showDrag(x, y, scroll = true) {
-    const returnTarget = tabs.get(drag.id)?.tool ? window.convokeWorkbench?.previewReturn(true, x, y) ?? null : null;
-    const rail = tabList.getBoundingClientRect();
-    const onRail = returnTarget === null && containsPoint(rail, x, y);
-    const target = onRail || returnTarget !== null ? -1 : dropIndex(x, y);
-    const left = onRail ? rail.left : 0;
-    const right = onRail ? rail.right : window.innerWidth;
-    const ghostX = Math.max(left, Math.min(x - drag.offsetX, right - drag.width));
-    const ghostY = onRail ? rail.top + drag.railOffsetY : y - drag.offsetY;
-    const orderIndex = onRail ? tabIndexAt(x, rail, drag.id) : -1;
+    const { rail, area } = drag.bounds ??= {
+      rail: tabList.getBoundingClientRect(), area: paneArea.getBoundingClientRect(),
+    };
+    const inRail = containsPoint(rail, x, y);
+    const orderIndex = inRail ? tabIndexAt(x, rail, drag.id) : -1;
+    const ghostX = inRail ? Math.max(rail.left, Math.min(x - drag.offsetX, rail.right - drag.width)) : x - drag.offsetX;
+    const ghostY = inRail ? rail.top + drag.railOffsetY : y - drag.offsetY;
     if (ghostX !== drag.ghostX || ghostY !== drag.ghostY) {
       drag.ghostX = ghostX;
       drag.ghostY = ghostY;
       drag.ghost.style.transform = 'translate3d(' + ghostX + 'px, ' + ghostY + 'px, 0)';
     }
-    previewTabOrder(orderIndex, onRail ? tabTrack : null);
+    const returnTarget = tabs.get(drag.id)?.tool ? window.convokeWorkbench?.previewReturn(true, x, y) ?? null : null;
+    const onRail = returnTarget === null && inRail;
+    const target = onRail || returnTarget !== null ? -1 : dropIndex(x, y, area);
+    previewTabOrder(onRail ? orderIndex : -1, onRail ? tabTrack : null);
     updateDragTarget(target);
 
     cancelAnimationFrame(drag.scrollFrame);
@@ -371,17 +371,17 @@ window.convokeAgentTabs = (() => {
         if (tabList.scrollLeft !== before) showDrag(x, y);
       });
     }
-    return { returnTarget, orderIndex, target };
+    return drag.lastDrop = { x, y, returnTarget, orderIndex: onRail ? orderIndex : -1, target };
   }
 
   function paintDrag(x, y, scroll) {
     if (!drag.ghost) {
       stopTabSettling();
-      const bounds = drag.button.getBoundingClientRect();
+      const bounds = drag.sourceBounds;
       drag.width = bounds.width;
       drag.offsetX = Math.max(0, Math.min(bounds.width, drag.x - bounds.left));
       drag.offsetY = drag.y - bounds.top;
-      drag.railOffsetY = bounds.top - tabList.getBoundingClientRect().top;
+      drag.railOffsetY = bounds.top - (drag.bounds?.rail ?? tabList.getBoundingClientRect()).top;
       drag.ghost = make('div', drag.button.className + ' chat-tab-ghost');
       drag.ghost.style.width = bounds.width + 'px';
       drag.ghost.append(...[...drag.button.children].map(child => child.cloneNode(true)));
@@ -419,7 +419,9 @@ window.convokeAgentTabs = (() => {
       endDrag();
       return;
     }
-    const { returnTarget, orderIndex, target } = paintDrag(event.clientX, event.clientY, false);
+    const { clientX, clientY } = event;
+    const last = drag.lastDrop;
+    const { returnTarget, orderIndex, target } = last?.x === clientX && last.y === clientY ? last : paintDrag(clientX, clientY, false);
     const { id, button, ghost } = drag;
     if (returnTarget !== null) {
       endDrag();
@@ -443,9 +445,11 @@ window.convokeAgentTabs = (() => {
         if (focused) button.focus({ preventScroll: true });
         announcement.textContent = tabElements.get(id).name.textContent + ' moved to tab ' + (orderIndex + 1) + '.';
       }
-      for (const [tab, left] of previous) {
+      const offsets = [...previous].map(([tab, left]) => {
         const record = tabElements.get(tab);
-        const offset = left - record.button.getBoundingClientRect().left;
+        return [record, left - record.button.getBoundingClientRect().left];
+      });
+      for (const [record, offset] of offsets) {
         if (Math.abs(offset) > 1) {
           record.settle = record.button.animate({ translate: [offset + 'px', '0px'] }, { duration: 150, easing: 'ease-out' });
         }
@@ -474,7 +478,10 @@ window.convokeAgentTabs = (() => {
     button.addEventListener('pointerdown', event => {
       if (!event.isPrimary || event.button !== 0 || drag) return;
       suppressClick = null;
-      drag = { id, button, pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+      drag = { id, button, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+        sourceBounds: button.getBoundingClientRect(), bounds: {
+          rail: tabList.getBoundingClientRect(), area: paneArea.getBoundingClientRect(),
+        } };
       button.setPointerCapture(event.pointerId);
     });
     button.addEventListener('contextmenu', event => {
@@ -605,8 +612,6 @@ window.convokeAgentTabs = (() => {
     description.append(modelText);
     const send = action('Send message', 'arrow-up', 'send-button');
     send.type = 'submit';
-    const stop = action('Stop current turn', 'stop', 'send-button stop-button');
-    stop.hidden = true;
     const mic = make('button', 'dictation-button');
     mic.type = 'button';
     mic.hidden = true;
@@ -616,7 +621,7 @@ window.convokeAgentTabs = (() => {
     const speed = make('span', 'model-speed-control tool-button');
     speed.hidden = true;
     tools.append(addAttachment);
-    actions.append(description, speed, mic, stop, send);
+    actions.append(description, speed, mic, send);
     toolbar.append(tools, actions);
     form.append(editBanner, input, toolbar);
     composerArea.append(error, form);
@@ -625,9 +630,8 @@ window.convokeAgentTabs = (() => {
 
     const key = JSON.stringify([chatKey, id]);
     writeDraft(input, drafts.get(key));
-    const record = { id, key, section, transcript, messages, input, description, modelText, speed, send, stop, mic, error,
+    const record = { id, key, section, transcript, messages, input, description, modelText, speed, send, mic, error,
       addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '', optimisticSteers: new Map() };
-    record.steeringStatus = window.convokeFollowUpQueue.steeringStatus();
     record.work = window.convokeConversationWork.create();
     record.queue = window.convokeFollowUpQueue.create({
       onResume: () => context.onResumeQueue(id),
@@ -693,7 +697,9 @@ window.convokeAgentTabs = (() => {
       },
     });
     cancelEdit.addEventListener('click', () => cancelQueueEdit(record, true));
-    stop.addEventListener('click', () => void cancelMessage(record));
+    send.addEventListener('click', () => {
+      if (send.type === 'button') void cancelMessage(record);
+    });
     return record;
   }
 
@@ -705,8 +711,7 @@ window.convokeAgentTabs = (() => {
     const awaitingReply = run?.pendingQuestion?.agentId === record.id || tab?.lane?.runs?.at(-1)?.status === 'waiting_for_input';
     const queue = busy && context.getFollowUpMode() === 'queue';
     const label = tab?.label || 'sub-agent';
-    const speechReady = record.dictation?.recording || record.dictation?.state === 'transcribing';
-    const hasDraft = Boolean(record.input.value.trim()) || record.attachments.ids().length > 0 || speechReady;
+    const hasDraft = Boolean(record.input.value.trim() || record.attachments.ids().length || record.dictation?.busy);
     const archived = context.conversation?.archived === true;
     record.editBanner.hidden = !edit;
     record.cancelEdit.disabled = Boolean(edit?.saving);
@@ -718,17 +723,16 @@ window.convokeAgentTabs = (() => {
     record.attachments.enabled(!edit && !archived && !record.pending);
     record.attachmentDraft.hidden = Boolean(edit);
     record.addAttachment.hidden = Boolean(edit);
-    record.send.disabled = edit
+    const sendDisabled = edit
       ? archived || edit.claiming || edit.saving || (!record.input.value.trim() && !edit.hasAttachments) || !context.onEditQueue
       : archived || !hasDraft || record.attachments.busy || record.pending || record.dictation?.state === 'requesting' || !context.onSend;
     record.mic.disabled = Boolean(edit) || archived || record.pending || record.dictation?.state === 'transcribing';
     const pendingLabel = record.dictation?.busy ? 'Transcribing and sending…' : 'Sending…';
     const readyLabel = edit ? (edit.saving ? 'Saving queued message…' : 'Save queued message') : context.composerSendLabel(busy);
-    record.send.title = record.pending ? pendingLabel : readyLabel;
-    record.send.setAttribute('aria-label', record.send.title);
-    record.send.setAttribute('aria-busy', String(record.pending || edit?.saving === true));
-    record.stop.hidden = !run;
-    record.stop.disabled = record.cancelling || !context.onCancel;
+    const stopTurn = Boolean(run && !archived && !edit && !hasDraft && !record.pending && !record.attachments.busy);
+    context.updateComposerAction(record.send, { stopTurn, label: record.pending ? pendingLabel : readyLabel,
+      busy: record.pending || edit?.saving === true,
+      disabled: stopTurn ? record.cancelling || !context.onCancel : sendDisabled });
   }
 
   function enableDictation(record) {
@@ -757,8 +761,8 @@ window.convokeAgentTabs = (() => {
     const tab = tabs.get(record.id);
     const lane = tab?.lane;
     if (!lane?.queuedMessages?.length) record.followUpReason = undefined;
-    const { pendingIds } = steering ?? window.convokeFollowUpQueue.timelineSteers(lane, record.optimisticSteers.values());
-    record.queue.render(lane?.queuedMessages?.filter(entry => !pendingIds.has(entry.id)), lane?.queuePaused, record.followUpReason, {
+    const { pending } = steering ?? window.convokeFollowUpQueue.timelineSteers(lane, record.optimisticSteers.values());
+    record.queue.render(lane?.queuedMessages?.filter(entry => !pending.has(entry.id)), lane?.queuePaused, record.followUpReason, {
       canSteer: Boolean(context.onSteerQueue && busyAgent(tab) && !lane?.queuePaused && !context.conversation?.archived),
       editingId: record.queueClaim?.id,
     });
@@ -864,7 +868,7 @@ window.convokeAgentTabs = (() => {
     const tab = tabs.get(record.id);
     const entry = tab?.lane?.queuedMessages?.find(item => item.id === messageId);
     if (entry) {
-      record.optimisticSteers.set(messageId, { id: messageId, fromQueue: true });
+      record.optimisticSteers.set(messageId, { ...entry, fromQueue: true });
       paintAgentPane(record, tab);
       record.transcript.scrollTop = record.transcript.scrollHeight;
     }
@@ -883,12 +887,13 @@ window.convokeAgentTabs = (() => {
     const send = context.onSend;
     const speechReady = voice?.recording || voice?.state === 'transcribing';
     if (context.conversation?.archived || (!record.input.value.trim() && !speechReady && !record.attachments.ids().length) ||
-        record.attachments.busy || record.pending || !send) return;
+        record.attachments.busy || record.pending || voice?.state === 'requesting' || !send) return;
     record.pending = true;
     showPaneError(record, null);
     syncComposer(record);
     let sentDraft;
     let clientMessageId;
+    let finishAttachments;
     try {
       if (voice?.busy) {
         try { await voice.finish(); }
@@ -899,34 +904,41 @@ window.convokeAgentTabs = (() => {
       const text = sentDraft.text.trim();
       const attachmentIds = record.attachments.ids();
       if (!text && !attachmentIds.length) return;
+      finishAttachments = record.attachments.beginSend(attachmentIds);
       record.history.reset();
       record.input.value = '';
       drafts.delete(record.key);
       const tab = tabs.get(record.id);
       if (busyAgent(tab) && followUpMode === 'steer') {
         clientMessageId = crypto.randomUUID();
-        record.optimisticSteers.set(clientMessageId, { id: clientMessageId });
+        record.optimisticSteers.set(clientMessageId, { id: clientMessageId, text, attachmentCount: attachmentIds.length });
         paintAgentPane(record, tab);
         record.transcript.scrollTop = record.transcript.scrollHeight;
       }
       const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode, clientMessageId);
+      finishAttachments(true);
       if (agentPanes.get(record.id) === record) {
         record.followUpReason = followUpResult?.reason;
         refreshQueue(record);
       }
-      window.convokeAttachments.sent(record.key, attachmentIds);
     } catch (error) {
-      if (!record.input.value && sentDraft) {
-        writeDraft(record.input, sentDraft);
+      finishAttachments?.(false);
+      const active = agentPanes.get(record.id);
+      const composer = active?.key === record.key ? active : record;
+      if (sentDraft && !composer.input.value && !drafts.get(record.key)?.text) {
+        writeDraft(composer.input, sentDraft);
         drafts.set(record.key, sentDraft);
       }
-      showPaneError(record, error);
+      showPaneError(composer, error);
     } finally {
       record.pending = false;
       if (clientMessageId) record.optimisticSteers.delete(clientMessageId);
       if (agentPanes.get(record.id) === record) {
         if (clientMessageId && tabs.has(record.id)) paintAgentPane(record, tabs.get(record.id));
         else syncComposer(record);
+      } else {
+        const active = agentPanes.get(record.id);
+        if (active?.key === record.key) syncComposer(active);
       }
     }
   }
@@ -990,10 +1002,11 @@ window.convokeAgentTabs = (() => {
       if (work) article.append(work);
     }
 
-    const activity = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
+    const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
       text, steers, openSource: context.openSource, formatMarkup: context.formatMarkup,
       formatAnswer: text => context.formatReplyMarkup(text,
         { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id }) });
+    heading.before(...leadingSteers);
     if (activity) article.append(activity);
     const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id));
     if (checklist) article.append(checklist);
@@ -1070,7 +1083,7 @@ window.convokeAgentTabs = (() => {
     const messages = lane?.messages ?? [];
     const runs = lane?.runs ?? [];
     const steering = window.convokeFollowUpQueue.timelineSteers(lane, record.optimisticSteers.values());
-    const hasPendingSteer = steering.pendingIds.size > 0;
+    const { pending } = steering;
     record.section.querySelector('.agent-composer-area').hidden = tab.role === 'reviewer';
     const settings = context.conversation?.settings;
     const configured = settings?.workers?.find(worker => worker.id === tab.id);
@@ -1092,7 +1105,7 @@ window.convokeAgentTabs = (() => {
     syncComposer(record);
     refreshQueue(record, steering);
     record.slash.refresh();
-    const signature = JSON.stringify([context.conversation?.archived, tab.label, tab.provider, messages, runs, [...steering.byRun], hasPendingSteer,
+    const signature = JSON.stringify([context.conversation?.archived, tab.label, tab.provider, messages, runs, [...steering.byRun], [...pending.values()],
       reports.map(({ agent, run }) => [agent.status, agent.text, agent.label, agent.provider, agent.model, agent.reasoningMode, agent.usage, agent.instructions, agent.error,
         run.id, run.status, run.error, run.createdAt, run.finishedAt, run.pendingQuestion, window.convokeResponseStatus.label(run, tab.id, agent.status),
         run.events?.filter(event => event.agentId === tab.id)])]);
@@ -1135,13 +1148,15 @@ window.convokeAgentTabs = (() => {
       if (row.model) priorModel = row.model;
       children.push(row.node);
     }
-    if (hasPendingSteer) children.push(record.steeringStatus);
+    for (const entry of pending.values()) {
+      children.push(window.convokeFollowUpQueue.steeringMessage(entry, JSON.stringify([chatKey, tab.id, 'steering', entry.id])));
+    }
     if (!children.length) {
       const empty = make('div', 'agent-conversation-empty');
       empty.append(make('h2', '', tab.label));
       children.push(empty);
     }
-    record.messages.classList.toggle('empty', !rows.length && !hasPendingSteer);
+    record.messages.classList.toggle('empty', !rows.length && !pending.size);
     record.messages.replaceChildren(...children);
     if (shouldFollow) record.transcript.scrollTop = record.transcript.scrollHeight;
   }
@@ -1223,7 +1238,14 @@ window.convokeAgentTabs = (() => {
   }
 
   window.addEventListener('pointermove', moveDrag, true);
-  new ResizeObserver(() => { tabTrack = undefined; }).observe(tabList);
+  function invalidateDragBounds() {
+    tabTrack = undefined;
+    if (drag) { drag.bounds = undefined; drag.lastDrop = undefined; }
+  }
+  const dragResize = new ResizeObserver(invalidateDragBounds);
+  dragResize.observe(tabList);
+  dragResize.observe(paneArea);
+  window.addEventListener('resize', invalidateDragBounds);
   window.addEventListener('pointerup', releaseDrag, true);
   window.addEventListener('pointercancel', cancelPointer, true);
   window.addEventListener('lostpointercapture', event => {

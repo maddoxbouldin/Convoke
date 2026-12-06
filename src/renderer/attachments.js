@@ -2,6 +2,7 @@
 
 window.convokeAttachments = (() => {
   const drafts = new Map();
+  const outgoing = new Map();
   const previews = new Map();
   const imageGroups = new WeakMap();
   const composers = new WeakMap();
@@ -38,6 +39,7 @@ window.convokeAttachments = (() => {
       if (!source || !target.isConnected) return;
       const image = element('img');
       image.alt = attachment.name;
+      image.decoding = 'async';
       image.src = source;
       image.addEventListener('error', () => image.remove(), { once: true });
       target.append(image);
@@ -153,6 +155,11 @@ window.convokeAttachments = (() => {
     let reviewing = false;
 
     function items(draftKey = key()) { return drafts.get(draftKey) ?? []; }
+    function sendPending() { return outgoing.has(key()); }
+    function visibleItems(draftKey = key()) {
+      const pending = outgoing.get(draftKey);
+      return pending ? items(draftKey).filter(file => !pending.has(file.id)) : items(draftKey);
+    }
     function remove(entries, selected) {
       const ids = new Set(entries.map(entry => entry.id));
       const remaining = items(selected).filter(file => !ids.has(file.id));
@@ -185,7 +192,7 @@ window.convokeAttachments = (() => {
     function update() {
       const selected = key();
       if (visibleKey !== selected) reviewing = false;
-      const entries = items(selected);
+      const entries = visibleItems(selected);
       const selections = entries.filter(entry => entry.kind === 'selection');
       if (!selections.length) reviewing = false;
       const next = JSON.stringify(entries.map(entry => entry.id));
@@ -210,13 +217,13 @@ window.convokeAttachments = (() => {
         host.replaceChildren(visible, review);
         visible.scrollLeft = left;
       }
-      button.disabled = !enabled || importing || entries.length >= maxFiles;
+      button.disabled = !enabled || importing || sendPending() || entries.length >= maxFiles;
       button.setAttribute('aria-busy', String(importing));
       for (const control of host.querySelectorAll('.attachment-remove, .attachment-selection-clear')) control.disabled = !enabled || importing;
     }
 
     async function addToDraft(entries, load, size) {
-      if (!enabled || importing) return false;
+      if (!enabled || importing || sendPending()) return false;
       const usedKey = key();
       importing = true;
       update();
@@ -254,13 +261,31 @@ window.convokeAttachments = (() => {
     }
 
     function canAddSelection() {
-      return enabled && !importing && items().length < maxFiles && typeof window.convoke?.stageSelection === 'function';
+      return enabled && !importing && !sendPending() && items().length < maxFiles && typeof window.convoke?.stageSelection === 'function';
     }
 
     async function addSelection(text) {
       if (!canAddSelection() || typeof text !== 'string' || !text.trim()) return false;
       return addToDraft([text], async selectionText => ({ ...await window.convoke.stageSelection({ text: selectionText }), selectionText }),
         value => new TextEncoder().encode(value).length);
+    }
+
+    function beginSend(ids) {
+      if (!ids.length) return () => {};
+      const selected = key();
+      const pending = new Set(ids);
+      outgoing.set(selected, pending);
+      update();
+      return delivered => {
+        if (outgoing.get(selected) !== pending) return;
+        outgoing.delete(selected);
+        if (delivered) {
+          const remaining = items(selected).filter(item => !pending.has(item.id));
+          if (remaining.length) drafts.set(selected, remaining);
+          else drafts.delete(selected);
+        }
+        update();
+      };
     }
 
     if (input.form) composers.set(input.form, { canAddSelection, addSelection });
@@ -279,18 +304,12 @@ window.convokeAttachments = (() => {
       void add(files);
     });
     update();
-    return { update, ids: () => items().map(entry => entry.id), get busy() { return importing; },
+    return { update, beginSend, ids: () => visibleItems().map(entry => entry.id), get busy() { return importing || sendPending(); },
       enabled(value) { enabled = value; update(); } };
   }
 
   function canAddSelection(form) { return composers.get(form)?.canAddSelection() ?? false; }
   function addSelection(form, text) { return composers.get(form)?.addSelection(text) ?? Promise.resolve(false); }
 
-  function sent(key, ids) {
-    const remaining = drafts.get(key)?.filter(item => !ids.includes(item.id));
-    if (remaining?.length) drafts.set(key, remaining);
-    else drafts.delete(key);
-  }
-
-  return { attach, gallery, sent, canAddSelection, addSelection };
+  return { attach, gallery, canAddSelection, addSelection };
 })();

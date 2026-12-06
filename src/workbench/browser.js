@@ -91,7 +91,10 @@ function createBrowsers(notify, getParentWindow) {
   function navigate(conversationId, id, { url, action }) {
     const { group, tab } = lookup(conversationId, id);
     const wc = tab.view.webContents;
-    if (url != null) tab.url = webUrl(url);
+    if (url != null) {
+      tab.url = webUrl(url);
+      group.active = id;
+    }
     else if (!['reload', 'back', 'forward'].includes(action)) throw new Error('Unknown browser navigation action.');
     tab.error = '';
     if (url != null || (action === 'reload' && wc.getURL() !== tab.url)) {
@@ -233,6 +236,7 @@ function createBrowsers(notify, getParentWindow) {
   }
   return {
     list: conversationId => entries(groups.get(conversationId)), open, close, focus, navigate, interact, setViewport,
+    refreshViewport: updatePresentation,
     disposeConversation,
     dispose() {
       partition.removeListener('will-download', denyDownload);

@@ -477,7 +477,9 @@ window.convokeResponseActivity = (() => {
           reasoning.set(id ?? 'legacy/' + index, section);
           legacyReasoning = event.sectionId == null ? id ?? 'legacy/' + index : null;
         }
-        const row = previous?.section === section ? previous : { key: 'reasoning/' + index, type: 'reasoning', section, text: '' };
+        const row = previous?.section === section ? previous : {
+          key: 'reasoning/' + index, type: 'reasoning', section, text: '', provider: event.provider, phase: event.phase,
+        };
         if (row !== previous) rows.push(row);
         if (event.type === 'reasoning_delta') {
           row.text += event.text ?? '';
@@ -618,18 +620,46 @@ window.convokeResponseActivity = (() => {
     return toggle;
   }
 
-  function reasoningText(row) {
-    for (const value of [row.text, row.status]) {
-      const text = value?.trim();
-      if (text && !/^[*_\x60\s]*(?:thinking|reasoning)[.*_\x60…\s]*$/i.test(text)) return text;
+  function readableReasoning(value) {
+    const text = value?.trim();
+    return text && !/^[*_\x60\s]*(?:thinking|reasoning)[.*_\x60…\s]*$/i.test(text) ? text : '';
+  }
+
+  function claudeProgress(rows) {
+    const updates = new Map();
+    const sections = new Set();
+    const maxLength = 320;
+    let sawAction = false;
+    for (const row of rows) {
+      if (row.type === 'commentary') {
+        // Native commentary takes priority when it already introduces the work.
+        if (!sawAction) updates.clear();
+        break;
+      }
+      if (['reply', 'steer', 'question', 'peer'].includes(row.type)) break;
+      if (row.type !== 'reasoning') {
+        sawAction = true;
+        continue;
+      }
+      if (updates.size >= 2 || row.provider !== 'claude' || row.phase === 'planning' ||
+          row.phase === 'review' || sections.has(row.section)) continue;
+      const text = readableReasoning(row.text);
+      if (!/\p{L}/u.test(text)) continue;
+      const paragraph = text.split(/\r?\n[ \t]*\r?\n/, 1)[0];
+      const prefix = paragraph.slice(0, maxLength + 1);
+      const lastSpace = prefix.search(/\s+\S*$/u);
+      const excerpt = prefix.length <= maxLength ? paragraph :
+        prefix.slice(0, lastSpace > maxLength / 2 ? lastSpace : maxLength).replace(/[\uD800-\uDBFF]$/u, '').trimEnd();
+      updates.set(row, excerpt + (excerpt.length < text.length ? '…' : ''));
+      sections.add(row.section);
     }
-    return '';
+    return updates;
   }
 
   function reasoningRow(key, row, live, formatMarkup) {
     const { finished, elapsed } = row.section;
     const thinking = live && !finished;
-    const text = reasoningText(row);
+    const text = readableReasoning(row.text) || readableReasoning(row.status);
     const completedLabel = elapsed >= 1000 ? 'Thought for ' + durationLabel(elapsed) : 'Thought';
     if (!text) {
       const label = node('p', 'response-thinking-label', thinking ? 'Thinking' : completedLabel);
@@ -738,16 +768,30 @@ window.convokeResponseActivity = (() => {
     const { run, key, live, formatMarkup, reveal } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
-    const visible = rows.filter(row => row.type !== 'reply' && row.type !== 'commentary' || row.text.trim());
+    const visible = rows.filter(row => {
+      if (row.type === 'reply' || row.type === 'commentary') return row.text.trim();
+      // The active question is rendered after the activity as an interactive card.
+      return row.type !== 'question' || !live || run?.pendingQuestion?.id !== row.question.id;
+    });
+    const currentThinking = live && visible.findLast(row => row.type === 'reasoning' && !row.section.finished);
+    const progress = live && claudeProgress(visible);
     let start = 0;
     let after = 'start';
     function flushActivity(end) {
       if (start === end) return;
+      const batch = visible.slice(start, end);
       const body = live ? node('div', 'response-activity-branch') : box;
-      drawActivityRows(body, visible.slice(start, end), options);
+      drawActivityRows(body, batch, options);
       if (!live || !body.childElementCount) return;
-      const { details } = disclosure({ key: key + '/activity-after/' + after, label: 'Activity', glyph: 'chart', body });
+      const thinking = currentThinking && batch.includes(currentThinking);
+      const { details, text } = disclosure({ key: key + '/activity-after/' + after,
+        label: thinking ? 'Thinking' : 'Activity', glyph: thinking ? 'brain' : 'chart', body });
       details.classList.add('response-activity-batch');
+      if (thinking) {
+        text.classList.add('response-thinking-label');
+        text.dataset.active = '';
+        text.setAttribute('role', 'status');
+      }
       box.append(details);
     }
     for (const [index, row] of visible.entries()) {
@@ -759,16 +803,19 @@ window.convokeResponseActivity = (() => {
           box.append(message);
         } else if (row.type === 'peer') {
           box.append(peerMessage(row.event));
-        } else if (!live || run?.pendingQuestion?.id !== row.question.id) {
+        } else {
           box.append(node('p', 'response-question-prompt', row.question.prompt));
         }
         start = index + 1;
         after = row.key;
         continue;
       }
-      if (row.type === 'reasoning' && !reasoningText(row)) {
-        flushActivity(index);
-        box.append(reasoningRow(key + '/' + row.key, row, live, formatMarkup));
+      const excerpt = progress && progress.get(row);
+      if (excerpt) {
+        flushActivity(index + 1);
+        const markup = reveal(row.key, formatMarkup(excerpt));
+        markup.classList.add('response-commentary', 'response-reasoning-preview');
+        box.append(markup);
         start = index + 1;
         after = row.key;
         continue;
@@ -790,6 +837,7 @@ window.convokeResponseActivity = (() => {
 
   function render({ run, agentId, key, live, text, steers, openSource, formatMarkup, formatAnswer = formatMarkup, allAgentChanges = false }) {
     const box = node('div', 'response-activities');
+    const leadingSteers = [];
     const reveal = window.convokeStreamingText.forTurn(key, live);
     let answer = text;
     if (live || !text?.trim()) {
@@ -797,12 +845,17 @@ window.convokeResponseActivity = (() => {
       if (live) {
         answer = reconcileLiveReply(rows, text);
         drawRows(box, rows, { run, key, live, formatMarkup, openSource, reveal });
+        // Keep the response heading next to the assistant's first visible activity.
+        while (box.firstElementChild?.classList.contains('response-steer-message')) {
+          leadingSteers.push(box.firstElementChild);
+          box.firstElementChild.remove();
+        }
       } else answer = finalText(rows, text);
     }
     if (answer?.trim()) box.append(reveal('remainder', formatAnswer(answer)));
     const files = !live && fileSummary(key, run, agentId, allAgentChanges);
     if (files) box.append(files);
-    return box.childElementCount ? box : null;
+    return { activity: box.childElementCount ? box : null, leadingSteers };
   }
 
   function historyInfo({ run, agentId, text, steers }) {

@@ -7,6 +7,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { anthropicContent } = require('../attachments');
+const { digest } = require('../native-conversations');
 const { createReasoningFeed } = require('./reasoning');
 const { createChecklistFeed, taskTools } = require('./claude-checklist');
 const { capture, communicate } = require('./process');
@@ -307,6 +308,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   let activeMessage;
   let lastUsageReport;
   let confirmedSession = false;
+  let sentPrompt = prompt;
   function observedUsage() {
     const combined = {};
     for (const raw of calls.values()) {
@@ -379,7 +381,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
         if (!confirmedSession) {
           confirmedSession = true;
           const home = path.resolve(cwd, auth.configDirectory || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
-          onEvent({ type: 'native_session', sessionId, cwd, home });
+          onEvent({ type: 'native_session', sessionId, cwd, home,
+            ...(sentPrompt !== prompt && { inputHash: digest(sentPrompt.trim()) }) });
         }
       }
       onEvent({ type: 'status', text: `Connected to ${msg.model || 'Claude'}.` });
@@ -422,9 +425,15 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     const live = modelCatalog(init).find(m => m.resolvedModel === model);
     if (!live) throw new Error('The selected Claude model is excluded or no longer available. Refresh the model list.');
     if (reasoningMode && !live.reasoningModes.some(m => m.id === reasoningMode)) throw new Error('Claude no longer offers this reasoning mode for the selected model.');
+    // A linked session cannot replay its initial turn. Fold directions sent during
+    // connection setup into the same native user message before the CLI starts it.
+    const directions = sessionId && runOptions.takePendingSteers ? await runOptions.takePendingSteers() : [];
+    signal?.throwIfAborted();
+    if (directions.length) sentPrompt += '\n\nAdditional user instructions, in order\n' + JSON.stringify(directions);
     send({ type: 'user', parent_tool_use_id: null, session_id: sessionId || '',
       ...(runOptions.nativeSession?.messageId && { uuid: runOptions.nativeSession.messageId }),
-      message: { role: 'user', content: anthropicContent(prompt, runOptions.media) } });
+      message: { role: 'user', content: anthropicContent(sentPrompt, runOptions.media) } });
+    if (sessionId) runOptions.deferPendingSteers?.();
     const result = await completed;
     await Promise.all(confirmations);
     const contextWindow = result.modelUsage?.[model]?.contextWindow;

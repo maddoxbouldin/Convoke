@@ -7,7 +7,6 @@
 .response-activities:has(> .markdown) { margin: 0; }
 .response-activities > .markdown:not(:last-child) { margin-bottom: 7px; }
 .response-activities > :not(.markdown) + .markdown { margin-top: 7px; }
-.response-steering-status { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; text-align: end; }
 .streaming-word { animation: stream-word-in var(--stream-word-duration) ease-out var(--stream-word-delay) backwards; }
 @keyframes stream-word-in { from { opacity: .34; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .streaming-word { animation: none; } }
@@ -64,7 +63,8 @@ button.response-activity-toggle { border: 0; background: transparent; }
 .response-activity-toggle[aria-expanded="true"] > .response-activity-caret { rotate: 90deg; }
 .response-reasoning[data-thinking="true"] > .response-activity-toggle .response-activity-label { animation: reasoning-label-pulse 1.15s ease-in-out infinite alternate; }
 @keyframes reasoning-label-pulse { from { opacity: .64; } to { opacity: 1; } }
-.response-thinking-label { width: fit-content; margin: 3px 0; color: var(--muted); font-size: 12px; font-weight: 600; }
+.response-thinking-label { width: fit-content; color: var(--muted); font-size: 12px; font-weight: 600; }
+p.response-thinking-label { margin: 3px 0; }
 .response-thinking-label[data-active] {
   color: transparent;
   background-image: linear-gradient(105deg, var(--muted) 22%, color-mix(in srgb, var(--ink) 78%, var(--muted)) 50%, var(--muted) 78%);

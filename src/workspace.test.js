@@ -615,6 +615,69 @@ test('a provider continuation receives a pending steer without replaying complet
   await workspace.close();
 });
 
+test('linked Claude folds startup steering into its first request and preserves later steering for the next turn', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const setup = gate(), initialized = gate(), sent = gate(), finish = gate();
+  const nativeId = '8399f039-e90f-4a87-8894-a4a5e9ed054b';
+  const earlyId = '4569f466-3638-41b4-9b42-e9c85bef8733';
+  const lateId = '4569f466-3638-41b4-9b42-e9c85bef8734';
+  const providerMessages = [];
+  let initialInput;
+  const { workspace, calls, until } = await open(dataDir, async (input, number) => {
+    let prompt = input.prompt;
+    if (number === 1) {
+      assert.ok(input.nativeSession);
+      setup.release();
+      await initialized.promise;
+      const directions = await input.takePendingSteers();
+      assert.deepEqual(directions, ['Keep the examples.']);
+      prompt += '\n\nAdditional user instructions, in order\n' + JSON.stringify(directions);
+      initialInput = prompt;
+      input.deferPendingSteers();
+    } else {
+      assert.equal(input.nativeSession.id, nativeId);
+    }
+    input.onEvent({ type: 'native_session', sessionId: nativeId, home: dataDir, inputHash: digest(prompt) });
+    providerMessages.push({ role: 'user', text: prompt, createdAt: new Date().toISOString() });
+    if (number === 1) {
+      sent.release();
+      await finish.promise;
+    }
+    const text = 'Reply ' + number;
+    providerMessages.push({ role: 'assistant', text, createdAt: new Date().toISOString() });
+    return { text };
+  }, undefined, catalog, {
+    getNativePreferences: () => ({ nativeSessions: true }),
+    providerImport: { linked: async () => ({ home: dataDir, messages: providerMessages }) },
+  });
+  const first = workspace.sendMessage({ id: null, text: 'Review the draft.', lead: { provider: 'claude', model: 'default' }, autoDelegate: false });
+  const id = first.conversations[0].id;
+  const chat = () => workspace.getState().conversations[0];
+  await setup.promise;
+  workspace.sendMessage({ id, text: 'Keep the examples.', followUpMode: 'steer', clientMessageId: earlyId });
+  assert.equal(chat().queuedMessages[0].sending, true);
+  initialized.release();
+  await sent.promise;
+  assert.equal(chat().runs[0].nativeSession.inputHash, digest(initialInput));
+  assert.deepEqual(chat().runs[0].events.filter(event => event.type === 'user_steered').map(event => event.messageId), [earlyId]);
+  workspace.sendMessage({ id, text: 'Ordinary queued message.', followUpMode: 'queue' });
+  workspace.sendMessage({ id, text: 'Add a summary.', followUpMode: 'steer', clientMessageId: lateId });
+  await until(() => chat().queuedMessages.some(message => message.id === lateId && message.steerDeferred));
+  const deferred = createSessionStore(dataDir).load().conversations[0].queuedMessages.find(message => message.id === lateId);
+  assert.equal(deferred.steerDeferred, true);
+  assert.equal(deferred.sending, undefined);
+  assert.equal(calls.length, 1);
+  finish.release();
+  await until(() => chat().runs.length === 3 && chat().runs[2].finishedAt);
+  await workspace.syncNativeConversation({ id, providerId: 'claude' });
+  assert.deepEqual(chat().messages.map(message => message.text), [
+    'Review the draft.', 'Keep the examples.', 'Reply 1', 'Add a summary.', 'Reply 2', 'Ordinary queued message.', 'Reply 3',
+  ]);
+  assert.equal(chat().messages[3].id, lateId);
+  assert.deepEqual(calls.map(call => call.prompt), ['Review the draft.', 'Add a summary.', 'Ordinary queued message.']);
+  await workspace.close();
+});
+
 test('a pending steer becomes the next turn if the current turn finishes before delivery', { timeout: 5000 }, async t => {
   const ready = gate(), finish = gate();
   const { workspace, calls, until } = await open(tempDir(t), async (input, number) => {
@@ -720,6 +783,77 @@ test('a steer blocked by an approval and a queued attachment survive stopping an
   assert.equal(chat.queuedMessages.length, 0);
   assert.equal(chat.messages.at(-1).text, 'File received');
   await opened.workspace.close();
+});
+
+test('lead and worker queues stay on disk after a process exit and wait for explicit continuation', { timeout: 10000 }, async t => {
+  const dataDir = tempDir(t);
+  const queuedFile = 'A file attached before the process exited.';
+  execFileSync(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    const { createWorkspace } = require('./workspace');
+    const { createSessionStore } = require('./session-store');
+    const { createAttachmentStore } = require('./attachments');
+    const { dataDir, catalog, lead, worker, queuedFile } = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+    async function seed() {
+      const store = createSessionStore(dataDir);
+      const files = createAttachmentStore(dataDir);
+      const attachment = files.stage({ name: 'queued.txt', bytes: Buffer.from(queuedFile) });
+      const attachments = await files.persist([attachment.id]);
+      const workspace = createWorkspace({ dataDir, store, providers: { list: async () => catalog },
+        orchestrator: { run: () => new Promise(() => {}) } });
+      await workspace.refreshProviders();
+      const { activeConversationId: id } = workspace.sendMessage({ id: null, lead, workers: [worker],
+        autoDelegate: false, text: 'Interrupted lead turn' });
+      workspace.sendAgentMessage({ id, agentId: worker.id, text: 'Interrupted worker turn' });
+      workspace.sendMessage({ id, text: 'Queued lead request', attachments, followUpMode: 'queue' });
+      files.sent([attachment.id]);
+      workspace.sendMessage({ id, text: 'Another queued request', followUpMode: 'queue' });
+      workspace.sendAgentMessage({ id, agentId: worker.id, text: 'Queued worker request', followUpMode: 'queue' });
+    }
+
+    // Exit with active turns and without calling workspace.close().
+    seed().then(() => process.exit(0), error => { console.error(error); process.exit(1); });
+  `], { cwd: __dirname, input: JSON.stringify({ dataDir, catalog, lead, worker, queuedFile }), timeout: 5000, windowsHide: true });
+
+  const disk = createSessionStore(dataDir).load();
+  const id = disk.activeConversationId;
+  const original = disk.conversations[0];
+  assert.equal(original.runs[0].status, 'running');
+  assert.equal(original.agentChats[0].runs[0].status, 'running');
+  const { workspace, calls, finished, until } = await open(dataDir, async () => ({ text: 'Done' }));
+  const chat = workspace.exportData({ id }).conversation;
+  const lane = chat.agentChats[0];
+  assert.equal(chat.runs[0].status, 'cancelled');
+  assert.equal(lane.runs[0].status, 'cancelled');
+  assert.match(chat.queuePaused, /Saved locally/);
+  assert.match(lane.queuePaused, /Saved locally/);
+  assert.deepEqual(chat.queuedMessages, original.queuedMessages);
+  assert.deepEqual(lane.queuedMessages, original.agentChats[0].queuedMessages);
+  const attachment = chat.queuedMessages[0].attachments[0];
+  assert.equal(fs.readFileSync(path.join(dataDir, 'Attachments', attachment.id + '.blob'), 'utf8'), queuedFile);
+  assert.equal(calls.length, 0);
+
+  workspace.sendMessage({ id, text: 'Separate request after restarting', workers: [], autoDelegate: false });
+  await finished(id);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(chat.queuedMessages, original.queuedMessages);
+  assert.deepEqual(lane.queuedMessages, original.agentChats[0].queuedMessages);
+
+  workspace.resumeQueue({ id });
+  await until(() => !chat.queuedMessages.length && chat.runs.length === 4 && chat.runs[3].finishedAt);
+  assert.deepEqual(chat.messages.filter(message => message.role === 'user').slice(-2).map(message => message.text),
+    ['Queued lead request', 'Another queued request']);
+  assert.deepEqual(calls[1].attachments, [{ ...attachment, current: true }]);
+  assert.equal(calls.length, 3);
+  assert.equal(lane.queuedMessages.length, 1);
+
+  workspace.resumeQueue({ id, agentId: worker.id });
+  await until(() => lane.runs[1]?.finishedAt);
+  assert.equal(lane.messages.at(-2).text, 'Queued worker request');
+  assert.equal(calls.length, 4);
+  assert.equal(lane.queuedMessages.length, 0);
+  await workspace.close();
 });
 
 test('a lead queue edit holds the head across turn completion and saves text in place with attachments', { timeout: 5000 }, async t => {
@@ -2092,6 +2226,54 @@ test('automatic titles use a short fallback and preserve a manual rename while t
   await finished(id);
   assert.equal(chat.title, 'Custom title');
   await workspace.close();
+});
+
+test('Claude and Codex save a topic before their first provider call without a separate naming request', { timeout: 5000 }, async t => {
+  const answer = gate();
+  const { workspace, calls, finished } = await open(tempDir(t), () => answer.promise, undefined, catalog,
+    { getNativePreferences: () => ({ nativeSessions: true }) });
+  const ids = [];
+  for (const provider of ['claude', 'codex']) {
+    workspace.selectConversation({ id: null });
+    const state = workspace.sendMessage({
+      id: null, lead: { provider, model: 'default' },
+      text: '~~~js\nconst frame = 20;\n~~~\n???\nOkay, could you please review the tower camera cuts? Check their timing too.',
+    });
+    ids.push(state.activeConversationId);
+    assert.equal(state.conversations[0].title, 'Review the tower camera cuts');
+    assert.equal(state.conversations[0].runs[0].status, 'running');
+  }
+  answer.release({ text: 'A response' });
+  await Promise.all(ids.map(finished));
+  assert.deepEqual(calls.map(call => [call.provider, call.nativeSession?.title]), [
+    ['claude', 'Review the tower camera cuts'], ['codex', 'Review the tower camera cuts'],
+  ]);
+  await workspace.close();
+});
+
+test('an attachment-only first message and a first Live Room post get titles, and old default titles recover', { timeout: 5000 }, async t => {
+  const dir = tempDir(t);
+  const store = createSessionStore(dir);
+  const opened = await open(dir, () => ({ text: 'Reviewed' }), undefined, catalog, { isShared: () => true });
+  const { workspace, finished } = opened;
+  const roomId = workspace.createConversation().activeConversationId;
+  await workspace.sendRoomText({ id: roomId, text: 'Please check the kitchen door.', participant: { id: 'guest', name: 'Guest' }, active: () => true });
+  const manualId = workspace.createConversation().activeConversationId;
+  workspace.renameConversation({ id: manualId, title: 'New conversation' });
+  await workspace.sendRoomText({ id: manualId, text: 'Move the bench.', participant: { id: 'guest', name: 'Guest' }, active: () => true });
+  assert.equal(workspace.exportData({ id: roomId }).conversation.title, 'Check the kitchen door');
+  await workspace.close();
+
+  const saved = store.load();
+  saved.conversations.find(chat => chat.id === roomId).title = 'New conversation';
+  store.save(saved);
+  const reopened = await open(dir, () => ({ text: 'Reviewed' }));
+  assert.equal(reopened.workspace.exportData({ id: roomId }).conversation.title, 'Check the kitchen door');
+  assert.equal(reopened.workspace.exportData({ id: manualId }).conversation.title, 'New conversation');
+  const attachment = reopened.workspace.sendMessage({ id: null, text: '', lead, attachments: [{ id: 'selection', kind: 'selection' }] }).conversations[0];
+  assert.equal(attachment.title, 'Review selected text');
+  await reopened.finished(attachment.id);
+  await reopened.workspace.close();
 });
 
 test('structured questions wait after completed work, accept one answer, and keep markers out of the transcript', { timeout: 5000 }, async t => {

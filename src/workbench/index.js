@@ -80,6 +80,7 @@ function createWorkbench({ dataDir, resolveCwd, onChange, getParentWindow, getGi
       if (options?.bounds) browser().setViewport(id(options), options.bounds);
       else browsers?.setViewport(null);
     },
+    refreshBrowserViewport() { browsers?.refreshViewport(); },
     async disposeConversation(conversationId) {
       browsers?.disposeConversation(conversationId);
       await Promise.all(terminals.list(conversationId).map(term => terminals.close(conversationId, term.id)));

@@ -10,11 +10,12 @@ const { promisify } = require('node:util');
 
 const exec = promisify(execFile);
 const release = 'b5907';
-const archiveUrl = 'https://github.com/ggml-org/whisper.cpp/releases/download/' + release + '/whisper-bin-x64.zip';
-const archiveHash = 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b';
-const modelFile = 'ggml-small.en-q5_1.bin';
-const modelUrl = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/' + modelFile;
-const modelHash = 'bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30';
+const releaseUrl = 'https://github.com/ggml-org/whisper.cpp/releases/download/' + release + '/';
+const modelsUrl = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/';
+const smallModel = { file: 'ggml-small.en-q5_1.bin', hash: 'bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30' };
+const turboModel = { file: 'ggml-large-v3-turbo-q5_0.bin', hash: '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2' };
+const cpuArchive = { file: 'whisper-bin-x64.zip', hash: 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b' };
+const cudaArchive = { file: 'whisper-bin-win-cuda-12.4.0-x64.zip', hash: '34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039' };
 
 // The release contains additional example programs. Install only the checksum-verified
 // CLI and the CPU backends used by ggml's runtime CPU feature detection.
@@ -34,6 +35,19 @@ const nativeFiles = {
   'whisper.dll': '9b97c86cc0980bf630c673916b2ab7a3f8f591bc8ed59361210d21d111b61e79'
 };
 
+const cudaFiles = {
+  'cublas64_12.dll': 'e40202fe4223c1cd2d2dce7beec59e1ed61c7801bd827309183be9b50e358f4c',
+  'cublasLt64_12.dll': '2a896460bef60ed57ef32b0875812f355a6984e671d638bb632f5e8c1d7a831f',
+  'cudart64_12.dll': 'd28e42265da7462162a54da6b7a99ea4fa2caf8139d862bb500db875d0b32dfc',
+  'ggml-base.dll': 'b54a7ed111effca72ed1b9b06b826a246441539f05c54077c2358d32201ac25c',
+  'ggml-cpu-haswell.dll': '8204e9a317921f307ae72bf66a7b1551fb67c9bcfa3e771f7fbfcffe97c6859c',
+  'ggml-cpu-x64.dll': '62e8f400b01dcaba5a4ec263dff7d225a290d2b6c487fbb8f180c8788bd409b8',
+  'ggml-cuda.dll': '8d3577a656c3cee098d59f607feb979f88b92512a7c07d58c928db40a92fcdff',
+  'ggml.dll': '2f78d9b76139cec82e8b6e039e5e79167bd3f51382fd69032969b8b0d701fffe',
+  'whisper-cli.exe': '93c50a282a7d332d4f832d37333f9dbdf3c8e9291ba1c1029a37ead035961e0c',
+  'whisper.dll': 'c7d9775804955884e1a12bb2cdefb92d66150e5ddd15fee9d665737cc380c842',
+};
+
 async function matches(file, expected) {
   try {
     const hash = createHash('sha256');
@@ -47,53 +61,79 @@ async function matches(file, expected) {
 
 const systemTool = name => path.join(process.env.SystemRoot || 'C:/Windows', 'System32', name);
 
-async function download(url, file, hash) {
+async function download(url, file, hash, seconds = 120) {
   await exec(process.platform === 'darwin' ? '/usr/bin/curl' : systemTool('curl.exe'), ['-q', '--fail', '--silent', '--show-error', '--location',
     '--proto', '=https', '--proto-redir', '=https', '--retry', '2', '--connect-timeout', '12',
-    '--max-time', '120', '--output', file, url], { windowsHide: true, timeout: 150000 });
+    '--max-time', String(seconds), '--output', file, url], { windowsHide: true, timeout: (seconds + 30) * 1000 });
   if (!await matches(file, hash)) throw new Error('The Whisper download failed its SHA-256 check.');
 }
 
-async function ensureRuntime() {
+async function cudaDevice() {
+  try {
+    const { stdout } = await exec(systemTool('nvidia-smi.exe'), [
+      '--query-gpu=index,compute_cap,memory.total', '--format=csv,noheader,nounits',
+    ], { windowsHide: true, timeout: 2000 });
+    for (const line of stdout.trim().split(/\r?\n/)) {
+      const [index, capability, memory] = line.split(',').map(Number);
+      if (Number.isInteger(index) && index >= 0 && capability >= 7 && memory >= 3072) return index;
+    }
+  } catch { /* Use the CPU runtime on machines without a compatible NVIDIA driver. */ }
+  return null;
+}
+
+async function ensureRuntime({ cpuOnly = false, installedOnly = false } = {}) {
   if (process.platform === 'darwin') {
+    const accelerated = !cpuOnly && process.arch === 'arm64';
+    if (installedOnly && !accelerated) return null;
     const candidates = ['/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisper-cli'];
     let executable;
     for (const file of candidates) {
       try { await fs.access(file, fs.constants.X_OK); executable = file; break; } catch { /* Try the next Homebrew prefix. */ }
     }
-    if (!executable) throw new Error('Install whisper.cpp with Homebrew to use local dictation (brew install whisper-cpp).');
+    if (!executable) {
+      if (installedOnly) return null;
+      throw new Error('Install whisper.cpp with Homebrew to use local dictation (brew install whisper-cpp).');
+    }
     const dir = path.join(os.homedir(), 'Library', 'Application Support', 'Convoke', 'Whisper');
-    const model = path.join(dir, modelFile);
-    if (!await matches(model, modelHash)) {
+    const selected = accelerated ? turboModel : smallModel;
+    const model = path.join(dir, selected.file);
+    if (!await matches(model, selected.hash)) {
+      if (installedOnly) return null;
       await fs.mkdir(dir, { recursive: true });
       const temporary = await fs.mkdtemp(path.join(dir, '.install-'));
       try {
-        const staged = path.join(temporary, modelFile);
-        await download(modelUrl, staged, modelHash);
-        await fs.rename(staged, model);
+        const staged = path.join(temporary, selected.file);
+        await download(modelsUrl + selected.file, staged, selected.hash, accelerated ? 600 : 120);
+        if (!await matches(model, selected.hash)) await fs.rename(staged, model);
       } finally { await fs.rm(temporary, { recursive: true, force: true }); }
     }
-    return { dir, model, executable };
+    return { dir, model, executable, accelerated };
   }
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Local dictation requires 64-bit Windows on x64.');
   const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const root = path.join(local, 'Convoke', 'Whisper');
-  const installed = path.join(root, release + '-small.en-q5_1');
-  const files = { ...nativeFiles, [modelFile]: modelHash };
+  const device = cpuOnly ? null : await cudaDevice();
+  const accelerated = device !== null;
+  if (installedOnly && !accelerated) return null;
+  const installed = path.join(root, release + (accelerated ? '-cuda-large-v3-turbo-q5_0' : '-small.en-q5_1'));
+  const model = accelerated ? turboModel : smallModel;
+  const archive = accelerated ? cudaArchive : cpuArchive;
+  const files = { ...(accelerated ? cudaFiles : nativeFiles), [model.file]: model.hash };
   const missing = (await Promise.all(Object.entries(files).map(async ([name, hash]) =>
     await matches(path.join(installed, name), hash) ? null : name))).filter(Boolean);
   if (missing.length) {
+    if (installedOnly) return null;
     await fs.mkdir(installed, { recursive: true });
     const staging = await fs.mkdtemp(path.join(root, '.install-'));
     try {
-      const binaries = missing.filter(file => file !== modelFile);
+      const binaries = missing.filter(file => file !== model.file);
       if (binaries.length) {
         const zip = path.join(staging, 'runtime.zip');
-        await download(archiveUrl, zip, archiveHash);
+        await download(releaseUrl + archive.file, zip, archive.hash, accelerated ? 600 : 120);
         await exec(systemTool('tar.exe'), ['-xf', zip, '-C', staging, '--strip-components', '1',
-          ...binaries.map(file => 'Release/' + file)], { windowsHide: true, timeout: 30000 });
+          ...binaries.map(file => 'Release/' + file)], { windowsHide: true, timeout: accelerated ? 120000 : 30000 });
       }
-      if (missing.includes(modelFile)) await download(modelUrl, path.join(staging, modelFile), modelHash);
+      if (missing.includes(model.file)) await download(modelsUrl + model.file, path.join(staging, model.file), model.hash, accelerated ? 600 : 120);
       for (const name of missing) {
         const from = path.join(staging, name);
         const dest = path.join(installed, name);
@@ -106,7 +146,7 @@ async function ensureRuntime() {
       }
     } finally { await fs.rm(staging, { recursive: true, force: true }); }
   }
-  return { dir: installed, executable: path.join(installed, 'whisper-cli.exe'), model: path.join(installed, modelFile) };
+  return { dir: installed, executable: path.join(installed, 'whisper-cli.exe'), model: path.join(installed, model.file), accelerated, device };
 }
 
 module.exports = { ensureRuntime };

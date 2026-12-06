@@ -332,6 +332,63 @@ test('Codex project imports resolve current native assignments across active and
   } finally { db.close(); }
 });
 
+test('Codex project imports recover unassigned active and archived chats from the canonical workspace', async t => {
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const root = path.join(options.dir, 'Native source folder');
+  const source = path.join(root, 'Child');
+  fs.mkdirSync(source, { recursive: true });
+  const assigned = uuid(1000);
+  const unused = uuid(1001);
+  const unrelated = uuid(1002);
+
+  const sessions = [
+    { id: 1010, label: 'Assigned conversation', membership: assigned },
+    { id: 1011, label: 'Unassigned active conversation' },
+    { id: 1012, label: 'Unassigned archived conversation', archived: true },
+    { id: 1013, label: 'Explicitly projectless conversation' },
+    { id: 1014, label: 'Conversation assigned to another project', membership: unrelated },
+    { id: 1015, label: 'Neighboring workspace conversation', cwd: root + ' sibling' },
+  ];
+  for (const { id, label, archived, cwd = path.toNamespacedPath(source) } of sessions) {
+    const directory = archived ? 'archived_sessions' : 'sessions';
+    write(path.join(home, directory, `rollout-${uuid(id)}.jsonl`), [codexMeta(uuid(id), { cwd }), codexItem('user', label)]);
+  }
+  write(path.join(home, '.codex-global-state.json'), [{ 'projectless-thread-ids': [uuid(1013)] }]);
+
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec(`CREATE TABLE projects (id TEXT, name TEXT, position INTEGER);
+      CREATE TABLE project_roots (project_id TEXT, path TEXT, position INTEGER);
+      CREATE TABLE threads (id TEXT, project_id TEXT, cwd TEXT);`);
+    const project = db.prepare('INSERT INTO projects VALUES (?, ?, ?)');
+    const directory = db.prepare('INSERT INTO project_roots VALUES (?, ?, ?)');
+    const thread = db.prepare('INSERT INTO threads VALUES (?, ?, ?)');
+    project.run(unused, 'Unused duplicate', 0);
+    project.run(assigned, 'Canonical project', 1);
+    project.run(unrelated, 'Other project', 2);
+    directory.run(unused, path.toNamespacedPath(root), 0);
+    directory.run(assigned, root, 0);
+    directory.run(unrelated, path.join(options.dir, 'Independent workspace'), 0);
+    for (const row of sessions) thread.run(uuid(row.id), row.membership ?? null, row.cwd ?? path.toNamespacedPath(source));
+
+    const importer = createProviderImport(options);
+    const listing = await importer.list('codex');
+    const canonical = listing.projects.find(row => row.name === 'Canonical project');
+    assert.equal(canonical.conversationCount, 3);
+    assert.equal(listing.projects.some(row => row.name === 'Unused duplicate'), false);
+    assert.equal(listing.conversations.find(row => row.title === 'Explicitly projectless conversation').providerProjectId, undefined);
+    assert.equal(listing.conversations.find(row => row.title === 'Neighboring workspace conversation').providerProjectId, undefined);
+    assert.equal(listing.conversations.find(row => row.title === 'Conversation assigned to another project').providerProjectId,
+      listing.projects.find(row => row.name === 'Other project').id);
+
+    const result = await importer.read('codex', undefined, new Set(), { providerProjectId: canonical.id, linkNative: true });
+    assert.equal(result.skipped, 0);
+    assert.deepEqual(result.conversations.map(row => row.original.id).sort(), [uuid(1010), uuid(1011), uuid(1012)]);
+  } finally { db.close(); }
+});
+
 test('older Codex profiles group registered workspace roots and respect projectless threads', async t => {
   const options = fixture(t);
   const home = options.homes.codex;

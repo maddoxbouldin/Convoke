@@ -9,7 +9,7 @@
 .chat-tabs.incoming-tool { box-shadow: inset 0 -2px var(--border-strong); }
 .chat-tab[data-tool-drop="before"] { border-left-color: var(--green); }
 .chat-tab[data-tool-drop="after"] { border-right-color: var(--green); }
-.docking-chat-tab, .docking-chat-tab * { cursor: grabbing !important; user-select: none !important; }
+.docking-chat-tab { cursor: grabbing; }
 .reordering-chat-tabs .chat-tab { transition: translate 150ms ease-out; }
 .chat-tab-source { opacity: 0; }
 .chat-tab-ghost, .chat-tab-ghost.selected { position: fixed; z-index: 1000; inset: 0 auto auto 0; max-width: none; pointer-events: none; will-change: transform; border-color: var(--border-strong); background: var(--surface); box-shadow: var(--shadow); color: var(--ink); }

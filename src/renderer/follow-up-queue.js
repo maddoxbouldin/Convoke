@@ -30,13 +30,14 @@
     const box = element('section', 'composer-queue');
     const notice = element('div', 'composer-queue-notice');
     const list = element('ul', 'composer-queue-list');
-    const resume = element('button', 'tool-button composer-queue-resume', 'Resume queue');
+    const resume = element('button', 'tool-button composer-queue-resume', 'Continue previous work');
     const rows = new Map();
     let resuming = false;
     let canSteer = false;
     let editingId;
     let paused;
     resume.type = 'button';
+    resume.title = 'Continue with the saved messages in order';
     box.setAttribute('aria-label', 'Queued messages');
     list.setAttribute('role', 'list');
     const reason = element('span', 'composer-queue-reason');
@@ -68,12 +69,14 @@
       if (label.textContent !== text) label.textContent = label.title = text;
       const editing = message.id === editingId || message.editing === true;
       const blocked = Boolean(message.sending || editing || pending);
-      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…' : '';
+      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…'
+        : message.steerDeferred ? 'Queued for the next reply' : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
       row.item.classList.toggle('is-editing', editing);
       const steerRestriction = (blocked || !onSteer) ? 'Steering is unavailable for this message'
-        : paused ? 'Resume the queue to steer'
+        : paused ? 'Continue previous work to steer'
+          : message.steerDeferred ? 'This message is queued for the next reply'
           : !canSteer ? 'Steering requires an active turn' : '';
       steer.title = steerRestriction || 'Send as soon as the model can accept this message';
       steer.setAttribute('aria-description', steer.title);
@@ -178,7 +181,7 @@
     const byRun = new Map();
     const seen = new Set();
     const queued = new Set();
-    const pendingIds = new Set();
+    const pending = new Map();
     for (const message of lane?.messages ?? []) {
       seen.add(message.id);
       const runId = message.runId ?? message.sourceRunId;
@@ -189,20 +192,25 @@
     }
     for (const entry of lane?.queuedMessages ?? []) {
       queued.add(entry.id);
-      if (entry.sending && !seen.has(entry.id)) pendingIds.add(entry.id);
+      if (entry.sending && !seen.has(entry.id)) pending.set(entry.id, entry);
     }
     for (const entry of optimistic) {
       if (seen.has(entry.id) || queued.has(entry.id) && !entry.fromQueue) continue;
-      pendingIds.add(entry.id);
+      if (!pending.has(entry.id)) pending.set(entry.id, entry);
     }
-    return { byRun, pendingIds };
+    return { byRun, pending };
   }
 
-  function steeringStatus() {
-    const status = element('p', 'response-steering-status', 'Steering…');
-    status.setAttribute('role', 'status');
-    return status;
+  function steeringMessage(entry, key) {
+    const count = entry.attachmentCount ?? 0;
+    const attachments = entry.attachments;
+    const text = entry.text || (!attachments?.length && count ? (count === 1 ? '1 attachment' : count + ' attachments') : '');
+    const message = window.convokeMessageActions.user({
+      message: { ...entry, text }, key, deliveryStatus: 'Steering…',
+    });
+    message.classList.add('response-steer-message');
+    return message;
   }
 
-  window.convokeFollowUpQueue = { create, timelineSteers, steeringStatus };
+  window.convokeFollowUpQueue = { create, timelineSteers, steeringMessage };
 })();

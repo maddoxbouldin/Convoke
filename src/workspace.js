@@ -22,6 +22,10 @@ const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex' };
 const ACTIVE_AGENT_STATES = new Set(['queued', 'planning', 'running']);
 const MAX_WORKERS = 12;
 const DEFAULT_ACCESS_SETTINGS = { accessMode: 'ask', reviewCommands: false, safetyReviewer: null };
+const SAVED_QUEUE_NOTICE = 'Saved locally until you continue.';
+const DEFAULT_CHAT_TITLE = 'New conversation';
+const genericChatTitle = /^(?:new (?:chat|conversation)|untitled(?: chat| conversation)?)$/i;
+const codeFence = /^(`{3,}|~{3,})/;
 const USAGE_FIELDS = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
   'reasoningTokens', 'totalTokens', 'reportedCostUsd',
@@ -49,11 +53,50 @@ function requiredString(value, label, limit) {
 }
 
 function topicTitle(text) {
-  const firstLine = text.trim().split(/\r?\n/, 1)[0].replace(/^[\s#>*"`]+|[\s?!.:"`]+$/g, '');
-  const topic = firstLine.replace(/^(?:(?:can|could|would) you\s+|please\s+|help me\s+)+/i, '').trim() || firstLine;
-  const words = topic.split(/\s+/).slice(0, 8).join(' ');
-  const shortened = words.length > 58 ? words.slice(0, 55).trimEnd() + '…' : words;
-  return shortened ? shortened[0].toUpperCase() + shortened.slice(1) : 'New conversation';
+  if (typeof text !== 'string') return '';
+  let fence;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const marker = codeFence.exec(line)?.[0];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined;
+      continue;
+    }
+    if (fence) continue;
+    const topic = line.replace(/^[#>*"`]+\s*/, '')
+      .replace(/^(?:(?:hi|hello|hey|okay|ok|yeah|so|well|um|uh)[,.!?]\s*|(?:can|could|would) you\s+|please\s+|help me\s+)+/i, '')
+      .split(/[.!?]\s+/, 1)[0].replace(/[\s?!.:"`]+$/, '').trim();
+    if (!/[\p{L}\p{N}]/u.test(topic) || genericChatTitle.test(topic)) continue;
+    const words = topic.split(/\s+/).slice(0, 8).join(' ');
+    const shortened = words.length > 55 ? words.slice(0, 54).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…' : words;
+    return shortened[0].toUpperCase() + shortened.slice(1);
+  }
+  return '';
+}
+
+function firstMessageTitle(text, attachments = []) {
+  const title = topicTitle(text);
+  if (title) return title;
+  if (!attachments.length) return codeFence.test(text?.trimStart() ?? '') ? 'Code snippet' : 'New request';
+  if (attachments.every(item => item.kind === 'selection')) return 'Review selected text';
+  return topicTitle(attachments[0]?.name) || 'Review attachments';
+}
+
+function titleIsUnset(chat) {
+  return !chat.titleEdited && (!chat.title?.trim() || genericChatTitle.test(chat.title.trim()));
+}
+
+function nameUntitledChat(chat) {
+  if (!titleIsUnset(chat)) return false;
+  let first;
+  for (const lane of [chat, ...(chat.agentChats ?? [])]) {
+    const user = lane.messages.find(message => message.role === 'user' && message.followUpMode !== 'steer');
+    if (user && (!first || user.createdAt < first.createdAt)) first = user;
+  }
+  if (!first) return false;
+  chat.title = firstMessageTitle(first.text, first.attachments);
+  return true;
 }
 
 function stopAgents(run, status, error) {
@@ -293,7 +336,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const previous = saved.conversations.find(item => item.id === saved.activeConversationId);
     const now = new Date().toISOString();
     return {
-      id: randomUUID(), title: 'New conversation', projectId: project?.id ?? null, createdAt: now, updatedAt: now,
+      id: randomUUID(), title: DEFAULT_CHAT_TITLE, projectId: project?.id ?? null, createdAt: now, updatedAt: now,
       messages: [], runs: [], pinned: false,
       ...(getNativePreferences().nativeSessions !== false && { nativeSessions: {} }),
       settings: {
@@ -501,6 +544,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       .map(message => message.nativeSource.key));
     const added = incoming.filter(message => !known.has(message.nativeSource.key));
     conversation.messages.push(...added);
+    if (added.length) nameUntitledChat(conversation);
     conversation.updatedAt = [conversation.updatedAt, ...added.map(message => message.createdAt)].sort().at(-1);
     if (observed && saved.activeConversationId !== id && added.some(message => message.role === 'assistant')) {
       conversation.unreadCompletion = true;
@@ -1185,7 +1229,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             return;
           }
           if (event.type === 'chat_title' && details.requestTitle && !conversation.titleEdited) {
-            conversation.title = topicTitle(event.text);
+            const title = topicTitle(event.text);
+            if (title) conversation.title = title;
           }
           record(run, event);
         },
@@ -1227,7 +1272,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           for (const entry of target.queuedMessages) {
             if (entry.steeringRunId === run.id || entry.afterRunId === run.id) clearPendingSteer(entry);
           }
-          target.queuePaused ||= closing ? 'Convoke closed before these messages were sent.'
+          target.queuePaused ||= closing ? SAVED_QUEUE_NOTICE
             : controller.signal.aborted ? 'The turn was stopped.' : 'The previous turn failed.';
         } else drainQueue(conversation, target);
       }
@@ -1286,25 +1331,33 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     delete entry.sending;
     delete entry.steeringRunId;
     delete entry.steeringAt;
+    delete entry.steerDeferred;
   }
 
   function nextFollowUp(lane, runId) {
     let pending;
     for (const entry of lane.queuedMessages ?? []) {
-      if (entry.sending && (!runId || entry.steeringRunId === runId) &&
-          (!pending || entry.steeringAt < pending.steeringAt)) pending = entry;
+      const prioritized = runId ? entry.sending && entry.steeringRunId === runId : entry.sending || entry.steerDeferred;
+      if (prioritized && (!pending || entry.steeringAt < pending.steeringAt)) pending = entry;
     }
     return pending ?? (!runId ? lane.queuedMessages?.[0] : undefined);
   }
 
   function requestSteer(conversation, lane, run, entry) {
     const previousRun = entry.afterRunId;
+    const { steerDeferred, steeringAt } = entry;
+    delete entry.steerDeferred;
     entry.sending = true;
     entry.steeringRunId = run?.id;
     entry.steeringAt = new Date().toISOString();
     if (run) entry.afterRunId = run.id;
     try { change(); }
-    catch (error) { clearPendingSteer(entry); entry.afterRunId = previousRun; throw error; }
+    catch (error) {
+      clearPendingSteer(entry);
+      entry.afterRunId = previousRun;
+      if (steerDeferred) Object.assign(entry, { steerDeferred, steeringAt });
+      throw error;
+    }
     if (run) void scheduleSteers(conversation, run, lane === conversation ? 'lead' : lane.id);
     else drainQueue(conversation, lane);
     return followUpResult('steering');
@@ -1350,6 +1403,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       clearPendingSteer(entry);
       lane.queuePaused = 'Live delivery could not be confirmed. Review the message before resuming.';
     }
+    if (delivered === 'deferred') {
+      run.events.splice(run.events.indexOf(boundary), 1);
+      delete entry.sending;
+      delete entry.steeringRunId;
+      entry.steerDeferred = true;
+      change();
+      return true;
+    }
     if (!delivered) {
       run.events.splice(run.events.indexOf(boundary), 1);
       if (lane.queuePaused) change();
@@ -1370,7 +1431,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function drainQueue(conversation, lane) {
     if (closing || lane.queuePaused || !lane.queuedMessages?.length || lane.runs.some(run => run.status === 'running')) return;
     const next = nextFollowUp(lane);
-    if ((!next.sending && lane.runs.at(-1)?.status === 'waiting_for_input') || queuedMessageEdits.has(next)) return;
+    if ((!next.sending && !next.steerDeferred && lane.runs.at(-1)?.status === 'waiting_for_input') || queuedMessageEdits.has(next)) return;
     // A queued main turn may dispatch any worker, including one selected during
     // planning. Let a parent and direct worker finish before reusing their checkout.
     const otherLanes = lane === conversation ? conversation.agentChats || [] : [conversation];
@@ -1385,7 +1446,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     const index = lane.queuedMessages.indexOf(next);
     lane.queuedMessages.splice(index, 1);
-    const patch = { id: conversation.id, text: next.text, attachments: next.attachments, ...(next.sending && { clientMessageId: next.id }) };
+    const patch = { id: conversation.id, text: next.text, attachments: next.attachments,
+      ...((next.sending || next.steerDeferred) && { clientMessageId: next.id }) };
     try {
       if (lane === conversation) sendMessage(patch);
       else sendAgentMessage({ ...patch, agentId: lane.id });
@@ -1504,8 +1566,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const workers = participant ? [] : leadOnly ? settings.workers : settings.workers.map(worker => ({ ...worker, ...readySelection(worker) }));
     const cwd = workingDirectory(conversation);
     if (!edit && (!participant || fresh)) conversation.settings = { ...settings, lead, workers };
-    const requestTitle = !edit && !conversation.messages.length && !conversation.titleEdited;
-    if (requestTitle) conversation.title = topicTitle(text || attachments[0]?.name);
+    const requestTitle = !edit && titleIsUnset(conversation) && !conversation.messages.some(message => message.role === 'user');
     const previous = saved.activeConversationId;
     if (fresh) {
       saved.conversations.unshift(conversation);
@@ -1527,6 +1588,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function addRoomText(conversation, role, text, participant) {
     const at = new Date().toISOString();
     conversation.messages.push({ id: randomUUID(), role, text, createdAt: at, participant });
+    if (role === 'user') nameUntitledChat(conversation);
     conversation.updatedAt = at;
     if (role === 'assistant') conversation.unreadCompletion = true;
     return change();
@@ -1562,7 +1624,6 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     if (!conversation) {
       conversation = makeConversation(projectId);
-      conversation.title = topicTitle(text);
       saved.conversations.unshift(conversation);
     }
     addRoomText(conversation, 'user', text, participant);
@@ -1580,7 +1641,6 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     } catch {
       throw Object.assign(new Error('The chat’s model is unavailable.'), { code: 'REMOTE_PROVIDER_UNAVAILABLE' });
     }
-    if (!conversation.messages.length && !conversation.titleEdited) conversation.title = topicTitle(message);
     startTurn(conversation, conversation, {
       text: message, lead, workers: [], cwd: path.join(dataDir, 'provider-workspace'), collaboration: true,
       participant: { id: 'remote-phone', name: 'Phone' },
@@ -1633,7 +1693,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (running && followUpMode) {
       if (!lane) {
         lane = { id: agentId, label: worker.label, provider: worker.provider, model: worker.model,
-          instructions: worker.instructions || '', title: topicTitle(message || attachments[0]?.name), messages: [], runs: [] };
+          instructions: worker.instructions || '', title: firstMessageTitle(message, attachments), messages: [], runs: [] };
         (conversation.agentChats ??= []).push(lane);
       }
       return submitFollowUp(conversation, lane, running, followUpMode, message, attachments, clientMessageId);
@@ -1653,16 +1713,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const directWorker = { id: agentId, label: worker.label, instructions: worker.instructions || '', ...selection };
     const cwd = workingDirectory(conversation);
     if (!lane) {
-      lane = { messages: [], runs: [], title: topicTitle(message || attachments[0]?.name) };
+      lane = { messages: [], runs: [], title: firstMessageTitle(message, attachments) };
       (conversation.agentChats ??= []).push(lane);
     }
     if (!edit) {
       Object.assign(lane, directWorker);
       if (!directWorker.serviceTier) delete lane.serviceTier;
       if (!directWorker.reasoningMode) delete lane.reasoningMode;
-    }
-    if (!edit && !conversation.messages.length && !conversation.titleEdited && conversation.title === 'New conversation') {
-      conversation.title = lane.title;
     }
     return startTurn(conversation, lane, { text: message, attachments, cwd, directWorker, workerContext, userMessageId });
   }
@@ -1773,11 +1830,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const accessPolicy = details.collaboration ? DEFAULT_ACCESS_SETTINGS : saved.accessSettings ?? readAccessSettings(conversation.settings);
     if (lane === conversation) run.settings = structuredClone({ ...(details.runSettings ?? conversation.settings), ...accessPolicy });
     const previousUpdate = conversation.updatedAt;
+    const previousTitle = conversation.title;
     conversation.updatedAt = now;
     const userMessageId = details.userMessageId ?? randomUUID();
     lane.messages.push({ id: userMessageId, role: 'user', text: details.text, createdAt: now, runId: run.id,
       ...(details.participant && { participant: details.participant }),
       ...(details.attachments?.length && { attachments: details.attachments }) });
+    nameUntitledChat(conversation);
     lane.runs.push(run);
     const controller = new AbortController();
     const live = { controller, accessPolicy,
@@ -1788,6 +1847,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       liveRuns.delete(run.id);
       lane.runs.pop();
       lane.messages.pop();
+      conversation.title = previousTitle;
       conversation.updatedAt = previousUpdate;
       throw error;
     }
@@ -2027,13 +2087,20 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function recover() {
     let changed = false;
     for (const conversation of saved.conversations) {
+      if (nameUntitledChat(conversation)) changed = true;
       for (const lane of [conversation, ...(conversation.agentChats || [])]) {
         if (!lane.queuedMessages?.length) continue;
         const pendingSteer = lane.queuedMessages.some(entry => entry.sending);
-        for (const entry of lane.queuedMessages) clearPendingSteer(entry);
-        lane.queuePaused ||= pendingSteer ? 'Convoke closed while a steer was pending. Review the queue before resuming.'
-          : 'Convoke closed before these messages were sent.';
-        changed = true;
+        for (const entry of lane.queuedMessages) {
+          if (!entry.sending && entry.steeringRunId === undefined && entry.steeringAt === undefined) continue;
+          clearPendingSteer(entry);
+          changed = true;
+        }
+        if (!lane.queuePaused) {
+          lane.queuePaused = pendingSteer ? 'Convoke closed while a steer was pending. Review the queue before continuing.'
+            : SAVED_QUEUE_NOTICE;
+          changed = true;
+        }
       }
       const runs = [conversation, ...(conversation.agentChats || [])].flatMap(chat => chat.runs);
       for (const run of runs) {

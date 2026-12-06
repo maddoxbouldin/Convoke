@@ -253,7 +253,7 @@ window.convokeMessageActions = (() => {
     return group;
   }
 
-  function messageLine(message, { onEdit, onSelectVersion } = {}, form = null) {
+  function messageLine(message, { onEdit, onSelectVersion, deliveryStatus } = {}, form = null) {
     const line = node('div', 'user-message-line user-message-layout');
     const bubble = form ?? node('div', 'user-bubble', message.text);
     if (message.attachments?.length) bubble.prepend(window.convokeAttachments.gallery(message.attachments));
@@ -261,8 +261,6 @@ window.convokeMessageActions = (() => {
     if (message.participant?.name) content.append(node('span', 'room-message-author', message.participant.name));
     content.append(bubble);
     const controls = node('div', 'user-message-controls');
-    controls.setAttribute('role', 'group');
-    controls.setAttribute('aria-label', 'Message actions');
     const status = node('p', 'message-action-error');
     status.setAttribute('role', 'status');
     status.hidden = true;
@@ -270,11 +268,19 @@ window.convokeMessageActions = (() => {
       status.hidden = !error;
       status.textContent = error ? errorText(error) : '';
     };
-    const time = timestamp(message.createdAt);
-    if (time) controls.append(time);
-    controls.append(copyButton(message.text, copyText, showError));
-    const versions = !form && versionNavigator(message, onSelectVersion, showError);
-    if (versions) controls.append(versions);
+    if (deliveryStatus) {
+      const delivery = node('span', 'message-delivery-status', deliveryStatus);
+      delivery.setAttribute('role', 'status');
+      controls.append(delivery);
+    } else {
+      controls.setAttribute('role', 'group');
+      controls.setAttribute('aria-label', 'Message actions');
+      const time = timestamp(message.createdAt);
+      if (time) controls.append(time);
+      controls.append(copyButton(message.text, copyText, showError));
+      const versions = !form && versionNavigator(message, onSelectVersion, showError);
+      if (versions) controls.append(versions);
+    }
     line.append(content);
     if (onEdit) {
       const edit = action(form ? 'Focus message editor' : 'Edit message', 'pencil', 'icon-button user-message-edit');
@@ -371,13 +377,13 @@ window.convokeMessageActions = (() => {
     });
   }
 
-  function user({ message, key, onEdit, onSelectVersion }) {
+  function user({ message, key, onEdit, onSelectVersion, deliveryStatus }) {
     const article = node('article', 'message user');
     article.setAttribute('aria-label', 'Your message');
     if (message.id) article.dataset.messageId = message.id;
     if (message.runId) article.dataset.runId = message.runId;
     const editor = editors.get(key);
-    const actions = { onEdit, onSelectVersion };
+    const actions = { onEdit, onSelectVersion, deliveryStatus };
     if (editor && onEdit) reuseEditor(article, message, actions, editor);
     else article.append(messageLine(message, { ...actions, onEdit: onEdit ? () => editMessage(article, message, key, actions) : null }));
     return article;

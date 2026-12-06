@@ -9,6 +9,7 @@ const { createAttachmentStore } = require('../attachments');
 const { createProviders } = require('./index');
 const { createLocalModels } = require('./local-models');
 const { createOrchestrator } = require('../orchestration');
+const { digest } = require('../native-conversations');
 const codex = require('./codex');
 const claude = require('./claude');
 const { streamTurn } = require('./hosted-http');
@@ -68,7 +69,10 @@ test('Claude persists only designated leads, resumes their UUID and refuses conc
   assert.equal(linked.home, path.join(dir, 'fixture-home'));
   assert.equal(linked.cwd, dir);
   assert.ok(events.indexOf(linked) < events.findIndex(e => e.type === 'text_delta'));
-  const next = { ...options, prompt: 'Next question', nativeSession: { id, title: 'Old title', instructions: 'Updated style' } };
+  let collections = 0;
+  const nextPrompt = 'Next question\n\nAdditional user instructions, in order\n["Focus on the ending."]';
+  const next = { ...options, prompt: 'Next question', nativeSession: { id, title: 'Old title', instructions: 'Updated style' },
+    async takePendingSteers() { collections++; return ['Focus on the ending.']; } };
   const pending = claude.run(command, next);
   await assert.rejects(claude.run(command, next), /already running in Convoke/);
   assert.deepEqual((await pending).usage, { outputTokens: 7 });
@@ -82,7 +86,8 @@ test('Claude persists only designated leads, resumes their UUID and refuses conc
   assert.equal(calls[0].instructions, 'Style guide\n\nConfirm the screenshot.');
   assert.equal(calls[1].args[calls[1].args.indexOf('--resume') + 1], id);
   assert.equal(calls[1].args.some(arg => arg.startsWith('--name')), false);
-  assert.equal(calls[1].frame.message.content, 'Next question');
+  assert.equal(calls[1].frame.message.content, nextPrompt);
+  assert.equal(collections, 1);
   assert.equal(calls[1].instructions, 'Updated style\n\nConfirm the screenshot.');
   for (const call of calls.slice(0, 2)) {
     assert.equal(call.args.includes('--no-session-persistence'), false);
@@ -99,7 +104,7 @@ test('Claude persists only designated leads, resumes their UUID and refuses conc
   await fs.writeFile(stateFile, JSON.stringify({ mismatch: true }));
   await assert.rejects(claude.run(command, next), /different session|did not confirm/);
   await assert.rejects(claude.run(command, { ...next, nativeSession: { id: '--continue' } }), /Invalid Claude Code session ID/);
-  assert.deepEqual(events.filter(event => event.type === 'native_session'), [linked, linked]);
+  assert.deepEqual(events.filter(event => event.type === 'native_session'), [linked, { ...linked, inputHash: digest(nextPrompt) }]);
 });
 
 test('subscription limits refresh through private CLIs with both desktop clients closed', async t => {

@@ -18,13 +18,17 @@
   border-radius: 50%;
 }
 .response-checklist [data-status="in_progress"] .checklist-state {
-  border-color: var(--muted);
-  border-top-color: var(--ink);
-  animation: checklist-spin .8s linear infinite;
+  display: grid;
+  place-content: center;
+  color: var(--ink);
 }
-@keyframes checklist-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) {
-  .response-checklist [data-status="in_progress"] .checklist-state { animation: none; }
+.response-checklist [data-status="in_progress"] .checklist-state::after {
+  content: "";
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: -3px 0 currentColor, 3px 0 currentColor;
 }
 .response-checklist [data-status="completed"] .checklist-state {
   display: grid;

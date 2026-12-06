@@ -185,7 +185,12 @@ async function codexIndex(home) {
 }
 
 function absoluteDirectory(value) {
-  return typeof value === 'string' && !value.includes('\0') && path.isAbsolute(value) ? path.resolve(value) : undefined;
+  if (typeof value !== 'string' || value.includes('\0') || !path.isAbsolute(value)) return undefined;
+  if (process.platform === 'win32') {
+    // Codex can record the same path with or without the Windows extended-length prefix.
+    value = value.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
+  }
+  return path.resolve(value);
 }
 
 function pathKey(directory) {
@@ -268,30 +273,42 @@ async function codexProjects(home) {
   }
 
   const assigned = new Map((db?.assignments || []).filter(({ id }) => typeof id === 'string')
-    .map(({ id, project_id }) => [id.toLowerCase(), project_id]));
+    .map(({ id, project_id }) => [id.toLowerCase(), projectKey(project_id)]));
   const legacyAssignments = new Map(Object.entries(state['thread-project-assignments'] || {}).map(([id, entry]) => [id.toLowerCase(), entry]));
   const projectlessIds = state['projectless-thread-ids'];
   const projectless = new Set(Array.isArray(projectlessIds) ? projectlessIds.filter(id => typeof id === 'string').map(id => id.toLowerCase()) : []);
+  const projectsWithAssignments = new Set(assigned.values());
+  for (const [id, entry] of legacyAssignments) {
+    if (!assigned.has(id) && !projectless.has(id) && entry?.projectKind === 'local') {
+      projectsWithAssignments.add(projectKey(entry.projectId));
+    }
+  }
   return source => {
     const id = source.nativeId.toLowerCase();
     if (assigned.has(id)) return projects.get(assigned.get(id));
     if (projectless.has(id)) return undefined;
     const legacy = legacyAssignments.get(id);
     if (legacy) return legacy.projectKind === 'local' ? projects.get(projectKey(legacy.projectId)) : undefined;
-    if (db || !source.cwd) return undefined;
+    const cwd = absoluteDirectory(source.cwd);
+    if (!cwd) return undefined;
 
-    let best;
+    const matches = new Map();
     let depth = -1;
-    for (const project of projects.values()) {
+    for (const [key, project] of projects) {
       for (const root of project.directories) {
-        if (root.length < depth || !isInside(root, source.cwd)) continue;
+        if (root.length < depth || !isInside(root, cwd)) continue;
         if (root.length > depth) {
           depth = root.length;
-          best = project;
-        } else if (best !== project) best = undefined;
+          matches.clear();
+        }
+        matches.set(key, project);
       }
     }
-    return best;
+    if (matches.size < 2) return matches.values().next().value;
+    // Desktop migrations can leave duplicate project records for the same root.
+    // Use the established project only when exactly one matching record has explicit members.
+    const established = [...matches].filter(([key]) => projectsWithAssignments.has(key));
+    return established.length === 1 ? established[0][1] : undefined;
   };
 }
 

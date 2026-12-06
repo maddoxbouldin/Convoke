@@ -35,6 +35,8 @@ window.convokeWorkbench = (() => {
   let terminalRefreshFrame;
   let drag;
   let ignoredClick;
+  let tabGhost;
+  let returnGeometry;
   let viewportSignature;
   let viewportRequest;
 
@@ -139,6 +141,124 @@ window.convokeWorkbench = (() => {
     boards.set(side, { side, host, strip, hint, slot, underline, selected, returnIndex: null });
   }
 
+  function enableRightResize(host) {
+    const widthPreference = 'convoke.workbenchWidth';
+    const minimum = 170;
+    const maximum = 790;
+    const compact = matchMedia('(max-width: 510px)');
+    const body = host.parentElement;
+    const handle = node('div', 'workbench-width-handle');
+    handle.tabIndex = 0;
+    handle.title = 'Drag to resize right panel. Double-click to reset.';
+    handle.setAttribute('role', 'separator');
+    handle.setAttribute('aria-label', 'Right panel width');
+    handle.setAttribute('aria-orientation', 'vertical');
+    handle.setAttribute('aria-controls', host.id);
+    handle.setAttribute('aria-valuemin', minimum);
+    host.before(handle);
+    let preferred = null;
+    let drag;
+    let frame = 0;
+    try {
+      const value = Number(localStorage.getItem(widthPreference));
+      if (Number.isFinite(value) && value >= minimum && value <= maximum) preferred = Math.round(value);
+    } catch { /* Preferences may be unavailable. */ }
+
+    const limit = () => Math.max(minimum, Math.min(maximum, body.clientWidth - 320));
+    const clamp = width => Math.max(minimum, Math.min(limit(), Math.round(width)));
+    const widthAt = x => clamp(drag.width + drag.x - x);
+
+    function showWidth(width) {
+      host.classList.toggle('workbench-custom-width', width !== null);
+      if (width === null) host.style.removeProperty('--workbench-width');
+      else host.style.setProperty('--workbench-width', clamp(width) + 'px');
+      const shown = Math.round(host.getBoundingClientRect().width);
+      if (!shown || compact.matches) return;
+      handle.setAttribute('aria-valuemax', Math.max(shown, limit()));
+      handle.setAttribute('aria-valuenow', shown);
+      handle.setAttribute('aria-valuetext', shown + ' pixels');
+    }
+
+    function commitWidth(width) {
+      preferred = width;
+      showWidth(width);
+      try {
+        if (width === null) localStorage.removeItem(widthPreference);
+        else localStorage.setItem(widthPreference, String(width));
+      } catch { /* Preferences may be unavailable. */ }
+    }
+
+    function finishDrag(width) {
+      if (!drag) return;
+      const { pointerId, width: start } = drag;
+      drag = null;
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      handle.removeAttribute('data-browser-overlay');
+      body.classList.remove('workbench-resizing');
+      if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+      if (width !== undefined && width !== clamp(start)) commitWidth(width);
+      else showWidth(preferred);
+      void syncBrowserViewport();
+    }
+
+    handle.addEventListener('pointerdown', event => {
+      if (drag || compact.matches || !event.isPrimary || event.button !== 0) return;
+      drag = { pointerId: event.pointerId, x: event.clientX, width: host.getBoundingClientRect().width };
+      handle.setPointerCapture(event.pointerId);
+      handle.setAttribute('data-browser-overlay', '');
+      body.classList.add('workbench-resizing');
+      void syncBrowserViewport();
+      event.preventDefault();
+    });
+    handle.addEventListener('pointermove', event => {
+      if (event.pointerId !== drag?.pointerId) return;
+      drag.next = widthAt(event.clientX);
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        showWidth(drag.next);
+      });
+    });
+    handle.addEventListener('pointerup', event => {
+      if (event.pointerId === drag?.pointerId) finishDrag(widthAt(event.clientX));
+    });
+    for (const type of ['pointercancel', 'lostpointercapture']) {
+      handle.addEventListener(type, event => { if (event.pointerId === drag?.pointerId) finishDrag(); });
+    }
+    window.addEventListener('blur', () => finishDrag());
+    handle.addEventListener('dblclick', () => commitWidth(null));
+    handle.addEventListener('keydown', event => {
+      if (drag) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          finishDrag();
+        }
+        return;
+      }
+      const width = host.getBoundingClientRect().width;
+      let next;
+      switch (event.key) {
+        case 'ArrowLeft': next = clamp(width + 16); break;
+        case 'ArrowRight': next = clamp(width - 16); break;
+        case 'Home': next = minimum; break;
+        case 'End': next = limit(); break;
+        case 'Enter': next = null; break;
+        default: return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      commitWidth(next);
+    });
+    const observer = new ResizeObserver(() => {
+      if (compact.matches) finishDrag();
+      if (!drag) showWidth(preferred);
+    });
+    observer.observe(body);
+    observer.observe(host);
+    showWidth(preferred);
+  }
+
   function mount() {
     const left = document.getElementById('sidebar-workbench');
     const right = document.getElementById('workspace-panel');
@@ -148,6 +268,17 @@ window.convokeWorkbench = (() => {
     if (!left || !right || !chatsPanel || !filesSection || !agentsSection) return false;
     mountBoard('left', left, 'Left panel tabs', 'chats');
     mountBoard('right', right, 'Right panel tabs', 'files');
+    enableRightResize(right);
+    tabGhost = node('div', 'chat-tab chat-tab-ghost');
+    tabGhost.hidden = true;
+    tabGhost.setAttribute('aria-hidden', 'true');
+    document.body.append(tabGhost);
+    const geometryObserver = new ResizeObserver(() => {
+      returnGeometry = undefined;
+      if (drag) drag.geometry = undefined;
+    });
+    geometryObserver.observe(left);
+    geometryObserver.observe(right);
     live = node('p', 'sr-only');
     live.setAttribute('role', 'status');
     right.after(live);
@@ -227,6 +358,7 @@ window.convokeWorkbench = (() => {
   }
 
   function syncSidePanels() {
+    returnGeometry = undefined;
     const focused = document.activeElement;
     for (const board of boards.values()) {
       const { side, host, strip, hint, slot, underline } = board;
@@ -347,11 +479,17 @@ window.convokeWorkbench = (() => {
     if (target && docked.has(id)) moveTab(id, target);
   }
 
-  function moveAcrossPanels(id, target) {
-    const previous = tabPositions(target.side);
+  function animatePositions(side, previous) {
+    const positions = tabPositions(side);
+    for (const [name, left] of previous) {
+      if (positions.has(name)) animatePosition(name, left - positions.get(name));
+    }
+  }
+
+  function moveAcrossPanels(id, target, previous = tabPositions(target.side)) {
     moveTab(id, target);
     selectTab(id, true);
-    for (const [name, left] of previous) animatePosition(name, left - buttons.get(name).getBoundingClientRect().left);
+    animatePositions(target.side, previous);
     live.textContent = tabNames[id] + ' moved to the ' + target.side + ' panel.';
   }
 
@@ -374,16 +512,26 @@ window.convokeWorkbench = (() => {
       element.classList.remove('dragging');
     }
     if (reordered) syncSidePanels();
-    for (const [id, left] of position) animatePosition(id, left - buttons.get(id).getBoundingClientRect().left);
+    if (position.size) animatePositions(board.side, position);
     board.underline(buttons.get(board.selected));
+  }
+
+  function readDragGeometry(side, tab) {
+    const { strip } = boards.get(side);
+    const ids = sideOrder(side);
+    const bounds = strip.getBoundingClientRect();
+    const lefts = ids.map(name => buttons.get(name).offsetLeft);
+    const centers = ids.map((name, index) => lefts[index] + buttons.get(name).offsetWidth / 2);
+    return { bounds, tabWidth: tab.offsetWidth, ids, lefts, centers };
   }
 
   function startDrag(event, id) {
     if (event.button !== 0 || !event.isPrimary || drag) return;
     const tab = buttons.get(id);
     const bounds = tab.getBoundingClientRect();
+    const side = sideFor(id);
     drag = {
-      id, tab, side: sideFor(id), pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+      id, tab, side, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
       holdX: event.clientX - bounds.left, holdY: event.clientY - bounds.top,
     };
     tab.setPointerCapture(event.pointerId);
@@ -393,45 +541,73 @@ window.convokeWorkbench = (() => {
     return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
   }
 
-  function previewReturn(active, x, y, sourceSide) {
-    let destination = null;
+  function readReturnGeometry(sourceSide) {
+    const candidates = [];
     for (const board of boards.values()) {
       const { side, host, strip, hint, slot } = board;
       const ids = sideOrder(side);
       const sidebar = side === 'left' ? host.closest('.sidebar') : null;
-      const available = active && sourceSide !== side && !sidebar?.closest('.sidebar-collapsed');
-      if (host.hidden !== (!ids.length && !available)) host.hidden = !ids.length && !available;
-      const bounds = available ? strip.getBoundingClientRect() : null;
-      const overRail = bounds?.width && onRail(x, y, bounds);
-      const overSidebar = available && sidebar && onRail(x, y, sidebar.getBoundingClientRect());
-      let target = null;
-      if ((overRail || overSidebar) && strip.checkVisibility({ visibilityProperty: true })) {
-        if (!board.returnTrack || board.returnTrack.width !== bounds.width) {
-          board.returnTrack = {
-            width: bounds.width,
-            centers: ids.map(id => {
-              const tab = buttons.get(id);
-              return tab.offsetLeft + tab.offsetWidth / 2;
-            }),
-          };
+      if (sourceSide === side || host.inert || sidebar?.closest('.sidebar-collapsed')) continue;
+      if (host.hidden) host.hidden = false;
+      if (!ids.length && slot.hidden) hint.hidden = false;
+      candidates.push({ board, ids, sidebar });
+    }
+    return candidates.filter(({ board }) => board.strip.checkVisibility({ visibilityProperty: true }))
+      .map(({ board, ids, sidebar }) => {
+        const bounds = board.strip.getBoundingClientRect();
+        if (board.returnTrack?.width !== bounds.width) {
+          const centers = ids.map(id => {
+            const tab = buttons.get(id);
+            return tab.offsetLeft + tab.offsetWidth / 2;
+          });
+          board.returnTrack = { width: bounds.width, centers };
         }
+        return { board, ids, bounds, sidebarBounds: sidebar?.getBoundingClientRect() };
+      });
+  }
+
+  function setReturnTarget(board, ids, target, animate) {
+    const { strip, hint, slot, side } = board;
+    const hideHint = Boolean(ids.length || target !== null);
+    if (hint.hidden !== hideHint) hint.hidden = hideHint;
+    if (board.returnIndex === target) return;
+    const positions = animate && !reducedMotion.matches ? tabPositions(side) : null;
+    for (const id of ids) animations.get(id)?.cancel();
+    board.returnIndex = target;
+    slot.hidden = target === null;
+    strip.classList.toggle('workbench-return-target', target !== null);
+    if (target !== null) strip.insertBefore(slot, buttons.get(ids[target]) ?? hint);
+    if (positions?.size) animatePositions(side, positions);
+  }
+
+  function previewReturn(active, x, y, sourceSide, animate = true) {
+    if (!active) {
+      if (!returnGeometry && ![...boards.values()].some(board => board.returnTrack || !board.hint.hidden)) return null;
+      returnGeometry = undefined;
+      for (const board of boards.values()) {
+        const ids = sideOrder(board.side);
+        setReturnTarget(board, ids, null, animate);
+        board.returnTrack = undefined;
+        if (!board.hint.hidden) board.hint.hidden = true;
+        if (board.host.hidden === Boolean(ids.length)) board.host.hidden = !ids.length;
+      }
+      return null;
+    }
+    if (!returnGeometry || returnGeometry.sourceSide !== sourceSide) {
+      returnGeometry = { sourceSide, candidates: readReturnGeometry(sourceSide) };
+    }
+    let destination = null;
+    for (const { board, ids, bounds, sidebarBounds } of returnGeometry.candidates) {
+      const { side, strip } = board;
+      const overRail = bounds.width && onRail(x, y, bounds);
+      let target = null;
+      if (overRail || (sidebarBounds && onRail(x, y, sidebarBounds))) {
         const localX = x - bounds.left + strip.scrollLeft;
         const insertBefore = overRail ? board.returnTrack.centers.findIndex(center => localX < center) : -1;
         target = Math.max(side === 'left' ? 1 : 0, insertBefore < 0 ? ids.length : insertBefore);
         destination = { side, index: target };
-      } else {
-        board.returnTrack = undefined;
       }
-      hint.hidden = !(available && !ids.length && target === null);
-      if (board.returnIndex !== target) {
-        const positions = !reducedMotion.matches ? tabPositions(side) : new Map();
-        for (const id of ids) animations.get(id)?.cancel();
-        board.returnIndex = target;
-        slot.hidden = target === null;
-        strip.classList.toggle('workbench-return-target', target !== null);
-        if (target !== null) strip.insertBefore(slot, buttons.get(ids[target]) ?? hint);
-        for (const [id, left] of positions) animatePosition(id, left - buttons.get(id).getBoundingClientRect().left);
-      }
+      setReturnTarget(board, ids, target, animate);
     }
     return destination;
   }
@@ -439,42 +615,41 @@ window.convokeWorkbench = (() => {
   function paintDrag(x, y, previewDock = true) {
     const { tab, id, side } = drag;
     const { strip } = boards.get(side);
+    if (!drag.geometry) {
+      drag.geometry = readDragGeometry(side, tab);
+      drag.target = undefined;
+    }
+    const { bounds, ids, tabWidth, lefts, centers } = drag.geometry;
     if (!drag.started) {
       drag.started = true;
       for (const animation of animations.values()) animation.cancel();
       strip.classList.add('reordering-workbench-tabs');
-      document.documentElement.classList.add('docking-chat-tab');
+      document.documentElement.classList.add('dragging-workbench-tab');
       void syncBrowserViewport();
     }
-    const bounds = strip.getBoundingClientRect();
     const stayed = onRail(x, y, bounds);
     if (!stayed) {
-      if (!drag.ghost) {
-        drag.ghost = node('div', 'chat-tab chat-tab-ghost');
-        drag.ghost.setAttribute('aria-hidden', 'true');
-        drag.ghost.append(glyph(tabIcons[id]), node('span', 'chat-tab-label', tabNames[id]));
-        document.body.append(drag.ghost);
+      if (!drag.lifted) {
+        drag.lifted = true;
+        tabGhost.replaceChildren(glyph(tabIcons[id]), node('span', 'chat-tab-label', tabNames[id]));
       }
+      tabGhost.style.transform = 'translate3d(' + (x - drag.holdX) + 'px,' + (y - drag.holdY) + 'px,0)';
       if (drag.stayed !== false) {
-        drag.ghost.hidden = false;
+        tabGhost.hidden = false;
         tab.classList.add('chat-tab-source');
       }
       drag.stayed = false;
-      drag.ghost.style.transform = 'translate3d(' + (x - drag.holdX) + 'px,' + (y - drag.holdY) + 'px,0)';
       drag.sideTarget = previewReturn(true, x, y, side);
-      if (drag.sideTarget) window.convokeAgentTabs?.clearToolDrop();
-      else if (previewDock) window.convokeAgentTabs?.previewToolDrop(x, y);
+      if (drag.sideTarget && drag.previewedDock) {
+        window.convokeAgentTabs?.clearToolDrop();
+        drag.previewedDock = false;
+      } else if (!drag.sideTarget && previewDock) {
+        window.convokeAgentTabs?.previewToolDrop(x, y);
+        drag.previewedDock = true;
+      }
       return false;
     }
 
-    if (drag.geometry?.width !== bounds.width) {
-      const ids = sideOrder(side);
-      const lefts = ids.map(name => buttons.get(name).offsetLeft);
-      const centers = ids.map((name, index) => lefts[index] + buttons.get(name).offsetWidth / 2);
-      drag.geometry = { width: bounds.width, tabWidth: tab.offsetWidth, ids, lefts, centers };
-      drag.target = undefined;
-    }
-    const { ids, tabWidth, lefts, centers } = drag.geometry;
     const from = ids.indexOf(id);
     const center = x - drag.holdX + tabWidth / 2 - bounds.left;
     let target = side === 'left' ? 1 : 0;
@@ -483,7 +658,7 @@ window.convokeWorkbench = (() => {
       target = index;
     }
     if (!drag.stayed) {
-      if (drag.ghost) drag.ghost.hidden = true;
+      if (drag.lifted) tabGhost.hidden = true;
       previewReturn(false);
       drag.sideTarget = null;
       window.convokeAgentTabs?.clearToolDrop();
@@ -523,6 +698,8 @@ window.convokeWorkbench = (() => {
     if (!drag.frame) drag.frame = requestAnimationFrame(() => {
       drag.frame = undefined;
       paintDrag(drag.moveX, drag.moveY);
+      drag.paintedX = drag.moveX;
+      drag.paintedY = drag.moveY;
     });
   }
 
@@ -530,7 +707,8 @@ window.convokeWorkbench = (() => {
     if (!drag || event.pointerId !== drag.pointerId) return;
     const item = drag;
     cancelAnimationFrame(item.frame);
-    const stayed = item.moved && !cancel && paintDrag(event.clientX, event.clientY, false);
+    const stayed = item.moved && !cancel && (item.paintedX === event.clientX && item.paintedY === event.clientY
+      ? item.stayed : paintDrag(event.clientX, event.clientY, false));
     drag = null;
     if (item.tab.hasPointerCapture(event.pointerId)) item.tab.releasePointerCapture(event.pointerId);
     if (!item.moved) return;
@@ -539,16 +717,17 @@ window.convokeWorkbench = (() => {
     if (!item.started) return;
     const sideTarget = !cancel && !stayed ? item.sideTarget : null;
     const target = !cancel && !stayed && !sideTarget ? window.convokeAgentTabs?.toolDropTarget(event.clientX, event.clientY) : null;
-    const left = tabPositions(item.side);
+    const previousTarget = sideTarget ? tabPositions(sideTarget.side) : null;
+    const left = sideTarget ? new Map() : tabPositions(item.side);
     const reordered = stayed && item.target !== sideOrder(item.side).indexOf(item.id);
     if (reordered) moveTab(item.id, { side: item.side, index: item.target });
-    item.ghost?.remove();
+    tabGhost.hidden = true;
     item.tab.classList.remove('chat-tab-source');
-    previewReturn(false);
+    previewReturn(false, undefined, undefined, undefined, !sideTarget);
     window.convokeAgentTabs?.clearToolDrop();
-    document.documentElement.classList.remove('docking-chat-tab');
+    document.documentElement.classList.remove('dragging-workbench-tab');
     settleOrder(boards.get(item.side), left, reordered);
-    if (sideTarget) moveAcrossPanels(item.id, sideTarget);
+    if (sideTarget) moveAcrossPanels(item.id, sideTarget, previousTarget);
     else if (target) window.convokeAgentTabs?.dockTool(item.id, target);
     else if (reordered) live.textContent = tabNames[item.id] + ' moved to position ' + (sideOrder(item.side).indexOf(item.id) + 1) + '.';
     void syncBrowserViewport();
@@ -932,6 +1111,8 @@ window.convokeWorkbench = (() => {
     tabs.setAttribute('aria-label', 'Browser tabs');
     const newTab = button('New browser tab', 'plus', () => {
       browserView.draft = true;
+      browserView.addressTarget = null;
+      browserView.addressRevision++;
       input.value = '';
       message(error, null);
       drawBrowserView();
@@ -965,15 +1146,37 @@ window.convokeWorkbench = (() => {
 
     form.addEventListener('submit', event => {
       event.preventDefault();
-      const url = input.value.trim();
+      const address = input.value;
+      const url = address.trim();
       if (!url) return;
-      const tab = browserView.draft ? null : browserView.active;
-      changeBrowser(tab ? 'browserNavigate' : 'browserOpen', { id: tab?.id, url }, () => input.blur());
+      const { addressTarget, addressRevision, active, draft } = browserView;
+      const target = !draft && addressTarget === undefined ? active?.id : addressTarget;
+      const tab = tools?.browserTabs?.find(item => item.id === target);
+      changeBrowser(tab ? 'browserNavigate' : 'browserOpen', { id: tab?.id, url }, () => {
+        if (browserView.addressRevision !== addressRevision || input.value !== address) return false;
+        browserView.addressTarget = undefined;
+        input.blur();
+      });
     });
-    input.addEventListener('input', () => { go.disabled = !input.value.trim(); });
+    input.addEventListener('focus', () => {
+      browserView.addressRevision++;
+      if (browserView.addressTarget === undefined) browserView.addressTarget = browserView.draft ? null : browserView.active?.id ?? null;
+    });
+    input.addEventListener('blur', event => {
+      if (event.relatedTarget !== go) browserView.addressTarget = undefined;
+    });
+    go.addEventListener('blur', event => {
+      if (event.relatedTarget !== input) browserView.addressTarget = undefined;
+    });
+    input.addEventListener('input', () => {
+      browserView.addressRevision++;
+      const disabled = !input.value.trim();
+      if (go.disabled !== disabled) go.disabled = disabled;
+    });
     input.addEventListener('keydown', event => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
+      browserView.addressRevision++;
       browserView.draft = false;
       input.value = browserView.active?.url ?? '';
       input.blur();
@@ -986,7 +1189,7 @@ window.convokeWorkbench = (() => {
         event.preventDefault();
       }
     }, { passive: false });
-    return { root, error, input, newTab, go, tabs, back, forward, reload, viewport, placeholder, stateTitle, stateDetail, draft: false };
+    return { root, error, input, newTab, go, tabs, back, forward, reload, viewport, placeholder, stateTitle, stateDetail, draft: false, addressRevision: 0 };
   }
 
   function displayHost(url) {
@@ -996,14 +1199,23 @@ window.convokeWorkbench = (() => {
 
   function drawBrowserView() {
     const { input, newTab, go, tabs, back, forward, reload, viewport, placeholder, stateTitle, stateDetail } = browserView;
-    input.disabled = !scope?.id;
     const browsers = tools?.browserTabs ?? [];
     const active = browsers.find(tab => tab.active);
     const changed = active?.id !== browserView.active?.id;
-    if (changed) browserView.draft = false;
+    const editingAddress = document.activeElement === input ||
+      document.activeElement === go && browserView.addressTarget !== undefined;
+    if (changed && !editingAddress) browserView.draft = false;
     browserView.active = active;
     const draft = browserView.draft;
-    if (changed || (!draft && document.activeElement !== input)) input.value = active?.url ?? '';
+    const address = active?.url ?? '';
+    const restoreAddress = !draft && !editingAddress && input.value !== address;
+    // Terminal output also refreshes tool snapshots. Leave the address field and
+    // native viewport alone when nothing in the browser has changed.
+    const signature = JSON.stringify([scope?.id, draft, browsers]);
+    if (browserView.signature === signature && !restoreAddress) return;
+    browserView.signature = signature;
+    if (restoreAddress) input.value = address;
+    input.disabled = !scope?.id;
     input.title = draft ? '' : active?.url ?? '';
     newTab.disabled = !scope?.id || browsers.length >= 24;
     go.disabled = input.disabled || !input.value.trim();
@@ -1045,8 +1257,7 @@ window.convokeWorkbench = (() => {
     guarded(method + ':' + conversationId + ':' + (payload.id || ''), browserView.error, async () => {
       await request(method, payload, conversationId);
       if (scope?.id !== conversationId) return;
-      browserView.draft = false;
-      afterChange?.();
+      if (afterChange?.() !== false) browserView.draft = false;
       await refreshTools();
     });
   }
@@ -1059,8 +1270,9 @@ window.convokeWorkbench = (() => {
     if (!api?.browserViewport || !browserView) return;
     let bounds = null;
     let conversationId = null;
-    if (browserView.active && scope?.id && scope.id === layoutConversationId && !browserView.draft &&
-      !document.documentElement.classList.contains('docking-chat-tab') && browserView.viewport.checkVisibility({ visibilityProperty: true }) &&
+    if (browserView.active && scope?.id && scope.id === layoutConversationId && !browserView.draft && !document.fullscreenElement &&
+      !document.documentElement.matches('.docking-chat-tab, .dragging-workbench-tab') &&
+      browserView.viewport.checkVisibility({ visibilityProperty: true }) &&
       !browserView.viewport.closest('.sidebar-collapsed .sidebar, .showing-settings .sidebar')) {
       const overlays = document.querySelectorAll('dialog[open], .popover:not([hidden]), select:open, [popover]:popover-open, [data-browser-overlay]:not([hidden])');
       if (![...overlays].some(overlay => overlay.checkVisibility({ visibilityProperty: true }))) {
@@ -1092,21 +1304,27 @@ window.convokeWorkbench = (() => {
   }
 
   function watchBrowserViewport() {
-    new ResizeObserver(syncBrowserViewport).observe(browserView.viewport);
-    new MutationObserver(syncBrowserViewport).observe(document.body, { subtree: true, attributeFilter: ['hidden', 'open'] });
-    new MutationObserver(syncBrowserViewport).observe(document.getElementById('app'), { attributeFilter: ['class'] });
+    let frame = 0;
+    function scheduleViewport() {
+      if (frame || !browserView.active) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        void syncBrowserViewport();
+      });
+    }
+    new ResizeObserver(scheduleViewport).observe(browserView.viewport);
+    new MutationObserver(records => {
+      if (records.some(({ target }) => target.contains(browserView.viewport) ||
+        target.matches('dialog, .popover, [data-browser-overlay]'))) scheduleViewport();
+    }).observe(document.body, { subtree: true, attributeFilter: ['hidden', 'open'] });
+    new MutationObserver(scheduleViewport).observe(document.getElementById('app'), { attributeFilter: ['class'] });
     document.getElementById('sidebar').addEventListener('transitionend', event => {
       if (event.target === event.currentTarget && event.propertyName === 'translate') void syncBrowserViewport();
     });
-    window.addEventListener('resize', syncBrowserViewport);
-    let scrollFrame = 0;
-    document.addEventListener('scroll', () => {
-      if (!scrollFrame && browserView.active) scrollFrame = requestAnimationFrame(() => {
-        scrollFrame = 0;
-        void syncBrowserViewport();
-      });
-    }, true);
-    document.addEventListener('toggle', syncBrowserViewport, true);
+    window.addEventListener('resize', scheduleViewport);
+    document.addEventListener('scroll', scheduleViewport, true);
+    document.addEventListener('toggle', scheduleViewport, true);
+    document.addEventListener('fullscreenchange', syncBrowserViewport);
     let pickerFrame = 0;
     function checkPicker() {
       pickerFrame = 0;
@@ -1698,6 +1916,8 @@ window.convokeWorkbench = (() => {
     message(terminalView.error, null);
     message(browserView.error, null);
     browserView.draft = false;
+    browserView.addressTarget = undefined;
+    browserView.addressRevision++;
     browserView.input.value = '';
     drawTerminalView();
     drawBrowserView();

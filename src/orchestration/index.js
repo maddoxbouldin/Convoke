@@ -398,6 +398,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
               if (directions.length) preventReplay();
               return directions;
             },
+            deferPendingSteers() {
+              steering.deferred = true;
+              void notifySteerReady?.(id);
+            },
             preventSteerRestart() { steering.canRestart = false; },
           }),
           ...(peers && { peerMessaging: {
@@ -523,7 +527,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           },
         };
         const unregister = registerSteer(id, async entry => {
-          if (signal?.aborted || requiresNewTurn(entry.text)) return false;
+          if (signal?.aborted) return false;
+          if (steering.deferred) return 'deferred';
+          if (requiresNewTurn(entry.text)) return false;
           if (continuation && !attemptSignal.aborted) {
             continuation.push(entry.text);
             return true;

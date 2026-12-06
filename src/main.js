@@ -483,6 +483,19 @@ function createWindow() {
   owner.on('focus', () => scheduleQuotaPoll(quotaQuietSeconds * 1000));
   owner.on('blur', () => clearTimeout(quotaPoll));
   owner.on('minimize', () => clearTimeout(quotaPoll));
+  owner.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !input.control || input.alt || input.meta || input.isComposing) return;
+    const zoomIn = input.key === '+' || input.key === '=' || input.code === 'NumpadAdd';
+    const zoomOut = input.key === '-' || input.code === 'NumpadSubtract';
+    if (!zoomIn && !zoomOut) return;
+    event.preventDefault();
+    const current = owner.webContents.getZoomFactor();
+    const step = Math.round(current * 20) + (zoomIn ? 1 : -1);
+    const factor = Math.max(0.7, Math.min(1.5, step / 20));
+    if (Math.abs(factor - current) < 0.001) return;
+    owner.webContents.setZoomFactor(factor);
+    workbench.refreshBrowserViewport();
+  });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('will-attach-webview', event => event.preventDefault());
@@ -520,10 +533,11 @@ if (!app.requestSingleInstanceLock()) {
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
       const media = details?.mediaTypes;
       callback(isMainRenderer(contents, details) &&
-        (permission === 'local-fonts' || permission === 'media' && media?.length === 1 && media[0] === 'audio'));
+        (permission === 'fullscreen' || permission === 'local-fonts' || permission === 'media' && media?.length === 1 && media[0] === 'audio'));
     });
     session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
-      isMainRenderer(contents, details) && (permission === 'local-fonts' || permission === 'media' && details.mediaType === 'audio')
+      isMainRenderer(contents, details) &&
+        (permission === 'fullscreen' || permission === 'local-fonts' || permission === 'media' && details.mediaType === 'audio')
     );
     connections = createConnections({ dataDir,
       async encrypt(value) {
@@ -617,6 +631,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     registerIpc();
     await createWindow();
+    dictation.warmInstalled();
     workspace.watchNativeSessions();
     void workspace.refreshProviders();
     void workspace.refreshUsage({ refresh: false });

@@ -39,6 +39,7 @@ let draggedChat = '';
 let started = false;
 let updateSequence = 0;
 let sidebarExpanded = loadPreference('sidebar', !window.matchMedia('(max-width: 720px)').matches);
+let rightPanelExpanded = loadPreference('right-panel', true);
 const shortcutActions = Object.entries(window.convokeShortcutBindings).map(([id, definition]) => ({ id, ...definition }));
 let shortcutBindings = Object.fromEntries(shortcutActions.map(({ id, accelerator }) => [id, { enabled: true, accelerator }]));
 let gitPreferences;
@@ -240,6 +241,19 @@ function composerSendLabel(running) {
   return followUpBehavior === 'queue' ? 'Queue follow-up' : 'Steer current response';
 }
 
+function updateComposerAction(button, { stopTurn, label, busy, disabled }) {
+  const type = stopTurn ? 'button' : 'submit';
+  if (button.type !== type) {
+    button.type = type;
+    button.classList.toggle('stop-button', stopTurn);
+    button.querySelector('use').setAttribute('href', stopTurn ? '#i-stop' : '#i-arrow-up');
+  }
+  button.title = stopTurn ? 'Stop current turn' : label;
+  button.setAttribute('aria-label', button.title);
+  button.setAttribute('aria-busy', String(busy));
+  button.disabled = disabled;
+}
+
 window.convokeAppShortcuts = { matches: matchesShortcut, composerShortcut };
 
 function showSettings(open) {
@@ -333,8 +347,6 @@ function adjustPrompt() {
   const awaitingReply = run?.pendingQuestion?.agentId === 'lead' || chat?.runs?.at(-1)?.status === 'waiting_for_input';
   const edit = leadQueueEdit;
   prompt.readOnly = archived || Boolean(edit?.pending);
-  const recording = dictation?.recording === true;
-  const speechReady = recording || dictation?.state === 'transcribing';
   leadAttachments?.enabled(!edit && !archived && !sending && started);
   byId('composer').classList.toggle('composer-queue-editing', Boolean(edit));
   leadQueueEditBar.hidden = !edit || edit.pending === 'starting';
@@ -343,16 +355,15 @@ function adjustPrompt() {
     : edit ? 'Edit queued message…'
     : awaitingReply ? running && followUpBehavior === 'queue' ? 'Use Steer to answer the question…' : 'Reply to the question…'
     : running ? followUpBehavior === 'queue' ? 'Queue a follow-up…' : 'Steer the lead agent…' : 'Message the lead agent…';
-  const send = byId('send');
   const sendBusy = transcribingToSend || sending || edit?.pending === 'saving';
   const pendingLabel = transcribingToSend ? 'Transcribing and sending…' : sending ? 'Sending…' : '';
   const sendLabel = pendingLabel || (edit ? (sendBusy ? 'Saving queued message…' : 'Save queued message') : composerSendLabel(running));
-  send.title = sendLabel;
-  send.setAttribute('aria-label', sendLabel);
-  send.setAttribute('aria-busy', String(sendBusy));
   const attachments = edit ? edit.hasAttachments : leadAttachments?.ids().length;
-  send.disabled = archived || (!speechReady && !prompt.value.trim() && !attachments) || Boolean(edit?.pending) ||
-    leadAttachments?.busy || sendBusy || dictation?.state === 'requesting' || !started;
+  const hasDraft = Boolean(prompt.value.trim() || attachments || dictation?.busy);
+  const stopTurn = running && !archived && !edit && !hasDraft && !sendBusy && !leadAttachments?.busy;
+  updateComposerAction(byId('send'), { stopTurn, label: sendLabel, busy: sendBusy,
+    disabled: !started || (!stopTurn && (archived || !hasDraft || Boolean(edit?.pending) || leadAttachments?.busy ||
+      sendBusy || dictation?.state === 'requesting')) });
   byId('dictate').disabled = Boolean(edit) || archived || !started || sending || dictation?.state === 'transcribing';
 }
 
@@ -364,6 +375,20 @@ function setSidebar(expanded, focusButton = false) {
   byId('show-sidebar').hidden = expanded;
   byId('sidebar').inert = !expanded;
   if (focusButton) byId(expanded ? 'hide-sidebar' : 'show-sidebar').focus();
+}
+
+function setRightPanel(expanded, focusButton = false) {
+  const button = byId('toggle-right-panel');
+  rightPanelExpanded = expanded;
+  savePreference('right-panel', expanded);
+  app.classList.toggle('right-panel-collapsed', !expanded);
+  byId('workspace-panel').inert = !expanded;
+  const label = expanded ? 'Hide right panel' : 'Show right panel';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.setAttribute('aria-expanded', String(expanded));
+  if (focusButton) button.focus({ preventScroll: true });
+  void window.convokeWorkbench?.syncBrowserViewport();
 }
 
 function scheduleMenuWarmups() {
@@ -855,7 +880,7 @@ function sidebarStatus(chat) {
   if (state.pendingApprovals?.some(approval => approval.conversationId === chat.id)) return 'waiting_for_input';
   const latest = [chat, ...(chat.agentChats ?? [])].map(lane => lane.runs?.at(-1)).filter(Boolean);
   if (latest.some(run => run.status === 'waiting_for_input' || (run.status === 'running' && run.pendingQuestion))) return 'waiting_for_input';
-  if (latest.some(run => run.status === 'running')) return '';
+  if (latest.some(run => run.status === 'running' || run.status === 'planning')) return 'running';
   const last = latest.reduce((current, run) => !current ||
     (run.finishedAt ?? run.createdAt) >= (current.finishedAt ?? current.createdAt) ? run : current, null);
   if (chat.markedUnread && last?.status !== 'failed') return 'unread';
@@ -958,8 +983,13 @@ function makeChatRow(chat, agents = []) {
   context.setAttribute('aria-expanded', 'false');
   actions.append(context);
   const status = sidebarStatus(chat);
-  if (status) {
+  if (status === 'running') {
+    const spinner = statusTag(status);
+    spinner.classList.add('chat-row-status');
+    actions.append(spinner);
+  } else if (status) {
     const dot = element('span', 'chat-status-dot ' + status);
+    dot.classList.add('chat-row-status');
     dot.setAttribute('role', 'img');
     dot.setAttribute('aria-label', status === 'unread' ? 'Unread' : turnStatuses[status]);
     dot.title = status === 'unread' ? 'Unread' : turnStatuses[status];
@@ -1305,8 +1335,6 @@ function renderComposer() {
   byId('composer-provider-icon').firstElementChild.setAttribute('href', '#i-' + providerIconName(lead?.provider));
   byId('add-agent').setAttribute('aria-label', 'Add sub-agent');
   byId('add-agent').title = 'Add sub-agent';
-  const running = Boolean(activeRun());
-  byId('stop').hidden = !running;
   adjustPrompt();
   leadSlash?.refresh();
 
@@ -1338,8 +1366,8 @@ function leadSteering(chat) {
 function refreshLeadQueue(steering) {
   const chat = currentConversation();
   if (!chat?.queuedMessages?.length) leadFollowUpReason = undefined;
-  const { pendingIds } = steering ?? leadSteering(chat);
-  leadQueue.render(chat?.queuedMessages?.filter(entry => !pendingIds.has(entry.id)), chat?.queuePaused, leadFollowUpReason, {
+  const { pending } = steering ?? leadSteering(chat);
+  leadQueue.render(chat?.queuedMessages?.filter(entry => !pending.has(entry.id)), chat?.queuePaused, leadFollowUpReason, {
     canSteer: !chat?.archived && !chat?.queuePaused && Boolean(activeRun()),
     editingId: leadQueueEdit?.messageId,
   });
@@ -1426,7 +1454,7 @@ async function steerLeadQueueMessage(messageId) {
   const id = chat?.id;
   const entry = chat?.queuedMessages?.find(item => item.id === messageId);
   if (entry) {
-    optimisticLeadSteers.set(messageId, { id: messageId, chatId: id, fromQueue: true });
+    optimisticLeadSteers.set(messageId, { ...entry, chatId: id, fromQueue: true });
     paintLeadFollowUps(chat);
     transcript.scrollTop = transcript.scrollHeight;
   }
@@ -1441,7 +1469,7 @@ async function steerLeadQueueMessage(messageId) {
 
 async function sendMessage(followUpMode = followUpBehavior) {
   if (leadQueueEdit) return saveLeadQueueEdit(leadQueueEdit);
-  if (!started || currentConversation()?.archived || sending || transcribingToSend || leadAttachments?.busy) return;
+  if (!started || currentConversation()?.archived || sending || transcribingToSend || leadAttachments?.busy || dictation?.state === 'requesting') return;
   const draftKey = currentConversation()?.id ?? null;
   if (dictation?.busy) {
     transcribingToSend = true;
@@ -1477,7 +1505,9 @@ async function sendMessage(followUpMode = followUpBehavior) {
   adjustPrompt();
   showError('');
   closeMenu();
+  let finishAttachments;
   try {
+    finishAttachments = leadAttachments?.beginSend(attachmentIds);
     if (state.activeConversationId === draftKey) {
       leadHistory.reset();
       prompt.value = '';
@@ -1485,20 +1515,27 @@ async function sendMessage(followUpMode = followUpBehavior) {
       transcript.scrollTop = transcript.scrollHeight;
     }
     if (clientMessageId) {
-      optimisticLeadSteers.set(clientMessageId, { id: clientMessageId, chatId: draftKey });
+      optimisticLeadSteers.set(clientMessageId, {
+        id: clientMessageId, chatId: draftKey, text, attachmentCount: attachmentIds.length,
+      });
       paintLeadFollowUps();
+      transcript.scrollTop = transcript.scrollHeight;
     }
     const workers = (settings.workers ?? []).map(worker => resolveSavedModel(worker) ?? worker);
     const { followUpResult } = await mutate('sendMessage', { id: draftKey, projectId: originalProject, text, attachmentIds, lead, workers,
       autoDelegate: settings.autoDelegate !== false, followUpMode, ...(clientMessageId && { clientMessageId }) });
+    finishAttachments?.(true);
     if ((state.activeConversationId ?? null) === draftKey) {
       leadFollowUpReason = followUpResult?.reason;
       refreshLeadQueue();
     }
-    window.convokeAttachments.sent(leadAttachmentKey(draftKey), attachmentIds);
   } catch (error) {
-    promptDrafts.set(draftKey, originalDraft);
-    if ((state.activeConversationId ?? null) === draftKey && !prompt.value) prompt.value = originalDraft;
+    finishAttachments?.(false);
+    const sameDraft = (state.activeConversationId ?? null) === draftKey;
+    if (sameDraft ? !prompt.value : !promptDrafts.get(draftKey)) {
+      promptDrafts.set(draftKey, originalDraft);
+      if (sameDraft) prompt.value = originalDraft;
+    }
     showError(errorMessage(error));
   } finally {
     if (clientMessageId) {
@@ -1594,10 +1631,11 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
     const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text: message?.text, steers }, { openSource: viewExternal, formatMarkup });
     if (worked) row.append(worked);
   }
-  const activity = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
+  const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
     text: message?.text, steers, openSource: viewExternal, formatMarkup, allAgentChanges: true,
     formatAnswer: run?.status === 'running' ? formatMarkup : text => formatReplyMarkup(text,
       { id: chatId, runId: run?.id, agentId, messageId: message?.id }) });
+  heading.before(...leadingSteers);
   if (activity) row.append(activity);
   const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId));
   if (checklist) row.append(checklist);
@@ -1646,7 +1684,7 @@ function assistantRowData(message, run, needsInput, lead, liveStatus, steers, pe
     window.convokeResponseActivity.signature(run, lead?.id)];
 }
 
-function renderTranscript(chat, { byRun: steersByRun, pendingIds }) {
+function renderTranscript(chat, { byRun: steersByRun, pending }) {
   const target = byId('conversation-inner');
   const chatId = chat?.id ?? '';
   const sameChat = target.dataset.chatId === chatId;
@@ -1732,7 +1770,10 @@ function renderTranscript(chat, { byRun: steersByRun, pendingIds }) {
       addAssistant('assistant/' + key, message, run, needsInput);
     }
   }
-  if (pendingIds.size) addRow('steering-status', true, window.convokeFollowUpQueue.steeringStatus);
+  for (const entry of pending.values()) {
+    const key = 'steering/' + entry.id;
+    addRow(key, entry, () => window.convokeFollowUpQueue.steeringMessage(entry, [chatId, 'main', key].join('/')));
+  }
   transcriptRows = rows;
   if (!changed && rows.size === previousRows.size) return;
 
@@ -1846,7 +1887,7 @@ function render() {
     onSteerQueue: (agentId, messageId) => mutate('steerQueuedMessage', { id: chat?.id, agentId, messageId }),
     onAnswerQuestion: (agentId, runId, text, questionId) => mutate('answerQuestion', { id: chat?.id, agentId, runId, questionId, text }),
     getFollowUpMode: () => followUpBehavior,
-    composerSendLabel,
+    composerSendLabel, updateComposerAction,
     onCancel: (_agentId, runId) => mutate('cancelRun', { id: chat?.id, runId }),
     onFork: (agentId, messageId, runId) => branchConversation('forkConversation', { id: chat?.id, agentId, messageId, runId }),
     onEdit: (agentId, messageId, text) => mutate('editMessage', { id: chat?.id, agentId, messageId, text }),
@@ -1896,6 +1937,7 @@ window.convokeApplicationMenu(byId('application-menu'), {
   ].map(([label, command]) => ({ label, disabled: !api?.editWindow, run: () => report(mutate('editWindow', { command })) })),
   view: () => [
     { label: sidebarExpanded ? 'Hide sidebar' : 'Show sidebar', run: () => setSidebar(!sidebarExpanded, true) },
+    { label: rightPanelExpanded ? 'Hide right panel' : 'Show right panel', run: () => setRightPanel(!rightPanelExpanded, true) },
     { label: 'Search chats…', run: () => window.convokeLibrary.openSearch() },
     { label: 'Archived chats', run: () => window.convokeLibrary.openArchive() },
   ],
@@ -1915,6 +1957,10 @@ byId('archived-chats').addEventListener('click', () => window.convokeLibrary.ope
 byId('new-project').addEventListener('click', openProjectDialog);
 byId('hide-sidebar').addEventListener('click', () => setSidebar(false, true));
 byId('show-sidebar').addEventListener('click', () => setSidebar(true, true));
+byId('toggle-right-panel').addEventListener('click', () => setRightPanel(!rightPanelExpanded, true));
+window.addEventListener('convoke:show-right-panel', () => {
+  if (!rightPanelExpanded) setRightPanel(true);
+});
 byId('add-agent').addEventListener('click', () => openAgentDialog());
 byId('agent-model-button').addEventListener('click', () => setAgentModelMenu(byId('agent-model-menu').hidden));
 byId('agent-dialog').addEventListener('close', () => setAgentModelMenu(false));
@@ -1961,7 +2007,8 @@ byId('composer').addEventListener('submit', event => {
   report(sendMessage());
 });
 
-byId('stop').addEventListener('click', () => {
+byId('send').addEventListener('click', event => {
+  if (event.currentTarget.type !== 'button') return;
   const chat = currentConversation();
   const run = activeRun();
   if (!chat || !run) return;
@@ -2069,6 +2116,7 @@ window.addEventListener('beforeunload', () => dictation.dispose());
 
 const sidebarResize = window.convokeSidebarResize(app, byId('sidebar-resize'));
 setSidebar(sidebarExpanded);
+setRightPanel(rightPanelExpanded);
 window.convokeAppearance.apply();
 window.convokeSettings.setup({
   onOpen: () => showSettings(true), onClose: () => showSettings(false), onPreferences: applyPreferences,

@@ -13,6 +13,63 @@
     recording: 'Stop recording and transcribe',
     transcribing: 'Finishing transcription…',
   };
+  let standbyGraph;
+  let warmup;
+
+  function captureSupported() {
+    return navigator.mediaDevices?.getUserMedia && window.AudioContext && window.AudioWorkletNode;
+  }
+
+  function createAudioGraph() {
+    // Capture only needs a clock to drive the worklet, so avoid opening a speaker device.
+    const context = new AudioContext({ sampleRate: rate, sinkId: { type: 'none' } });
+    const ready = Promise.resolve().then(() => Promise.all([
+      context.suspend(),
+      context.audioWorklet.addModule(new URL('./dictation-worklet.js', document.baseURI)),
+    ]));
+    return { context, ready };
+  }
+
+  function cancelWarmup() {
+    if (warmup === undefined) return;
+    window.cancelIdleCallback(warmup);
+    warmup = undefined;
+  }
+
+  function warmAudioGraph() {
+    if (!captureSupported() || standbyGraph || warmup !== undefined) return;
+    warmup = window.requestIdleCallback(() => {
+      warmup = undefined;
+      try {
+        const graph = standbyGraph = createAudioGraph();
+        void graph.ready.catch(() => {
+          if (standbyGraph !== graph) return;
+          standbyGraph = undefined;
+          void graph.context.close().catch(() => {});
+        });
+      } catch { /* Retry on the user's next microphone click. */ }
+    });
+  }
+
+  function closeStandbyGraph() {
+    cancelWarmup();
+    if (standbyGraph) void standbyGraph.context.close().catch(() => {});
+    standbyGraph = undefined;
+  }
+
+  function paintDictationStatus() {
+    // Let the status paint before starting or finalizing native audio work.
+    return new Promise(resolve => {
+      const frame = window.requestAnimationFrame(() => {
+        clearTimeout(fallback);
+        setTimeout(resolve, 0);
+      });
+      const fallback = setTimeout(() => {
+        window.cancelAnimationFrame(frame);
+        resolve();
+      }, 50);
+    });
+  }
 
   function microphoneError(error) {
     const messages = {
@@ -128,23 +185,59 @@
       onState(next);
     }
 
-    function releaseAudio(session) {
-      stopTracks(session.stream);
-      session.stream = null;
+    function disconnectCapture(session) {
+      session.source?.disconnect();
+      session.source = null;
+      session.capture?.disconnect();
       session.capture?.port.close();
       session.capture = null;
-      if (session.context) void session.context.close().catch(() => {});
-      session.context = null;
       session.flush?.();
     }
 
+    function releaseAudio(session) {
+      disconnectCapture(session);
+      stopTracks(session.stream);
+      session.stream = null;
+      if (session.context) void session.context.close().catch(() => {});
+      session.context = null;
+    }
+
+    async function finishAudio(session) {
+      disconnectCapture(session);
+      const context = session.context;
+      // Let the silent graph release its capture source before stopping the track.
+      let timeout;
+      try {
+        await Promise.race([context.suspend(), new Promise(resolve => { timeout = setTimeout(resolve, 100); })]);
+      } finally { clearTimeout(timeout); }
+      check(session);
+      if (!standbyGraph && context.state === 'suspended') {
+        standbyGraph = { context, ready: Promise.resolve() };
+        session.context = null;
+      }
+      releaseAudio(session);
+    }
+
+    function appendTranscript(text) {
+      if (!text) return;
+      // Read the latest draft so typing while the audio is processed is preserved.
+      const space = input.value && !/\s$/.test(input.value) ? ' ' : '';
+      input.value += space + text;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
     function end(session, error) {
-      if (current !== session) return;
+      if (current !== session) return session.failure ?? error;
       current = null;
       releaseAudio(session);
       if (session.requestId) void Promise.resolve(cancelAudio({ requestId: session.requestId })).catch(() => {});
       setState('idle');
-      if (error && error.name !== 'AbortError') onError(error);
+      if (error && error.name !== 'AbortError') {
+        session.failure = session.text ? new Error(error.message + ' The recognized text was kept in your draft.', { cause: error }) : error;
+        appendTranscript(session.text);
+        onError(session.failure);
+      }
+      return session.failure ?? error;
     }
 
     function check(session) {
@@ -152,19 +245,23 @@
     }
 
     async function capture(session) {
-      if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext || !window.AudioWorkletNode) {
+      if (!captureSupported()) {
         throw new Error('Microphone recording is unavailable in this window.');
       }
-      const context = new AudioContext({ sampleRate: rate });
+      await paintDictationStatus();
+      check(session);
+      void Promise.resolve().then(prepare).catch(() => {});
+      cancelWarmup();
+      const { context, ready } = standbyGraph ?? createAudioGraph();
+      standbyGraph = undefined;
       session.context = context;
-      const module = context.audioWorklet.addModule(new URL('./dictation-worklet.js', document.baseURI));
-      const microphone = navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
+      const microphone = Promise.resolve().then(() => navigator.mediaDevices.getUserMedia({ audio: true, video: false })).then(stream => {
         if (session !== current) stopTracks(stream);
         check(session);
         session.stream = stream;
         return stream;
       }, error => { throw microphoneError(error); });
-      const [stream] = await Promise.all([microphone, module]);
+      const [stream] = await Promise.all([microphone, ready]);
       check(session);
       const tracks = stream.getAudioTracks();
       if (!tracks.some(track => track.readyState === 'live')) throw new Error('The microphone did not become available.');
@@ -182,14 +279,11 @@
         if (session.samples >= recordingLimit) void finish().catch(() => {});
       };
       session.capture = captureNode;
-      // Connect to a muted sink so the audio graph runs without monitor playback.
-      const silent = context.createGain();
-      silent.gain.value = 0;
-      context.createMediaStreamSource(stream).connect(captureNode).connect(silent).connect(context.destination);
+      session.source = context.createMediaStreamSource(stream);
+      session.source.connect(captureNode).connect(context.destination);
       await context.resume();
       check(session);
       setState('recording');
-      void Promise.resolve().then(prepare).catch(() => {});
     }
 
     function queueChunk(session, wav, overlapped) {
@@ -220,22 +314,19 @@
     async function collect(session) {
       await session.ready;
       check(session);
-      setState('transcribing');
-      await new Promise(resolve => {
+      if (state !== 'transcribing') setState('transcribing');
+      const flushed = new Promise(resolve => {
         const timer = setTimeout(() => session.flush(), 750);
         session.flush = () => { clearTimeout(timer); session.flush = null; resolve(); };
         session.capture.port.postMessage('flush');
       });
+      await Promise.all([flushed, paintDictationStatus()]);
       check(session);
-      releaseAudio(session);
       session.segments.finish();
-      await session.processing;
+      await Promise.all([finishAudio(session), session.processing]);
       check(session);
       if (!session.text) throw new Error('No speech was recognized. Try again.');
-      // Read the latest draft after transcription, including any edits made while waiting.
-      const space = input.value && !/\s$/.test(input.value) ? ' ' : '';
-      input.value += space + session.text;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      appendTranscript(session.text);
       return session.text;
     }
 
@@ -243,13 +334,11 @@
       const session = current;
       if (!session) return Promise.resolve('');
       if (!session.finishing) {
+        if (state === 'recording') setState('transcribing');
         session.finishing = Promise.race([collect(session), session.interruption]).then(text => {
           end(session);
           return text;
-        }, error => {
-          end(session, error);
-          throw error;
-        });
+        }, error => { throw end(session, error); });
       }
       return session.finishing;
     }
@@ -274,6 +363,7 @@
     button.addEventListener('click', click);
     window.addEventListener('pagehide', cancel);
     setState('idle');
+    warmAudioGraph();
     return {
       get busy() { return state !== 'idle'; },
       get recording() { return state === 'recording'; },
@@ -289,5 +379,8 @@
   }
 
   if (typeof module === 'object') module.exports = { createSegments, makeWav, joinTranscript };
-  else window.convokeDictation = { attach };
+  else {
+    window.convokeDictation = { attach };
+    window.addEventListener('pagehide', closeStandbyGraph);
+  }
 })();

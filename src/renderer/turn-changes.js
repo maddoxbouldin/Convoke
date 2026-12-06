@@ -237,6 +237,7 @@ window.convokeTurnChanges = (() => {
         files.reduce((total, file) => total + file.removed, 0)));
     }
     ui.panel.hidden = false;
+    window.dispatchEvent(new Event('convoke:show-right-panel'));
     drawFiles();
     drawDiff(file);
     ui.title.focus({ preventScroll: true });
