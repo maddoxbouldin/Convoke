@@ -1,9 +1,9 @@
-#provider-import-dialog {
+:is(#provider-import-dialog, #conversation-migration-dialog) {
   width: min(530px, calc(100vw - 28px));
   box-shadow: none;
 }
 
-#provider-import-dialog h2 { margin-top: 0; }
+:is(#provider-import-dialog, #conversation-migration-dialog) h2 { margin-top: 0; }
 .provider-import-description, .provider-import-status { margin-top: 8px; color: var(--dim); font-size: 13px; }
 
 .provider-import-modes { display: flex; gap: 6px; margin-top: 14px; }

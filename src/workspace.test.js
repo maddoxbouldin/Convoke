@@ -85,6 +85,106 @@ test('a failed settings save keeps the previous lead model', async t => {
   }
 });
 
+test('migrates selected chat records and projects without changing existing IDs or resuming old work', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const createdAt = '2026-11-07T12:00:00.000Z';
+  const local = { id: 'local', projectId: 'existing-project', title: 'Edited in destination', messages: [], runs: [] };
+  const existingProject = { id: 'existing-project', name: 'Destination project' };
+  store.save({ ...store.load(), activeConversationId: local.id, conversations: [local], projects: [existingProject] });
+  const { workspace, calls } = await open(dataDir, undefined, undefined, catalog, { store });
+  const latestRun = { id: 'old-limit', status: 'failed', model: lead, events: [], agents: [], finishedAt: createdAt,
+    usage: { totalTokens: 11 }, usageLimit: { resetAt: createdAt, autoContinue: true } };
+  const message = { id: 'message-1', role: 'user', createdAt, text: 'Earlier message',
+    attachments: [{ id: 'attachment-a', name: 'notes.md' }] };
+  const version = { after: message.id, editions: [{ messageId: 'earlier-version', history: { runs: [], messages: [] } }] };
+  const nativeSessions = { codex: { id: '6b1c4ed3-7706-4d62-a375-1f54da745d21', adopted: true } };
+  const queued = { id: 'followup', text: 'Unsaved steer', sending: true, steeringRunId: 'worker-turn', steeringAt: createdAt };
+  const selected = { id: 'selected-chat', projectId: 'old-project', title: 'Selected archived chat', archived: true, pinned: true,
+    createdAt, messages: [message], runs: [latestRun], messageVersions: [version], nativeSessions,
+    agentChats: [{ id: 'previous-worker', messages: [], queuedMessages: [queued], runs: [{ id: 'worker-turn', status: 'running',
+      createdAt, agents: [{ id: 'previous-worker', status: 'running' }], events: [] }] }] };
+  const reassociated = { id: 'reassociated', title: 'Previous workspace', createdAt, messages: [], runs: [], projectId: 'existing-project' };
+  const source = { conversations: [{ ...local, title: 'Edited only in source' }, selected, reassociated, selected], projects: [
+    { id: 'old-project', name: 'Old project' }, { id: 'unselected-project', name: 'Unselected project' },
+    { id: 'existing-project', name: 'Different in source' },
+  ] };
+  const original = structuredClone(source);
+  const result = workspace.migrateConversationStorage(source);
+  assert.equal(result.migrated, 2);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.state.activeConversationId, local.id);
+  assert.deepEqual(store.load().projects, [existingProject, source.projects[0]]);
+  assert.equal(store.load().conversations.find(chat => chat.id === local.id).title, local.title);
+  const saved = store.load().conversations.find(chat => chat.id === selected.id);
+  assert.equal(saved.projectId, 'old-project');
+  assert.equal(saved.archived, true);
+  assert.equal(saved.pinned, true);
+  assert.deepEqual(saved.messages, [message]);
+  assert.deepEqual(saved.messageVersions, [version]);
+  assert.deepEqual(saved.nativeSessions, nativeSessions);
+  assert.deepEqual(saved.runs[0].usage, latestRun.usage);
+  assert.equal(saved.runs[0].usageLimit.autoContinue, false);
+  assert.equal(saved.agentChats[0].runs[0].status, 'cancelled');
+  assert.match(saved.agentChats[0].queuePaused, /Review the queue/);
+  assert.equal(saved.agentChats[0].queuedMessages[0].steeringRunId, undefined);
+  assert.deepEqual(source, original);
+  assert.equal(calls.length, 0);
+  await workspace.close();
+});
+
+test('blocks switching folders during a worker turn and never publishes a failed migration write', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const finish = gate();
+  const { workspace, until } = await open(dataDir, async () => {
+    await finish.promise;
+    return { text: 'Worker completed.' };
+  }, undefined, catalog, { store });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.updateSettings({ id, workers: [worker] });
+  assert.equal(workspace.canChangeConversationStorage(), true);
+  workspace.sendAgentMessage({ id, agentId: worker.id, text: 'Review the conversation storage settings.' });
+  assert.equal(workspace.canChangeConversationStorage(), false);
+  const candidate = { conversations: [{ id: 'move-me', title: 'A chat to migrate', messages: [], runs: [] }], projects: [] };
+  const save = store.save;
+  try {
+    store.save = () => { throw new Error('Destination unavailable'); };
+    assert.throws(() => workspace.migrateConversationStorage(candidate), /Destination unavailable/);
+    assert.ok(!workspace.getState().conversations.some(chat => chat.id === 'move-me'));
+    assert.ok(!store.load().conversations.some(chat => chat.id === 'move-me'));
+  } finally {
+    store.save = save;
+    finish.release();
+  }
+  assert.equal(workspace.migrateConversationStorage(candidate).migrated, 1);
+  await until(state => state.conversations.find(chat => chat.id === id)?.agentChats[0].runs[0]?.status === 'completed');
+  assert.equal(workspace.canChangeConversationStorage(), true);
+  await workspace.close();
+});
+
+test('deleting a migrated record can keep the previous directory’s shared session logs', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const id = 'migrated-chat';
+  const runId = 'run-one';
+  const callId = 'call-one';
+  const sessionRoot = provider => path.join(dataDir, 'archive', provider);
+  const log = path.join(sessionRoot('codex'), id, runId, callId + '.jsonl');
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.writeFileSync(log, JSON.stringify({ type: 'session_started', version: 1, provider: 'codex', conversationId: id, runId, callId }) + '\n');
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, { store, sessionRoot });
+  const source = { conversations: [{ id, title: 'A shared chat', messages: [], runs: [] }], projects: [] };
+  workspace.migrateConversationStorage(source);
+  workspace.deleteConversation({ id }, { retainArchivedLogs: true });
+  assert.ok(fs.existsSync(log));
+  assert.equal(store.load().conversations.length, 0);
+  workspace.migrateConversationStorage(source);
+  workspace.deleteConversation({ id });
+  assert.ok(!fs.existsSync(log));
+  await workspace.close();
+});
+
 test('completed replies persist the final answer and retain separate progress in the activity stream', async t => {
   const dir = tempDir(t);
   const { workspace, finished } = await open(dir, async ({ onEvent }) => {
@@ -186,6 +286,63 @@ test('Codex side conversations resolve saved linked and copied imports by identi
   assert.deepEqual(references, [{ id: parentId, home: dataDir }, { importId: importId(parentId) }, { importId: importId(parentId) }]);
   await assert.rejects(workspace.readCodexSideConversation({ id: 'linked-parent', sideId: parentId }), /no longer available/);
   assert.deepEqual(store.load(), input);
+});
+
+test('Codex sub-agent transcripts are scoped to the linked or imported parent chat', async t => {
+  const dataDir = tempDir(t);
+  const id = '1c991678-ffee-4a1f-af15-2627c900af35';
+  const workerId = '1c991678-ffee-4a1f-af15-2627c900af36';
+  const worker = { id: workerId, label: 'Map reviewer', status: 'completed' };
+  const messages = [{ role: 'assistant', text: 'Report' }];
+  const lookups = [];
+  const store = createSessionStore(dataDir);
+  const saved = store.load();
+  const chat = (id, source) => ({ id, title: 'Map', titleEdited: true, messages: [], runs: [], ...source });
+  const importId = digest('codex:' + id);
+  saved.conversations = [chat('linked', { nativeSessions: { codex: { id, home: dataDir } } }),
+    chat('copied', { importedFrom: { providerId: 'codex', id: importId } }), chat('unrelated')];
+  store.save(saved);
+  const workspace = createWorkspace({ dataDir, store, providerImport: { async codexWorkers(parent, selected) {
+    lookups.push([parent, selected]);
+    return selected ? [{ ...worker, messages }] : [worker];
+  } } });
+  assert.deepEqual(await workspace.listCodexWorkers({ id: 'linked' }), [{ ...worker, provider: 'codex' }]);
+  assert.deepEqual(await workspace.readCodexWorker({ id: 'copied', workerId }), { ...worker, messages, provider: 'codex' });
+  assert.deepEqual(await workspace.listCodexWorkers({ id: 'unrelated' }), []);
+  await assert.rejects(workspace.readCodexWorker({ id: 'unrelated', workerId }), /no longer available/);
+  assert.deepEqual(lookups, [[{ id, home: dataDir }, undefined], [{ importId }, workerId]]);
+  assert.deepEqual(store.load(), saved);
+});
+
+test('native Codex worker updates persist without becoming Convoke-dispatched agents', async t => {
+  const dataDir = tempDir(t);
+  const live = gate();
+  const workerId = '1c991678-ffee-4a1f-af15-2627c900af36';
+  const { workspace, until, finished, calls } = await open(dataDir, async ({ onEvent }) => {
+    onEvent({ type: 'codex_worker', worker: { id: workerId, label: 'Reviewer', status: 'running' } });
+    await live.promise;
+    onEvent({ type: 'codex_worker', worker: { id: workerId, status: 'completed', text: 'Map reviewed' } });
+    return { text: 'Done', usage: {} };
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead });
+    workspace.sendMessage({ id, text: 'Inspect the map.' });
+    await until(state => state.conversations[0].runs[0]?.nativeWorkers?.[0]?.status === 'running');
+    live.release();
+    await finished(id);
+    const run = createSessionStore(dataDir).load().conversations[0].runs[0];
+    assert.equal(run.nativeWorkers.length, 1);
+    assert.deepEqual(run.agents.map(agent => agent.id), ['lead']);
+    const child = await workspace.readCodexWorker({ id, workerId });
+    assert.equal(child.status, 'completed');
+    assert.equal(child.label, 'Reviewer');
+    assert.equal(child.text, 'Map reviewed');
+    assert.equal(calls.length, 1);
+  } finally {
+    live.release();
+    await workspace.close();
+  }
 });
 
 test('linked project imports load compressed chat history only when requested, and share concurrent reads', async t => {
@@ -1095,7 +1252,7 @@ test('lead and worker queues stay on disk after a process exit and wait for expl
     async function seed() {
       const store = createSessionStore(dataDir);
       const files = createAttachmentStore(dataDir);
-      const attachment = files.stage({ name: 'queued.txt', bytes: Buffer.from(queuedFile) });
+      const attachment = await files.stage({ name: 'queued.txt', bytes: Buffer.from(queuedFile) });
       const attachments = await files.persist([attachment.id]);
       const workspace = createWorkspace({ dataDir, store, providers: { list: async () => catalog },
         orchestrator: { run: () => new Promise(() => {}) } });
@@ -1702,7 +1859,7 @@ test('legacy chat access is retained until the first global choice, which applie
   await reopened.workspace.close();
 });
 
-test('global immediate permissions reach live turns in other chats while preserving mandatory approvals', { timeout: 5000 }, async t => {
+test('Full Access releases every pending approval across active desktop turns', { timeout: 5000 }, async t => {
   const again = gate();
   const mutation = { ...listAction, title: 'Edit file', command: 'change', details: 'change', autoEligible: false };
   const control = { kind: 'computer_request_control', title: 'Control the desktop', details: 'Mouse and keyboard', requireUser: true };
@@ -1710,7 +1867,7 @@ test('global immediate permissions reach live turns in other chats while preserv
   const { workspace, until, finished } = await open(tempDir(t), async input => {
     const approve = action => input.approveAction({ ...action, cwd: input.cwd });
     if (input.sessionInfo.agentId === worker.id) return { text: await approve(listAction) ? 'Allowed' : 'Denied' };
-    assert.deepEqual(await Promise.all([approve(listAction), approve(mutation), approve(control), approve(pcStart)]), [true, true, false, true]);
+    assert.deepEqual(await Promise.all([approve(listAction), approve(mutation), approve(control), approve(pcStart)]), [true, true, true, true]);
     await again.promise;
     return { text: await approve(mutation) ? 'Allowed' : 'Denied' };
   });
@@ -1732,9 +1889,8 @@ test('global immediate permissions reach live turns in other chats while preserv
   workspace.updateAccessSettings({ accessMode: 'auto', applyToActiveTurns: true });
   assert.deepEqual(pendingIds(), new Set([edit.id, desktop.id, start.id]));
   workspace.updateAccessSettings({ accessMode: 'full', applyToActiveTurns: true });
-  assert.deepEqual(pendingIds(), new Set([desktop.id]));
+  assert.equal(pendingIds().size, 0);
 
-  workspace.resolveActionApproval({ id: desktop.id, conversationId: id, decision: 'deny' });
   workspace.updateAccessSettings({ accessMode: 'ask', applyToActiveTurns: true });
   again.release();
   await until(state => state.pendingApprovals.length === 1);
@@ -2573,6 +2729,68 @@ test('stream updates publish only changed chats and follow the full-state revisi
     assert.equal(updates.at(-1).conversations.length, 3);
   } finally {
     complete.release();
+    await workspace.close();
+  }
+});
+
+test('switching chats publishes selection and read markers without serializing the workspace', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const save = store.save;
+  const updates = [];
+  const workspace = createWorkspace({ dataDir, store, publishConversationUpdates: update => updates.push(structuredClone(update)) });
+  const map = workspace.createConversation().activeConversationId;
+  const towing = workspace.createConversation().activeConversationId;
+  workspace.markConversationUnread({ id: map });
+  store.save = () => { throw new Error('Selection should avoid a synchronous workspace save'); };
+  try {
+    const selected = workspace.selectConversation({ id: map, markRead: true }, { compact: true });
+    assert.equal(selected.activeConversationId, map);
+    assert.deepEqual(selected.conversations, []);
+    assert.deepEqual(selected.reads.map(read => read.id), [map]);
+    assert.equal(selected.revision, selected.baseRevision + 1);
+    assert.deepEqual(updates.at(-1), selected);
+    assert.equal(workspace.getState().conversations.find(chat => chat.id === map).markedUnread, undefined);
+    assert.equal(workspace.selectConversation({ id: towing }, { compact: true }).baseRevision, selected.revision);
+    assert.equal(workspace.selectConversation({ id: null }, { compact: true }).activeConversationId, null);
+    assert.equal(workspace.selectConversation({ id: map }, { compact: true }).activeConversationId, map);
+  } finally {
+    store.save = save;
+    await workspace.close();
+  }
+  assert.equal(store.load().activeConversationId, map);
+  assert.equal(store.load().conversations.find(chat => chat.id === map).markedUnread, undefined);
+});
+
+test('sending and queueing only publish changes to the target chat after saving', async t => {
+  const dir = tempDir(t);
+  const store = createSessionStore(dir);
+  const release = gate();
+  const updates = [];
+  const { workspace } = await open(dir, async () => {
+    await release.promise;
+    return { text: 'Done' };
+  }, undefined, catalog, { store, publishConversationUpdates: update => updates.push(structuredClone(update)) });
+  try {
+    const existing = workspace.createConversation().activeConversationId;
+    workspace.createConversation();
+    workspace.sendMessage({ id: existing, text: 'Start here', lead, autoDelegate: false });
+    assert.deepEqual(updates.at(-1).conversations.map(chat => chat.id), [existing]);
+    assert.equal(store.load().conversations.find(chat => chat.id === existing).messages.at(-1).text, 'Start here');
+    const queued = workspace.sendMessage({ id: existing, text: 'Next', followUpMode: 'queue' });
+    assert.equal(queued.followUpResult.mode, 'queue');
+    assert.deepEqual(updates.at(-1).conversations.map(chat => chat.id), [existing]);
+    assert.equal(store.load().conversations.find(chat => chat.id === existing).queuedMessages[0].text, 'Next');
+
+    workspace.selectConversation({ id: null }, { compact: true });
+    const created = workspace.sendMessage({ id: null, text: 'New chat', lead, autoDelegate: false }).activeConversationId;
+    const update = updates.at(-1);
+    assert.deepEqual(update.addedConversationIds, [created]);
+    assert.equal(update.activeConversationId, created);
+    assert.deepEqual(update.conversations.map(chat => chat.id), [created]);
+    assert.equal(store.load().conversations.find(chat => chat.id === created).messages.at(-1).text, 'New chat');
+  } finally {
+    release.release();
     await workspace.close();
   }
 });

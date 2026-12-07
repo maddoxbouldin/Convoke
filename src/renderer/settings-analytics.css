@@ -64,7 +64,24 @@
 .cva-series-legend li::before, .cva-tooltip-model::before { position: absolute; left: 0; top: .42em; width: 7px; height: 7px; border-radius: 50%; background: hsl(var(--series-hue) 52% var(--series-lightness)); content: ''; }
 .cva-series-guide { position: absolute; inset-block: 0; width: 0; border-left: 1px dashed var(--border-strong); pointer-events: none; }
 .cva-series-marker { position: absolute; left: -1px; width: 7px; height: 7px; border: 1px solid var(--surface); border-radius: 50%; transform: translate(-50%, -50%); background: hsl(var(--series-hue) 52% var(--series-lightness)); }
-.cva-series-tooltip { position: absolute; z-index: 2; top: 7px; width: min(244px, 100%); max-height: clamp(160px, 42vh, 320px); overflow: auto; padding: 9px 11px; border: 1px solid var(--border-strong); border-radius: 8px; color: var(--ink); background: var(--surface); box-shadow: var(--shadow); cursor: default; scrollbar-width: thin; }
+.cva-series-tooltip {
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  width: min(244px, 100%);
+  max-height: min(clamp(160px, 42vh, 320px), var(--cva-tooltip-room, 320px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 9px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  cursor: default;
+  scrollbar-width: thin;
+}
+.cva-series-tooltip[data-above] { top: auto; bottom: 100%; }
 .cva-tooltip-date { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 650; }
 .cva-tooltip-caption { margin-bottom: 3px; color: var(--muted); font-size: 10px; font-weight: 650; }
 .cva-tooltip-cost { margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--border); }

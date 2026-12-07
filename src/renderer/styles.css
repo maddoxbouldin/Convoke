@@ -96,6 +96,7 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .workspace-body { flex: 1; min-height: 0; min-width: 0; position: relative; display: flex; }
 .conversation { min-height: 0; min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; }
 .conversation-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.transcript-history-loading { position: sticky; top: 10px; z-index: 1; display: flex; justify-content: center; height: 0; flex: none; pointer-events: none; }
 .conversation-inner { max-width: 840px; min-height: 100%; margin: 0 auto; padding: 31px 32px 20px; }
 .conversation-inner.empty { display: grid; place-items: center; padding-bottom: 46px; }
 .welcome { display: grid; justify-items: center; gap: 12px; text-align: center; }

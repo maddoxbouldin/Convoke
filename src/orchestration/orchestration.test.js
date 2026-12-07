@@ -13,10 +13,10 @@ const catalog = [
   { id: 'two', installed: true, authenticated: true, models: [{ id: 'small', label: 'Small' }] },
 ];
 
-function setup(respond, list = async () => catalog) {
+function setup(respond, list = async () => catalog, openBrowser) {
   const events = [];
   const calls = [];
-  const orchestrator = createOrchestrator({ providers: {
+  const orchestrator = createOrchestrator({ openBrowser, providers: {
     list,
     async run(input) {
       calls.push(input);
@@ -130,6 +130,36 @@ test('direct turns use the selected model once and stream the lead response', as
   const finish = events.find(event => event.event?.type === 'provider_call_finished').event;
   assert.equal(finish.callId, start.callId);
   assert.deepEqual(finish.usage, result.usage);
+});
+
+test('Full Access without an approval handler allows local desktop tools and localhost browser replies', async () => {
+  const url = 'http://localhost:4321/preview';
+  const opened = [];
+  const { run, events } = setup(async input => {
+    if (input.toolsDisabled) {
+      assert.equal(input.accessMode, 'ask');
+      assert.equal(input.approveAction, undefined);
+      assert.equal(input.sessionInfo.desktopAllowed, false);
+    } else {
+      const approved = await input.approveAction({ kind: 'desktop_view', title: 'View display', details: 'A screenshot.', requireUser: true });
+      assert.equal(approved, input.accessMode === 'full');
+    }
+    return { text: `[[CONVOKE_OPEN_BROWSER]] ${url}\nPreview is ready.` };
+  }, undefined, async options => opened.push(options.url));
+  const options = { text: 'Show the preview and what is on my screen.', desktopAllowed: true };
+  let accessMode = 'full';
+  const getAccessPolicy = () => ({ accessMode });
+  assert.equal((await run({ ...options, getAccessPolicy })).text, 'Preview is ready.');
+  assert.deepEqual(opened, [url]);
+  assert.ok(events.some(event => event.type === 'browser_opened' && event.url === url));
+
+  accessMode = 'ask';
+  assert.match((await run({ ...options, getAccessPolicy })).text, /Opening the website was declined/);
+  assert.deepEqual(opened, [url]);
+
+  accessMode = 'full';
+  assert.equal((await run({ ...options, getAccessPolicy, collaboration: true })).text, 'Preview is ready.');
+  assert.deepEqual(opened, [url]);
 });
 
 test('asking a question closes the provider call and keeps its partial reply and usage', async () => {

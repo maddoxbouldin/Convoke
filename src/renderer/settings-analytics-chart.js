@@ -238,7 +238,9 @@
       plot.append(element);
     }
     const metricLabel = metric === 'cost' ? 'Reported cost' : 'Tokens';
-    const modelCaption = `${metricLabel}${smoothing === 1 ? '' : ` · ${smoothing}-day average`}`;
+    const averageLabel = smoothing === 1 ? '' : ` · ${smoothing}-day average`;
+    const sortLabel = metric === 'cost' || smoothing !== 1 ? ' · Sorted by daily tokens' : '';
+    const modelCaption = metricLabel + averageLabel + sortLabel;
     const costCaption = 'Reported cost that day';
     plot.tabIndex = 0;
     plot.setAttribute('role', 'slider');
@@ -249,12 +251,12 @@
     let shownDay;
     let keyboard = false;
 
-    function move(day, show) {
+    function move(day, show, clientX) {
       selected = day;
       const position = fraction(day);
       if (day !== shownDay) {
         const date = dateRange(day, day);
-        const summaries = [];
+        const modelRows = [];
         const costs = [];
         const modelList = create('dl');
         const markers = [];
@@ -264,8 +266,9 @@
         for (const model of details.series) {
           const { value, count, partial } = model.at(day);
           const text = value == null ? unavailable : metricText(metric, value) + (partial ? ' · partial' : '');
-          addDetail(create, modelList, model.label, model.provider, text, model.visible ? model.hue : null);
-          summaries.push(`${model.label}, ${model.provider}, ${text}`);
+          const daily = model.daily.get(day);
+          const dailyTokens = daily && !daily.counted ? -1 : daily?.tokens ?? 0;
+          modelRows.push({ model, text, dailyTokens });
           if (value != null) combined = (combined ?? 0) + value;
           combinedCount += count;
           combinedPartial ||= partial;
@@ -275,6 +278,12 @@
             marker.style.setProperty('--series-hue', model.hue);
             markers.push(marker);
           }
+        }
+        const summaries = [];
+        modelRows.sort((a, b) => b.dailyTokens - a.dailyTokens);
+        for (const { model, text } of modelRows) {
+          addDetail(create, modelList, model.label, model.provider, text, model.visible ? model.hue : null);
+          summaries.push(`${model.label}, ${model.provider}, ${text}`);
         }
         const combinedList = create('dl', 'cva-tooltip-combined');
         const combinedLabel = `Total ${metricLabel.toLowerCase()}`;
@@ -303,18 +312,26 @@
       guide.hidden = false;
       tooltip.hidden = false;
       guide.style.left = `${position * 100}%`;
-      const available = plot.clientWidth;
+      const box = plot.getBoundingClientRect();
+      const pane = plot.closest('.settings-scroller')?.getBoundingClientRect();
+      const viewportHeight = document.documentElement.clientHeight;
+      const roomAbove = box.top - Math.max(0, pane?.top ?? 0);
+      const roomBelow = Math.min(viewportHeight, pane?.bottom ?? viewportHeight) - box.bottom;
+      const above = roomAbove > roomBelow;
+      tooltip.toggleAttribute('data-above', above);
+      tooltip.style.setProperty('--cva-tooltip-room', `${Math.max(0, (above ? roomAbove : roomBelow) - 8)}px`);
+
+      // Let the pointer approach the scrollbar directly from the plot.
+      const anchor = clientX == null ? position * box.width : clientX - box.left;
       const tooltipWidth = tooltip.offsetWidth;
-      const cursor = position * available;
-      const inset = 12;
-      const left = cursor + inset + tooltipWidth <= available ? cursor + inset : cursor - inset - tooltipWidth;
-      tooltip.style.left = `${Math.max(0, Math.min(available - tooltipWidth, left))}px`;
+      const left = anchor + 12 - tooltipWidth;
+      tooltip.style.left = `${Math.max(0, Math.min(box.width - tooltipWidth, left))}px`;
     }
 
-    function pointAt(clientX) {
+    function moveToPointer(event) {
       const box = plot.getBoundingClientRect();
-      const position = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
-      return first + Math.round((last - first) * position);
+      const position = Math.max(0, Math.min(1, (event.clientX - box.left) / box.width));
+      move(first + Math.round((last - first) * position), true, event.clientX);
     }
 
     function hide() {
@@ -323,19 +340,22 @@
     }
 
     plot.addEventListener('pointermove', event => {
-      if (!tooltip.contains(event.target)) move(pointAt(event.clientX), true);
+      if (!tooltip.contains(event.target)) moveToPointer(event);
     });
     plot.addEventListener('pointerleave', () => { if (!keyboard) hide(); });
     plot.addEventListener('click', event => {
       if (tooltip.contains(event.target)) return;
-      move(pointAt(event.clientX), true);
+      moveToPointer(event);
       plot.focus({ preventScroll: true });
     });
     plot.addEventListener('focus', () => {
       keyboard = plot.matches(':focus-visible');
-      move(selected, true);
+      if (keyboard || tooltip.hidden) move(selected, true);
     });
-    plot.addEventListener('blur', () => { keyboard = false; hide(); });
+    plot.addEventListener('blur', () => {
+      keyboard = false;
+      if (!tooltip.matches(':hover')) hide();
+    });
     plot.addEventListener('keydown', event => {
       const offset = { ArrowLeft: -1, ArrowRight: 1, ArrowDown: -1, ArrowUp: 1 }[event.key];
       if (!offset && !['Home', 'End', 'Escape'].includes(event.key)) return;

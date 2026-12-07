@@ -875,7 +875,7 @@ window.convokeResponseActivity = (() => {
       const { rows } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
-        drawRows(box, rows, { key, live, formatMarkup, openSource, reveal });
+        drawRows(box, rows, { run, key, live, formatMarkup, openSource, reveal });
         // Keep the response heading next to the assistant's first visible activity.
         while (box.firstElementChild?.classList.contains('response-steer-message')) {
           leadingSteers.push(box.firstElementChild);
@@ -899,7 +899,7 @@ window.convokeResponseActivity = (() => {
     const work = archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
-    drawRows(body, work, { key, live: false, formatMarkup, openSource, reveal: (_key, markup) => markup });
+    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, reveal: (_key, markup) => markup });
     return { body, elapsed };
   }
 

@@ -207,18 +207,19 @@ function codexUserContent(item) {
   return { text: blocks.join('\n\n').trim(), rawText, explicitUserText };
 }
 
-function codexMessage(record) {
+function codexMessage(record, includeCommentary = false) {
   const item = record.payload;
   if (record.type === 'response_item' && item?.type === 'message') {
     const { role, content, phase } = item;
-    if (role !== 'user' && (role !== 'assistant' || phase === 'commentary')) return undefined;
+    if (role !== 'user' && (role !== 'assistant' || phase === 'commentary' && !includeCommentary)) return undefined;
     const { text, rawText, explicitUserText } = role === 'user' ? codexUserContent(item)
       : { text: blockText(content, ['output_text', 'text']) };
     if (!text) return undefined;
     return { role, text, createdAt: date(record.timestamp), itemId: item.id,
       ...(rawText && rawText !== text && { rawText }), ...(explicitUserText && { explicitUserText }) };
   }
-  if (record.type === 'event_msg' && ['user_message', 'agent_message'].includes(item?.type) && item.phase !== 'commentary') {
+  if (record.type === 'event_msg' && ['user_message', 'agent_message'].includes(item?.type) &&
+      (item.phase !== 'commentary' || includeCommentary)) {
     const role = item.type === 'user_message' ? 'user' : 'assistant';
     const rawText = blockText(item.message, ['text']);
     const text = role === 'user' ? stripCodexContext(rawText) : rawText;
@@ -378,6 +379,138 @@ async function codexAttachments(home) {
       updatedAt, rolloutPath: absoluteDirectory(rollout_path) });
   }
   return attachments;
+}
+
+function codexWorkerStatus(status) {
+  switch (status) {
+    case 'inProgress': case 'in_progress': case 'running': return 'running';
+    case 'completed': return 'completed';
+    case 'failed': case 'errored': return 'failed';
+    case 'interrupted': case 'aborted': case 'cancelled': case 'canceled': return 'cancelled';
+  }
+}
+
+function codexTimestamp(value, seconds = false) {
+  if (!Number.isFinite(value)) return date(value);
+  const time = new Date(value * (seconds ? 1000 : 1));
+  return Number.isFinite(time.getTime()) ? time.toISOString() : undefined;
+}
+
+async function codexSpawnRows(home, parentId, importId, workerId) {
+  return await readCodexState(home, db => {
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(column => column.name));
+    const fields = ['agent_nickname', 'agent_path', 'model', 'reasoning_effort', 'created_at_ms',
+      'created_at', 'updated_at_ms', 'updated_at', 'rollout_path'].filter(field => columns.has(field));
+    const where = [];
+    const params = [];
+    if (parentId) { where.push('edge.parent_thread_id = ?'); params.push(parentId); }
+    if (workerId) { where.push('edge.child_thread_id = ?'); params.push(workerId); }
+    const rows = db.prepare('SELECT edge.child_thread_id AS id, edge.parent_thread_id, edge.status' +
+      fields.map(field => ', thread.' + field).join('') +
+      ' FROM thread_spawn_edges AS edge LEFT JOIN threads AS thread ON thread.id = edge.child_thread_id' +
+      (where.length ? ' WHERE ' + where.join(' AND ') : '')).all(...params);
+    return rows.filter(row => typeof row.id === 'string' && nativeIdPattern.test(row.id) &&
+      typeof row.parent_thread_id === 'string' && nativeIdPattern.test(row.parent_thread_id) &&
+      row.id.toLowerCase() !== row.parent_thread_id.toLowerCase() &&
+      (!importId || idFor('codex', row.parent_thread_id) === importId));
+  }) ?? [];
+}
+
+function codexProjectedWorkerMessages(db, id) {
+  const rows = db.prepare(`SELECT item_id, item_json, created_at_ms FROM thread_items
+    WHERE thread_id = ? AND item_type IN ('userMessage', 'agentMessage') AND length(CAST(item_json AS BLOB)) <= ?
+    ORDER BY rollout_ordinal DESC LIMIT 200`).iterate(id, maxRecord);
+  const messages = [];
+  let bytes = 0;
+  for (const row of rows) {
+    let item;
+    try { item = JSON.parse(row.item_json); } catch { continue; }
+    if (item?.type !== 'userMessage' && item?.type !== 'agentMessage') continue;
+    const user = item.type === 'userMessage';
+    const message = codexMessage({ type: 'response_item', payload: { type: 'message', role: user ? 'user' : 'assistant',
+      phase: item.phase, content: user ? item.content : item.text,
+      internal_chat_message_metadata_passthrough: item.internal_chat_message_metadata_passthrough } }, true);
+    if (!message) continue;
+    const size = Buffer.byteLength(message.text);
+    if (size > maxMessageBytes) continue;
+    if (bytes + size > maxTranscriptBytes) break;
+    bytes += size;
+    messages.push({ id: row.item_id, role: message.role, text: message.text, createdAt: codexTimestamp(row.created_at_ms) });
+  }
+  return messages.reverse();
+}
+
+async function codexProjectedWorkers(home, rows, workerId) {
+  return await readCodexState(home, db => {
+    const hasTurns = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_turns'").get());
+    const latestTurn = hasTurns && db.prepare('SELECT status, started_at, completed_at FROM thread_turns' +
+      ' WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1');
+    const results = new Map();
+    for (const { id } of rows) {
+      const turn = latestTurn && latestTurn.get(id);
+      const status = codexWorkerStatus(turn?.status);
+      const updatedAt = codexTimestamp(turn?.completed_at ?? turn?.started_at, true);
+      const messages = workerId ? codexProjectedWorkerMessages(db, id) : undefined;
+      results.set(id, { status, updatedAt, messages });
+    }
+    return results;
+  }, /^thread_history_\d+\.sqlite$/) ?? new Map();
+}
+
+function codexWorkerRolloutStatus(record) {
+  if (record.type !== 'event_msg') return undefined;
+  switch (record.payload?.type) {
+    case 'task_started': case 'turn_started': return 'running';
+    case 'task_complete': case 'turn_complete': return 'completed';
+    case 'task_failed': case 'turn_failed': return 'failed';
+    case 'task_aborted': case 'turn_aborted': return 'cancelled';
+  }
+}
+
+const codexWorkerRolloutRecords = /"type"\s*:\s*"(?:session_meta|task_started|task_complete|task_aborted|task_failed|turn_started|turn_complete|turn_aborted|turn_failed|message|user_message|agent_message)"/;
+
+async function codexWorkerRollout(home, file, id, parentId, includeMessages) {
+  const permitted = file && historyFile('codex', file) && sources.codex.roots.some(([dir]) => isInside(path.join(home, dir), file));
+  if (!permitted) return null;
+  const opened = await openHistory(file, home).catch(() => null);
+  if (!opened) return null;
+  const { handle, stat } = opened;
+  const compressed = compressedHistory(file);
+  try {
+    let isChild = false;
+    for await (const record of records(handle, { end: compressed ? stat.size : Math.min(stat.size, headSize),
+      complete: compressed || stat.size <= headSize, matcher: /"type"\s*:\s*"session_meta"/, compressed, limit: headSize })) {
+      if (record.type !== 'session_meta') continue;
+      const meta = record.payload;
+      const nativeParent = meta?.source?.subagent?.thread_spawn?.parent_thread_id || meta?.parent_thread_id;
+      isChild = typeof meta?.id === 'string' && meta.id.toLowerCase() === id &&
+        typeof nativeParent === 'string' && nativeParent.toLowerCase() === parentId.toLowerCase() &&
+        (meta?.source?.subagent?.thread_spawn || meta?.thread_source === 'subagent');
+      break;
+    }
+    if (!isChild) return null;
+    const start = compressed ? 0 : Math.max(0, stat.size - (includeMessages ? maxTranscriptBytes : tailSize));
+    const messages = [];
+    const ids = new Set();
+    let status;
+    let updatedAt;
+    for await (const record of records(handle, { start, end: stat.size, tail: start > 0, matcher: codexWorkerRolloutRecords,
+      compressed, limit: compressed ? maxTranscriptBytes : Infinity })) {
+      const taskStatus = codexWorkerRolloutStatus(record);
+      if (taskStatus) {
+        status = taskStatus;
+        updatedAt = date(record.timestamp);
+      }
+      if (!includeMessages) continue;
+      const message = codexMessage(record, true);
+      if (!message || Buffer.byteLength(message.text) > maxMessageBytes || message.itemId && ids.has(message.itemId)) continue;
+      if (message.itemId) ids.add(message.itemId);
+      messages.push(message);
+    }
+    const recordedRoles = new Set(messages.filter(message => !message.fallback).map(message => message.role));
+    return { status, updatedAt, messages: messages.filter(message => !message.fallback || !recordedRoles.has(message.role))
+      .map(({ role, text, createdAt, itemId }, index) => ({ id: itemId || id + '-' + index, role, text, createdAt })) };
+  } finally { await handle.close(); }
 }
 
 async function codexProjectedSideMessages(home, id) {
@@ -1090,6 +1223,44 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return results;
   }
 
+  async function codexWorkers(parent, workerId) {
+    const parentId = typeof parent?.id === 'string' && nativeIdPattern.test(parent.id) ? parent.id.toLowerCase() : undefined;
+    const importId = parent?.importId;
+    if (!parentId && (parent?.id != null || typeof importId !== 'string' || !importIdPattern.test(importId))) return [];
+    if (workerId !== undefined && (typeof workerId !== 'string' || !nativeIdPattern.test(workerId))) return [];
+    const home = await providerHome('codex', parent.home);
+    if (!home) return [];
+    const rows = await codexSpawnRows(home, parentId, parentId ? undefined : importId, workerId?.toLowerCase());
+    if (!rows.length) return [];
+    const projected = await codexProjectedWorkers(home, rows, workerId);
+    const workers = await Promise.all(rows.map(async row => {
+      const id = row.id.toLowerCase();
+      const model = recordedModel(row.model);
+      const reasoningMode = recordedEffort(row.reasoning_effort);
+      const createdAt = codexTimestamp(row.created_at_ms) ?? codexTimestamp(row.created_at, true);
+      const entry = projected.get(row.id);
+      const file = absoluteDirectory(row.rollout_path);
+      let rollout;
+      if (!entry?.status || workerId && !entry.messages?.length) {
+        rollout = await codexWorkerRollout(home, file, id, row.parent_thread_id, Boolean(workerId)).catch(() => null);
+        if (!rollout && file && !compressedHistory(file)) {
+          rollout = await codexWorkerRollout(home, file + '.zst', id, row.parent_thread_id, Boolean(workerId)).catch(() => null);
+        }
+      }
+      const messages = entry?.messages?.length ? entry.messages : rollout?.messages ?? [];
+      const leaf = typeof row.agent_path === 'string' ? row.agent_path.split('/').at(-1) : undefined;
+      const label = compact(row.agent_nickname, 120) || compact(leaf, 120) || 'Codex sub-agent';
+      // An open spawn edge means the same agent can be messaged again. The child's latest turn determines its status.
+      const status = entry?.status ?? rollout?.status ?? (row.status === 'closed' ? 'cancelled' : 'idle');
+      const updatedAt = [entry?.updatedAt, rollout?.updatedAt, codexTimestamp(row.updated_at_ms) ?? codexTimestamp(row.updated_at, true)]
+        .filter(Boolean).sort().at(-1) ?? createdAt;
+      return { id, label, status, provider: 'codex', parentThreadId: row.parent_thread_id.toLowerCase(),
+        ...(model && { model }), ...(reasoningMode && { reasoningMode }), ...(createdAt && { createdAt }), ...(updatedAt && { updatedAt }),
+        ...(workerId && { messages }) };
+    }));
+    return workers.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || a.id.localeCompare(b.id));
+  }
+
   async function codexAttachedImports() {
     const home = await providerHome('codex');
     const [attachments, index] = home ? await Promise.all([codexAttachments(home), codexIndex(home)]) : [new Map(), new Map()];
@@ -1152,7 +1323,8 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return { ...row, messages, ...(result?.cwd && { cwd: result.cwd }) };
   }
 
-  return { list, read, original, linked, claudeWorkerSessions, codexConversationTitles, codexAttachedImports, codexSideConversations, codexSideConversation };
+  return { list, read, original, linked, claudeWorkerSessions, codexWorkers, codexConversationTitles, codexAttachedImports,
+    codexSideConversations, codexSideConversation };
 }
 
 module.exports = { createProviderImport };

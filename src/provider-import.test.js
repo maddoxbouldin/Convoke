@@ -374,6 +374,64 @@ test('Codex skips attached side chats without dropping regular forks or main cha
   assert.deepEqual(exclusions.sources.get(dbOnlySide), { nativeId: dbOnlySide, parentId: main, sourceTitle: 'Second side title' });
 });
 
+test('Codex sub-agents are recovered from spawn edges with live status and lazy transcripts', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const [parent, other, running, completed, legacy, unrelated, mismatch] = [221, 222, 223, 224, 225, 226, 227].map(uuid);
+  const rollout = (id, parentId) => write(path.join(home, 'sessions', `rollout-${id}.jsonl`), [
+    codexMeta(id, { parent_thread_id: parentId, source: { subagent: { thread_spawn: { parent_thread_id: parentId } } } }),
+    { timestamp, type: 'event_msg', payload: { type: 'task_started' } },
+    codexItem('user', 'Review the map'), codexItem('assistant', 'I reviewed the map.', { phase: 'final_answer' }),
+    { timestamp: later, type: 'event_msg', payload: { type: 'task_complete' } },
+  ]);
+  const legacyFile = rollout(legacy, parent);
+  const mismatchFile = rollout(mismatch, other);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, agent_nickname TEXT, model TEXT, reasoning_effort TEXT, created_at_ms INTEGER, rollout_path TEXT);' +
+      'CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT)');
+    const add = db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)');
+    const link = db.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?, ?)');
+    for (const [index, [id, parentId, name, file]] of [[legacy, parent, 'Legacy', legacyFile], [completed, parent, 'Curie', null],
+      [running, parent, 'James', null], [unrelated, other, 'Unrelated', null], [mismatch, parent, 'Moved', mismatchFile]].entries()) {
+      add.run(id, name, 'gpt-6.2-sol', 'high', Date.parse(timestamp) + index, file);
+      link.run(parentId, id, 'open');
+    }
+  } finally { db.close(); }
+  const history = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
+  try {
+    history.exec('CREATE TABLE thread_turns (thread_id TEXT, status TEXT, started_at INTEGER, completed_at INTEGER, rollout_ordinal INTEGER);' +
+      'CREATE TABLE thread_items (thread_id TEXT, item_id TEXT, item_type TEXT, item_json TEXT, created_at_ms INTEGER, rollout_ordinal INTEGER)');
+    const turn = history.prepare('INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)');
+    turn.run(running, 'completed', Date.parse(timestamp) / 1000, Date.parse(later) / 1000, 1);
+    turn.run(running, 'inProgress', Date.parse(later) / 1000, null, 2);
+    turn.run(completed, 'completed', Date.parse(timestamp) / 1000, Date.parse(later) / 1000, 1);
+    const message = history.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)');
+    message.run(completed, 'progress', 'agentMessage', JSON.stringify({ type: 'agentMessage', text: 'Checking landmarks.', phase: 'commentary' }), Date.parse(timestamp), 1);
+    message.run(completed, 'finished', 'agentMessage', JSON.stringify({ type: 'agentMessage', text: 'The landmarks are visible.', phase: 'final_answer' }), Date.parse(later), 2);
+    message.run(unrelated, 'other', 'agentMessage', JSON.stringify({ type: 'agentMessage', text: 'Unrelated reply' }), Date.parse(later), 3);
+  } finally { history.close(); }
+
+  const importer = createProviderImport(options);
+  const items = await importer.codexWorkers({ id: parent.toUpperCase() });
+  assert.deepEqual(items.map(({ label, status }) => [label, status]), [
+    ['Moved', 'idle'], ['James', 'running'], ['Curie', 'completed'], ['Legacy', 'completed'],
+  ]);
+  assert.equal(items.some(item => Object.hasOwn(item, 'messages')), false);
+  assert.equal(items.find(item => item.id === completed).updatedAt, later);
+  assert.deepEqual(await importer.codexWorkers({ importId: digest('codex:' + parent) }), items);
+  const [details] = await importer.codexWorkers({ id: parent }, completed);
+  assert.equal(details.reasoningMode, 'high');
+  assert.deepEqual(details.messages.map(message => [message.id, message.role, message.text]), [
+    ['progress', 'assistant', 'Checking landmarks.'], ['finished', 'assistant', 'The landmarks are visible.'],
+  ]);
+  assert.deepEqual((await importer.codexWorkers({ id: parent }, legacy))[0].messages.map(row => row.text),
+    ['Review the map', 'I reviewed the map.']);
+  assert.deepEqual((await importer.codexWorkers({ id: parent }, mismatch))[0].messages, []);
+  assert.deepEqual(await importer.codexWorkers({ id: parent }, unrelated), []);
+});
+
 test('linked and detached parents see only their read-only Codex side histories, including archived and empty threads', async t => {
   const { DatabaseSync } = require('node:sqlite');
   const { zstdCompressSync } = require('node:zlib');

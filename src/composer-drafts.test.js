@@ -58,6 +58,18 @@ test('an interrupted send restores its draft unless a newer draft exists', async
   ]);
 });
 
+test('drafts for conversations in an unmounted folder survive opening another folder', async t => {
+  const { reopen } = await fixture(t);
+  const drafts = reopen();
+  await drafts.save(lead, 'draft in original conversation storage');
+  await drafts.save(fresh, 'new chat draft');
+  assert.deepEqual(await reopen().restore(() => [], { retainMissing: true }), [{ ...fresh, text: 'new chat draft' }]);
+  assert.deepEqual(await reopen().restore(() => [blankChat], { retainMissing: true }), [
+    { ...lead, text: 'draft in original conversation storage' },
+    { ...fresh, text: 'new chat draft' },
+  ]);
+});
+
 test('committed and queued sends do not reappear after an interrupted acknowledgement', async t => {
   const { reopen } = await fixture(t);
   const drafts = reopen();

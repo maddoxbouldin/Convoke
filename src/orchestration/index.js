@@ -343,7 +343,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
     function approve(agent, action, actionSignal) {
       if (actionSignal.aborted) return false;
-      if (!requestAction) return getAccessPolicy().accessMode === 'full' && !action.requireUser;
+      if (!requestAction) return getAccessPolicy().accessMode === 'full';
       if (isComputerAction(action.kind)) computerTurn = true;
       return requestAction({ agent, action, signal: actionSignal,
         review: (entry, prompt, reviewSignal = actionSignal) => computerTurn

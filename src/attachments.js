@@ -1,21 +1,20 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const { constants } = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
-const maxFileBytes = 5 * 1024 * 1024;
-// Bound the raw buffers kept in the main process while files are staged.
-const draftMemoryLimit = 48 * 1024 * 1024;
-const draftFileLimit = 96;
-// Preserve room in the provider payload by limiting automatic history carryover.
-const historyFileBudget = 8;
-const historyBytesBudget = 16 * 1024 * 1024;
-const maxTextBytes = 512 * 1024;
-const maxSelectionBytes = 32 * 1024;
+// Bound each IPC transfer while streaming an attachment of any size.
+const chunkBytes = 1024 * 1024;
 const idFormat = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const binaryMime = 'application/octet-stream';
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+const controlCharacters = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const noFollow = constants.O_NOFOLLOW ?? 0;
+
+function sameFile(file, identity) {
+  return file.isFile() && file.dev === identity.dev && file.ino === identity.ino;
+}
 
 function imageType(bytes) {
   if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
@@ -25,118 +24,252 @@ function imageType(bytes) {
   return null;
 }
 
-function plainText(bytes) {
-  if (bytes.length > maxTextBytes) return null;
-  try {
-    const text = utf8.decode(bytes);
-    return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) ? null : text;
-  } catch { return null; }
+async function filePrefix(handle) {
+  const bytes = Buffer.alloc(12);
+  let size = 0;
+  while (size < bytes.length) {
+    const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
+    if (!bytesRead) break;
+    size += bytesRead;
+  }
+  return bytes.subarray(0, size);
 }
 
-function attachmentType(bytes) {
-  const image = imageType(bytes);
-  if (image) return image;
-  if (bytes.toString('latin1', 0, 5) === '%PDF-') return 'application/pdf';
-  return plainText(bytes) === null ? binaryMime : 'text/plain';
+function mediaType(prefix) {
+  return imageType(prefix) || (prefix.toString('latin1', 0, 5) === '%PDF-' ? 'application/pdf' : null);
+}
+
+async function isPlainText(handle) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  let position = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+    try {
+      const text = bytesRead ? decoder.decode(chunk.subarray(0, bytesRead), { stream: true }) : decoder.decode();
+      if (controlCharacters.test(text)) return false;
+    } catch {
+      return false;
+    }
+    if (!bytesRead) return true;
+    position += bytesRead;
+  }
 }
 
 function createAttachmentStore(dataDir) {
   const directory = path.join(dataDir, 'Attachments');
+  const drafts = path.join(directory, '.drafts');
   const staged = new Map();
-  let draftBytes = 0;
+  let cleanupPromise;
+  let closed = false;
 
   function file(id) {
     if (typeof id !== 'string' || !idFormat.test(id)) throw new Error('Invalid attachment.');
     return path.join(directory, id + '.blob');
   }
 
+  async function directoryPresent(filename) {
+    return (await fs.lstat(filename).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    }))?.isDirectory() === true;
+  }
+
+  async function clearUnsentFiles() {
+    if (!await directoryPresent(directory) || !await directoryPresent(drafts)) return;
+    for (const entry of await fs.readdir(drafts, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.part') && idFormat.test(entry.name.slice(0, -5))) {
+        await fs.rm(path.join(drafts, entry.name), { force: true });
+      }
+    }
+  }
+
+  function cleanup() {
+    cleanupPromise ??= clearUnsentFiles().catch(error => {
+      cleanupPromise = undefined;
+      throw error;
+    });
+    return cleanupPromise;
+  }
+
+  function writing(entry, operation) {
+    if (entry.operation) throw new Error('This attachment is already being written.');
+    const pending = operation().finally(() => { entry.operation = null; });
+    entry.operation = pending;
+    return pending;
+  }
+
+  async function openKnownFile(filename, flags, identity) {
+    if (!await directoryPresent(directory) || path.dirname(filename) === drafts && !await directoryPresent(drafts)) {
+      throw new Error('Attachment is unavailable.');
+    }
+    const before = await fs.lstat(filename, { bigint: true });
+    if (!sameFile(before, identity ?? before)) throw new Error('An attachment changed on disk.');
+    const handle = await fs.open(filename, flags | noFollow);
+    try {
+      const info = await handle.stat({ bigint: true });
+      if (!sameFile(info, before)) throw new Error('An attachment changed on disk.');
+      return { handle, size: Number(info.size) };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+
+  async function appendDraft(entry, content) {
+    const { handle } = await openKnownFile(entry.draft, constants.O_WRONLY | constants.O_APPEND, entry.identity);
+    try { await handle.appendFile(content); }
+    finally { await handle.close(); }
+  }
+
+  async function begin({ name } = {}) {
+    if (closed) throw new Error('The attachment store is closed.');
+    const id = randomUUID();
+    const displayName = String(name || 'Attachment').replace(/.*[\\/]/, '').replace(/[\x00-\x1f\x7f]/g, '') || 'Attachment';
+    const entry = { name: displayName, draft: path.join(drafts, id + '.part') };
+    staged.set(id, entry);
+    try {
+      await writing(entry, async () => {
+        await cleanupPromise;
+        await fs.mkdir(directory, { recursive: true });
+        if (!await directoryPresent(directory)) throw new Error('The attachment folder is unavailable.');
+        await fs.mkdir(drafts, { recursive: true });
+        if (!await directoryPresent(drafts)) throw new Error('The draft attachment folder is unavailable.');
+        const handle = await fs.open(entry.draft, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow, 0o600);
+        try { entry.identity = await handle.stat({ bigint: true }); }
+        finally { await handle.close(); }
+      });
+    } catch (error) {
+      staged.delete(id);
+      throw error;
+    }
+    return { id };
+  }
+
+  async function append({ id, bytes } = {}) {
+    const entry = staged.get(id);
+    if (closed || !entry || entry.metadata) throw new Error('This attachment is no longer being written.');
+    if (!ArrayBuffer.isView(bytes) || bytes.byteLength > chunkBytes) throw new Error('Invalid attachment chunk.');
+    const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    await writing(entry, () => appendDraft(entry, buffer));
+  }
+
+  async function finish({ id } = {}) {
+    const entry = staged.get(id);
+    if (closed || !entry) throw new Error('This attachment is no longer available.');
+    if (entry.metadata) return entry.metadata;
+    return writing(entry, async () => {
+      const { handle, size } = await openKnownFile(entry.draft, constants.O_RDONLY, entry.identity);
+      try {
+        const media = mediaType(await filePrefix(handle));
+        const mime = media || (await isPlainText(handle) ? 'text/plain' : binaryMime);
+        entry.metadata = { id, name: entry.name, mime, size };
+        return entry.metadata;
+      } finally { await handle.close(); }
+    });
+  }
+
   async function discard({ id } = {}) {
     const entry = staged.get(id);
-    if (!entry) return;
-    if (entry.commit) {
-      await entry.commit;
-      if (staged.get(id) !== entry) return;
-      await remove([id]);
-    }
+    if (!entry || entry.sending) return;
     staged.delete(id);
-    draftBytes -= entry.bytes.length;
+    await entry.operation?.catch(() => {});
+    const filename = entry.committed ? file(id) : entry.draft;
+    if (!entry.identity || !await directoryPresent(directory) || filename === entry.draft && !await directoryPresent(drafts)) return;
+    const info = await fs.lstat(filename, { bigint: true }).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (info && sameFile(info, entry.identity)) await fs.rm(filename, { force: true });
   }
 
-  function checkDraftRoom(size) {
-    if (staged.size >= draftFileLimit || draftBytes + size > draftMemoryLimit) {
-      throw new Error('Up to 48 MB and 96 files can be open across all drafts. Send or remove attachments and try again.');
+  async function stage({ name, bytes } = {}) {
+    if (!ArrayBuffer.isView(bytes)) throw new Error('Invalid attachment bytes.');
+    const { id } = await begin({ name });
+    try {
+      const content = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let offset = 0; offset < content.length; offset += chunkBytes) {
+        await append({ id, bytes: content.subarray(offset, offset + chunkBytes) });
+      }
+      return await finish({ id });
+    } catch (error) {
+      await discard({ id });
+      throw error;
     }
   }
 
-  function storeDraft(content, name, mime, kind) {
-    const metadata = { id: randomUUID(), name, mime, size: content.length, ...(kind && { kind }) };
-    staged.set(metadata.id, { metadata, bytes: content });
-    draftBytes += content.length;
-    return metadata;
-  }
-
-  function stage({ name, bytes } = {}) {
-    if (!ArrayBuffer.isView(bytes) || bytes.byteLength > maxFileBytes) throw new Error('Attachments can be up to 5 MB each.');
-    const displayName = String(name || 'Attachment').replace(/.*[\\/]/, '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 180) || 'Attachment';
-    checkDraftRoom(bytes.byteLength);
-    const content = Buffer.from(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-    return storeDraft(content, displayName, attachmentType(content));
-  }
-
-  function stageSelection({ text } = {}) {
+  async function stageSelection({ text } = {}) {
     if (typeof text !== 'string' || !text.trim() || text.includes('\0')) throw new Error('Choose some text to add to chat.');
-    const size = Buffer.byteLength(text);
-    if (size > maxSelectionBytes) throw new Error('Select up to 32 KB of text at a time.');
-    checkDraftRoom(size);
-    return storeDraft(Buffer.from(text), 'Selection', 'text/plain', 'selection');
+    const { id } = await begin({ name: 'Selection' });
+    try {
+      const entry = staged.get(id);
+      await writing(entry, () => appendDraft(entry, text));
+      entry.metadata = { id, name: entry.name, mime: 'text/plain', size: Buffer.byteLength(text), kind: 'selection' };
+      return entry.metadata;
+    } catch (error) {
+      await discard({ id });
+      throw error;
+    }
   }
 
   async function persist(ids = []) {
     if (!Array.isArray(ids) || new Set(ids).size !== ids.length) throw new Error('Invalid attachment list.');
+    if (closed) throw new Error('The attachment store is closed.');
     const entries = ids.map(id => staged.get(id));
-    if (entries.some(entry => !entry)) throw new Error('An attachment is no longer available. Add it again and retry.');
+    if (entries.some(entry => !entry?.metadata)) throw new Error('An attachment is no longer available. Add it again and retry.');
+    if (entries.some(entry => entry.sending)) throw new Error('An attachment is already being sent.');
     if (!entries.length) return [];
-    await fs.mkdir(directory, { recursive: true });
-    if (!(await fs.lstat(directory)).isDirectory()) throw new Error('The attachment folder is unavailable.');
-    await Promise.all(entries.map(entry => {
-      entry.commit ??= fs.writeFile(file(entry.metadata.id), entry.bytes, { flag: 'wx' }).catch(error => {
-        entry.commit = null;
-        throw error;
+    for (const entry of entries) entry.sending = true;
+    const results = await Promise.allSettled(entries.map(async entry => {
+      if (entry.committed) return;
+      await writing(entry, async () => {
+        const { handle } = await openKnownFile(entry.draft, constants.O_RDONLY, entry.identity);
+        await handle.close();
+        await fs.rename(entry.draft, file(entry.metadata.id));
+        entry.committed = true;
       });
-      return entry.commit;
     }));
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed) {
+      sendFailed(ids);
+      throw failed.reason;
+    }
     return entries.map(entry => entry.metadata);
   }
 
   function sent(ids) {
     for (const id of ids ?? []) {
       const entry = staged.get(id);
-      if (!entry?.commit) continue;
-      staged.delete(id);
-      draftBytes -= entry.bytes.length;
+      if (entry?.committed && entry.sending) staged.delete(id);
     }
   }
 
-  async function read(id) {
-    const draft = staged.get(id);
-    if (draft) return draft.bytes;
-    const filename = file(id);
-    if (!(await fs.lstat(directory)).isDirectory() || !(await fs.lstat(filename)).isFile()) throw new Error('Attachment is unavailable.');
-    const handle = await fs.open(filename, 'r');
-    try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.size > maxFileBytes) throw new Error('Attachment is unavailable.');
-      const bytes = Buffer.alloc(info.size);
-      const { bytesRead } = await handle.read(bytes, 0, bytes.length);
-      if (bytesRead !== bytes.length) throw new Error('Attachment is incomplete.');
-      return bytes;
-    } finally { await handle.close(); }
+  function sendFailed(ids) {
+    for (const id of ids ?? []) {
+      const entry = staged.get(id);
+      if (entry) entry.sending = false;
+    }
   }
 
-  async function preview({ id } = {}) {
-    const bytes = await read(id);
-    const mime = imageType(bytes);
-    return mime ? `data:${mime};base64,${bytes.toString('base64')}` : null;
+  async function openAttachment(id) {
+    const stored = file(id);
+    const draft = staged.get(id);
+    if (draft) {
+      if (!draft.metadata) throw new Error('Attachment is unavailable.');
+      await draft.operation;
+    }
+    const filename = draft && !draft.committed ? draft.draft : stored;
+    const opened = await openKnownFile(filename, constants.O_RDONLY, draft?.identity);
+    return { ...opened, ...(filename === stored && { stored }) };
+  }
+
+  async function openPreview(id) {
+    const { handle, size } = await openAttachment(id);
+    try {
+      const mime = imageType(await filePrefix(handle));
+      if (mime) return { handle, size, mime };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+    await handle.close();
+    return null;
   }
 
   async function forProvider(attachments = [], { binaryReferences = false } = {}) {
@@ -145,37 +278,30 @@ function createAttachmentStore(dataDir) {
     const media = [];
     const binaryFiles = [];
     const missing = [];
-    let textBudget = 72_000;
     for (const item of attachments) {
-      let bytes;
+      let opened;
       try {
-        bytes = await read(item.id);
-        if (item.kind === 'selection' && bytes.length > maxSelectionBytes) {
-          throw new Error('The selection changed on disk. Add it again and retry.');
-        }
+        opened = await openAttachment(item.id);
       } catch (error) {
         if (item.current) throw error;
         missing.push(item.name);
         continue;
       }
-      if (item.mime === 'text/plain') {
-        const text = new TextDecoder().decode(bytes);
-        if (item.kind === 'selection') {
-          selections.push(text);
-          continue;
+      const { handle, size, stored } = opened;
+      try {
+        if (item.mime === 'text/plain') {
+          const text = await handle.readFile('utf8');
+          if (item.kind === 'selection') selections.push(text);
+          else textFiles.push({ file: item.name, content: text });
+        } else if (item.mime === binaryMime) {
+          binaryFiles.push({ name: item.name, mime: binaryMime, size, ...(binaryReferences && stored && { path: stored }) });
+        } else {
+          const mime = mediaType(await filePrefix(handle));
+          if (mime !== item.mime) throw new Error('An attachment changed on disk.');
+          media.push({ name: item.name, mime, base64: (await handle.readFile()).toString('base64') });
         }
-        const size = Math.min(textBudget, 32_000);
-        textBudget -= Math.min(text.length, size);
-        textFiles.push({ file: item.name, content: text.slice(0, size), ...(text.length > size && { truncated: true }) });
-      } else if (item.mime === binaryMime) {
-        const draft = staged.get(item.id);
-        if (binaryReferences && draft?.commit) await draft.commit;
-        const reference = binaryReferences && (!draft || draft.commit) ? file(item.id) : undefined;
-        binaryFiles.push({ name: item.name, mime: binaryMime, size: bytes.length, ...(reference && { path: reference }) });
-      } else {
-        const mime = attachmentType(bytes);
-        if (mime !== item.mime) throw new Error('An attachment changed on disk.');
-        media.push({ name: item.name, mime, base64: bytes.toString('base64') });
+      } finally {
+        await handle.close();
       }
     }
     return { media, textFiles, selections, missing, ...(binaryFiles.length && { binaryFiles }) };
@@ -188,7 +314,14 @@ function createAttachmentStore(dataDir) {
     await Promise.all(ids.filter(id => idFormat.test(id)).map(id => fs.rm(file(id), { force: true })));
   }
 
-  return { stage, stageSelection, persist, discard, sent, preview, forProvider, remove };
+  async function close() {
+    closed = true;
+    await Promise.allSettled([cleanupPromise, ...[...staged.values()].map(entry => entry.operation)]);
+    await clearUnsentFiles();
+    staged.clear();
+  }
+
+  return { begin, append, finish, stage, stageSelection, persist, discard, sent, sendFailed, openPreview, forProvider, remove, cleanup, close };
 }
 
 function anthropicContent(prompt, media = []) {
@@ -201,14 +334,11 @@ function anthropicContent(prompt, media = []) {
 
 function collectAttachments(current, history) {
   const files = current.map(item => ({ ...item, current: true }));
-  let size = files.reduce((sum, item) => sum + item.size, 0);
   const included = new Set(files.map(item => item.id));
   for (const message of [...history].reverse()) {
     for (const item of message.attachments ?? []) {
-      if (files.length >= historyFileBudget) return files;
-      if (included.has(item.id) || size + item.size > historyBytesBudget) continue;
+      if (included.has(item.id)) continue;
       files.push(item);
-      size += item.size;
       included.add(item.id);
     }
   }

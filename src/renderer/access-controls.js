@@ -8,9 +8,9 @@ window.convokeAccess = (() => {
   const dialog = byId('action-approval-dialog');
   const timingDialog = byId('access-timing-dialog');
   const modes = {
-    ask: { name: 'Ask for approval', icon: 'shield', description: 'Ask before running commands, changing files, or opening websites.' },
+    ask: { name: 'Ask for approval', icon: 'shield', description: 'Allow built-in reads and screenshots. Ask before running shell commands, controlling the desktop, or installing integrations.' },
     auto: { name: 'Approve for me', icon: 'shield-check', description: 'Allow routine actions. Ask about actions that need your judgment.' },
-    full: { name: 'Full access', icon: 'shield-alert', description: 'Run commands, access files and the internet, and start PC Control without a separate confirmation.' },
+    full: { name: 'Full access', icon: 'shield-alert', description: 'Run tools and install MCP servers or plugins without Convoke approval prompts.' },
   };
   let menuContext, approvalContext, selectedApproval;
   let updating = false;

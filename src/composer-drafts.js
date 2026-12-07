@@ -86,7 +86,7 @@ function createComposerDrafts(dataDir) {
     if (entry?.pending?.id === id) await setEntry(key, entry.text || (delivered ? '' : entry.pending.text));
   }
 
-  async function restore(getConversations) {
+  async function restore(getConversations, { retainMissing = false } = {}) {
     await load();
     const drafts = [];
     if (!entries.size) return drafts;
@@ -96,8 +96,10 @@ function createComposerDrafts(dataDir) {
       const [conversationId, agentId] = JSON.parse(key);
       const conversation = conversationId === null ? null : conversations.find(chat => chat.id === conversationId);
       if (conversationId !== null && !conversation) {
-        entries.delete(key);
-        changed = true;
+        if (!retainMissing) {
+          entries.delete(key);
+          changed = true;
+        }
         continue;
       }
       let text = entry.text;

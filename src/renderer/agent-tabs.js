@@ -22,6 +22,7 @@ window.convokeAgentTabs = (() => {
   }));
   const working = new Set(['planning', 'queued', 'running']);
   const finished = new Set(['completed', 'failed', 'cancelled', 'waiting_for_input']);
+  const transcriptPageSize = window.convokeTranscriptPagination.pageSize;
   const drafts = new Map();
   const tabElements = new Map();
   const conversations = new Map();
@@ -86,6 +87,27 @@ window.convokeAgentTabs = (() => {
 
   function busyAgent(tab) { return Boolean(runningAgent(tab)); }
 
+  function collectCodexWorkers(conversation) {
+    const workers = new Map();
+    const add = (worker, live = false) => {
+      if (typeof worker?.id !== 'string' || !worker.id) return;
+      const id = worker.id.toLowerCase();
+      const previous = workers.get(id);
+      const latest = !previous || !previous.updatedAt || worker.updatedAt >= previous.updatedAt;
+      const next = latest ? { ...previous, ...worker } : { ...worker, ...previous };
+      // Use the discovered file revision to refresh open transcripts at the scan cadence.
+      next.fileRevision = live ? previous?.fileRevision : worker.updatedAt || worker.status;
+      workers.set(id, { ...next, id, label: next.label || next.title || 'Codex sub-agent', provider: 'codex' });
+    };
+    for (const worker of layout?.discoveredCodexWorkers ?? []) add(worker);
+    for (const lane of [conversation, ...laneList(conversation)]) {
+      for (const run of lane?.runs ?? []) {
+        for (const worker of run.nativeWorkers ?? []) add(worker, true);
+      }
+    }
+    return workers;
+  }
+
   function buildTabs(conversation) {
     const mainRun = activeRun(conversation) ?? conversation?.runs?.at(-1);
     const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainRun?.status }]]);
@@ -122,6 +144,10 @@ window.convokeAgentTabs = (() => {
       update(id, { ...lane, lane, status: currentStatus });
     }
     for (const [id, tab] of layout.recoveredWorkers) entries.set(id, tab);
+    for (const worker of collectCodexWorkers(conversation).values()) {
+      const id = 'codex/' + worker.id;
+      entries.set(id, { ...worker, id, nativeWorkerId: worker.id, recovered: true });
+    }
     for (const tool of layout.tools) {
       const entry = workbenchTab(tool);
       if (entry) entries.set(entry.id, entry);
@@ -587,13 +613,21 @@ window.convokeAgentTabs = (() => {
     const section = make('section', 'agent-conversation');
     const transcript = make('div', 'agent-conversation-scroll');
     const messages = make('div', 'agent-conversation-messages');
+    transcript.tabIndex = 0;
+    transcript.setAttribute('aria-label', 'Sub-agent messages');
     transcript.append(messages);
     section.append(transcript);
-    return { section, transcript, messages };
+    const pages = { rows: [], start: 0, olderLoaded: 0 };
+    const record = { section, transcript, messages, pages };
+    record.historyPager = window.convokeTranscriptPagination.create(transcript, () => Boolean(pages.start), (count, deadline) => {
+      return prependTranscriptRows(record, Math.max(0, pages.start - count), deadline);
+    });
+    return record;
   }
 
   function createAgentPane(id) {
-    const { section, transcript, messages } = createTranscript();
+    const pane = createTranscript();
+    const { section, transcript } = pane;
     const composerArea = make('div', 'agent-composer-area');
     const error = make('div', 'error-banner');
     error.hidden = true;
@@ -634,7 +668,7 @@ window.convokeAgentTabs = (() => {
     const conversationId = chatKey;
     const key = JSON.stringify([conversationId, id]);
     writeDraft(input, drafts.get(key));
-    const record = { id, key, section, transcript, messages, input, description, modelText, speed, send, mic, showError,
+    const record = { ...pane, id, key, input, description, modelText, speed, send, mic, showError,
       addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '', optimisticSteers: new Map() };
     record.work = window.convokeConversationWork.create();
     record.queue = window.convokeFollowUpQueue.create({
@@ -1108,11 +1142,12 @@ window.convokeAgentTabs = (() => {
       instructions !== 'Complete the part of the user request that applies to your role.') {
       assignments.push({ text: instructions, at: run.createdAt });
     }
-    const rows = assignments.map(event => ({ at: event.at ?? run.createdAt, model: agent, node: makeAssignment(run, event) }));
+    const rows = assignments.map(event => ({ at: event.at ?? run.createdAt, model: agent, runId: run.id,
+      eventType: 'agent_assignment', draw: () => makeAssignment(run, event) }));
     const lastActivity = events.findLast(event => event.type === 'provider_call_finished' || event.type === 'text_delta' ||
       event.type === 'agent_status' && finished.has(event.status));
     const at = lastActivity?.updatedAt ?? lastActivity?.at ?? run.finishedAt ?? assignments.at(-1)?.at ?? run.createdAt;
-    rows.push({ at, model: agent, node: makeResponse(record, tab, agent.text, run, agent, null, at, steers) });
+    rows.push({ at, model: agent, runId: run.id, draw: () => makeResponse(record, tab, agent.text, run, agent, null, at, steers) });
     return rows;
   }
 
@@ -1120,6 +1155,40 @@ window.convokeAgentTabs = (() => {
     return window.convokeMessageActions.user({
       message, key: JSON.stringify([chatKey, tab.id, message.id]), deliveryStatus: 'Sending…',
     });
+  }
+
+  function prependTranscriptRows(record, until, deadline = Infinity) {
+    const { historyPager, messages, pages } = record;
+    const newRows = [];
+    while (pages.start > until && (!newRows.length || performance.now() < deadline)) {
+      newRows.push(pages.rows[--pages.start].draw());
+    }
+    if (!newRows.length) return 0;
+    pages.olderLoaded += newRows.length;
+    historyPager.insert(messages, ...newRows.reverse());
+    return newRows.length;
+  }
+
+  function replaceTranscriptRows(record, rows) {
+    const { historyPager, messages, pages, transcript } = record;
+    const shouldFollow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 85;
+    pages.start = Math.max(0, rows.length - transcriptPageSize - pages.olderLoaded);
+    pages.rows = rows;
+    messages.replaceChildren(...rows.slice(pages.start).map(row => row.draw()));
+    if (shouldFollow) transcript.scrollTop = transcript.scrollHeight;
+    historyPager.sync();
+  }
+
+  function renderThrough({ agentId, messageId, runId, eventType }) {
+    const record = agentPanes.get(agentId);
+    if (!record?.pages.start || (!messageId && !runId)) return;
+    const index = record.pages.rows.findIndex(row => messageId ? row.messageId === messageId :
+      row.runId === runId && (!eventType || row.eventType === eventType));
+    if (index >= 0 && index < record.pages.start) {
+      record.historyPager.cancel();
+      prependTranscriptRows(record, index);
+      record.historyPager.sync();
+    }
   }
 
   function paintAgentPane(record, tab) {
@@ -1166,7 +1235,6 @@ window.convokeAgentTabs = (() => {
     const visibleMessages = messages.filter(message => message.followUpMode !== 'steer' || !anchors.has(message.runId ?? message.sourceRunId));
     const replied = new Set(messages.filter(message => message.role === 'assistant').map(message => message.runId));
     const lastUserByRun = new Map(visibleMessages.filter(message => message.role === 'user').map(message => [message.runId, message]));
-    const shouldFollow = record.transcript.scrollHeight - record.transcript.scrollTop - record.transcript.clientHeight < 85;
     const rows = reports.flatMap(report => reportRows(record, tab, report, steering.byRun.get(report.run.id)));
     for (const message of visibleMessages) {
       const run = byRun.get(message.runId);
@@ -1174,7 +1242,7 @@ window.convokeAgentTabs = (() => {
       if (message.role === 'user') {
         const model = run?.model || run?.agents?.find(agent => agent.id === tab.id);
         const { onEdit, onSelectVersion } = context;
-        rows.push({ at: message.createdAt, model, node: window.convokeMessageActions.user({
+        rows.push({ at: message.createdAt, model, messageId: message.id, draw: () => window.convokeMessageActions.user({
           message,
           key: JSON.stringify([chatKey, tab.id, message.id]),
           onEdit: onEdit ? text => onEdit(tab.id, message.id, text) : null,
@@ -1182,36 +1250,39 @@ window.convokeAgentTabs = (() => {
         }) });
         if (run && !replied.has(run.id) && lastUserByRun.get(run.id) === message) {
           const agent = run.agents?.find(item => item.id === tab.id) ?? run.agents?.[0];
-          rows.push({ at: run.finishedAt ?? message.createdAt, model, node: makeResponse(record, tab, agent?.text, run, null, null, undefined, steers) });
+          rows.push({ at: run.finishedAt ?? message.createdAt, model, runId: run.id,
+            draw: () => makeResponse(record, tab, agent?.text, run, null, null, undefined, steers) });
         }
       } else if (message.role === 'assistant') {
-        rows.push({ at: message.createdAt, model: run?.model, node: makeResponse(record, tab, message.text, run, null, message, undefined, steers) });
+        rows.push({ at: message.createdAt, model: run?.model, messageId: message.id, runId: run?.id,
+          draw: () => makeResponse(record, tab, message.text, run, null, message, undefined, steers) });
       }
     }
     const children = [];
     let priorModel;
     for (const row of rows.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0))) {
-      const divider = context.modelDivider?.(priorModel, row.model);
-      if (divider) children.push(divider);
+      const previous = priorModel;
+      if (previous?.model && row.model?.model && (previous.provider !== row.model.provider || previous.model !== row.model.model)) {
+        children.push({ draw: () => context.modelDivider(previous, row.model) });
+      }
       if (row.model) priorModel = row.model;
-      children.push(row.node);
+      children.push(row);
     }
     for (const entry of pending.values()) {
-      children.push(window.convokeFollowUpQueue.steeringMessage(entry, JSON.stringify([chatKey, tab.id, 'steering', entry.id])));
+      children.push({ draw: () => window.convokeFollowUpQueue.steeringMessage(entry, JSON.stringify([chatKey, tab.id, 'steering', entry.id])) });
     }
-    if (unacknowledgedSend) children.push(pendingUserMessage(tab, unacknowledgedSend));
+    if (unacknowledgedSend) children.push({ draw: () => pendingUserMessage(tab, unacknowledgedSend) });
     if (!children.length) {
       const empty = make('div', 'agent-conversation-empty');
       empty.append(make('h2', '', tab.label));
-      children.push(empty);
+      children.push({ draw: () => empty });
     }
     record.messages.classList.toggle('empty', !rows.length && !pending.size && !unacknowledgedSend);
-    record.messages.replaceChildren(...children);
-    if (shouldFollow) record.transcript.scrollTop = record.transcript.scrollHeight;
+    replaceTranscriptRows(record, children);
   }
 
   function paintRecoveredPane(record, tab) {
-    const history = tab.history;
+    const history = tab.nativeWorkerId ? nativeWorkerHistory(record, tab) : tab.history;
     if (record.history === history) return;
     record.history = history;
     const messages = history.messages ?? [];
@@ -1222,14 +1293,43 @@ window.convokeAgentTabs = (() => {
       const line = make('p', '', status);
       line.setAttribute('role', history.error ? 'alert' : 'status');
       empty.append(line);
-      record.messages.replaceChildren(empty);
+      replaceTranscriptRows(record, [{ draw: () => empty }]);
       return;
     }
-    const rows = messages.map(message => message.role === 'user'
+    const rows = messages.map(message => ({ messageId: message.id, draw: () => message.role === 'user'
       ? window.convokeMessageActions.user({ message, key: JSON.stringify([chatKey, tab.id, message.id]) })
-      : makeResponse(record, tab, message.text, null, null, message));
-    record.messages.replaceChildren(...rows);
-    record.transcript.scrollTop = record.transcript.scrollHeight;
+      : makeResponse(record, tab, message.text, null, null, message) }));
+    replaceTranscriptRows(record, rows);
+  }
+
+  function nativeWorkerHistory(record, tab) {
+    const load = context.readCodexWorker;
+    const owner = layout;
+    const revision = JSON.stringify([tab.fileRevision, working.has(tab.status)]);
+    if (load && record.nativeRevision !== revision && !record.nativeRequest) {
+      record.nativeRevision = revision;
+      record.nativeRequest = Promise.resolve().then(() => load(tab.nativeWorkerId)).then(result => {
+        record.nativeMessages = result.messages;
+        record.nativeError = '';
+      }).catch(error => {
+        record.nativeError = error?.message || 'Could not load worker history.';
+      }).finally(() => {
+        record.nativeRequest = null;
+        if (layout === owner && agentPanes.get(tab.id) === record && owner.ids.includes(tab.id)) paint();
+      });
+    }
+    let messages = record.nativeMessages?.length ? record.nativeMessages : tab.messages;
+    if (!messages?.length) {
+      messages = [];
+      if (tab.instructions) messages.push({ id: 'task', role: 'user', text: tab.instructions });
+      if (tab.text) messages.push({ id: 'report', role: 'assistant', text: tab.text, createdAt: tab.updatedAt });
+    }
+    const history = { messages, loading: Boolean(record.nativeRequest || working.has(tab.status)),
+      error: !working.has(tab.status) && !messages.length && record.nativeError };
+    const signature = JSON.stringify(history);
+    if (record.nativeHistorySignature === signature) return record.nativeHistory;
+    record.nativeHistorySignature = signature;
+    return record.nativeHistory = history;
   }
 
   function paint() {
@@ -1258,19 +1358,22 @@ window.convokeAgentTabs = (() => {
         slot.returnTool.title = label;
       }
       let wanted = mainContent;
+      let record;
       if (tab.tool) {
         wanted = tab.panel;
       } else if (id !== mainId) {
         if (!agentPanes.has(id)) agentPanes.set(id, tab.recovered ? createTranscript() : createAgentPane(id));
-        const record = agentPanes.get(id);
+        record = agentPanes.get(id);
+        wanted = record.section;
+      }
+      if (slot.content.firstElementChild !== wanted) slot.content.replaceChildren(wanted);
+      if (record) {
         if (tab.recovered) paintRecoveredPane(record, tab);
         else {
           if (tab.role !== 'reviewer') enableDictation(record);
           paintAgentPane(record, tab);
         }
-        wanted = record.section;
       }
-      if (slot.content.firstElementChild !== wanted) slot.content.replaceChildren(wanted);
     }
     for (const [id, tab] of tabs) {
       if (tab.tool && !layout.ids.includes(id) && tab.panel.parentElement !== storage) storage.append(tab.panel);
@@ -1354,14 +1457,32 @@ window.convokeAgentTabs = (() => {
       });
       layout = conversations.get(chatKey);
     }
-    tabs = buildTabs(context.conversation);
-    layout.order = [...new Set([...layout.order, ...tabs.keys()])].filter(id => tabs.has(id));
-    syncLayout();
-    paint();
+    rebuildTabs();
     if (changedChat) {
       const button = tabElements.get(layout.selected).button;
       tabList.scrollLeft = Math.max(0, button.offsetLeft + button.offsetWidth - tabList.clientWidth);
     }
+  }
+
+  function rebuildTabs() {
+    tabs = buildTabs(context.conversation);
+    layout.order = [...new Set([...layout.order, ...tabs.keys()])].filter(id => tabs.has(id));
+    syncLayout();
+    paint();
+  }
+
+  function updateCodexWorkers(id, workers) {
+    if (!layout || id !== chatKey) return;
+    const signature = JSON.stringify(workers);
+    if (layout.codexWorkerSignature === signature) return;
+    layout.codexWorkerSignature = signature;
+    layout.discoveredCodexWorkers = workers;
+    rebuildTabs();
+  }
+
+  function codexWorkers(id) {
+    if (!layout || id !== chatKey) return [];
+    return [...tabs.values()].filter(tab => Boolean(tab.nativeWorkerId));
   }
 
   function openAgent(id) {
@@ -1415,5 +1536,6 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  return { render, restoreDrafts, openAgent, openRecoveredWorker, selectedAgent, dockAgent, dockTool, openTool, toolDropTarget, previewToolDrop, clearToolDrop };
+  return { render, restoreDrafts, openAgent, openRecoveredWorker, selectedAgent, dockAgent, dockTool, openTool,
+    toolDropTarget, previewToolDrop, clearToolDrop, updateCodexWorkers, codexWorkers, renderThrough };
 })();

@@ -335,6 +335,98 @@ test('Codex sends live input through turn/steer with the active thread and expec
   assert.equal(handler, null);
 });
 
+test('linked Claude steers the running CLI at its next tool boundary and confirms the matching input', { timeout: 15000 }, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-steer-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const file = path.join(cwd, 'fixture.cjs');
+  function fixture() {
+    const assert = require('node:assert/strict');
+    const [mode, ...args] = process.argv.slice(2);
+    const send = frame => console.log(JSON.stringify(frame));
+    if (args[0] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
+    assert.ok(args.includes('--replay-user-messages'));
+    const session = args[args.indexOf('--session-id') + 1];
+    const tool = name => send({ type: 'control_request', request_id: name, request: { subtype: 'mcp_message', server_name: 'convoke',
+      message: { id: 1, method: 'tools/call', params: { name, arguments: {} } } } });
+    let initialId, steer, replayed;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const frame = JSON.parse(line);
+      if (frame.type === 'control_request') {
+        return send({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id,
+          response: { models: [{ value: 'haiku', resolvedModel: 'claude-haiku-5-5' }] } } });
+      }
+      if (frame.type === 'user' && !initialId) {
+        initialId = frame.uuid;
+        return send({ type: 'system', subtype: 'init', session_id: session });
+      }
+      if (frame.type === 'user') {
+        assert.equal(steer, undefined);
+        assert.deepEqual([frame.session_id, frame.priority, frame.client_composed, frame.message.content],
+          [session, 'next', true, 'Change the ending.']);
+        steer = frame;
+        send({ ...steer, isReplay: true, session_id: 'other-session' });
+        send({ ...steer, isReplay: true, parent_tool_use_id: 'subagent' });
+        send({ ...steer, isReplay: true, uuid: initialId });
+        if (mode === 'next result') send({ type: 'result', session_id: session, subtype: 'success',
+          result: 'Earlier answer', user_message_uuid: initialId, queued_turn_count: 1, usage: { output_tokens: 3 } });
+        return tool('fixture_boundary');
+      }
+      if (mode === 'disconnect') return process.exit(1);
+      if (mode === 'next result' && !replayed) {
+        replayed = true;
+        send({ ...steer, isReplay: true });
+        return tool('fixture_after_replay');
+      }
+      send({ type: 'result', subtype: 'success', session_id: session, result: 'Adjusted.',
+        user_message_uuids: mode === 'next result' ? [steer.uuid] : [initialId, steer.uuid], usage: { output_tokens: 7 } });
+    });
+  }
+  await fs.writeFile(file, '(' + fixture.toString() + ')();');
+  for (const mode of ['combined result', 'next result', 'disconnect', 'abort']) {
+    const ready = Promise.withResolvers(), boundary = Promise.withResolvers(), resume = Promise.withResolvers();
+    const afterReplay = Promise.withResolvers(), finish = Promise.withResolvers();
+    const controller = new AbortController();
+    const messageId = require('node:crypto').randomUUID();
+    const steerId = require('node:crypto').randomUUID();
+    let handler;
+    const run = claude.run({ file: process.execPath, prefix: [file, mode] }, {
+      cwd, model: 'claude-haiku-5-5', prompt: 'Draft a reply.', nativeSession: { messageId }, signal: controller.signal, onEvent() {},
+      registerNativeSteer(send) { handler = send; ready.resolve(); return () => { handler = undefined; }; },
+      mcp: { tools: [{ name: 'fixture_boundary' }, { name: 'fixture_after_replay' }], async execute(name) {
+        if (name === 'fixture_boundary') { boundary.resolve(); await resume.promise; }
+        else { afterReplay.resolve(); await finish.promise; }
+        return 'ok';
+      } },
+    });
+    try {
+      await Promise.race([ready.promise, run]);
+      let delivered = false;
+      const receipt = handler({ id: steerId, text: 'Change the ending.' }).then(value => { delivered = value; return value; });
+      await Promise.race([boundary.promise, run]);
+      assert.equal(delivered, false);
+      if (mode === 'disconnect' || mode === 'abort') {
+        const rejected = Promise.all([assert.rejects(receipt, /before confirming/), assert.rejects(run, /CLI exited|Run stopped/)]);
+        if (mode === 'abort') controller.abort();
+        else resume.resolve();
+        await rejected;
+      } else {
+        resume.resolve();
+        if (mode === 'next result') {
+          await Promise.race([afterReplay.promise, run]);
+          assert.equal(await receipt, true);
+          assert.ok(handler);
+          finish.resolve();
+        }
+        assert.equal(await receipt, true);
+        const reply = await run;
+        assert.equal(reply.text, 'Adjusted.');
+        assert.equal(reply.usage.outputTokens, mode === 'next result' ? 10 : 7);
+      }
+      assert.equal(handler, undefined);
+    } finally { controller.abort(); resume.resolve(); finish.resolve(); await run.catch(() => {}); }
+  }
+});
+
 test('the Claude CLI Haiku alias exposes visual control with its pinned image model and respects explicit text-only metadata', () => {
   const row = { value: 'haiku', resolvedModel: 'claude-haiku-5-5', displayName: 'Haiku' };
   for (const [metadata, expected] of [[{}, true], [{ inputModalities: ['text', 'image'] }, true],
@@ -389,13 +481,13 @@ test('turns wait for their selected catalog, reject removed models and cancel du
   assert.equal(dispatch.mock.callCount(), 2);
 });
 
-test('both selected excerpts reach the model after file attachments consume their text budget', async t => {
+test('selected excerpts and complete text attachments reach the model together', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-selection-provider-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const attachmentStore = createAttachmentStore(dataDir);
-  const files = ['a', 'b', 'c'].map(letter => attachmentStore.stage({ name: letter + '.txt', bytes: Buffer.from(letter.repeat(32_000)) }));
+  const files = await Promise.all(['a', 'b', 'c'].map(letter => attachmentStore.stage({ name: letter + '.txt', bytes: Buffer.from(letter.repeat(32_000)) })));
   const excerpts = ['The first 🌲 example.', 'The second example.\n  Keep this indentation.'];
-  const selections = excerpts.map(text => attachmentStore.stageSelection({ text }));
+  const selections = await Promise.all(excerpts.map(text => attachmentStore.stageSelection({ text })));
   const ids = [...files, ...selections].map(item => item.id);
   const attachments = (await attachmentStore.persist(ids)).map(item => ({ ...item, current: true }));
   attachmentStore.sent(ids);
@@ -408,8 +500,7 @@ test('both selected excerpts reach the model after file attachments consume thei
   const context = received.split('User-selected excerpts from the conversation.')[1].split('\n')[1];
   assert.deepEqual(JSON.parse(context), excerpts);
   const textFiles = JSON.parse(received.split('User-supplied files.')[1].split('\n')[1]);
-  assert.equal(textFiles[2].content.length, 8_000);
-  assert.equal(textFiles[2].truncated, true);
+  assert.deepEqual(textFiles, ['a', 'b', 'c'].map(letter => ({ file: letter + '.txt', content: letter.repeat(32_000) })));
 });
 
 test('hosted providers receive inert binary attachment metadata without bytes or a filesystem path', async t => {
@@ -417,7 +508,7 @@ test('hosted providers receive inert binary attachment metadata without bytes or
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const attachmentStore = createAttachmentStore(dataDir);
   const bytes = Buffer.from([255, 0, 71, 42, 56, 234]);
-  const file = attachmentStore.stage({ name: 'archive.pack', bytes });
+  const file = await attachmentStore.stage({ name: 'archive.pack', bytes });
   const attachments = (await attachmentStore.persist([file.id])).map(item => ({ ...item, current: true }));
   attachmentStore.sent([file.id]);
   let received;

@@ -2,12 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { agentUrl, withDesktopTools } = require('./desktop-tools');
 const { createActionApprovals } = require('../action-approvals');
 const { createActivityScreenshots } = require('../activity-screenshots');
 const { createPcControl } = require('../workbench/pc-control');
 
-test('Notepad window changes require approval of the exact window for each request', { skip: process.platform !== 'win32' }, async () => {
+test('Notepad window changes identify the exact window for each request', { skip: process.platform !== 'win32' }, async () => {
   const target = { hwnd: '510', pid: 20, started: '100', title: 'Fixture', path: 'fixture-notepad.exe' };
   const calls = [];
   let allow = false;
@@ -48,57 +49,109 @@ test('a dispatched worker cannot view, save or act on the desktop even with an i
   assert.ok(tools.tools.some(tool => tool.name === 'browser_read'));
 });
 
-test('full access preserves explicit approval for loopback navigation and standalone app launching', async () => {
+test('loopback navigation and desktop app launching follow the selected approval mode', async t => {
+  for (const accessMode of ['ask', 'auto', 'full']) {
+    await t.test(accessMode, async () => {
+      const approval = createActionApprovals({ change() {} });
+      const agent = { id: 'agent', events: [] };
+      const run = { id: 'run', status: 'running', agents: [agent], events: [] };
+      const controller = new AbortController();
+      const sent = [];
+      const tools = withDesktopTools(null, { signal: controller.signal, conversationId: 'chat', provider: 'test', model: 'model',
+        dispatch: (name, args) => { sent.push({ name, args }); return 'ok'; },
+        approveAction: (action, signal) => approval.request({ conversationId: 'chat', accessMode, run, agent, action, signal }) });
+      const visit = tools.execute('browser_visit', { url: 'http://localhost:3000' });
+      const open = tools.execute('desktop_open', { app: 'calculator' });
+      if (accessMode === 'full') {
+        assert.deepEqual(approval.pending(), []);
+        assert.deepEqual(await Promise.all([visit, open]), ['"ok"', '"ok"']);
+        assert.deepEqual(sent, [
+          { name: 'browser_visit', args: { url: 'http://localhost:3000/' } },
+          { name: 'desktop_open', args: { app: 'calculator' } },
+        ]);
+        assert.deepEqual(run.approvals.map(({ kind, status, decidedBy }) => ({ kind, status, decidedBy })), [
+          { kind: 'browser_visit', status: 'approved', decidedBy: 'policy' },
+          { kind: 'desktop_open', status: 'approved', decidedBy: 'policy' },
+        ]);
+        controller.abort();
+        await assert.rejects(tools.execute('desktop_open', { app: 'calculator' }), { name: 'AbortError' });
+        assert.equal(sent.length, 2);
+      } else {
+        const [browser, desktop] = approval.pending();
+        assert.equal(browser.details, 'http://localhost:3000/');
+        assert.equal(desktop.details, 'Open Calculator');
+        assert.deepEqual(sent, []);
+        approval.decide({ id: browser.id, conversationId: 'chat', decision: 'deny' });
+        await assert.rejects(visit, /declined/);
+        controller.abort();
+        await assert.rejects(open, { name: 'AbortError' });
+        assert.deepEqual(sent, []);
+        assert.deepEqual(approval.pending(), []);
+      }
+    });
+  }
+});
+
+test('Ask for approval allows observing an open browser tab and prompts before clicking', async () => {
+  const calls = [];
   const approval = createActionApprovals({ change() {} });
   const agent = { id: 'agent', events: [] };
   const run = { id: 'run', status: 'running', agents: [agent], events: [] };
-  const controller = new AbortController();
-  const sent = [];
-  const tools = withDesktopTools(null, { signal: controller.signal, conversationId: 'chat', provider: 'test', model: 'model',
-    dispatch: (...args) => { sent.push(args); return 'ok'; },
-    approveAction: (action, signal) => approval.request({ conversationId: 'chat', accessMode: 'full', run, agent, action, signal }) });
-  const request = tools.execute('browser_visit', { url: 'http://localhost:3000' });
-  const [entry] = approval.pending();
-  assert.equal(entry.details, 'http://localhost:3000/');
-  assert.equal(sent.length, 0);
-  approval.decide({ id: entry.id, conversationId: 'chat', decision: 'deny' });
-  await assert.rejects(request, /declined/);
-  const second = tools.execute('desktop_open', { app: 'calculator' });
-  controller.abort();
-  await assert.rejects(second);
-  assert.equal(sent.length, 0);
-  assert.equal(approval.pending().length, 0);
-});
-
-test('only validated fixed actions reach dispatch; an approved action uses the reviewed arguments', async () => {
-  const calls = [];
-  const approved = [];
   const tools = withDesktopTools(null, { conversationId: 'chat', provider: 'example', model: 'demo',
     dispatch: (name, args) => { calls.push({ name, args }); return 'ok'; },
-    approveAction: action => { approved.push(action); return true; } });
+    approveAction: (action, signal) => approval.request({ conversationId: 'chat', accessMode: 'ask', run, agent, action, signal }) });
   await assert.rejects(tools.execute('desktop_open', { app: 'calculator', command: 'other' }));
   await assert.rejects(tools.execute('desktop_open', { app: 'shell' }));
   await assert.rejects(tools.execute('browser_click', { tab: '../other', url: 'http://localhost', label: 'Submit' }));
-  const args = { tab: 'a3346a59-49a7-4bf2-b164-f1df3986b375', url: 'http://localhost:4000/', label: 'Continue' };
-  await tools.execute('browser_click', args);
-  assert.equal(approved.length, 1);
-  assert.match(approved[0].details, /Click button: Continue/);
-  assert.deepEqual(calls, [{ name: 'browser_click', args }]);
+  assert.deepEqual(calls, []);
+  assert.equal(run.approvals, undefined);
+
+  const browser = { tab: 'a3346a59-49a7-4bf2-b164-f1df3986b375', url: 'http://localhost:4000/' };
+  const scroll = { ...browser, direction: 'down' };
+  const observing = [tools.execute('browser_read', browser), tools.execute('browser_scroll', scroll)];
+  assert.deepEqual(approval.pending(), []);
+  await Promise.all(observing);
+  assert.deepEqual(calls, [
+    { name: 'browser_read', args: browser },
+    { name: 'browser_scroll', args: scroll },
+  ]);
+
+  const args = { ...browser, label: 'Continue' };
+  const click = tools.execute('browser_click', args);
+  const [entry] = approval.pending();
+  assert.equal(entry.kind, 'browser_click');
+  assert.match(entry.details, /Click button: Continue/);
+  assert.equal(calls.length, 2);
+  approval.decide({ id: entry.id, conversationId: 'chat', decision: 'allow' });
+  await click;
+  assert.deepEqual(calls.at(-1), { name: 'browser_click', args });
 });
 
-test('viewing a screenshot requires approval naming the native model and keeps image bytes separate from saved files', async () => {
+test('Ask for approval allows viewing or saving screenshots and keeps viewed image bytes separate from saved files', async () => {
   const image = Buffer.from([255, 216, 255, 217]);
   const cache = createActivityScreenshots();
   const events = [];
+  const approval = createActionApprovals({ change() {} });
+  const agent = { id: 'agent', events: [] };
+  const run = { id: 'run', status: 'running', agents: [agent], events: [] };
+  const cwd = path.resolve('workspace');
   const options = { conversationId: 'chat', provider: 'codex', model: 'example', supportsDesktopImages: true,
-    retainActivityScreenshot: cache.retain, onEvent: event => events.push(event),
-    dispatch: () => image, approveAction: action => {
-      assert.equal(action.requireUser, true);
-      assert.match(action.details, /codex \/ example/);
-      return true;
-    } };
-  assert.equal(await withDesktopTools(null, options).execute('desktop_view', {}), image);
+    cwd, retainActivityScreenshot: cache.retain, onEvent: event => events.push(event),
+    dispatch: (name, args) => name === 'desktop_view' ? image : { saved: args.destination },
+    approveAction: (action, signal) => approval.request({ conversationId: 'chat', accessMode: 'ask', run, agent, action, signal }) };
+
+  const tools = withDesktopTools(null, options);
+  const view = tools.execute('desktop_view', {});
+  const save = tools.execute('desktop_capture', {});
+  assert.deepEqual(approval.pending(), []);
+  assert.equal(await view, image);
+  assert.match(run.approvals[0].details, /codex \/ example/);
+  const { saved } = JSON.parse(await save);
+  assert.equal(path.dirname(saved), cwd);
+  assert.match(path.basename(saved), /^Convoke screenshot [a-f\d-]{36}\.png$/);
+
   const [capturing, viewed] = events;
+  assert.equal(events.length, 2);
   assert.equal(capturing.status, 'running');
   assert.equal(viewed.status, 'succeeded');
   assert.equal(capturing.activityId, viewed.activityId);

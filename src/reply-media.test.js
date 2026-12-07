@@ -128,6 +128,33 @@ test('reply media supports protected byte-range GET and HEAD requests', async t 
   assert.equal((await media.serve(new Request('convoke-media://file/unknown'))).status, 404);
 });
 
+test('attachment preview streams large images through the media protocol', async t => {
+  const directory = await temporaryDirectory(t);
+  const file = path.join(directory, 'preview.blob');
+  const id = '79c9e70a-e287-4b8b-8389-2729def55fb4';
+  const wrongMimeId = 'ceaae9c6-e758-4150-9344-c126d8716050';
+  const header = Buffer.from('89504e470d0a1a0a', 'hex');
+  const size = 8 * 1024 * 1024;
+  await fs.writeFile(file, header);
+  await fs.truncate(file, size);
+  const media = createReplyMedia({ openAttachment: async value => {
+    if (value !== id && value !== wrongMimeId) return null;
+    return { handle: await fs.open(file, 'r'), mime: value === id ? 'image/png' : 'text/html', size };
+  } });
+  const url = await media.resolveAttachment({ id });
+  assert.equal(url, `convoke-media://attachment/${id}`);
+  const head = await media.serve(new Request(url, { method: 'HEAD' }));
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(size));
+  const first = await media.serve(new Request(url, { headers: { Range: 'bytes=0-7' } }));
+  assert.equal(first.status, 206);
+  assert.deepEqual(Buffer.from(await first.arrayBuffer()), header);
+  assert.equal(await media.resolveAttachment({ id: wrongMimeId }), null);
+  assert.equal((await media.serve(new Request(`convoke-media://attachment/${wrongMimeId}`))).status, 404);
+  assert.equal((await media.serve(new Request(url + '?extra=1'))).status, 404);
+  assert.equal(await media.resolveAttachment({ id: '../outside' }), null);
+});
+
 test('a run in a repository subfolder can preview an absolute GIF elsewhere in that worktree', async t => {
   const dataDir = await temporaryDirectory(t);
   const repo = path.join(dataDir, 'repo');

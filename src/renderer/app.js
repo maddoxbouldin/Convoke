@@ -389,18 +389,30 @@ function acceptConversationUpdates(update) {
     return;
   }
   const changed = new Map(update.conversations.map(chat => [chat.id, chat]));
+  const reads = new Map((update.reads ?? []).map(chat => [chat.id, chat.readAt]));
   const conversations = state.conversations.map(chat => {
-    const next = changed.get(chat.id);
-    if (!next) return chat;
+    const next = changed.get(chat.id) ?? chat;
     changed.delete(chat.id);
+    if (reads.has(chat.id)) {
+      return { ...next, readAt: reads.get(chat.id), unreadCompletion: false, markedUnread: false };
+    }
     return next;
   });
+  const added = [];
+  for (const id of update.addedConversationIds ?? []) {
+    const chat = changed.get(id);
+    if (!chat) continue;
+    added.push(chat);
+    changed.delete(id);
+  }
   if (changed.size) {
     loadWorkspaceState(update.revision);
     return;
   }
   updateSequence++;
-  acceptState({ ...state, conversations, revision: update.revision,
+  acceptState({ ...state, conversations: added.concat(conversations), revision: update.revision,
+    activeConversationId: Object.hasOwn(update, 'activeConversationId') ? update.activeConversationId : state.activeConversationId,
+    pendingApprovals: update.pendingApprovals ?? state.pendingApprovals,
     hasActiveAccessTurns: update.hasActiveAccessTurns ?? state.hasActiveAccessTurns });
 }
 
@@ -408,7 +420,10 @@ async function mutate(name, payload) {
   if (!api || typeof api[name] !== 'function') throw new Error('The desktop connection is unavailable.');
   const sequence = updateSequence;
   const result = await api[name](payload);
-  acceptState(result, sequence);
+  if (Number.isSafeInteger(result?.baseRevision)) {
+    acceptConversationUpdates(result);
+    if (state.revision < result.revision) await loadWorkspaceState(result.revision);
+  } else acceptState(result, sequence);
   return result;
 }
 
@@ -768,6 +783,13 @@ function createSpeedMenu(host) {
   return menu;
 }
 
+function speedTooltip(tier) {
+  const description = tier?.description || '';
+  if (tier?.id !== 'fast' && tier?.id !== 'priority') return description;
+  return description.replace(/\b2(?:\.0)?\s*(?:[x×]|times)\s*(faster|as\s+fast|(?:the\s+)?speed)\b/gi, '1.5× $1')
+    .replace(/\btwice(?=\s+as\s+fast\b)/gi, '1.5×') || '1.5× speed';
+}
+
 function renderSpeedControl(host, selection, onSelect) {
   const model = modelOptions(selection?.provider).find(item => item.id === selection?.model);
   const tiers = providerReady(provider(selection?.provider)) && model?.serviceTiers || [];
@@ -785,7 +807,8 @@ function renderSpeedControl(host, selection, onSelect) {
       option.setAttribute('role', 'menuitemradio');
       option.dataset.tier = tier.id;
       option.append(element('span', 'menu-label', tier.label), icon('check', 'selected-icon'));
-      if (tier.description) option.title = tier.description;
+      const tooltip = speedTooltip(tier);
+      if (tooltip) option.title = tooltip;
       option.addEventListener('click', event => {
         menu.close(event.detail === 0);
         if (option.getAttribute('aria-checked') !== 'true') menu.select(tier.id);
@@ -799,7 +822,7 @@ function renderSpeedControl(host, selection, onSelect) {
   host.classList.toggle('model-fast', Boolean(active));
   menu.trigger.querySelector('use').setAttribute('href', active ? '#i-speed-bolt' : '#i-speed-gauge');
   menu.label.textContent = active?.label || 'Speed';
-  menu.trigger.title = active?.description || 'Choose speed';
+  menu.trigger.title = speedTooltip(active) || 'Choose speed';
   menu.select = serviceTier => onSelect({ ...selection, serviceTier });
 }
 
@@ -1182,6 +1205,7 @@ function renderSidebar(agentsByChat) {
     const row = element('div', 'sidebar-row');
     const expanded = projectIsExpanded(project.id);
     const button = makeButton(project.name, 'row-main', expanded ? 'chevron-down' : 'chevron-right', () => {
+      if (expanded) projectChatLimits.delete(project.id);
       projectExpansion.set(project.id, !expanded);
       render();
       const groupButton = [...projectList.querySelectorAll('[data-project-id]')].find(candidate => candidate.dataset.projectId === project.id);
@@ -1658,19 +1682,17 @@ async function sendMessage(followUpMode = followUpBehavior) {
       leadHistory.reset();
       prompt.value = '';
       adjustPrompt();
-      transcript.scrollTop = transcript.scrollHeight;
     }
     if (!running) {
       optimisticLeadMessage = { chatId: draftKey, message: { id: clientMessageId, text, attachments } };
       paintLeadFollowUps();
-      transcript.scrollTop = transcript.scrollHeight;
     } else if (followUpMode === 'steer') {
       optimisticLeadSteers.set(clientMessageId, {
         id: clientMessageId, chatId: draftKey, text, attachmentCount: attachmentIds.length,
       });
       paintLeadFollowUps();
-      transcript.scrollTop = transcript.scrollHeight;
     }
+    if (state.activeConversationId === draftKey) transcript.scrollTop = transcript.scrollHeight;
     const workers = (settings.workers ?? []).map(worker => resolveSavedModel(worker) ?? worker);
     const { followUpResult } = await mutate('sendMessage', { id: draftKey, projectId: originalProject, text, attachmentIds, lead, workers,
       autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: originalDraft });
@@ -1837,10 +1859,13 @@ function modelDivider(previous, next) {
   return divider;
 }
 
-const initialTranscriptRows = 24;
+const transcriptPageSize = window.convokeTranscriptPagination.pageSize;
 let transcriptRows = new Map();
 let transcriptHistory;
-let transcriptIdle;
+const historyPager = window.convokeTranscriptPagination.create(transcript, () => Boolean(transcriptHistory?.start), (count, deadline) => {
+  const history = transcriptHistory;
+  return prependTranscriptRows(history, Math.max(0, history.start - count), deadline);
+});
 const transcriptWork = window.convokeConversationWork.create();
 
 function assistantRowData(message, run, needsInput, lead, liveStatus, steers) {
@@ -1850,47 +1875,20 @@ function assistantRowData(message, run, needsInput, lead, liveStatus, steers) {
     window.convokeResponseActivity.signature(run, lead?.id)];
 }
 
-function cancelTranscriptIdle() {
-  if (transcriptIdle !== undefined) window.cancelIdleCallback(transcriptIdle);
-  transcriptIdle = undefined;
-}
-
-function prependTranscriptRows(history, until, deadline) {
+function prependTranscriptRows(history, until, deadline = Infinity) {
   const { target, definitions } = history;
   const added = [];
-  const end = history.start;
-  while (history.start > until && (!deadline || deadline.timeRemaining() > 3)) {
+  while (history.start > until && (!added.length || performance.now() < deadline)) {
     const definition = definitions[--history.start];
     added.push([definition.key, definition.create()]);
   }
-  if (history.start === end) return;
-
-  const anchor = target.firstElementChild;
-  const atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
-  const previousTop = atBottom ? 0 : anchor?.getBoundingClientRect().top;
-  const fragment = document.createDocumentFragment();
+  if (!added.length) return 0;
+  const newRows = document.createDocumentFragment();
   added.reverse();
-  for (const [, { node }] of added) fragment.append(node);
-  target.prepend(fragment);
+  for (const [, row] of added) newRows.append(row.node);
+  historyPager.insert(target, newRows);
   transcriptRows = new Map([...added, ...transcriptRows]);
-  if (atBottom) transcript.scrollTop = transcript.scrollHeight;
-  else if (anchor) transcript.scrollTop += anchor.getBoundingClientRect().top - previousTop;
-}
-
-function scheduleTranscriptHistory() {
-  const history = transcriptHistory;
-  if (!history?.start || document.hidden || document.documentElement.hasAttribute('data-startup')) {
-    cancelTranscriptIdle();
-    return;
-  }
-  if (transcriptIdle !== undefined) return;
-  transcriptIdle = window.requestIdleCallback(deadline => {
-    transcriptIdle = undefined;
-    if (history !== transcriptHistory || document.hidden) return;
-    // Keep each batch small enough to yield between input, rendering and layout.
-    prependTranscriptRows(history, Math.max(0, history.start - 8), deadline);
-    scheduleTranscriptHistory();
-  });
+  return added.length;
 }
 
 function renderTranscriptThrough({ messageId, runId }) {
@@ -1898,17 +1896,21 @@ function renderTranscriptThrough({ messageId, runId }) {
   if (!history?.start) return;
   if (!messageId && !runId) return;
   const index = history.definitions.findIndex(row => messageId ? row.messageId === messageId : row.runId === runId);
-  if (index >= 0 && index < history.start) prependTranscriptRows(history, index);
+  if (index >= 0 && index < history.start) {
+    historyPager.cancel();
+    prependTranscriptRows(history, index);
+    historyPager.sync();
+  }
 }
 
 function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   const previousHistory = transcriptHistory;
-  cancelTranscriptIdle();
   transcriptHistory = undefined;
   const target = byId('conversation-inner');
   const chatId = chat?.id ?? '';
   const hasHistoryStatus = target.hasAttribute('data-codex-history-status');
   if (hasPendingCodexHistory(chat)) {
+    historyPager.cancel();
     const error = codexHistoryReads.get(chatId)?.error;
     const status = error ? 'error' : 'loading';
     if (target.dataset.chatId === chatId && target.dataset.codexHistoryStatus === status) return;
@@ -1931,8 +1933,10 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
     target.classList.remove('empty');
   }
   const sameChat = target.dataset.chatId === chatId && !hasHistoryStatus;
+  if (!sameChat) historyPager.cancel();
   const messages = chat?.messages ?? [];
   if (!messages.length && !optimistic) {
+    historyPager.cancel();
     if (sameChat && target.classList.contains('empty')) return;
     transcriptRows.clear();
     target.dataset.chatId = chatId;
@@ -1967,11 +1971,14 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   function addAssistant(key, message, run, needsInput) {
     const lead = leadAgent(run);
     const appearance = describeModel(lead ?? run?.model ?? message?.participant);
-    const liveStatus = window.convokeResponseStatus.label(run, lead?.id);
     const steers = steersByRun.get(run?.id) ?? [];
     const canContinueUsageLimitedTurn = Boolean(run?.usageLimit && run.id === lastRunId && !run.inherited && !chat?.archived);
-    addRow(key, () => [assistantRowData(message, run, needsInput, lead, liveStatus, steers), appearance.icon, message?.participant?.name || appearance.name,
-      appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn],
+    let liveStatus;
+    addRow(key, () => {
+      liveStatus = window.convokeResponseStatus.label(run, lead?.id);
+      return [assistantRowData(message, run, needsInput, lead, liveStatus, steers), appearance.icon, message?.participant?.name || appearance.name,
+        appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn];
+    },
       () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn), message?.id, run?.id);
   }
 
@@ -2023,7 +2030,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
       message: optimistic, key: [chatId, 'main', optimistic.id].join('/'), deliveryStatus: 'Sending…',
     }));
   }
-  const tail = Math.max(0, definitions.length - initialTranscriptRows);
+  const tail = Math.max(0, definitions.length - transcriptPageSize);
   const firstKey = previousRows.keys().next().value;
   const first = sameChat && firstKey !== undefined
     ? previousHistory?.start ? definitions.findIndex(row => row.key === firstKey) : 0
@@ -2037,7 +2044,6 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   }
   transcriptRows = rows;
   transcriptHistory = { target, definitions, start };
-  scheduleTranscriptHistory();
   if (!changed && rows.size === previousRows.size) return;
 
   const bottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
@@ -2053,6 +2059,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
     else target.insertBefore(node, cursor);
   }
   if (bottom || !sameChat) transcript.scrollTop = transcript.scrollHeight;
+  historyPager.sync();
 }
 
 function statusTag(status, serviceTier) {
@@ -2088,6 +2095,7 @@ async function jumpFromLibrary({ id, agentId, messageId, runId, eventType }) {
   const tabId = agentId || 'main';
   window.convokeAgentTabs.openAgent(tabId);
   if (tabId === 'main') renderTranscriptThrough({ messageId, runId });
+  else window.convokeAgentTabs.renderThrough({ agentId, messageId, runId, eventType });
   requestAnimationFrame(() => {
     const tab = [...byId('agent-tabs').querySelectorAll('[data-agent-tab]')].find(node => node.dataset.agentTab === tabId);
     const pane = byId(tab?.getAttribute('aria-controls')) ?? byId('chat-deck');
@@ -2152,6 +2160,7 @@ function render() {
   paintLeadFollowUps(chat);
   window.convokeAgentTabs.render({
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider, openSource: viewExternal,
+    readCodexWorker: api.readCodexWorker && (workerId => api.readCodexWorker({ id: chat?.id, workerId })),
     onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft) => mutate('sendAgentMessage',
       { id: chat?.id, agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft }),
     onResumeQueue: agentId => mutate('resumeQueue', { id: chat?.id, agentId }),
@@ -2396,7 +2405,6 @@ document.addEventListener('keydown', event => {
 window.addEventListener('resize', closeChatContext);
 document.addEventListener('visibilitychange', () => {
   scheduleMenuWarmups();
-  scheduleTranscriptHistory();
 });
 byId('sidebar').querySelector('.sidebar-scroll').addEventListener('scroll', closeChatContext);
 
@@ -2411,6 +2419,7 @@ setSidebar(sidebarExpanded);
 setRightPanel(rightPanelExpanded);
 const startupPreferences = window.convokeSettings.setup({
   onOpen: () => showSettings(true), onClose: () => showSettings(false), onPreferences: applyPreferences,
+  onWorkspaceState: acceptState,
   renderUsage: (host, options) => window.convokeUsage.renderOverview(host, state, options),
   renderAnalytics: host => window.convokeAnalytics.render(host, state), hideAnalytics: host => window.convokeAnalytics.hide(host),
   shortcutActions, getProject: currentProject,
@@ -2457,7 +2466,6 @@ void Promise.all([
   requestAnimationFrame(() => {
     setTimeout(() => {
       void api?.workspaceInteractive?.().catch(() => {});
-      scheduleTranscriptHistory();
       scheduleMenuWarmups();
       window.convokeAppearance.startBackground();
     }, 0);

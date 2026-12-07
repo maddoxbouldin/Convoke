@@ -6,6 +6,7 @@
     ['analytics', 'Analytics', 'activity', 'Explore activity and costs across your saved conversations.'],
     ['appearance', 'Appearance', 'appearance', 'Choose how Convoke looks on this device.'],
     ['personalization', 'Personalization', 'personalization', 'Set chat behavior, reply preferences, and agent instructions.'],
+    ['storage', 'Storage', 'archive', 'Choose where Convoke stores conversations.'],
     ['mcp', 'MCP servers', 'mcp', 'Manage Model Context Protocol connections for your agents.'],
     ['git', 'Git', 'fork', 'Set defaults for worktrees, pull requests, merges, and pushes.'],
     ['shortcuts', 'Keyboard shortcuts', 'keyboard', 'Assign shortcuts and choose which ones are active.'],
@@ -40,6 +41,7 @@
   let closeFontPicker;
   let refreshMcpServers;
   let refreshSkills;
+  let refreshConversationStorage;
 
   function element(tag, className, content) {
     const node = document.createElement(tag);
@@ -220,6 +222,223 @@
     } finally {
       control.disabled = false;
     }
+  }
+
+  function chatCount(count) {
+    return `${count} ${count === 1 ? 'chat' : 'chats'}`;
+  }
+
+  function storageWarning(count) {
+    if (!count) return '';
+    return count === 1 ? 'One previous directory could not be read.' : `${count} previous directories could not be read.`;
+  }
+
+  function openConversationMigration(onMigrated) {
+    if (document.getElementById('conversation-migration-dialog')) return;
+    const dialog = element('dialog', 'provider-import-dialog');
+    dialog.id = 'conversation-migration-dialog';
+    const form = element('form', 'dialog-form');
+    const heading = element('h2', '', 'Migrate conversations');
+    heading.id = 'conversation-migration-heading';
+    dialog.setAttribute('aria-labelledby', heading.id);
+    const description = element('p', 'provider-import-description', 'Choose chats to copy into your current conversation directory. Originals are kept in their previous folders.');
+    const list = element('div', 'provider-import-list');
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', 'Chats in previous directories');
+    const selectAll = Object.assign(element('input'), { type: 'checkbox' });
+    const selectRow = element('label', 'provider-import-row provider-import-link-choice');
+    selectRow.append(selectAll, element('span', '', 'Select all'));
+    const notice = element('p', 'provider-import-status');
+    notice.setAttribute('role', 'status');
+    const close = button('Close', () => dialog.close());
+    close.autofocus = true;
+    const retry = button('Retry', () => void load());
+    retry.hidden = true;
+    const submit = button('Migrate selected', null, 'outline-button primary-button');
+    submit.type = 'submit';
+    const footer = element('div', 'dialog-actions');
+    footer.append(retry, close, submit);
+    form.append(heading, description, selectRow, list, notice, footer);
+    dialog.append(form);
+
+    const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+    const rows = [];
+    let loading = false;
+    let migrating = false;
+    let backdropPress = false;
+
+    function setNotice(text, error = false) {
+      notice.textContent = text;
+      notice.hidden = !text;
+      notice.classList.toggle('dialog-error', error);
+    }
+
+    function sync() {
+      const busy = loading || migrating;
+      const count = rows.filter(({ checkbox }) => checkbox.checked).length;
+      for (const { checkbox } of rows) checkbox.disabled = busy;
+      selectAll.checked = count > 0 && count === rows.length;
+      selectAll.indeterminate = count > 0 && count < rows.length;
+      selectAll.disabled = busy;
+      list.hidden = selectRow.hidden = rows.length === 0;
+      list.setAttribute('aria-busy', String(busy));
+      submit.disabled = busy || !count;
+      retry.disabled = busy;
+      close.disabled = migrating;
+    }
+
+    function addRow(chat) {
+      const row = element('label', 'provider-import-row');
+      const checkbox = Object.assign(element('input'), { type: 'checkbox' });
+      checkbox.addEventListener('change', sync);
+      const detail = element('span', 'provider-import-row-details');
+      detail.append(element('span', 'provider-import-title', chat.title || 'Untitled chat'));
+      if (chat.project) detail.append(element('span', 'provider-import-project-path', chat.project));
+      const date = Date.parse(chat.updatedAt);
+      if (Number.isFinite(date)) {
+        const time = element('time', '', dateFormat.format(date));
+        time.dateTime = new Date(date).toISOString();
+        detail.append(time);
+      }
+      row.append(checkbox, detail);
+      if (chat.archived) row.append(element('span', 'provider-import-marker', 'Archived'));
+      rows.push({ checkbox, entry: { id: chat.id, sourceId: chat.sourceId } });
+      return row;
+    }
+
+    async function load(success = '') {
+      loading = true;
+      retry.hidden = true;
+      rows.length = 0;
+      list.replaceChildren();
+      setNotice(success || 'Looking for chats in previous directories…');
+      sync();
+      try {
+        const { conversations, unavailable } = await request('listConversationMigration');
+        if (!dialog.open) return;
+        const fragment = document.createDocumentFragment();
+        for (const chat of conversations) fragment.append(addRow(chat));
+        list.append(fragment);
+        const empty = rows.length ? '' : 'No chats are waiting to migrate.';
+        setNotice([success, empty, storageWarning(unavailable)].filter(Boolean).join(' '));
+      } catch (error) {
+        if (!dialog.open) return;
+        setNotice([success, errorText(error)].filter(Boolean).join(' '), true);
+        retry.hidden = false;
+      } finally {
+        loading = false;
+        if (dialog.open) sync();
+      }
+    }
+
+    selectAll.addEventListener('change', () => {
+      for (const { checkbox } of rows) checkbox.checked = selectAll.checked;
+      sync();
+    });
+    onSubmit(form, async () => {
+      const entries = rows.filter(({ checkbox }) => checkbox.checked).map(({ entry }) => entry);
+      if (loading || migrating || !entries.length) return;
+      migrating = true;
+      setNotice('Migrating selected chats…');
+      sync();
+      try {
+        const result = await request('migrateConversations', { entries });
+        const complete = `Migrated ${chatCount(result.migrated)}.`;
+        const skipped = result.skipped ? ` ${chatCount(result.skipped)} skipped.` : '';
+        onMigrated(complete + skipped, result.state);
+        if (dialog.open) await load(complete + skipped);
+      } catch (error) {
+        if (dialog.open) setNotice(errorText(error), true);
+      } finally {
+        migrating = false;
+        if (dialog.open) sync();
+      }
+    });
+
+    const outside = event => {
+      if (event.target !== dialog) return false;
+      const rect = dialog.getBoundingClientRect();
+      return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+    };
+    dialog.addEventListener('pointerdown', event => { backdropPress = outside(event); });
+    dialog.addEventListener('click', event => {
+      if (!migrating && backdropPress && outside(event)) dialog.close();
+      backdropPress = false;
+    });
+    dialog.addEventListener('cancel', event => { if (migrating) event.preventDefault(); });
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    void load();
+  }
+
+  function storage(host) {
+    const panel = group(host, 'Conversations');
+    const location = element('p', 'settings-path', 'Loading…');
+    const remaining = element('p', 'settings-muted');
+    const warning = status();
+    const line = status();
+    let count = 0;
+    let choosing = false;
+    let busy = false;
+    const edit = button('Edit', () => void changeDirectory());
+    edit.setAttribute('aria-label', 'Edit conversation storage directory');
+    const migrate = button('Migrate', () => openConversationMigration((text, state) => {
+      if (state) options.onWorkspaceState?.(state);
+      message(line, text);
+      void refresh();
+    }));
+    const locationRow = row('Conversation storage directory', '', edit);
+    const previousRow = row('Previous directories', '', migrate);
+    locationRow.firstElementChild.append(location);
+    previousRow.firstElementChild.append(remaining);
+    panel.append(locationRow, previousRow, warning, line);
+
+    function sync() {
+      edit.disabled = choosing || busy;
+      migrate.disabled = choosing || busy || !count;
+    }
+
+    async function refresh() {
+      if (busy) return;
+      busy = true;
+      sync();
+      try {
+        const { directory, previousCount, unavailable } = await request('getConversationStorage');
+        location.textContent = directory;
+        location.title = directory;
+        count = previousCount;
+        remaining.textContent = count ? `You have ${chatCount(count)} to migrate from previous directories.` : 'No chats are waiting to migrate.';
+        message(warning, storageWarning(unavailable));
+      } catch (error) {
+        if (location.textContent === 'Loading…') location.textContent = 'Directory unavailable';
+        message(warning, errorText(error), true);
+      } finally {
+        busy = false;
+        sync();
+      }
+    }
+
+    async function changeDirectory() {
+      choosing = true;
+      sync();
+      message(line, 'Choose a folder for your conversations.');
+      try {
+        const result = await request('chooseConversationStorageDirectory');
+        if (result?.changed || result?.restarting) {
+          message(line, 'Reopening Convoke with the selected directory…');
+          return;
+        }
+        message(line);
+      } catch (error) {
+        message(line, errorText(error), true);
+      }
+      choosing = false;
+      sync();
+    }
+
+    refreshConversationStorage = refresh;
+    void refresh();
   }
 
   function appearanceColor(key, title, detail, update, descriptionId) {
@@ -1454,6 +1673,7 @@
     if (view.built) {
       if (id === 'appearance') refreshColors?.();
       if (id === 'personalization') void refreshDictationModels?.();
+      if (id === 'storage') void refreshConversationStorage?.();
       return;
     }
     if (view.loading) return;
@@ -1462,7 +1682,7 @@
     try {
       await loadPreferences();
       view.host.replaceChildren();
-      const render = { appearance, personalization, mcp, git, shortcuts, skills, plugins }[id];
+      const render = { appearance, personalization, storage, mcp, git, shortcuts, skills, plugins }[id];
       render(view.host);
       view.built = true;
     } catch (error) {

@@ -290,6 +290,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   if (!toolsDisabled) tools.push('--allowedTools', [builtIns, ...bridgeTools.map(tool => 'mcp__convoke__' + tool.name)].join(','));
   if (bridgeTools.length) tools.push('--mcp-config', JSON.stringify({ mcpServers: { convoke: { type: 'sdk', name: 'convoke' } } }));
   const args = [...sessionArgs, ...tools, '--disable-slash-commands', '--model', model, '--fallback-model', model, '--settings', JSON.stringify(settings)];
+  const streamSteers = sessionId && runOptions.registerNativeSteer;
+  if (streamSteers) args.push('--replay-user-messages');
   if (!sessionId && !toolsDisabled && runOptions.mcp?.computerInstructions) args.push('--append-system-prompt', runOptions.mcp.computerInstructions);
   // Older Claude 3.7 thinking blocks could contain full reasoning. Only opt
   // into the documented display channel on Claude 4+ model families.
@@ -301,8 +303,23 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   if (reasoningMode && reasoningMode !== 'off') args.push('--effort', reasoningMode);
   const readRequests = new Map();
   const confirmations = [];
-  let resolveResult;
-  const completed = new Promise(resolve => { resolveResult = resolve; });
+  let resolveResult, rejectResult;
+  const completed = new Promise((resolve, reject) => { resolveResult = resolve; rejectResult = reject; });
+  let releaseSteer;
+  let lastSteerId;
+  let receipt;
+  let nextResultTimer;
+  let finished = false;
+  const turnUsage = {};
+  function sendSteer(send, { id, text }) {
+    if (finished || signal?.aborted || receipt) return false;
+    lastSteerId = id;
+    return new Promise((resolve, reject) => {
+      receipt = { resolve, reject };
+      send({ type: 'user', uuid: id, session_id: sessionId, parent_tool_use_id: null,
+        priority: 'next', origin: { kind: 'human' }, client_composed: true, message: { role: 'user', content: text } });
+    });
+  }
   let messageText = '';
   let messageNumber = 0;
   let sawDelta = false;
@@ -370,7 +387,18 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
       }
       return;
     }
-    if (msg.parent_tool_use_id) return;
+    if (msg.parent_tool_use_id || msg.agent_id) return;
+    if (lastSteerId && msg.type === 'result' && msg.session_id && msg.session_id !== sessionId) return;
+    const answeredSteer = lastSteerId && msg.session_id === sessionId &&
+      (['assistant', 'stream_event', 'result'].includes(msg.type) || msg.type === 'system' && msg.subtype === 'thinking_tokens') &&
+      (msg.user_message_uuid === lastSteerId || Array.isArray(msg.user_message_uuids) && msg.user_message_uuids.includes(lastSteerId));
+    const replayedSteer = lastSteerId && msg.session_id === sessionId && msg.type === 'user' &&
+      msg.isReplay === true && msg.uuid === lastSteerId;
+    if (answeredSteer || replayedSteer) {
+      receipt?.resolve(true);
+      receipt = undefined;
+      clearTimeout(nextResultTimer);
+    }
     if (msg.type === 'rate_limit_event') {
       const info = msg.rate_limit_info;
       const key = info?.rateLimitType ?? '';
@@ -406,6 +434,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
           const home = path.resolve(cwd, auth.configDirectory || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
           onEvent({ type: 'native_session', sessionId, cwd, home,
             ...(sentPrompt !== prompt && { inputHash: digest(sentPrompt.trim()) }) });
+          if (streamSteers) releaseSteer = runOptions.registerNativeSteer(entry => sendSteer(send, entry));
         }
       }
       onEvent({ type: 'status', text: `Connected to ${msg.model || 'Claude'}.` });
@@ -441,7 +470,22 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
         else if (text && !sawDelta) appendText(text);
       }
     }
-    if (msg.type === 'result') resolveResult(msg);
+    if (msg.type === 'result' && !finished) {
+      for (const [key, value] of Object.entries(normalizedUsage(msg.usage))) turnUsage[key] = (turnUsage[key] || 0) + value;
+      if (lastSteerId && !answeredSteer && !msg.is_error && msg.subtype === 'success') {
+        // The last input can cross the CLI's result on the wire and start a new
+        // provider turn on this same stream. Keep its tools and response alive.
+        clearTimeout(nextResultTimer);
+        if (!(msg.queued_turn_count > 0)) {
+          nextResultTimer = setTimeout(() => rejectResult(new Error('Claude Code did not confirm a response to the steering message.')), 30_000);
+        }
+        return;
+      }
+      finished = true;
+      releaseSteer?.();
+      releaseSteer = undefined;
+      resolveResult(msg);
+    }
   };
   return communicate(command, args, { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
@@ -457,7 +501,6 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     send({ type: 'user', parent_tool_use_id: null, session_id: sessionId || '',
       ...(runOptions.nativeSession?.messageId && { uuid: runOptions.nativeSession.messageId }),
       message: { role: 'user', content: anthropicContent(sentPrompt, runOptions.media) } });
-    if (sessionId) runOptions.deferPendingSteers?.();
     const result = await completed;
     await Promise.all(confirmations);
     const contextWindow = result.modelUsage?.[model]?.contextWindow;
@@ -465,7 +508,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     // On a resume, usage is per turn but total_cost_usd includes every earlier
     // CLI and Desktop turn. Only publish a cost when it can be attributed here.
     const cost = runOptions.nativeSession?.id ? undefined : result.total_cost_usd;
-    const usage = { ...observedUsage(), ...normalizedUsage(result.usage, cost) };
+    const usage = { ...observedUsage(), ...turnUsage, ...normalizedUsage(null, cost) };
     onEvent({ type: 'usage', usage });
     if (result.is_error || result.subtype !== 'success' || quotaNotice && (!result.result || quotaNotice === result.result)) {
       const err = new Error(quotaNotice || result.errors?.join('\n') || result.result || messageText || `Claude turn ${result.subtype}.`);
@@ -482,6 +525,11 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   }).catch(err => {
     err.usage ??= observedUsage();
     throw err;
+  }).finally(() => {
+    finished = true;
+    clearTimeout(nextResultTimer);
+    releaseSteer?.();
+    receipt?.reject(new Error('Claude Code closed before confirming delivery of the steering message.'));
   });
 }
 

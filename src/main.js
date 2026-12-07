@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { isIP } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
+const { createConversationStorage } = require('./conversation-storage');
 const { createComposerDrafts } = require('./composer-drafts');
 const { createWorkspace } = require('./workspace');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
@@ -81,6 +82,7 @@ app.setPath('sessionData', chromiumDir);
 let window;
 let workspace;
 let workspaceReady;
+let conversationStorage;
 let computerControl;
 let pcOverlay;
 let workbench;
@@ -118,8 +120,10 @@ const dictation = createTranscriber({ getModel: () => preferences?.get().persona
     ...options, model: preferences?.get().personalization.openAiDictationModel,
   }) });
 protocol.registerSchemesAsPrivileged([{ scheme: replyMediaScheme, privileges: { standard: true, secure: true, stream: true } }]);
-const replyMedia = createReplyMedia({ directory: query => workspace.replyMediaDirectory(query) });
 const attachmentStore = createAttachmentStore(dataDir);
+const replyMedia = createReplyMedia({
+  directory: query => workspace.replyMediaDirectory(query), openAttachment: attachmentStore.openPreview,
+});
 const composerDrafts = createComposerDrafts(dataDir);
 const activityScreenshots = createActivityScreenshots();
 const speechOutput = createSpeechOutput();
@@ -296,10 +300,12 @@ function registerIpc() {
     'selectMessageVersion',
     'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'resumeQueue', 'removeQueuedMessage',
     'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
+    'listCodexWorkers', 'readCodexWorker',
     'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
     'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   ];
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
+  actions.selectConversation = payload => workspace.selectConversation(payload, { compact: true });
   for (const [suffix, method] of Object.entries({ State: 'state', Addresses: 'addresses', Host: 'host', Join: 'join',
     Leave: 'leave', Send: 'send', Contribute: 'contribute', RequestWorker: 'requestWorker' })) {
     actions['liveRoom' + suffix] = payload => liveRoom[method](payload);
@@ -315,11 +321,14 @@ function registerIpc() {
   actions.remoteControlSetEnabled = async payload => {
     return remoteControlSnapshot(payload.id, await remoteControl.setEnabled(payload));
   };
-  actions.stageAttachment = payload => attachmentStore.stage(payload);
+  actions.beginAttachment = payload => attachmentStore.begin(payload);
+  actions.appendAttachment = payload => attachmentStore.append(payload);
+  actions.finishAttachment = payload => attachmentStore.finish(payload);
   actions.stageSelection = payload => attachmentStore.stageSelection(payload);
   actions.discardAttachment = payload => attachmentStore.discard(payload);
-  actions.attachmentPreview = payload => attachmentStore.preview(payload);
-  actions.getComposerDrafts = () => composerDrafts.restore(() => workspace.getState().conversations);
+  actions.attachmentPreview = payload => replyMedia.resolveAttachment(payload);
+  actions.getComposerDrafts = () => composerDrafts.restore(() => workspace.getState().conversations,
+    { retainMissing: conversationStorage.hasPreviousDirectories });
   actions.saveComposerDraft = payload => composerDrafts.save(payload, payload?.text);
   actions.activityScreenshot = payload => activityScreenshots.preview(payload);
   actions.replyMedia = payload => replyMedia.resolve(payload);
@@ -329,13 +338,15 @@ function registerIpc() {
       const draft = { conversationId: payload.id, agentId: payload.agentId };
       const tracksDraft = typeof composerDraft === 'string' && Boolean(payload.clientMessageId);
       if (tracksDraft) await composerDrafts.beginSend(draft, payload.clientMessageId, composerDraft).catch(reportDraftError);
+      let attachments;
       try {
-        const attachments = await attachmentStore.persist(attachmentIds);
-        const state = await workspace[method]({ ...payload, attachments });
+        attachments = await attachmentStore.persist(attachmentIds);
+        const { followUpResult } = workspace[method]({ ...payload, attachments });
         attachmentStore.sent(attachmentIds);
         if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, true).catch(reportDraftError);
-        return state;
+        return { followUpResult };
       } catch (error) {
+        if (attachments) attachmentStore.sendFailed(attachmentIds);
         if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, false).catch(reportDraftError);
         throw error;
       }
@@ -454,30 +465,38 @@ function registerIpc() {
     if (payload.archived) remoteControl.revoke(payload.id);
     return state;
   };
+  async function previousConversationData() {
+    try { return await conversationStorage.previousConversationData(); }
+    catch (error) {
+      console.error('Could not check previous conversation storage:', error);
+      return { conversations: [], unavailable: [true] };
+    }
+  }
+  async function removeUnusedAttachments(ids, previous) {
+    if (!ids.length) return;
+    const older = previous ?? await previousConversationData();
+    if (older.unavailable.length) return;
+    const retained = referencedAttachments([...workspace.getState().conversations, ...older.conversations]);
+    try { await attachmentStore.remove(ids.filter(id => !retained.has(id))); }
+    catch (error) { console.error('Could not remove unused attachments:', error); }
+  }
   actions.removeQueuedMessage = async payload => {
     const chat = workspace.getState().conversations.find(item => item.id === payload?.id);
     const lane = !payload?.agentId || payload.agentId === 'lead' ? chat : chat?.agentChats?.find(item => item.id === payload.agentId);
     const files = lane?.queuedMessages?.find(item => item.id === payload?.messageId)?.attachments || [];
     const state = workspace.removeQueuedMessage(payload);
-    if (files.length) {
-      const retained = referencedAttachments(state.conversations);
-      try { await attachmentStore.remove(files.map(file => file.id).filter(id => !retained.has(id))); }
-      catch (error) { console.error('Could not remove unused queued attachments', error); }
-    }
+    await removeUnusedAttachments(files.map(file => file.id));
     return state;
   };
   actions.deleteConversation = async payload => {
     const deleting = workspace.getState().conversations.find(chat => chat.id === payload?.id);
-    const state = await workspace.deleteConversation(payload);
-    await composerDrafts.removeConversation(payload.id).catch(reportDraftError);
+    const previous = await previousConversationData();
+    const retainedInPreviousStorage = Boolean(previous.unavailable.length || previous.conversations.some(chat => chat.id === payload?.id));
+    const state = await workspace.deleteConversation(payload, { retainArchivedLogs: retainedInPreviousStorage });
+    if (!retainedInPreviousStorage) await composerDrafts.removeConversation(payload.id).catch(reportDraftError);
     remoteControl.revoke(payload.id);
     activityScreenshots.clearConversation(payload.id);
-    if (deleting) {
-      const retained = referencedAttachments(state.conversations);
-      const unused = [...referencedAttachments([deleting])].filter(id => !retained.has(id));
-      try { await attachmentStore.remove(unused); }
-      catch (error) { console.error('Could not remove unused conversation attachments', error); }
-    }
+    if (deleting) await removeUnusedAttachments([...referencedAttachments([deleting])], previous);
     try { await workbench.disposeConversation?.(payload.id); }
     catch (error) { console.error('Could not close tools for the deleted chat', error); }
     return state;
@@ -485,6 +504,39 @@ function registerIpc() {
   actions.chooseFolder = async () => {
     const answer = await dialog.showOpenDialog(window, { title: 'Choose project folder', properties: ['openDirectory'] });
     return answer.canceled ? null : { path: answer.filePaths[0] };
+  };
+  let choosingConversationStorage = false;
+  let migratingConversationStorage = false;
+  const storageResult = ({ unavailable, ...result }) => ({ ...result, unavailable: unavailable.length });
+  actions.getConversationStorage = async () => storageResult(await conversationStorage.status(workspace.getState().conversations));
+  actions.listConversationMigration = async () => storageResult(await conversationStorage.migrationCandidates(workspace.getState().conversations));
+  actions.chooseConversationStorageDirectory = async () => {
+    if (choosingConversationStorage || migratingConversationStorage) throw new Error('A conversation storage change is already in progress.');
+    choosingConversationStorage = true;
+    try {
+      const { canceled, filePaths } = await dialog.showOpenDialog(window, {
+        title: 'Choose conversation storage directory', defaultPath: conversationStorage.directory,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (canceled || !filePaths[0]) return { changed: false };
+      const directory = await conversationStorage.changeDirectory(filePaths[0], () => {
+        if (!workspace.canChangeConversationStorage() || shutdown) {
+          throw new Error('Finish active turns and leave shared chats before changing the conversation storage directory.');
+        }
+      });
+      if (!path.relative(conversationStorage.directory, directory)) return { changed: false };
+      app.relaunch();
+      app.quit();
+      return { changed: true };
+    } finally { choosingConversationStorage = false; }
+  };
+  actions.migrateConversations = async ({ entries } = {}) => {
+    if (choosingConversationStorage || migratingConversationStorage) throw new Error('A conversation storage change is already in progress.');
+    migratingConversationStorage = true;
+    try {
+      const items = await conversationStorage.readSelected(entries, workspace.getState().conversations);
+      return workspace.migrateConversationStorage(items);
+    } finally { migratingConversationStorage = false; }
   };
   actions.workspaceInteractive = startBackgroundServices;
   actions.getWindowState = () => ({ maximized: window.isMaximized() });
@@ -528,6 +580,13 @@ function registerIpc() {
     }
     await shell.openExternal(link.href);
   };
+  async function protectConversationFiles(filename) {
+    if (!/^sessions\.json(?:\.(?:pending|checkpoint))?$/i.test(path.basename(filename))) return;
+    const directory = await fs.promises.realpath(path.dirname(filename));
+    if (conversationStorage.isStorageDirectory(directory)) {
+      throw new Error('Choose a different filename. Convoke uses this file for your saved conversations.');
+    }
+  }
   actions.exportConversation = async payload => {
     const output = workspace.exportData({ id: payload?.id });
     const title = output.conversation.title.replace(/[<>:"/\\|?*\x00-\x1F]/g, '').replace(/[. ]+$/, '').slice(0, 65) || 'Conversation';
@@ -536,6 +595,7 @@ function registerIpc() {
       filters: [{ name: 'JSON', extensions: ['json'] }],
     });
     if (answer.canceled || !answer.filePath) return { saved: false };
+    await protectConversationFiles(answer.filePath);
     const data = workspace.exportData(payload);
     await fs.promises.writeFile(answer.filePath, JSON.stringify(data, null, 2), 'utf8');
     return { saved: true, path: answer.filePath };
@@ -546,11 +606,7 @@ function registerIpc() {
       filters: [{ name: 'JSON', extensions: ['json'] }],
     });
     if (answer.canceled || !answer.filePath) return { saved: false };
-    const parent = await fs.promises.realpath(path.dirname(answer.filePath));
-    const dataRoot = await fs.promises.realpath(dataDir);
-    if (!path.relative(dataRoot, parent) && /^sessions\.json(?:\.(?:pending|checkpoint))?$/i.test(path.basename(answer.filePath))) {
-      throw new Error('Choose a different filename. Convoke uses this file for your saved conversations.');
-    }
+    await protectConversationFiles(answer.filePath);
     const { conversations, ...metadata } = workspace.exportAllConversations({ localOnly: payload?.localOnly === true });
     await writeJsonArchive(answer.filePath, { metadata, collectionKey: 'conversations', items: conversations });
     return { saved: true, conversations: conversations.length };
@@ -559,6 +615,7 @@ function registerIpc() {
     const answer = await dialog.showSaveDialog(window, { title: 'Export all usage', defaultPath: 'Convoke Usage.json',
       filters: [{ name: 'JSON', extensions: ['json'] }] });
     if (answer.canceled || !answer.filePath) return { saved: false };
+    await protectConversationFiles(answer.filePath);
     const backup = workspace.exportUsage();
     await writeUsageArchive(answer.filePath, backup);
     return { saved: true, runs: backup.runs.length };
@@ -644,7 +701,7 @@ function createWindow() {
 }
 
 async function initializeWorkspace() {
-  const store = createSessionStore(dataDir);
+  const store = createSessionStore(conversationStorage.directory);
   const savedState = await store.loadAsync();
   if (shutdown) return;
   const mcp = createMcpService({
@@ -653,6 +710,11 @@ async function initializeWorkspace() {
       const values = appendMcpServer(preferences.get().mcpServers, server);
       const updated = preferences.update({ section: 'mcpServers', values });
       emit('mcp-servers-changed', updated.mcpServers);
+    },
+    importPlugin(source) {
+      const plugins = preferences.importPlugin(source);
+      emit('mcp-servers-changed', preferences.get().mcpServers);
+      return plugins.at(-1);
     },
   });
   connections = createConnections({ dataDir, ...credentialStorage });
@@ -751,10 +813,13 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    void attachmentStore.cleanup().catch(error => console.error('Could not remove unfinished attachment drafts:', error));
     session.defaultSession.protocol.handle(replyMediaScheme, replyMedia.serve);
     if (process.platform === 'win32' && app.isPackaged && !process.env.CONVOKE_DATA_DIR) app.setAsDefaultProtocolClient('convoke');
     Menu.setApplicationMenu(null);
     preferences = createPreferences({ dataDir, normalizeMcpServers });
+    conversationStorage = createConversationStorage(dataDir);
+    await conversationStorage.acquire();
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
       const media = details?.mediaTypes;
       callback(isMainRenderer(contents, details) &&
@@ -767,9 +832,10 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     workspaceReady = initializeWorkspace();
     await Promise.all([createWindow(), workspaceReady]);
-  }).catch(error => {
+  }).catch(async error => {
     if (shutdown) return;
     console.error('Convoke startup failed:', error);
+    await conversationStorage?.release().catch(() => {});
     dialog.showErrorBox('Convoke could not start', error.message);
     app.exit(1);
   });
@@ -792,8 +858,8 @@ if (!app.requestSingleInstanceLock()) {
       if (pcOverlay) nativeTheme.removeListener('updated', pcOverlay.refreshAppearance);
       computerControl?.dispose();
       liveRoom?.leave();
-      return Promise.all([remoteControl?.close(), workspace.close(), closeSetup(), composerDrafts.flush()]);
-    }).finally(() => providers.close()).finally(() => workbench?.dispose()).catch(error => {
+      return Promise.all([remoteControl?.close(), workspace.close(), closeSetup(), composerDrafts.flush(), attachmentStore.close()]);
+    }).finally(() => providers.close()).finally(() => workbench?.dispose()).finally(() => conversationStorage?.release()).catch(error => {
       dialog.showErrorBox('Convoke could not save its data', error.message);
     }).finally(() => {
       shutdown = 'done';

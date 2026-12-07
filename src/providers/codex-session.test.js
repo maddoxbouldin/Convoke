@@ -55,6 +55,32 @@ function server() {
       // These notifications may arrive alongside the turn/start receipt.
       if (mode === 'resume') emit('item/agentMessage/delta', { itemId: 'old', turnId: 'old-turn', delta: 'Do not replay' });
       emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 56 }, last: { totalTokens: 6 } } });
+      if (mode === 'native-workers') {
+        const first = '01910000-0000-7000-8000-000000000011';
+        const second = '01910000-0000-7000-8000-000000000012';
+        const unrelated = '01910000-0000-7000-8000-000000000013';
+        const third = '01910000-0000-7000-8000-000000000014';
+        const started = { id: 'start-child', type: 'subAgentActivity', kind: 'started', agentThreadId: first, agentPath: '/root/Galileo' };
+        emit('thread/started', { thread: { id: unrelated, parentThreadId: unrelated, agentNickname: 'Other chat' } });
+        emit('item/started', { turnId: 'old-turn', item: { ...started, agentThreadId: unrelated } });
+        emit('item/started', { item: started });
+        emit('thread/started', { thread: { id: first, parentThreadId: id, agentNickname: 'Galileo', model: 'gpt-6-luna', reasoningEffort: 'low' } });
+        reply({ turn: { id: 'turn' } });
+        emit('item/completed', { item: started });
+        const spawned = { id: 'spawn', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', senderThreadId: id,
+          receiverThreadIds: [second], prompt: 'Review the map.', model: 'gpt-6.2-sol', agentsStates: { [second]: { status: 'pendingInit' } } };
+        emit('item/completed', { item: spawned });
+        emit('item/completed', { threadId: first, turnId: 'child-turn', item: { id: 'child-commentary', type: 'agentMessage',
+          phase: 'commentary', text: 'Working on the map.' } });
+        emit('item/completed', { threadId: first, turnId: 'child-turn', item: { id: 'child-answer', type: 'agentMessage',
+          phase: 'final_answer', text: 'The map layout is ready.' } });
+        emit('turn/completed', { threadId: first, turn: { id: 'child-turn', status: 'completed' } });
+        const waited = { ...spawned, id: 'wait', tool: 'wait', agentsStates: { [second]: { status: 'errored', message: 'Review failed.' } } };
+        emit('item/completed', { item: waited });
+        const snapshot = { id: 'recovered', type: 'subAgentActivity', kind: 'completed', agentThreadId: third, agentPath: '/root/Curie' };
+        return emit('turn/completed', { turn: { id: 'turn', status: 'completed', items: [started, spawned, waited, snapshot,
+          { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Main answer.' }] } });
+      }
       reply({ turn: { id: 'turn' } });
       if (mode === 'segmented-reply' || mode === 'unphased-reply' || mode === 'snapshot-reply') {
         const items = [
@@ -177,6 +203,29 @@ test('Codex completes with a single final answer and keeps earlier streamed sect
     if (mode !== 'snapshot-reply') {
       assert.equal(f.events.filter(event => event.type === 'text_delta' && event.sectionId === 'answer').map(event => event.text).join(''), response.text);
     }
+  }
+});
+
+test('Codex reports real worker identities and results without mixing them with the lead reply', async t => {
+  for (const nativeSession of [{ id }, undefined]) {
+    const f = await setup(t, 'native-workers', nativeSession);
+    assert.equal((await f.invoke()).text, 'Main answer.');
+    const workers = new Map();
+    for (const { worker } of f.events.filter(e => e.type === 'codex_worker')) {
+      workers.set(worker.id, { ...workers.get(worker.id), ...worker });
+    }
+    // Check that events attach only to the confirmed root and never manufacture
+    // a sub-agent from a tool result or an unrelated thread notification.
+    const expected = [
+      { id: '01910000-0000-7000-8000-000000000011', parentThreadId: id, label: 'Galileo', status: 'completed',
+        model: 'gpt-6-luna', reasoningMode: 'low', text: 'The map layout is ready.' },
+      { id: '01910000-0000-7000-8000-000000000012', parentThreadId: id, status: 'failed', instructions: 'Review the map.',
+        model: 'gpt-6.2-sol', text: 'Review failed.' },
+      { id: '01910000-0000-7000-8000-000000000014', parentThreadId: id, label: 'Curie', status: 'completed' },
+    ];
+    assert.deepEqual([...workers.values()], expected);
+    assert.equal(f.events.filter(e => e.type === 'codex_worker' && e.worker.id === expected[0].id && e.worker.status === 'running').length, 1);
+    assert.ok(!f.events.some(e => e.type !== 'codex_worker' && /The map layout is ready/.test(e.text || '')));
   }
 });
 

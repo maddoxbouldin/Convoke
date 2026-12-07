@@ -6,6 +6,7 @@ const path = require('node:path');
 const { isHostInspection } = require('./providers/command');
 
 const accessModes = new Set(['ask', 'auto', 'full']);
+const routineObservation = new Set(['desktop_capture', 'desktop_view', 'browser_read', 'browser_scroll']);
 
 function reviewPrompt(request, action) {
   return [
@@ -82,12 +83,13 @@ function createActionApprovals({ change, dataDir, reportError = console.error })
       at: new Date().toISOString(), status, text: [entry.title, reason].filter(Boolean).join(' · ') };
     run.events.push(event);
     run.agents.find(agent => agent.id === entry.agentId)?.events.push(event);
-    change();
+    change(entry.conversationId);
   }
 
   function immediateApproval(action, { accessMode, reviewCommands }) {
-    if (action.requireUser) return;
     if (accessMode === 'full') return 'Full access is enabled.';
+    if (accessModes.has(accessMode) && routineObservation.has(action.kind)) return 'This is a built-in observation.';
+    if (action.requireUser) return;
     if (accessMode === 'auto' && !reviewCommands && action.autoEligible === true) return 'Eligible for automatic approval.';
   }
 

@@ -173,8 +173,18 @@
     return list;
   }
 
+  function modelKey(providerId, modelId) {
+    return JSON.stringify([providerId, modelId]);
+  }
+
+  function collapseOtherReasoningRows(host, expandedModel) {
+    for (const row of host.querySelectorAll('.cvp-model-line[aria-expanded="true"]')) {
+      if (row.dataset.reasoningModel !== expandedModel) expanders.get(row)(false);
+    }
+  }
+
   function modelRow(providerId, model, options, local, source) {
-    const id = providerId + '/' + model.id;
+    const id = modelKey(providerId, model.id);
     const label = model.label || model.id;
     const selected = options.selection?.provider === providerId && options.selection.model === model.id;
     const wrap = node('div', 'cvp-model');
@@ -193,6 +203,7 @@
       return wrap;
     }
     line.setAttribute('aria-label', 'Options for ' + label);
+    line.dataset.reasoningModel = id;
     line.append(node('span', 'cvp-chevron'));
     const buildModes = () => {
       const list = node('div', 'cvp-modes');
@@ -207,9 +218,10 @@
       }
       return list;
     };
-    wrap.append(line, expandable(line, buildModes, selected || local.expanded.has(id), open => {
-      if (open) local.expanded.add(id);
-      else local.expanded.delete(id);
+    wrap.append(line, expandable(line, buildModes, local.expandedModel === id, open => {
+      local.expandedModel = open ? id : null;
+      const host = line.closest('.cvp-picker');
+      if (open && host) collapseOtherReasoningRows(host, id);
     }));
     return wrap;
   }
@@ -324,14 +336,19 @@
     if (local) local.draft = null;
   }
 
-  function revealCurrent(host, opening, selection) {
+  function revealCurrent(host, local, opening, selection) {
     const provider = host.querySelector('[data-current-provider]') || (opening && !selection?.provider ? host.firstElementChild : null);
     const path = new Set();
     if (provider) {
-      for (const selector of ['.cvp-provider-toggle', '[data-current-section]', '.cvp-model-line.selected']) {
+      for (const selector of ['.cvp-provider-toggle', '[data-current-section]']) {
         const control = provider.querySelector(selector);
         expanders.get(control)?.(true);
         if (control) path.add(control);
+      }
+      const model = provider.querySelector('.cvp-model-line.selected');
+      if (model?.dataset.reasoningModel && model.dataset.reasoningModel === local.expandedModel) {
+        expanders.get(model)?.(true);
+        path.add(model);
       }
     }
     if (opening) {
@@ -381,6 +398,10 @@
     local.onSelect = options.onSelect;
     local.onFindLocal = options.onFindLocal;
     const selectionKey = JSON.stringify(options.selection);
+    if (opening || local.selectionKey !== selectionKey) {
+      const { provider, model } = options.selection ?? {};
+      local.expandedModel = provider && model ? modelKey(provider, model) : null;
+    }
     const draft = local.draft;
     local.draft = null;
     if (!matches(local, options, selectionKey) || !host.firstChild) {
@@ -392,6 +413,7 @@
         while (draft.work.length) draft.work.shift()(performance.now() + 4);
         host.replaceChildren(draft.root);
         for (const start of draft.afterMount.splice(0)) start();
+        collapseOtherReasoningRows(host, local.expandedModel);
       } else {
         const root = document.createDocumentFragment();
         for (const group of providerGroups(options.providers)) {
@@ -400,7 +422,7 @@
         host.replaceChildren(root);
       }
     }
-    revealCurrent(host, opening, options.selection);
+    revealCurrent(host, local, opening, options.selection);
     if (opening) scrollToSelection(host, local, options);
   }
 

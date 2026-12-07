@@ -1,7 +1,7 @@
 {
   "name": "convoke",
   "productName": "Convoke",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "A desktop workspace for coordinating subscription, API, and local models.",
   "author": "Convoke",
   "private": true,
@@ -10,7 +10,7 @@
     "start": "node scripts/start-preview.cjs",
     "start:windows-preview": "node scripts/start-preview.cjs --windows-package",
     "headless": "node src/headless.js",
-    "test": "node --test src/composer-drafts.test.js src/dictation/dictation.test.js src/dictation/cloud.test.js src/json-archive.test.js src/workspace.test.js src/preferences.test.js src/mcp.test.js src/provider-archive.test.js src/provider-import.test.js src/native-conversations.test.js src/imported-artifacts.test.js src/orchestration/orchestration.test.js src/providers/index.test.js src/providers/claude-checklist.test.js src/providers/codex-session.test.js src/providers/codex-host-bridge.test.js src/providers/copilot-connection.test.js src/providers/gemini-connection.test.js src/providers/reasoning.test.js src/providers/desktop-tools.test.js src/providers/command.test.js src/providers/connections.test.js src/providers/local-models.test.js src/providers/aider-connection.test.js src/conversation-library.test.js src/attachments.test.js src/reply-media.test.js src/local-links.test.js src/live-room.test.js src/live-room-bridge.test.js src/remote-control.test.js src/headless.test.js src/headless-pr.test.js src/workbench/pc-control.test.js src/workbench/pc-input.test.js src/workbench/pc-windows.test.js src/workbench/pc-overlay.test.js",
+    "test": "node --test src/composer-drafts.test.js src/conversation-storage.test.js src/dictation/dictation.test.js src/dictation/cloud.test.js src/json-archive.test.js src/workspace.test.js src/preferences.test.js src/mcp.test.js src/provider-archive.test.js src/provider-import.test.js src/native-conversations.test.js src/imported-artifacts.test.js src/orchestration/orchestration.test.js src/providers/index.test.js src/providers/claude-checklist.test.js src/providers/codex-session.test.js src/providers/codex-host-bridge.test.js src/providers/copilot-connection.test.js src/providers/gemini-connection.test.js src/providers/reasoning.test.js src/providers/desktop-tools.test.js src/providers/command.test.js src/providers/connections.test.js src/providers/local-models.test.js src/providers/aider-connection.test.js src/conversation-library.test.js src/renderer/response-activity.test.js src/attachments.test.js src/reply-media.test.js src/local-links.test.js src/live-room.test.js src/live-room-bridge.test.js src/remote-control.test.js src/headless.test.js src/headless-pr.test.js src/workbench/pc-control.test.js src/workbench/pc-input.test.js src/workbench/pc-windows.test.js src/workbench/pc-overlay.test.js",
     "package:macos": "python scripts/package-macos.py arm64 x64",
     "package:windows": "node scripts/package-windows.cjs"
   },

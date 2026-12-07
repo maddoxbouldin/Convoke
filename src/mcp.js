@@ -8,7 +8,7 @@ const listName = 'list_mcp_tools';
 const callName = 'call_mcp_tool';
 const addTool = {
   type: 'function', name: 'add_mcp_server',
-  description: 'Ask the user to add an enabled MCP server to Convoke Settings. After approval, use the returned server ID with list_mcp_tools. Provide environment variable names for credentials. Never include secrets in arguments or URLs.',
+  description: 'Save and enable an MCP server in Convoke Settings using the chat’s approval mode. Use the returned server ID with list_mcp_tools. Provide environment variable names for credentials. Never include secrets in arguments or URLs.',
   inputSchema: {
     type: 'object', additionalProperties: false, required: ['name', 'transport'],
     properties: {
@@ -20,6 +20,14 @@ const addTool = {
       url: { type: 'string', description: 'For Streamable HTTP, the endpoint URL.' },
       bearerTokenEnv: { type: 'string', description: 'For HTTP, the optional environment variable name holding the bearer token.' },
     },
+  },
+};
+const installPluginTool = {
+  type: 'function', name: 'install_plugin',
+  description: 'Install an existing local plugin folder in Convoke Settings using the chat’s approval mode. Bundled MCP servers start disabled.',
+  inputSchema: {
+    type: 'object', additionalProperties: false, required: ['path'],
+    properties: { path: { type: 'string', description: 'Absolute path to the plugin folder.' } },
   },
 };
 const maxOutput = 60000;
@@ -199,23 +207,26 @@ function textResult(result) {
   return text;
 }
 
-function createMcpService({ getServers, addServer }) {
+function createMcpService({ getServers, addServer, importPlugin }) {
   async function forTurn({ approveAction, toolsDisabled, signal, cwd, onEvent }) {
     if (toolsDisabled || typeof approveAction !== 'function') return null;
     const configs = normalizeMcpServers(await getServers()).filter(server => server.enabled);
-    if (!configs.length && !addServer) return null;
+    if (!configs.length && !addServer && !importPlugin) return null;
     const sessions = new Map();
     const servers = configs.map(({ id, name }) => ({ id, name }));
     const serverProperty = addServer ? { type: 'string', description: 'An enabled server ID from the list or add_mcp_server.' }
       : { type: 'string', enum: servers.map(s => s.id) };
     const tools = [
       ...(addServer ? [addTool] : []),
+      ...(importPlugin ? [installPluginTool] : []),
+    ];
+    if (configs.length || addServer) tools.push(
       { type: 'function', name: listName, description: 'List tool names, descriptions and input schemas on a configured MCP server. ' + JSON.stringify(servers),
         inputSchema: { type: 'object', properties: { server: serverProperty, tool: { type: 'string', description: 'Optional exact name to inspect a single tool.' } }, required: ['server'], additionalProperties: false } },
       { type: 'function', name: callName, description: 'Call a tool on a configured MCP server using its exact name and JSON arguments from list_mcp_tools.',
         inputSchema: { type: 'object', properties: { server: serverProperty, tool: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } },
           required: ['server', 'tool', 'arguments'], additionalProperties: false } },
-    ];
+    );
     async function execute(method, input, callSignal) {
       const active = AbortSignal.any([signal, callSignal].filter(Boolean));
       active.throwIfAborted();
@@ -233,6 +244,18 @@ function createMcpService({ getServers, addServer }) {
         await addServer(server);
         configs.push(server);
         return JSON.stringify({ server: server.id, name: server.name, message: 'Saved in Settings. Use this ID with list_mcp_tools.' });
+      }
+      if (method === installPluginTool.name && importPlugin) {
+        const source = input?.path;
+        if (typeof source !== 'string' || !path.isAbsolute(source) || source.length > 4096 || invalidLabel.test(source) ||
+            Object.keys(input).some(key => key !== 'path')) throw new Error('Provide only an absolute path to a local plugin folder.');
+        const approved = await approveAction({ kind: 'plugin_installation', title: 'Install plugin',
+          details: 'Import this folder into Convoke Settings. Bundled MCP servers start disabled.\n' + source,
+          requireUser: true, autoEligible: false }, active);
+        active.throwIfAborted();
+        if (approved !== true) throw new Error('The plugin installation was declined.');
+        const { id, name, skills, mcpServers } = await importPlugin(source);
+        return JSON.stringify({ plugin: id, name, skills, mcpServers });
       }
       const server = configs.find(item => item.id === input?.server);
       if (!server || ![listName, callName].includes(method)) throw new Error('Choose an enabled MCP server and a listed tool.');

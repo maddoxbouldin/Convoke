@@ -145,8 +145,8 @@ function stopAgents(run, status, error) {
   }
 }
 
-async function deliverSteer(handler, entry, signal) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+async function deliverSteer(handler, entry, signal, waitForToolBoundary) {
+  const deadline = waitForToolBoundary ? signal : AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
   deadline.throwIfAborted();
   let stop;
   const interrupted = new Promise((_, reject) => {
@@ -173,6 +173,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let publishedRevision = 0;
   let publishFullState = false;
   const pendingConversations = new Set();
+  const pendingAddedConversations = new Set();
+  const pendingChatReads = new Map();
   let discovery;
   let catalogRefresh;
   let usageDiscovery;
@@ -201,7 +203,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   const pendingNativeForks = new Set();
   const startedText = new WeakMap();
   const versionSummaries = new WeakMap();
-  const approvals = createActionApprovals({ change, dataDir, reportError });
+  const approvals = createActionApprovals({ change: id => change(conversationFor(id)), dataDir, reportError });
 
   function getProviderState() {
     return { providers: descriptions, providerRevision, providerUsage, providerStateRevision, providerDiscoveryPending };
@@ -256,25 +258,35 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const baseRevision = publishedRevision;
     publishedRevision = revision;
     const full = publishFullState || !publishConversationUpdates;
-    const conversations = full ? null : [...pendingConversations].map(conversationWithEdits);
+    const update = full ? getState() : { baseRevision, revision, activeConversationId: saved.activeConversationId,
+      conversations: [...pendingConversations].map(conversationWithEdits), reads: [...pendingChatReads.values()],
+      ...(pendingAddedConversations.size && { addedConversationIds: [...pendingAddedConversations] }),
+      pendingApprovals: approvals.pending(),
+      hasActiveAccessTurns: [...liveRuns.values()].some(canApplyAccess) };
     publishFullState = false;
     pendingConversations.clear();
-    if (full) publish(getState());
-    else publishConversationUpdates({ baseRevision, revision, conversations, hasActiveAccessTurns: [...liveRuns.values()].some(canApplyAccess) });
+    pendingAddedConversations.clear();
+    pendingChatReads.clear();
+    if (full) publish(update);
+    else publishConversationUpdates(update);
+    return update;
+  }
+
+  function publishSoon(immediately) {
+    revision += 1;
+    if (immediately) {
+      clearTimeout(updateTimer);
+      return publishUpdate();
+    }
+    if (!updateTimer) updateTimer = setTimeout(publishUpdate, 85);
   }
 
   function announce(immediately = false, ...changedConversations) {
-    revision += 1;
     if (!changedConversations.length) publishFullState = true;
     else if (publishConversationUpdates) {
       for (const conversation of changedConversations) pendingConversations.add(conversation);
     }
-    if (immediately) {
-      clearTimeout(updateTimer);
-      publishUpdate();
-    } else if (!updateTimer) {
-      updateTimer = setTimeout(publishUpdate, 85);
-    }
+    publishSoon(immediately);
   }
 
   function announceProviderState(patch) {
@@ -294,9 +306,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
   }
 
-  function change() {
+  function change(conversation, { added = false } = {}) {
     commit();
-    announce(true);
+    if (added && publishConversationUpdates) pendingAddedConversations.add(conversation.id);
+    if (conversation) announce(true, conversation);
+    else announce(true);
     scheduleUsageContinuations();
     return getState();
   }
@@ -514,6 +528,26 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (!side) throw new Error('This Codex side conversation is no longer available.');
     const { id: sourceId, title, updatedAt, messages } = side;
     return sideConversationWithImport({ id: sourceId, title, updatedAt, messages });
+  }
+
+  async function listCodexWorkers({ id } = {}) {
+    const parent = codexSideParent(conversationFor(id));
+    if (!parent || !providerImport.codexWorkers) return [];
+    return (await providerImport.codexWorkers(parent)).map(worker => ({ ...worker, provider: 'codex' }));
+  }
+
+  async function readCodexWorker({ id, workerId } = {}) {
+    const conversation = conversationFor(id);
+    if (typeof workerId !== 'string' || !nativeIdPattern.test(workerId)) throw new Error('This Codex sub-agent is no longer available.');
+    workerId = workerId.toLowerCase();
+    const parent = codexSideParent(conversation);
+    const [worker] = parent && providerImport.codexWorkers ? await providerImport.codexWorkers(parent, workerId) : [];
+    if (worker) return { ...worker, provider: 'codex' };
+    for (const lane of [conversation, ...(conversation.agentChats ?? [])]) {
+      const run = lane.runs.findLast(item => item.nativeWorkers?.some(child => child.id === workerId));
+      if (run) return run.nativeWorkers.find(child => child.id === workerId);
+    }
+    throw new Error('This Codex sub-agent is no longer available.');
   }
 
   async function recoveredClaudeWorkers(conversation, workerId) {
@@ -1018,28 +1052,32 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       importedIds: added.map(chat => chat.importedFrom.id), alreadyImportedIds, ...(project && { project, moved, linked }) };
   }
 
-  function selectConversation({ id, markRead }) {
-    if (id === null) {
-      if (saved.activeConversationId === null) return getState();
-      saved.activeConversationId = null;
-      return change();
-    }
-    const conversation = conversationFor(id);
-    const switched = saved.activeConversationId !== conversation.id;
-    saved.activeConversationId = conversation.id;
-    if (markRead === true) {
+  function selectConversation({ id, markRead }, { compact = false } = {}) {
+    const conversation = id === null ? null : conversationFor(id);
+    const switched = saved.activeConversationId !== id;
+    const read = conversation && markRead === true;
+    saved.activeConversationId = id;
+    if (read) {
       conversation.readAt = new Date().toISOString();
       conversation.unreadCompletion = false;
       delete conversation.markedUnread;
+      pendingChatReads.set(id, { id, readAt: conversation.readAt });
     }
-    const snapshot = change();
-    if (switched && !conversation.runs.some(run => run.status === 'running')) {
+    let update;
+    if (switched || read || (!compact && conversation)) {
+      if (compact) {
+        checkpoint();
+        update = publishSoon(true);
+      } else update = change();
+    }
+    if (switched && conversation && !conversation.runs.some(run => run.status === 'running')) {
       for (const providerId of Object.keys(conversation.nativeSessions || {})) {
         const link = nativeLink(conversation, providerId);
         if (link && !link.historyPending) void syncNativeConversation({ id, providerId }).catch(() => {});
       }
     }
-    return snapshot;
+    if (update) return update;
+    return compact ? { baseRevision: revision, revision, activeConversationId: id, conversations: [] } : getState();
   }
 
   function markConversationUnread({ id } = {}) {
@@ -1069,7 +1107,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   function finishLogDeletion(entry, plan = prepareConversationLogRemoval(entry.id, entry.roots)) {
-    plan.purge();
+    plan?.purge();
     const pendingLogDeletes = saved.pendingLogDeletes.filter(item => item !== entry);
     store.save({ ...saved, pendingLogDeletes });
     saved.pendingLogDeletes = pendingLogDeletes;
@@ -1103,26 +1141,27 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return roots;
   }
 
-  function deleteConversation({ id }) {
+  function deleteConversation({ id }, { retainArchivedLogs = false } = {}) {
     const pending = saved.pendingLogDeletes?.find(entry => entry.id === id);
     if (pending && !saved.conversations.some(chat => chat.id === id)) {
-      finishLogDeletion(pending);
+      finishLogDeletion(pending, retainArchivedLogs ? null : undefined);
       return getState();
     }
     const conversation = conversationFor(id);
     requireIdle(conversation);
-    const plan = prepareConversationLogRemoval(id, conversationLogRoots(conversation));
+    const plan = retainArchivedLogs ? null : prepareConversationLogRemoval(id, conversationLogRoots(conversation));
     const next = saved.conversations.filter(chat => chat.id !== id);
     const active = saved.activeConversationId === id ? next.find(chat => !chat.archived)?.id || null : saved.activeConversationId;
-    const entry = { id, roots: plan.roots };
-    const pendingLogDeletes = [...(saved.pendingLogDeletes || []), entry];
+    const entry = plan && { id, roots: plan.roots };
+    const pendingLogDeletes = (saved.pendingLogDeletes ?? []).filter(item => item.id !== id);
+    if (entry) pendingLogDeletes.push(entry);
     // Commit the deletion and its retry information together before touching a log.
     store.save({ ...saved, conversations: next, activeConversationId: active, pendingLogDeletes });
     saved.conversations = next;
     saved.activeConversationId = active;
     saved.pendingLogDeletes = pendingLogDeletes;
     try {
-      finishLogDeletion(entry, plan);
+      if (entry) finishLogDeletion(entry, plan);
     } finally {
       announce(true);
     }
@@ -1427,6 +1466,25 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return getState();
   }
 
+  function recordCodexWorker(conversation, run, worker, model) {
+    if (run.status !== 'running' || !nativeIdPattern.test(worker?.id || '')) return;
+    const id = worker.id.toLowerCase();
+    const children = run.nativeWorkers ??= [];
+    const index = children.findIndex(child => child.id === id);
+    const last = children[index];
+    const next = { id, label: 'Codex sub-agent', status: 'running', provider: 'codex', model, ...last };
+    for (const key of ['label', 'instructions', 'text', 'model', 'reasoningMode']) {
+      if (typeof worker[key] === 'string' && worker[key].trim()) next[key] = worker[key];
+    }
+    if (['queued', 'running', 'completed', 'failed', 'cancelled', 'waiting_for_input'].includes(worker.status)) next.status = worker.status;
+    if (isDeepStrictEqual(last, next)) return;
+    next.updatedAt = new Date().toISOString();
+    if (index < 0) children.push(next);
+    else children[index] = next;
+    checkpoint();
+    announce(false, conversation);
+  }
+
   function record(conversation, run, event) {
     if (run.status !== 'running') return;
     if (event.type === 'computer_use_turn') {
@@ -1521,7 +1579,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           const position = lane.messages.findIndex(message => message.id === details.nativeSession.userMessageId);
           lane.messages.splice(position, 0, ...messages);
           details.history.push(...messages.map(({ role, text }) => ({ role, text })));
-          change();
+          change(conversation);
         }
       }
       if (run.contextCompaction) {
@@ -1557,6 +1615,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           text: details.text, getAccessPolicy: details.getAccessPolicy }),
         sessionIdentity: { conversationId: conversation.id, runId: run.id },
         signal: controller.signal, onEvent: event => {
+          if (event.type === 'agent_event' && event.event.type === 'codex_worker') {
+            if (event.event.provider === 'codex') recordCodexWorker(conversation, run, event.event.worker, event.event.model);
+            return;
+          }
           if (event.type === 'agent_event' && event.event.type === 'provider_call_started') {
             const provider = event.event.provider;
             const agent = run.agents.find(candidate => candidate.id === event.agentId);
@@ -1580,7 +1642,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
               if (provider !== 'codex') link.lastMessageId = details.nativeSession.userMessageId;
               (conversation.nativeSessions ??= {})[provider] = link;
               run.nativeSession = { id: sessionId, inputHash: inputHash || digest(details.text.trim()), steerHashes: [] };
-              change();
+              change(conversation);
             }
             return;
           }
@@ -1649,7 +1711,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             : controller.signal.aborted ? 'The turn was stopped.' : 'The previous turn failed.';
         } else drainQueue(conversation, target);
       }
-      change();
+      change(conversation);
       if (!closing && !controller.signal.aborted) void refreshUsage({ returnState: false });
     }
   }
@@ -1685,7 +1747,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     (lane.queuedMessages ??= []).push(entry);
     try {
       if (mode === 'steer') return requestSteer(conversation, lane, run, entry);
-      change();
+      change(conversation);
     } catch (error) {
       lane.queuedMessages.pop();
       throw error;
@@ -1723,7 +1785,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     entry.steeringRunId = run?.id;
     entry.steeringAt = new Date().toISOString();
     if (run) entry.afterRunId = run.id;
-    try { change(); }
+    try { change(conversation); }
     catch (error) {
       clearPendingSteer(entry);
       entry.afterRunId = previousRun;
@@ -1757,7 +1819,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             const access = remoteQueueAccess.get(entry);
             if (access && !canSteerRemoteRun(conversation, run, access)) {
               clearPendingSteer(entry);
-              change();
+              change(conversation);
               continue;
             }
             if (!await attemptSteer(conversation, lane, run, live, agentId, handler, entry)) break;
@@ -1776,7 +1838,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const boundary = { type: 'user_steer_pending', agentId, messageId: id, at: steeredAt };
     run.events.push(boundary);
     let delivered;
-    try { delivered = await deliverSteer(handler, { id, text }, live.controller.signal); }
+    // Claude acknowledges stream input at a tool boundary, which may follow a long command or approval.
+    const waitForToolBoundary = agentId === 'lead' && run.model?.provider === 'claude' && Boolean(run.nativeSession);
+    try { delivered = await deliverSteer(handler, { id, text }, live.controller.signal, waitForToolBoundary); }
     catch {
       clearPendingSteer(entry);
       lane.queuePaused = 'Live delivery could not be confirmed. Review the message before resuming.';
@@ -1786,12 +1850,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       delete entry.sending;
       delete entry.steeringRunId;
       entry.steerDeferred = true;
-      change();
+      change(conversation);
       return true;
     }
     if (!delivered) {
       run.events.splice(run.events.indexOf(boundary), 1);
-      if (lane.queuePaused) change();
+      if (lane.queuePaused) change(conversation);
       return false;
     }
     lane.queuedMessages = lane.queuedMessages.filter(item => item !== entry);
@@ -1803,7 +1867,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     run.events.push({ type: 'user_steered', agentId, messageId: id, at });
     if (direct && agentId === 'lead' && run.nativeSession) run.nativeSession.steerHashes.push(digest(text.trim()));
     conversation.updatedAt = at;
-    change();
+    change(conversation);
     return true;
   }
 
@@ -1973,7 +2037,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     try {
       return startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant, userMessageId,
-        collaboration: shared, autoDelegate: !participant && settings.autoDelegate, requestTitle: !participant && requestTitle,
+        collaboration: shared, autoDelegate: !participant && settings.autoDelegate, requestTitle: !participant && requestTitle, newConversation: fresh,
         ...(edit && { runSettings: { ...settings, lead, workers } }) });
     } catch (error) {
       if (fresh) {
@@ -2405,7 +2469,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const live = { controller, accessPolicy,
       collaboration: details.collaboration, remotePhone: details.remotePhone, steer: new Map(), steerPumps: new Map() };
     liveRuns.set(run.id, live);
-    try { change(); }
+    try { change(conversation, { added: details.newConversation }); }
     catch (error) {
       liveRuns.delete(run.id);
       lane.runs.pop();
@@ -2626,6 +2690,60 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     };
   }
 
+  function canChangeConversationStorage() {
+    return !closing && !liveRuns.size && !openingNative.size && !pendingNativeForks.size &&
+      !activeWorkerCheckouts.size && !saved.conversations.some(chat => isShared(chat));
+  }
+
+  function migrateConversationStorage({ conversations, projects } = {}) {
+    if (closing) throw new Error('Convoke is closing.');
+    if (!Array.isArray(conversations) || !Array.isArray(projects)) throw new Error('Invalid conversation migration.');
+    const ids = new Set(saved.conversations.map(chat => chat.id));
+    const added = [];
+    for (const chat of conversations) {
+      if (typeof chat?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(chat.id) ||
+          !Array.isArray(chat.messages) || !Array.isArray(chat.runs) ||
+          (chat.agentChats != null && !Array.isArray(chat.agentChats))) throw new Error('Invalid saved conversation.');
+      if (ids.has(chat.id)) continue;
+      ids.add(chat.id);
+      const copy = structuredClone(chat);
+      copy.pinned = copy.pinned === true;
+      added.push(copy);
+    }
+    if (added.length) {
+      recoverConversations(added);
+      const neededProjects = new Set(added.map(chat => chat.projectId).filter(Boolean));
+      const projectIds = new Set(saved.projects.map(project => project.id));
+      const mergedProjects = [...saved.projects];
+      for (const project of projects) {
+        if (!neededProjects.has(project?.id) || projectIds.has(project.id)) continue;
+        projectIds.add(project.id);
+        mergedProjects.push(structuredClone(project));
+      }
+      for (const chat of added) {
+        if (chat.projectId && !projectIds.has(chat.projectId)) {
+          chat.workspaceId ??= chat.projectId;
+          chat.projectId = null;
+        }
+        for (const lane of [chat, ...(chat.agentChats ?? [])]) {
+          const run = usageLimitTurn(lane);
+          // An imported conversation must not send a turn based on an old scheduled retry.
+          if (run?.usageLimit.autoContinue) run.usageLimit.autoContinue = false;
+        }
+      }
+      const mergedConversations = [...added, ...saved.conversations];
+      const activeConversationId = saved.activeConversationId ?? added.find(chat => !chat.archived)?.id ?? null;
+      const addedIds = new Set(added.map(chat => chat.id));
+      const pendingLogDeletes = saved.pendingLogDeletes?.filter(entry => !addedIds.has(entry.id));
+      const snapshot = { ...saved, projects: mergedProjects, conversations: mergedConversations, activeConversationId,
+        ...(pendingLogDeletes && { pendingLogDeletes }) };
+      store.save(snapshot);
+      Object.assign(saved, snapshot);
+      announce(true);
+    }
+    return { state: getState(), migrated: added.length, skipped: conversations.length - added.length };
+  }
+
   function exportUsage() {
     return buildUsageArchive(getState());
   }
@@ -2714,9 +2832,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return true;
   }
 
-  function recover() {
+  function recoverConversations(conversations) {
     let changed = false;
-    for (const conversation of saved.conversations) {
+    for (const conversation of conversations) {
       const oldAutomaticTitle = !conversation.titleEdited && topicTitle(firstTitleMessage(conversation)?.text, true);
       for (const lane of [conversation, ...(conversation.agentChats || [])]) {
         if (removeStoredCodexContext(lane, conversation.importedFrom?.providerId)) changed = true;
@@ -2770,7 +2888,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (nameUntitledChat(conversation, oldAutomaticTitle)) changed = true;
       if (restoreCodexRetryLink(conversation)) changed = true;
     }
-    if (changed) commit();
+    return changed;
+  }
+
+  function recover() {
+    if (recoverConversations(saved.conversations)) commit();
     for (const entry of saved.pendingLogDeletes || []) {
       if (saved.conversations.some(chat => chat.id === entry.id)) continue;
       try { finishLogDeletion(entry); } catch (error) { reportError(error); }
@@ -2796,10 +2918,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     sendRemoteText, remoteLeadControls, steerRemoteMessage, changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,
     listCodexSideConversations, readCodexSideConversation, listRecoveredClaudeWorkers, readRecoveredClaudeWorker,
+    listCodexWorkers, readCodexWorker,
     renameConversation, renameProject, deleteProject, setConversationPinned, updateSettings, updateAccessSettings, sendMessage, sendAgentMessage,
     forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
     editQueuedMessage, steerQueuedMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,
-    setUsageLimitAutoContinue, continueUsageLimitedTurn, scheduleUsageContinuations,
+    canChangeConversationStorage, migrateConversationStorage, setUsageLimitAutoContinue, continueUsageLimitedTurn, scheduleUsageContinuations,
     workbenchDirectory, replyMediaDirectory, resolveActionApproval, remoteTurnAccess, updateRemoteTurnAccess, exportUsage, importUsage, close,
   };
 }

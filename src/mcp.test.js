@@ -9,6 +9,7 @@ const path = require('node:path');
 const { once } = require('node:events');
 const { normalizeMcpServers, appendMcpServer, createMcpService, testMcpServer } = require('./mcp');
 const { createActionApprovals } = require('./action-approvals');
+const { createPreferences } = require('./preferences');
 const { runWithMcpText } = require('./providers/mcp-text');
 const { withWebSearch } = require('./providers/web-search');
 
@@ -27,17 +28,18 @@ test('invalid configuration and credentials in HTTP URLs are rejected', () => {
   assert.throws(() => normalizeMcpServers([{ ...fixture, transport: 'http', url: 'http://remote.test', bearerTokenEnv: 'TOKEN' }]), /HTTPS/);
 });
 
-test('adding a server requires a user decision even in full access and never connects during registration', async t => {
+test('adding an MCP server prompts in Ask and Auto and preserves concurrent settings changes', async t => {
   let servers = [];
   const service = createMcpService({ getServers: () => servers, addServer: server => { servers = appendMcpServer(servers, server); } });
   assert.equal(await service.forTurn({}), null);
   assert.equal(await service.forTurn({ toolsDisabled: true, approveAction: () => true }), null);
   const signal = AbortSignal.timeout(5000);
   const run = { id: 'r', status: 'running', events: [], agents: [{ id: 'lead', events: [] }] };
+  let accessMode = 'ask';
   let pending = Promise.withResolvers();
   const approvals = createActionApprovals({ change: () => { if (approvals.pending().length) pending.resolve(approvals.pending()[0]); } });
   const turn = await service.forTurn({ signal, approveAction: (action, callSignal) => approvals.request({
-    conversationId: 'chat', run, agent: run.agents[0], accessMode: 'full', action, signal: callSignal,
+    conversationId: 'chat', run, agent: run.agents[0], accessMode, action, signal: callSignal,
   }) });
   t.after(() => turn.close());
   assert.ok(turn.tools.some(tool => tool.name === 'add_mcp_server'));
@@ -51,6 +53,7 @@ test('adding a server requires a user decision even in full access and never con
   await assert.rejects(declined, /declined/);
   assert.deepEqual(servers, []);
 
+  accessMode = 'auto';
   pending = Promise.withResolvers();
   const added = turn.execute('add_mcp_server', input);
   const second = await pending.promise;
@@ -69,6 +72,69 @@ test('adding a server requires a user decision even in full access and never con
   assert.ok(later.tools.find(tool => tool.name === 'list_mcp_tools').description.includes(result.server));
   await assert.rejects(later.execute('list_mcp_tools', { server: result.server }), /declined/);
   assert.equal(actions[0].kind, 'mcp');
+});
+
+test('Full Access saves an MCP server without a prompt or connection', async t => {
+  let servers = [];
+  const service = createMcpService({ getServers: () => servers, addServer: server => { servers = appendMcpServer(servers, server); } });
+  const run = { id: 'r', status: 'running', events: [], agents: [{ id: 'lead', events: [] }] };
+  const approvals = createActionApprovals({ change() {} });
+  const turn = await service.forTurn({ approveAction: (action, signal) => approvals.request({
+    conversationId: 'chat', run, agent: run.agents[0], accessMode: 'full', action, signal,
+  }) });
+  t.after(() => turn.close());
+  const input = { name: 'Fixture', transport: 'stdio', command: 'unavailable-fixture.exe' };
+  const result = JSON.parse(await turn.execute('add_mcp_server', input));
+  assert.deepEqual(servers, [{ ...input, id: result.server, enabled: true, args: [], envVars: [] }]);
+  assert.deepEqual(approvals.pending(), []);
+  assert.deepEqual(run.approvals.map(({ status, decidedBy }) => [status, decidedBy]), [['approved', 'policy']]);
+});
+
+test('agent plugin installation uses approval and the existing preferences importer', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-plugin-tool-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = path.join(root, 'research');
+  const skill = path.join(source, 'skills', 'notes');
+  await fs.mkdir(skill, { recursive: true });
+  await fs.writeFile(path.join(skill, 'SKILL.md'), 'Use these notes.');
+  await fs.writeFile(path.join(source, '.mcp.json'), JSON.stringify({ helper: { command: 'unavailable-plugin-fixture.exe' } }));
+  const preferences = createPreferences({ dataDir: path.join(root, 'profile') });
+  const service = createMcpService({ getServers: () => preferences.get().mcpServers,
+    importPlugin: folder => preferences.importPlugin(folder).at(-1) });
+  assert.equal(await service.forTurn({}), null);
+  assert.equal(await service.forTurn({ toolsDisabled: true, approveAction: () => true }), null);
+
+  const run = { id: 'r', status: 'running', events: [], agents: [{ id: 'lead', events: [] }] };
+  const pending = Promise.withResolvers();
+  const approvals = createActionApprovals({ change: () => { if (approvals.pending().length) pending.resolve(approvals.pending()[0]); } });
+  let accessMode = 'auto';
+  const turn = await service.forTurn({ signal: AbortSignal.timeout(5000), approveAction: (action, signal) => approvals.request({
+    conversationId: 'chat', run, agent: run.agents[0], accessMode, action, signal,
+  }) });
+  t.after(() => turn.close());
+  assert.deepEqual(turn.tools.map(tool => tool.name), ['install_plugin']);
+  await assert.rejects(turn.execute('install_plugin', { path: 'research' }), /absolute path/);
+  await assert.rejects(turn.execute('install_plugin', { path: source, enabled: true }), /absolute path/);
+  assert.equal(run.approvals, undefined);
+
+  const input = { path: source };
+  const denied = turn.execute('install_plugin', input);
+  const request = await pending.promise;
+  assert.equal(request.kind, 'plugin_installation');
+  assert.ok(request.details.includes(source));
+  approvals.decide({ conversationId: 'chat', id: request.id, decision: 'deny' });
+  await assert.rejects(denied, /declined/);
+  assert.deepEqual(preferences.listPlugins(), []);
+
+  accessMode = 'full';
+  assert.deepEqual(JSON.parse(await turn.execute('install_plugin', input)), {
+    plugin: 'research', name: 'research', skills: ['notes'], mcpServers: ['research--helper'],
+  });
+  assert.deepEqual(approvals.pending(), []);
+  assert.equal(preferences.listSkills()[0].enabled, true);
+  assert.equal(preferences.get().mcpServers[0].enabled, false);
+  await assert.rejects(turn.execute('install_plugin', input), /already exists/);
+  assert.equal(preferences.listPlugins().length, 1);
 });
 
 test('registration validates only supported fields, checks for concurrent duplicates and honors cancellation', async () => {

@@ -7,6 +7,7 @@ window.convokeAttachments = (() => {
   const imageGroups = new WeakMap();
   const composers = new WeakMap();
   const dropTargets = new WeakMap();
+  const uploadChunkBytes = 1024 * 1024;
   let nextReviewId = 0;
   let activeDropTarget;
 
@@ -285,11 +286,19 @@ window.convokeAttachments = (() => {
 
     function add(files) {
       const api = window.convoke;
-      if (!api?.stageAttachment) return;
+      if (!api?.beginAttachment) return;
       return addToDraft(files, async file => {
-        if (file.size > 5 * 1024 * 1024) throw new Error('Attachments can be up to 5 MB each.');
-        const name = file.name || 'Pasted image';
-        return api.stageAttachment({ name, bytes: new Uint8Array(await file.arrayBuffer()) });
+        const { id } = await api.beginAttachment({ name: file.name || 'Pasted image' });
+        try {
+          for (let offset = 0; offset < file.size; offset += uploadChunkBytes) {
+            const bytes = new Uint8Array(await file.slice(offset, offset + uploadChunkBytes).arrayBuffer());
+            await api.appendAttachment({ id, bytes });
+          }
+          return await api.finishAttachment({ id });
+        } catch (error) {
+          await api.discardAttachment({ id }).catch(() => {});
+          throw error;
+        }
       });
     }
 
@@ -330,7 +339,7 @@ window.convokeAttachments = (() => {
       dropTarget.append(hint);
       dropTarget.setAttribute('data-attachment-drop-target', '');
       dropTargets.set(dropTarget, {
-        canDrop: () => !button.disabled && typeof window.convoke?.stageAttachment === 'function',
+        canDrop: () => !button.disabled && typeof window.convoke?.beginAttachment === 'function',
         drop(files) {
           if (files.length) void add(files);
           else onError(new Error('Drop files from your computer to attach them.'));

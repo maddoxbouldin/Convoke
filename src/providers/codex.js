@@ -5,6 +5,7 @@ const { imageUrl } = require('../attachments');
 const { screenshotResult } = require('./screenshot-result');
 const { createReasoningFeed } = require('./reasoning');
 const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory } = require('./codex-session');
+const { createCodexWorkerFeed } = require('./codex-workers');
 const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
@@ -131,6 +132,7 @@ async function run(command, options) {
   const mcpTools = toolsDisabled ? [] : options.mcp?.tools || [];
   dynamicTools.push(...mcpTools);
   const reasoning = createReasoningFeed(onEvent);
+  const receiveWorkerEvent = createCodexWorkerFeed(onEvent);
   const messages = new Map();
   const pendingCommands = new Map();
   let usage = {};
@@ -170,10 +172,10 @@ async function run(command, options) {
       rateLimits = p.rateLimits;
       return;
     }
-    if (nativeSession && threadId && p.threadId === threadId) {
+    if (queuedMessages && (msg.id == null || p.threadId === threadId)) { queuedMessages.push([msg, send]); return; }
+    if (threadId && p.threadId === threadId && (nativeSession || activeTurnId)) {
       // The server can stream before replying to turn/start. Handle only
       // messages from the turn it actually assigned to this request.
-      if (queuedMessages) { queuedMessages.push([msg, send]); return; }
       const incomingTurn = p.turnId || p.turn?.id;
       if (!activeTurnId || (incomingTurn && incomingTurn !== activeTurnId)) {
         if (msg.id != null && msg.method) send({ id: msg.id, error: { code: -32601, message: 'This turn is unavailable in Convoke.' } });
@@ -224,6 +226,7 @@ async function run(command, options) {
       }
       return;
     }
+    if (!toolsDisabled && !turnFinished) receiveWorkerEvent(msg.method, p, threadId);
     if (!threadId || p.threadId !== threadId) return;
     reasoning.codex(msg.method, p);
     if (msg.method === 'item/started' && p.item?.type === 'agentMessage') {
@@ -311,21 +314,21 @@ async function run(command, options) {
       if (!nativeSession && started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
       threadId = started.thread.id;
       onEvent({ type: 'status', text: `Connected to ${started.model || 'Codex'}.` });
-      if (nativeSession) queuedMessages = [];
+      queuedMessages = [];
       options.preventSteerRestart?.();
       const startedTurn = await call('turn/start', { threadId, environments: [], summary: 'auto',
         ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
         serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
         input: [{ type: 'text', text: prompt, text_elements: [] }, ...(options.media ?? []).map(item => ({ type: 'image', url: imageUrl(item) }))] });
       const expectedTurnId = startedTurn.turn?.id;
+      activeTurnId = expectedTurnId;
       if (nativeSession) {
         if (!expectedTurnId) throw new Error('Codex did not confirm the new turn.');
-        activeTurnId = expectedTurnId;
         onEvent({ type: 'native_turn_started', sessionId: threadId, turnId: activeTurnId });
-        const queued = queuedMessages;
-        queuedMessages = undefined;
-        for (const [msg, send] of queued) await onMessage(msg, send);
       }
+      const queued = queuedMessages;
+      queuedMessages = undefined;
+      for (const [msg, send] of queued) await onMessage(msg, send);
       if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text }) => {
         if (turnFinished || signal?.aborted) return false;
         try {

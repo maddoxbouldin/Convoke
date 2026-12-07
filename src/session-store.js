@@ -3,6 +3,19 @@ const path = require('node:path');
 
 const FILE_VERSION = 1;
 
+function parseSessionState(contents, stateFile) {
+  let state;
+  try {
+    state = JSON.parse(contents);
+  } catch (error) {
+    throw new Error('Convoke could not read its session file at ' + stateFile + '.', { cause: error });
+  }
+  if (state?.version !== FILE_VERSION || !Array.isArray(state.projects) || !Array.isArray(state.conversations)) {
+    throw new Error('Convoke cannot open this version of the session file at ' + stateFile + '.');
+  }
+  return state;
+}
+
 function createSessionStore(dataDir) {
   const stateFile = path.join(dataDir, 'sessions.json');
   const checkpointFile = stateFile + '.checkpoint';
@@ -17,7 +30,7 @@ function createSessionStore(dataDir) {
 
   function load() {
     try {
-      return parse(fs.readFileSync(stateFile, 'utf8'));
+      return parseSessionState(fs.readFileSync(stateFile, 'utf8'), stateFile);
     } catch (error) {
       if (error.code === 'ENOENT') return emptyState();
       throw error;
@@ -26,24 +39,11 @@ function createSessionStore(dataDir) {
 
   async function loadAsync() {
     try {
-      return parse(await fs.promises.readFile(stateFile, 'utf8'));
+      return parseSessionState(await fs.promises.readFile(stateFile, 'utf8'), stateFile);
     } catch (error) {
       if (error.code === 'ENOENT') return emptyState();
       throw error;
     }
-  }
-
-  function parse(contents) {
-    let state;
-    try {
-      state = JSON.parse(contents);
-    } catch (error) {
-      throw new Error('Convoke could not read its session file at ' + stateFile + '.', { cause: error });
-    }
-    if (state.version !== FILE_VERSION || !Array.isArray(state.projects) || !Array.isArray(state.conversations)) {
-      throw new Error('Convoke cannot open this version of the session file at ' + stateFile + '.');
-    }
-    return state;
   }
 
   function save(state) {
@@ -83,4 +83,4 @@ function createSessionStore(dataDir) {
   return { load, loadAsync, save, saveCheckpoint };
 }
 
-module.exports = { createSessionStore };
+module.exports = { createSessionStore, parseSessionState };

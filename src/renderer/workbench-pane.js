@@ -27,6 +27,7 @@ window.convokeWorkbench = (() => {
   let remoteView;
   let sideConversationsView;
   let recoveredClaudeWorkersView;
+  let codexWorkersView;
   let detailsDialog;
   let scope;
   let tools;
@@ -290,8 +291,9 @@ window.convokeWorkbench = (() => {
     remoteView = makeRemoteControlView();
     sideConversationsView = makeHistoryView('Side conversations', 'side-conversations-heading', refreshSideConversations);
     recoveredClaudeWorkersView = makeHistoryView('External Claude workers', 'recovered-claude-workers-heading', refreshRecoveredClaudeWorkers);
+    codexWorkersView = makeHistoryView('Codex sub-agents', 'codex-workers-heading', refreshCodexWorkers);
     const agentsPanel = node('div');
-    agentsPanel.append(agentsSection, recoveredClaudeWorkersView.root, sideConversationsView.root);
+    agentsPanel.append(agentsSection, codexWorkersView.root, recoveredClaudeWorkersView.root, sideConversationsView.root);
     const children = {
       files: filesSection, git: gitView.root, agents: agentsPanel, terminals: terminalView.root,
       browsers: browserView.root, 'remote-control': remoteView.root,
@@ -1782,7 +1784,7 @@ window.convokeWorkbench = (() => {
     });
   }
 
-  function historyRow(item, { fallback, icon, dataKey, subtitle, opensDialog, onOpen }) {
+  function historyRow(item, { fallback, icon, dataKey, subtitle, opensDialog, onOpen, status }) {
     const row = node('li');
     const title = item.title || fallback;
     const open = button(title, icon, onOpen, 'workspace-agent-row side-conversation-row');
@@ -1800,7 +1802,9 @@ window.convokeWorkbench = (() => {
       time.dateTime = date.toISOString();
       details.append(time);
     }
-    open.append(details, glyph('chevron-right'));
+    open.append(details);
+    if (status) open.append(status);
+    open.append(glyph('chevron-right'));
     row.append(open);
     return row;
   }
@@ -1899,6 +1903,80 @@ window.convokeWorkbench = (() => {
     view.list.removeAttribute('aria-busy');
     if (id && toolMayBeVisible('agents')) void refreshRecoveredClaudeWorkers();
   }
+
+  function renderCodexWorkerScope({ conversation, onOpenAgent, statusTag }) {
+    const view = codexWorkersView;
+    const id = conversation?.id ?? null;
+    const link = conversation?.nativeSessions?.codex;
+    const imported = conversation?.importedFrom;
+    const nativeId = (link?.kind ?? 'codex') === 'codex' ? link?.id : undefined;
+    const importedId = imported?.providerId === 'codex' ? imported.id : undefined;
+    const key = id && api?.listCodexWorkers && (nativeId || importedId)
+      ? JSON.stringify([id, nativeId, link?.home, importedId]) : null;
+    view.onOpen = onOpenAgent;
+    view.statusTag = statusTag;
+    if (view.parent?.id !== id || view.parent?.key !== key) {
+      clearTimeout(view.parent?.timer);
+      view.parent = { id, key };
+      view.signature = undefined;
+      view.list.removeAttribute('aria-busy');
+      message(view.error, null);
+      if (key) void refreshCodexWorkers();
+    }
+    drawCodexWorkers();
+  }
+
+  function drawCodexWorkers() {
+    const view = codexWorkersView;
+    const parent = view.parent;
+    const workers = window.convokeAgentTabs.codexWorkers(parent.id);
+    const signature = JSON.stringify(workers.map(({ id, label, model, status, updatedAt }) => [id, label, model, status, updatedAt]));
+    if (view.signature === signature) return;
+    view.signature = signature;
+    const focused = view.list.contains(document.activeElement) && document.activeElement.dataset.codexWorkerId;
+    view.list.replaceChildren(...workers.map(worker => historyRow({ ...worker, title: worker.label }, {
+      fallback: 'Codex sub-agent', icon: 'codex', dataKey: 'codexWorkerId', subtitle: worker.model,
+      status: worker.status && view.statusTag?.(worker.status), onOpen: () => view.onOpen?.(worker.id),
+    })));
+    if (focused) [...view.list.querySelectorAll('[data-codex-worker-id]')]
+      .find(control => control.dataset.codexWorkerId === focused)?.focus({ preventScroll: true });
+    view.root.hidden = !workers.length;
+  }
+
+  async function refreshCodexWorkers() {
+    const view = codexWorkersView;
+    const parent = view?.parent;
+    if (!parent?.key || parent.loading || document.hidden) return;
+    clearTimeout(parent.timer);
+    parent.loading = true;
+    view.list.setAttribute('aria-busy', 'true');
+    try {
+      const workers = await api.listCodexWorkers({ id: parent.id });
+      if (view.parent !== parent) return;
+      window.convokeAgentTabs.updateCodexWorkers(parent.id, workers);
+      message(view.error, null);
+      drawCodexWorkers();
+    } catch (error) {
+      if (view.parent === parent && !view.root.hidden) message(view.error, error);
+    } finally {
+      parent.loading = false;
+      if (view.parent === parent) {
+        view.list.removeAttribute('aria-busy');
+        if (!document.hidden) parent.timer = setTimeout(() => void refreshCodexWorkers(), 5000);
+      }
+    }
+  }
+
+  function stopCodexWorkerRefresh() {
+    const parent = codexWorkersView?.parent;
+    if (parent) clearTimeout(parent.timer);
+  }
+
+  window.addEventListener('pagehide', stopCodexWorkerRefresh);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopCodexWorkerRefresh();
+    else void refreshCodexWorkers();
+  });
 
   async function refreshRecoveredClaudeWorkers() {
     const view = recoveredClaudeWorkersView;
@@ -2151,6 +2229,7 @@ window.convokeWorkbench = (() => {
     renderRemoteControlScope(next.conversation);
     renderSideConversationsScope(next);
     renderRecoveredClaudeScope(next);
+    renderCodexWorkerScope(next);
     const nextScope = {
       id: next.conversation?.id ?? null,
       projectId: next.project?.id ?? null,

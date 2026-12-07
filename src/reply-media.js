@@ -9,6 +9,8 @@ const { scopedPath } = require('./providers/workspace');
 const { hasReference } = require('./renderer/markdown');
 
 const scheme = 'convoke-media';
+const attachmentId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const previewImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const starts = (bytes, prefix) => bytes.subarray(0, prefix.length).equals(prefix);
 const formats = {
   '.png': ['image/png', bytes => starts(bytes, Buffer.from('89504e470d0a1a0a', 'hex'))],
@@ -42,7 +44,7 @@ function byteRange(header, size) {
   return { start, end };
 }
 
-function createReplyMedia({ directory }) {
+function createReplyMedia({ directory, openAttachment }) {
   const links = new Map();
   async function open(root, requested, format) {
     const file = await scopedPath(root, requested);
@@ -85,20 +87,40 @@ function createReplyMedia({ directory }) {
     } catch { return null; }
   }
 
+  async function openAttachmentPreview(id) {
+    if (typeof id !== 'string' || !attachmentId.test(id)) return null;
+    const preview = await openAttachment?.(id);
+    if (!preview || previewImageTypes.has(preview.mime)) return preview;
+    await preview.handle.close();
+    return null;
+  }
+
+  async function resolveAttachment({ id } = {}) {
+    try {
+      const preview = await openAttachmentPreview(id);
+      if (!preview) return null;
+      await preview.handle.close();
+      return `${scheme}://attachment/${id}`;
+    } catch { return null; }
+  }
+
   async function serve(request) {
     let media;
     try {
       const url = new URL(request.url);
-      const entry = url.protocol === scheme + ':' && url.hostname === 'file' && !url.search && !url.hash
-        && links.get(url.pathname.slice(1));
-      if (!entry || !['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 404 });
-      media = await open(entry.root, entry.requested, entry.format);
+      if (url.protocol !== scheme + ':' || url.search || url.hash || !['GET', 'HEAD'].includes(request.method)) {
+        return new Response(null, { status: 404 });
+      }
+      const token = url.pathname.slice(1);
+      const entry = url.hostname === 'file' ? links.get(token) : undefined;
+      if (entry) media = await open(entry.root, entry.requested, entry.format);
+      else if (url.hostname === 'attachment') media = await openAttachmentPreview(token);
       if (!media) return new Response(null, { status: 404 });
       const range = request.headers.get('range');
       const selection = byteRange(range, media.size);
       if (!selection) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${media.size}` } });
       const { start, end } = selection;
-      const headers = { 'Content-Type': entry.format[0], 'Content-Length': String(end - start + 1),
+      const headers = { 'Content-Type': entry?.format[0] ?? media.mime, 'Content-Length': String(end - start + 1),
         'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
       if (range) headers['Content-Range'] = `bytes ${start}-${end}/${media.size}`;
       const status = range ? 206 : 200;
@@ -111,7 +133,7 @@ function createReplyMedia({ directory }) {
     finally { await media?.handle.close().catch(() => {}); }
   }
 
-  return { resolve, serve };
+  return { resolve, resolveAttachment, serve };
 }
 
 module.exports = { createReplyMedia, containsReplyMediaReference: hasReference, scheme };
