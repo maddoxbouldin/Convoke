@@ -17,6 +17,128 @@ function sandbox(t) {
   return folder;
 }
 
+function fixture(folder, relative, text) {
+  const target = path.join(folder, relative);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, text);
+  return target;
+}
+
+test('standalone skill folders keep references, support editing, and can be reimported after removal', t => {
+  const root = sandbox(t);
+  const source = path.join(root, 'review-patch');
+  const original = fixture(source, 'SKILL.md', 'Read references/guide.md');
+  fixture(source, 'references/guide.md', 'Check each test.');
+  const dataDir = path.join(root, 'profile');
+  let preferences = createPreferences({ dataDir });
+  const [skill] = preferences.importSkillFolder(source);
+  assert.notEqual(path.dirname(skill.path), source);
+  assert.equal(skill.id, 'review-patch');
+  assert.equal(fs.readFileSync(path.join(path.dirname(skill.path), 'references/guide.md'), 'utf8'), 'Check each test.');
+  assert.ok(preferences.promptInstructions('Use $review-patch').includes(path.dirname(skill.path)));
+  assert.throws(() => preferences.importSkillFolder(source), /already exists/);
+  assert.throws(() => preferences.importSkill(original), /already exists/);
+  preferences.saveSkill({ ...skill, body: 'Updated', enabled: false });
+  preferences = createPreferences({ dataDir });
+  assert.equal(preferences.listSkills()[0].body, 'Updated');
+  assert.equal(preferences.promptInstructions('Use $review-patch'), '');
+  assert.deepEqual(preferences.removeSkill({ id: skill.id }), []);
+  assert.equal(fs.existsSync(path.dirname(skill.path)), false);
+  assert.equal(fs.readFileSync(original, 'utf8'), 'Read references/guide.md');
+  assert.equal(preferences.importSkillFolder(source)[0].enabled, true);
+});
+
+test('plugin lifecycle preserves source and detached servers across restarts', t => {
+  const root = sandbox(t);
+  const source = path.join(root, 'remote');
+  fixture(source, '.claude-plugin/plugin.json', JSON.stringify({ name: 'research', description: 'Local tools', version: '1.2',
+    skills: ['./custom/deep'], mcpServers: ['./extra.json'], hooks: { SessionStart: 'unused' } }));
+  fixture(source, 'extra.json', JSON.stringify({ http: { type: 'http', url: 'https://tools.invalid/mcp',
+    headers: { Authorization: 'Bearer ${RESEARCH_TOKEN}' } } }));
+  fixture(source, '.mcp.json', JSON.stringify({ mcpServers: { helper: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/scripts/helper.js'],
+    env: { TOOL_KEY: '${TOOL_KEY}' } } } }));
+  fixture(source, 'scripts/helper.js', 'throw new Error("Unexpected execution");');
+  fixture(source, 'skills/notes/SKILL.md', 'Use notes.md');
+  fixture(source, 'custom/deep/SKILL.md', 'Analyze a source.');
+  const dataDir = path.join(root, 'profile');
+  let prefs = createPreferences({ dataDir });
+  const [plugin] = prefs.importPlugin(source);
+  assert.deepEqual(plugin.skills, ['notes', 'deep']);
+  assert.equal(prefs.listSkills()[0].pluginId, 'research');
+  assert.equal(plugin.version, '1.2');
+  assert.deepEqual(plugin.mcpServers, ['research--helper', 'research--http']);
+  const [helper, http] = prefs.get().mcpServers;
+  assert.equal(helper.enabled, false);
+  assert.equal(http.enabled, false);
+  assert.deepEqual(helper.envVars, ['TOOL_KEY']);
+  assert.equal(http.bearerTokenEnv, 'RESEARCH_TOKEN');
+  assert.deepEqual(helper.args, [path.join(plugin.path, 'scripts', 'helper.js')]);
+  assert.match(prefs.promptInstructions('Use $deep'), /Analyze a source/);
+  prefs = createPreferences({ dataDir });
+  assert.deepEqual(prefs.listPlugins(), [plugin]);
+  assert.throws(() => prefs.saveSkill({ id: 'notes', name: 'Notes', body: 'Override' }), /bundled/);
+  assert.throws(() => prefs.removeSkill({ id: 'notes' }), /bundled/);
+  const update = values => prefs.update({ section: 'mcpServers', values });
+  update([{ ...helper, enabled: true }, http]);
+  prefs.setPluginEnabled({ id: plugin.id, enabled: false });
+  assert.equal(prefs.get().mcpServers[0].enabled, false);
+  assert.equal(prefs.promptInstructions('Use $deep'), '');
+  assert.throws(() => update([{ ...helper, enabled: true }]), /owning plugin/);
+  prefs.setPluginEnabled({ id: plugin.id, enabled: true });
+  assert.equal(prefs.get().mcpServers[0].enabled, false);
+  update([helper]);
+  const detached = { ...http, name: 'My replacement', enabled: true };
+  update([helper, detached]);
+  assert.deepEqual(prefs.removePlugin({ id: plugin.id }), []);
+  assert.deepEqual(prefs.get().mcpServers, [detached]);
+  assert.deepEqual(prefs.listSkills(), []);
+  assert.equal(fs.existsSync(plugin.path), false);
+  assert.equal(fs.existsSync(path.join(source, 'scripts/helper.js')), true);
+});
+
+test('manifest-free bundles and native OpenClaw skill directories import as portable skills', t => {
+  const root = sandbox(t);
+  const prefs = createPreferences({ dataDir: path.join(root, 'profile') });
+  const flat = path.join(root, 'flat');
+  fixture(flat, 'casings/SKILL.md', 'Read the casing guide.');
+  assert.deepEqual(prefs.importPlugin(flat)[0].skills, ['casings']);
+  const native = path.join(root, 'native');
+  fixture(native, 'openclaw.plugin.json', JSON.stringify({ id: 'native', skills: ['./prompts'] }));
+  fixture(native, 'prompts/review/SKILL.md', 'Inspect the review.');
+  fixture(native, 'index.js', 'throw new Error("Unexpected execution");');
+  assert.deepEqual(prefs.importPlugin(native)[1].skills, ['review']);
+});
+
+test('invalid bundles leave existing skills and MCP preferences untouched and discard staged content', t => {
+  const root = sandbox(t);
+  const dataDir = path.join(root, 'profile');
+  const prefs = createPreferences({ dataDir });
+  prefs.saveSkill({ name: 'Existing', body: 'Keep these instructions.' });
+  const source = path.join(root, 'bad-bundle');
+  fixture(source, 'skills/other/SKILL.md', 'Other instructions.');
+  fixture(source, 'skills/existing/SKILL.md', 'Must not replace.');
+  function rejects(pattern) {
+    assert.throws(() => prefs.importPlugin(source), pattern);
+    assert.deepEqual(fs.readdirSync(path.join(dataDir, 'imports')), []);
+    assert.deepEqual(prefs.listSkills().map(skill => skill.body), ['Keep these instructions.']);
+    assert.deepEqual(prefs.listPlugins(), []);
+    assert.deepEqual(prefs.get().mcpServers, []);
+  }
+  rejects(/already exists/);
+  fixture(source, '.claude-plugin/plugin.json', JSON.stringify({ name: 'unsafe', skills: ['../elsewhere'] }));
+  rejects(/inside/);
+  fixture(source, '.claude-plugin/plugin.json', '{}');
+  fixture(source, '.mcp.json', JSON.stringify({ auth: { type: 'http', url: 'https://tools.invalid', headers: { Authorization: 'Bearer literal' } } }));
+  rejects(/environment reference/);
+  const link = path.join(source, 'linked');
+  fs.symlinkSync(dataDir, link, process.platform === 'win32' ? 'junction' : 'dir');
+  rejects(/links/);
+  fs.unlinkSync(link);
+  const oversized = fixture(source, 'oversized.bin', '');
+  fs.truncateSync(oversized, 32 * 1024 * 1024 + 1);
+  rejects(/32 MiB/);
+});
+
 test('preferences, Markdown instructions, and enabled skills persist across app starts', async t => {
   const dataDir = sandbox(t);
   const first = createPreferences({ dataDir });
@@ -78,6 +200,30 @@ test('older profiles default to steering and can save queue as the follow-up beh
   assert.equal(reopened.get().personalization.tone, 'direct');
 });
 
+test('dictation defaults to automatic and remembers a selected model', t => {
+  const dataDir = sandbox(t);
+  fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ personalization: { tone: 'direct' } }));
+  const preferences = createPreferences({ dataDir });
+  const update = dictationModel => preferences.update({ section: 'personalization', values: { dictationModel } });
+  assert.equal(preferences.get().personalization.dictationModel, 'auto');
+  assert.equal(preferences.get().personalization.openAiDictationModel, 'gpt-transcribe');
+  assert.equal(preferences.get().personalization.trimDictationSilence, false);
+  assert.equal(update('base').personalization.dictationModel, 'base');
+  assert.equal(update('small').personalization.dictationModel, 'small');
+  assert.equal(update('turbo').personalization.dictationModel, 'turbo');
+  assert.equal(update('openai').personalization.dictationModel, 'openai');
+  assert.throws(() => update('unknown'), /dictation model/);
+  const setOpenAi = openAiDictationModel => preferences.update({ section: 'personalization', values: { openAiDictationModel } });
+  assert.equal(setOpenAi('gpt-4o-mini-transcribe').personalization.openAiDictationModel, 'gpt-4o-mini-transcribe');
+  assert.equal(preferences.update({ section: 'personalization', values: { trimDictationSilence: true } }).personalization.trimDictationSilence, true);
+  assert.throws(() => setOpenAi('unknown'), /OpenAI dictation model/);
+  const reopened = createPreferences({ dataDir }).get().personalization;
+  assert.equal(reopened.dictationModel, 'openai');
+  assert.equal(reopened.openAiDictationModel, 'gpt-4o-mini-transcribe');
+  assert.equal(reopened.trimDictationSilence, true);
+  assert.equal(reopened.tone, 'direct');
+});
+
 test('the chat list hides sub-agents by default and remembers the setting', t => {
   const dataDir = sandbox(t);
   fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ personalization: { tone: 'direct' } }));
@@ -110,14 +256,14 @@ test('System permits a single override in the readable mode and legacy colors ca
   assert.throws(() => update({ foregroundColor: '#101010' }), /4\.5:1 contrast/);
 });
 
-test('appearance defaults to Dark with animation off and preserves saved choices', t => {
+test('appearance defaults to Dark with Drift and preserves saved choices', t => {
   const dataDir = sandbox(t);
   const stored = { backgroundColor: '#102030', foregroundColor: '#efffff', fontFamily: 'Cascadia Code' };
   const migrated = { ...stored, theme: 'dark', themePreset: 'default', backgroundAnimation: 'drift', backgroundAnimationOpacity: 50 };
   fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ appearance: stored }));
   const preferences = createPreferences({ dataDir });
   const update = values => preferences.update({ section: 'appearance', values }).appearance;
-  assert.deepEqual(preferences.get().appearance, { ...migrated, vantaEnabled: false, vantaColor: '', vantaBackgroundColor: '' });
+  assert.deepEqual(preferences.get().appearance, { ...migrated, vantaEnabled: true, vantaColor: '', vantaBackgroundColor: '' });
 
   const custom = { vantaEnabled: false, vantaColor: '#301d50', vantaBackgroundColor: '#301d50', backgroundAnimationOpacity: 0 };
   assert.deepEqual(update(custom), { ...migrated, ...custom });
@@ -144,7 +290,7 @@ test('theme presets follow both color modes and preserve custom colors and anima
   const dataDir = sandbox(t);
   const preferences = createPreferences({ dataDir });
   assert.equal(preferences.get().appearance.theme, 'dark');
-  assert.equal(preferences.get().appearance.vantaEnabled, false);
+  assert.equal(preferences.get().appearance.vantaEnabled, true);
   assert.equal(preferences.get().appearance.backgroundAnimation, 'drift');
   assert.equal(preferences.get().appearance.backgroundAnimationOpacity, 50);
   const update = values => preferences.update({ section: 'appearance', values }).appearance;

@@ -7,7 +7,8 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
-const { normalizeMcpServers, createMcpService, testMcpServer } = require('./mcp');
+const { normalizeMcpServers, appendMcpServer, createMcpService, testMcpServer } = require('./mcp');
+const { createActionApprovals } = require('./action-approvals');
 const { runWithMcpText } = require('./providers/mcp-text');
 const { withWebSearch } = require('./providers/web-search');
 
@@ -24,6 +25,90 @@ test('invalid configuration and credentials in HTTP URLs are rejected', () => {
   assert.throws(() => normalizeMcpServers([fixture, fixture]), /distinct/);
   assert.throws(() => normalizeMcpServers([{ ...fixture, transport: 'http', url: 'https://u:p@host/' }]), /credentials/);
   assert.throws(() => normalizeMcpServers([{ ...fixture, transport: 'http', url: 'http://remote.test', bearerTokenEnv: 'TOKEN' }]), /HTTPS/);
+});
+
+test('adding a server requires a user decision even in full access and never connects during registration', async t => {
+  let servers = [];
+  const service = createMcpService({ getServers: () => servers, addServer: server => { servers = appendMcpServer(servers, server); } });
+  assert.equal(await service.forTurn({}), null);
+  assert.equal(await service.forTurn({ toolsDisabled: true, approveAction: () => true }), null);
+  const signal = AbortSignal.timeout(5000);
+  const run = { id: 'r', status: 'running', events: [], agents: [{ id: 'lead', events: [] }] };
+  let pending = Promise.withResolvers();
+  const approvals = createActionApprovals({ change: () => { if (approvals.pending().length) pending.resolve(approvals.pending()[0]); } });
+  const turn = await service.forTurn({ signal, approveAction: (action, callSignal) => approvals.request({
+    conversationId: 'chat', run, agent: run.agents[0], accessMode: 'full', action, signal: callSignal,
+  }) });
+  t.after(() => turn.close());
+  assert.ok(turn.tools.some(tool => tool.name === 'add_mcp_server'));
+  const input = { name: ' Weather ', transport: 'http', url: 'https://weather.invalid', bearerTokenEnv: 'WEATHER_TOKEN' };
+  const declined = turn.execute('add_mcp_server', input);
+  const first = await pending.promise;
+  assert.match(first.details, /https:\/\/weather\.invalid\//);
+  assert.match(first.details, /WEATHER_TOKEN/);
+  assert.equal(first.rememberScope, undefined);
+  approvals.decide({ conversationId: 'chat', id: first.id, decision: 'deny' });
+  await assert.rejects(declined, /declined/);
+  assert.deepEqual(servers, []);
+
+  pending = Promise.withResolvers();
+  const added = turn.execute('add_mcp_server', input);
+  const second = await pending.promise;
+  servers.push(fixture); // Another Settings edit while approval is pending.
+  approvals.decide({ conversationId: 'chat', id: second.id, decision: 'allow' });
+  const result = JSON.parse(await added);
+  assert.equal(servers.length, 2);
+  assert.deepEqual(servers[1], { id: result.server, name: 'Weather', transport: 'http', enabled: true,
+    url: 'https://weather.invalid/', bearerTokenEnv: 'WEATHER_TOKEN' });
+  await assert.rejects(turn.execute('add_mcp_server', input), /already exists/);
+  await assert.rejects(turn.execute('add_mcp_server', { ...input, name: 'Alias' }), /already configured/);
+
+  const actions = [];
+  const later = await service.forTurn({ approveAction: action => { actions.push(action); return false; } });
+  t.after(() => later.close());
+  assert.ok(later.tools.find(tool => tool.name === 'list_mcp_tools').description.includes(result.server));
+  await assert.rejects(later.execute('list_mcp_tools', { server: result.server }), /declined/);
+  assert.equal(actions[0].kind, 'mcp');
+});
+
+test('registration validates only supported fields, checks for concurrent duplicates and honors cancellation', async () => {
+  let servers = [];
+  let saves = 0;
+  const actions = [];
+  const service = createMcpService({ getServers: () => servers, addServer: server => {
+    servers = appendMcpServer(servers, server);
+    saves++;
+  } });
+  const input = { name: 'Fixture', transport: 'stdio', command: 'unavailable-fixture.exe', args: ['--stdio'], envVars: ['TEST_TOKEN'] };
+  let decide = () => false;
+  const turn = await service.forTurn({ approveAction: action => { actions.push(action); return decide(); } });
+  try {
+    for (const extra of [{ id: 'existing' }, { env: { TOKEN: 'value' } }, { url: 'http://example.org' }, { args: ['argument\u202esecret'] }]) {
+      await assert.rejects(turn.execute('add_mcp_server', { ...input, ...extra }));
+    }
+    await assert.rejects(turn.execute('add_mcp_server', { name: 'Fixture', transport: 'http', url: 'https://user:pass@example.org/' }));
+    assert.equal(actions.length, 0);
+    decide = () => { servers = appendMcpServer(servers, { ...input, id: 'competitor', enabled: false }); return true; };
+    await assert.rejects(turn.execute('add_mcp_server', input), /already exists/);
+    assert.equal(saves, 0);
+    assert.equal(servers[0].id, 'competitor');
+
+    servers = [];
+    const cancel = new AbortController();
+    decide = () => { cancel.abort(); return true; };
+    await assert.rejects(turn.execute('add_mcp_server', input, cancel.signal), { name: 'AbortError' });
+    assert.equal(saves, 0);
+    decide = () => true;
+    const saved = JSON.parse(await turn.execute('add_mcp_server', input));
+    assert.equal(saves, 1);
+    assert.equal(servers[0].command, input.command);
+    assert.equal(actions.at(-1).requireUser, true);
+    assert.equal(actions.at(-1).autoEligible, false);
+    decide = () => false;
+    await assert.rejects(turn.execute('list_mcp_tools', { server: saved.server }), /declined/);
+    assert.equal(actions.at(-1).kind, 'mcp');
+    assert.equal(actions.at(-1).autoEligible, false);
+  } finally { await turn.close(); }
 });
 
 test('built-in web search checks access and exact query before any network traffic', async () => {
@@ -113,21 +198,26 @@ test('stdio test lists tools; discovery and each invocation require an approval'
   const server = { ...fixture, args: [script, log] };
   assert.deepEqual(await testMcpServer(server, { cwd: dir }), { name: 'Fixture', toolCount: 1, tools: ['echo'] });
   await fs.unlink(log);
-  let configs = [server];
-  const service = createMcpService({ getServers: () => configs });
+  let configs = [];
+  const service = createMcpService({ getServers: () => configs, addServer: proposed => { configs = appendMcpServer(configs, proposed); } });
   assert.equal(await service.forTurn({}), null);
   assert.equal(await service.forTurn({ toolsDisabled: true, approveAction: () => true }), null);
-  let allow = false;
+  let allow = true;
   const approvals = [];
   const turn = await service.forTurn({ cwd: dir, approveAction: action => { approvals.push(action); return allow; } });
   try {
-    const input = { server: server.id, tool: 'echo', arguments: { text: 'hello' } };
+    const registered = JSON.parse(await turn.execute('add_mcp_server', { name: server.name, transport: server.transport,
+      command: server.command, args: server.args }));
+    assert.equal(approvals.shift().kind, 'mcp_registration');
+    await assert.rejects(fs.stat(log), { code: 'ENOENT' });
+    allow = false;
+    const input = { server: registered.server, tool: 'echo', arguments: { text: 'hello' } };
     await assert.rejects(turn.execute('call_mcp_tool', input), /declined/);
     await assert.rejects(fs.stat(log), { code: 'ENOENT' });
     allow = true;
-    assert.equal(JSON.parse(await turn.execute('list_mcp_tools', {server: server.id}))[0].name, 'echo');
+    assert.equal(JSON.parse(await turn.execute('list_mcp_tools', {server: registered.server}))[0].name, 'echo');
     assert.match(await turn.execute('call_mcp_tool', input), /hello/);
-    configs = [{ ...server, enabled: false }];
+    configs = [{ ...configs[0], enabled: false }];
     await assert.rejects(turn.execute('call_mcp_tool', input), /changed/);
     assert.ok(approvals.every(a => a.kind === 'mcp' && a.autoEligible === false));
     assert.match(approvals[0].details, /"text": "hello"/);

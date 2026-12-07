@@ -37,6 +37,7 @@ let renameTarget = null;
 let projectFolder = '';
 let draggedChat = '';
 let started = false;
+let bootstrapping = true;
 let updateSequence = 0;
 let sidebarExpanded = loadPreference('sidebar', !window.matchMedia('(max-width: 720px)').matches);
 let rightPanelExpanded = loadPreference('right-panel', true);
@@ -48,8 +49,12 @@ let showSidebarAgents = false;
 let leadFollowUpReason;
 let leadQueueEdit;
 const optimisticLeadSteers = new Map();
+let optimisticLeadMessage;
+const codexHistoryReads = new Map();
 
 const projectExpansion = new Map();
+const projectChatPageSize = 5;
+const projectChatLimits = new Map();
 const collapsedChatWorkers = new Set();
 const promptDrafts = new Map();
 let leadAttachments;
@@ -103,6 +108,34 @@ function makeButton(label, classes, iconName, onClick, showLabel = true) {
 
 function currentConversation() {
   return state.conversations.find(chat => chat.id === state.activeConversationId) ?? null;
+}
+
+function hasPendingCodexHistory(chat) {
+  return chat?.nativeSessions?.codex?.historyPending === true;
+}
+
+function loadCodexHistory(chat, retry = false) {
+  if (!hasPendingCodexHistory(chat)) return;
+  const nativeId = chat.nativeSessions.codex.id;
+  const previous = codexHistoryReads.get(chat.id);
+  if (previous?.nativeId === nativeId && (!retry || !previous.error)) return;
+  const attempt = { nativeId };
+  codexHistoryReads.set(chat.id, attempt);
+  if (retry) paintLeadFollowUps(chat);
+
+  const stillPending = () => {
+    const link = state.conversations.find(item => item.id === chat.id)?.nativeSessions?.codex;
+    return link?.id === nativeId && link.historyPending === true;
+  };
+  void mutate('syncNativeConversation', { id: chat.id, providerId: 'codex' }).then(() => {
+    if (stillPending()) throw new Error('Codex history is still unavailable. Try again.');
+  }).catch(error => {
+    if (!stillPending() || codexHistoryReads.get(chat.id) !== attempt) return;
+    attempt.error = errorMessage(error);
+    if (state.activeConversationId === chat.id) paintLeadFollowUps(currentConversation());
+  }).finally(() => {
+    if (!stillPending() && codexHistoryReads.get(chat.id) === attempt) codexHistoryReads.delete(chat.id);
+  });
 }
 
 function currentProjectId() {
@@ -160,6 +193,7 @@ function resolvedLead(settings = currentSettings()) {
   const saved = resolveSavedModel(settings.lead);
   if (saved) return saved;
   const preferred = settings.lead?.provider;
+  if (preferred && state.providerDiscoveryPending && (provider(preferred)?.status ?? 'checking') === 'checking') return null;
   const ready = id => providerReady(provider(id)) && modelOptions(id).length > 0;
   const chosen = [preferred, 'claude', 'codex', ...state.providers.map(item => item.id)].find(ready);
   if (!chosen) return null;
@@ -283,6 +317,7 @@ function providerFields(snapshot) {
     providerRevision: snapshot.providerRevision ?? state.providerRevision,
     providerUsage: snapshot.providerUsage ?? state.providerUsage,
     providerStateRevision,
+    providerDiscoveryPending: snapshot.providerDiscoveryPending ?? state.providerDiscoveryPending,
   };
 }
 
@@ -290,8 +325,9 @@ function acceptProviderState(snapshot) {
   if (!snapshot || !Number.isSafeInteger(snapshot.providerStateRevision)) return;
   const fields = providerFields(snapshot);
   if (!fields) return;
-  const catalogChanged = fields.providers !== state.providers;
+  const catalogChanged = fields.providers !== state.providers || fields.providerDiscoveryPending !== state.providerDiscoveryPending;
   state = { ...state, ...fields };
+  if (bootstrapping) return;
   if (catalogChanged) render();
   else window.convokeUsage.render(state);
 }
@@ -307,9 +343,12 @@ function acceptState(snapshot, sequence = null) {
   const fields = providerFields(snapshot) ?? {
     providers: state.providers, providerRevision: state.providerRevision,
     providerUsage: state.providerUsage, providerStateRevision: state.providerStateRevision,
+    providerDiscoveryPending: state.providerDiscoveryPending,
   };
   if (snapshot.activeConversationId !== previous && leadQueueEdit) report(cancelLeadQueueEdit(false));
   state = { ...snapshot, ...fields };
+  started = true;
+  if (draftProject && !state.projects.some(project => project.id === draftProject)) draftProject = null;
   if (state.activeConversationId !== previous) {
     leadFollowUpReason = undefined;
     activeSpeedMenu?.close();
@@ -324,6 +363,48 @@ function acceptState(snapshot, sequence = null) {
   }
   render();
   return true;
+}
+
+let workspaceStateRequest;
+let requestedWorkspaceRevision = 0;
+
+function loadWorkspaceState(revision = 0, reportFailure = true) {
+  requestedWorkspaceRevision = Math.max(requestedWorkspaceRevision, revision);
+  if (workspaceStateRequest) return workspaceStateRequest;
+  workspaceStateRequest = (async () => {
+    let target;
+    do {
+      target = requestedWorkspaceRevision;
+      const sequence = updateSequence;
+      const snapshot = await api.getState();
+      acceptState(snapshot, sequence);
+      // A later notification may have arrived while this snapshot was in flight.
+    } while (state.revision < requestedWorkspaceRevision && target < requestedWorkspaceRevision);
+  })().finally(() => { workspaceStateRequest = undefined; });
+  if (reportFailure) report(workspaceStateRequest);
+  return workspaceStateRequest;
+}
+
+function acceptConversationUpdates(update) {
+  if (state.revision >= update.revision) return;
+  if (!Number.isSafeInteger(state.revision) || state.revision < update.baseRevision) {
+    loadWorkspaceState(update.revision);
+    return;
+  }
+  const changed = new Map(update.conversations.map(chat => [chat.id, chat]));
+  const conversations = state.conversations.map(chat => {
+    const next = changed.get(chat.id);
+    if (!next) return chat;
+    changed.delete(chat.id);
+    return next;
+  });
+  if (changed.size) {
+    loadWorkspaceState(update.revision);
+    return;
+  }
+  updateSequence++;
+  acceptState({ ...state, conversations, revision: update.revision,
+    hasActiveAccessTurns: update.hasActiveAccessTurns ?? state.hasActiveAccessTurns });
 }
 
 async function mutate(name, payload) {
@@ -342,18 +423,18 @@ function adjustPrompt() {
   // The field-sizing rule grows the textarea while the composer keeps a fixed send row.
   const chat = currentConversation();
   const archived = chat?.archived === true;
-  const run = activeRun();
-  const running = Boolean(run);
-  const awaitingReply = run?.pendingQuestion?.agentId === 'lead' || chat?.runs?.at(-1)?.status === 'waiting_for_input';
+  const historyPending = hasPendingCodexHistory(chat);
+  const running = Boolean(activeRun());
+  const awaitingReply = chat?.runs?.at(-1)?.status === 'waiting_for_input';
   const edit = leadQueueEdit;
-  prompt.readOnly = archived || Boolean(edit?.pending);
-  leadAttachments?.enabled(!edit && !archived && !sending && started);
+  prompt.readOnly = archived || historyPending || Boolean(edit?.pending);
+  leadAttachments?.enabled(!edit && !archived && !historyPending && !sending && started);
   byId('composer').classList.toggle('composer-queue-editing', Boolean(edit));
   leadQueueEditBar.hidden = !edit || edit.pending === 'starting';
   leadQueueEditCancel.disabled = Boolean(edit?.pending);
   prompt.placeholder = archived ? 'Restore this chat to reply'
     : edit ? 'Edit queued message…'
-    : awaitingReply ? running && followUpBehavior === 'queue' ? 'Use Steer to answer the question…' : 'Reply to the question…'
+    : awaitingReply ? 'Reply to the question…'
     : running ? followUpBehavior === 'queue' ? 'Queue a follow-up…' : 'Steer the lead agent…' : 'Message the lead agent…';
   const sendBusy = transcribingToSend || sending || edit?.pending === 'saving';
   const pendingLabel = transcribingToSend ? 'Transcribing and sending…' : sending ? 'Sending…' : '';
@@ -362,15 +443,15 @@ function adjustPrompt() {
   const hasDraft = Boolean(prompt.value.trim() || attachments || dictation?.busy);
   const stopTurn = running && !archived && !edit && !hasDraft && !sendBusy && !leadAttachments?.busy;
   updateComposerAction(byId('send'), { stopTurn, label: sendLabel, busy: sendBusy,
-    disabled: !started || (!stopTurn && (archived || !hasDraft || Boolean(edit?.pending) || leadAttachments?.busy ||
+    disabled: !started || historyPending || (!stopTurn && (archived || !hasDraft || Boolean(edit?.pending) || leadAttachments?.busy ||
       sendBusy || dictation?.state === 'requesting')) });
-  byId('dictate').disabled = Boolean(edit) || archived || !started || sending || dictation?.state === 'transcribing';
+  byId('dictate').disabled = Boolean(edit) || archived || historyPending || !started || sending || dictation?.state === 'transcribing';
 }
 
 function setSidebar(expanded, focusButton = false) {
+  if (sidebarExpanded !== expanded) savePreference('sidebar', expanded);
   sidebarExpanded = expanded;
   if (!expanded) sidebarResize.cancel();
-  savePreference('sidebar', expanded);
   app.classList.toggle('sidebar-collapsed', !expanded);
   byId('show-sidebar').hidden = expanded;
   byId('sidebar').inert = !expanded;
@@ -379,8 +460,8 @@ function setSidebar(expanded, focusButton = false) {
 
 function setRightPanel(expanded, focusButton = false) {
   const button = byId('toggle-right-panel');
+  if (rightPanelExpanded !== expanded) savePreference('right-panel', expanded);
   rightPanelExpanded = expanded;
-  savePreference('right-panel', expanded);
   app.classList.toggle('right-panel-collapsed', !expanded);
   byId('workspace-panel').inert = !expanded;
   const label = expanded ? 'Hide right panel' : 'Show right panel';
@@ -392,7 +473,7 @@ function setRightPanel(expanded, focusButton = false) {
 }
 
 function scheduleMenuWarmups() {
-  if (document.hidden || !pendingMenuWarmups.size) {
+  if (document.documentElement.hasAttribute('data-startup') || document.hidden || !pendingMenuWarmups.size) {
     if (menuWarmupCallback !== null) window.cancelIdleCallback(menuWarmupCallback);
     menuWarmupCallback = null;
     return;
@@ -856,6 +937,7 @@ function openProjectContext(project, trigger, event) {
     () => window.convokeLiveRoom.share({ type: 'project', id: project.id, title: project.name })));
   if (api?.renameProject) entries.push(sidebarAction('Rename project…', 'pencil', () => openRenameDialog(project.id, 'project')));
   if (project.folder) entries.push(sidebarAction('Copy folder path', 'copy', () => copyText(project.folder)));
+  if (api?.deleteProject) entries.push(sidebarAction('Delete project…', 'trash', () => window.convokeLibrary.deleteProjectConfirmation(project.id)));
   showSidebarContext('project:' + project.id, trigger, entries, event);
 }
 
@@ -879,7 +961,7 @@ function openAgentContext(id, label, trigger, event, chat = currentConversation(
 function sidebarStatus(chat) {
   if (state.pendingApprovals?.some(approval => approval.conversationId === chat.id)) return 'waiting_for_input';
   const latest = [chat, ...(chat.agentChats ?? [])].map(lane => lane.runs?.at(-1)).filter(Boolean);
-  if (latest.some(run => run.status === 'waiting_for_input' || (run.status === 'running' && run.pendingQuestion))) return 'waiting_for_input';
+  if (latest.some(run => run.status === 'waiting_for_input')) return 'waiting_for_input';
   if (latest.some(run => run.status === 'running' || run.status === 'planning')) return 'running';
   const last = latest.reduce((current, run) => !current ||
     (run.finishedAt ?? run.createdAt) >= (current.finishedAt ?? current.createdAt) ? run : current, null);
@@ -1050,10 +1132,24 @@ function projectIsExpanded(id) {
   return projectExpansion.get(id) !== false;
 }
 
+function sortSidebarChats(chats) {
+  return chats.sort((a, b) => (new Date(b.updatedAt ?? b.createdAt).valueOf() || 0) - (new Date(a.updatedAt ?? a.createdAt).valueOf() || 0));
+}
+
+function revealSidebarChat(id) {
+  const chat = state.conversations.find(candidate => candidate.id === id);
+  if (!chat?.projectId || chat.archived || chat.pinned || !projectIsExpanded(chat.projectId)) return;
+  const chats = sortSidebarChats(state.conversations.filter(candidate =>
+    candidate.projectId === chat.projectId && !candidate.archived && !candidate.pinned));
+  const index = chats.indexOf(chat);
+  const shown = projectChatLimits.get(chat.projectId) ?? projectChatPageSize;
+  if (index >= shown) projectChatLimits.set(chat.projectId, Math.ceil((index + 1) / projectChatPageSize) * projectChatPageSize);
+}
+
 function renderSidebar(agentsByChat) {
   const projectList = byId('project-list');
   const chatList = byId('chat-list');
-  const sorted = state.conversations.filter(chat => !chat.archived).sort((a, b) => (new Date(b.updatedAt ?? b.createdAt).valueOf() || 0) - (new Date(a.updatedAt ?? a.createdAt).valueOf() || 0));
+  const sorted = sortSidebarChats(state.conversations.filter(chat => !chat.archived));
   const pinned = sorted.filter(chat => chat.pinned);
   const unpinned = sorted.filter(chat => !chat.pinned);
   const loose = unpinned.filter(chat => !chat.projectId || !state.projects.some(project => project.id === chat.projectId));
@@ -1087,7 +1183,21 @@ function renderSidebar(agentsByChat) {
     if (expanded) {
       const chats = element('div', 'project-chats');
       const associated = unpinned.filter(chat => chat.projectId === project.id);
-      chats.append(...(associated.length ? associated.map(makeRow) : [element('p', 'list-empty', 'No chats yet')]));
+      const shown = projectChatLimits.get(project.id) ?? projectChatPageSize;
+      chats.append(...(associated.length ? associated.slice(0, shown).map(makeRow) : [element('p', 'list-empty', 'No chats yet')]));
+      if (associated.length > shown) {
+        const more = makeButton('Show more', 'project-show-more', 'chevron-down', event => {
+          projectChatLimits.set(project.id, shown + projectChatPageSize);
+          render();
+          if (event.detail === 0) {
+            const firstNew = [...projectList.querySelectorAll('.sidebar-row[data-chat-id]')]
+              .find(item => item.dataset.chatId === associated[shown].id && !item.dataset.agentId);
+            firstNew?.querySelector('.row-main')?.focus();
+          }
+        });
+        more.setAttribute('aria-label', `Show more conversations in ${project.name}`);
+        chats.append(more);
+      }
       group.append(chats);
     }
     projectRows.push(group);
@@ -1211,13 +1321,18 @@ async function submitRename(event) {
   if (renamePending || !renameTarget) return;
   const title = byId('chat-name').value.trim();
   if (!title) return;
+  const { id, kind } = renameTarget;
+  if (kind === 'project') {
+    renameTarget = null;
+    byId('rename-dialog').close();
+    await mutate('renameProject', { id, name: title });
+    return;
+  }
   const button = event.submitter ?? byId('rename-form').querySelector('[type=submit]');
   renamePending = true;
   button.disabled = true;
   try {
-    const { id, kind } = renameTarget;
-    if (kind === 'project') await mutate('renameProject', { id, name: title });
-    else await mutate('renameConversation', { id, title });
+    await mutate('renameConversation', { id, title });
     byId('rename-dialog').close();
   } catch (error) {
     const target = byId('rename-error');
@@ -1376,7 +1491,10 @@ function refreshLeadQueue(steering) {
 function paintLeadFollowUps(chat = currentConversation()) {
   const steering = leadSteering(chat);
   refreshLeadQueue(steering);
-  renderTranscript(chat, steering);
+  const optimistic = optimisticLeadMessage?.chatId === (chat?.id ?? null) &&
+    !chat?.messages?.some(message => message.id === optimisticLeadMessage.message.id) ? optimisticLeadMessage.message : null;
+  app.classList.toggle('empty-chat', !hasPendingCodexHistory(chat) && !(chat?.messages?.length || optimistic));
+  renderTranscript(chat, steering, optimistic);
 }
 
 function restoreLeadDraft(edit, focus) {
@@ -1468,6 +1586,7 @@ async function steerLeadQueueMessage(messageId) {
 }
 
 async function sendMessage(followUpMode = followUpBehavior) {
+  if (hasPendingCodexHistory(currentConversation())) return;
   if (leadQueueEdit) return saveLeadQueueEdit(leadQueueEdit);
   if (!started || currentConversation()?.archived || sending || transcribingToSend || leadAttachments?.busy || dictation?.state === 'requesting') return;
   const draftKey = currentConversation()?.id ?? null;
@@ -1486,7 +1605,8 @@ async function sendMessage(followUpMode = followUpBehavior) {
     if (sending || (currentConversation()?.id ?? null) !== draftKey) return;
   }
   const text = prompt.value.trim();
-  const attachmentIds = leadAttachments?.ids() ?? [];
+  const attachments = leadAttachments?.visible() ?? [];
+  const attachmentIds = attachments.map(file => file.id);
   if (!text && !attachmentIds.length) return;
   const settings = currentSettings();
   const lead = resolvedLead(settings);
@@ -1499,7 +1619,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
   const originalDraft = prompt.value;
   const originalProject = currentProjectId();
   const running = activeRun();
-  const clientMessageId = running && followUpMode === 'steer' ? crypto.randomUUID() : undefined;
+  const clientMessageId = !running || followUpMode === 'steer' ? crypto.randomUUID() : undefined;
   promptDrafts.delete(draftKey);
   sending = true;
   adjustPrompt();
@@ -1514,7 +1634,11 @@ async function sendMessage(followUpMode = followUpBehavior) {
       adjustPrompt();
       transcript.scrollTop = transcript.scrollHeight;
     }
-    if (clientMessageId) {
+    if (!running) {
+      optimisticLeadMessage = { chatId: draftKey, message: { id: clientMessageId, text, attachments } };
+      paintLeadFollowUps();
+      transcript.scrollTop = transcript.scrollHeight;
+    } else if (clientMessageId) {
       optimisticLeadSteers.set(clientMessageId, {
         id: clientMessageId, chatId: draftKey, text, attachmentCount: attachmentIds.length,
       });
@@ -1539,6 +1663,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
     showError(errorMessage(error));
   } finally {
     if (clientMessageId) {
+      if (optimisticLeadMessage?.message.id === clientMessageId) optimisticLeadMessage = undefined;
       optimisticLeadSteers.delete(clientMessageId);
       if ((state.activeConversationId ?? null) === draftKey) paintLeadFollowUps();
     }
@@ -1603,7 +1728,7 @@ async function branchConversation(method, payload) {
   if (branch?.branchOf?.agentId) window.convokeAgentTabs.openAgent(branch.branchOf.agentId);
 }
 
-function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, pendingQuestion) {
+function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn) {
   const participant = message?.participant;
   const lead = leadAgent(run) ?? run?.model ?? participant;
   const row = element('article', 'message assistant');
@@ -1627,7 +1752,9 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
     notice.append(statusTag('waiting_for_input'), 'Needs your input');
     row.append(notice);
   }
-  if (run && run.status !== 'running') {
+  if (run?.status === 'running') {
+    row.append(window.convokeConversationWork.renderLive({ run, agentId }));
+  } else if (run) {
     const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text: message?.text, steers }, { openSource: viewExternal, formatMarkup });
     if (worked) row.append(worked);
   }
@@ -1637,7 +1764,7 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
       { id: chatId, runId: run?.id, agentId, messageId: message?.id }) });
   heading.before(...leadingSteers);
   if (activity) row.append(activity);
-  const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId));
+  const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId), { live: run?.status === 'running' });
   if (checklist) row.append(checklist);
   if (message?.text && run?.status !== 'running') {
     const messageId = message.id;
@@ -1649,15 +1776,24 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
       onFork: messageId ? () => branchConversation('forkConversation', { id: chatId, messageId }) : undefined,
     }));
   }
-  if (run?.status === 'failed') row.append(element('p', 'message-failure', run.error || 'This turn failed.'));
+  if (run?.status === 'failed') {
+    const payload = { id: chatId, runId: run.id };
+    row.append(run.usageLimit ? window.convokeUsageLimit.render({
+      limit: run.usageLimit,
+      error: run.error,
+      onToggle: canContinueUsageLimitedTurn ? enabled => mutate('setUsageLimitAutoContinue', { ...payload, enabled }) : null,
+      onContinue: canContinueUsageLimitedTurn ? () => mutate('continueUsageLimitedTurn', payload) : null,
+      onError: error => showError(errorMessage(error)),
+    }) : element('p', 'message-failure', run.error || 'This turn failed.'));
+  }
   if (run?.status === 'cancelled') row.append(element('p', 'message-failure', run.error || 'This turn was cancelled.'));
   if (liveStatus && !(liveStatus === 'Thinking…' && activity?.querySelector('.response-thinking-label[data-active]'))) row.append(window.convokeResponseStatus.render(liveStatus, statusTag(
     lead?.status === 'planning' ? 'planning' : 'running', lead?.serviceTier)));
-  const question = pendingQuestion ?? (needsInput && message?.question);
+  const question = needsInput && message?.question;
   if (question && !currentConversation()?.archived) {
     const choices = window.convokeAgentQuestion.render({
-      question, showPrompt: Boolean(pendingQuestion),
-      onAnswer: text => mutate('answerQuestion', { id: chatId, runId: run.id, questionId: pendingQuestion?.id, text }),
+      question,
+      onAnswer: text => mutate('answerQuestion', { id: chatId, runId: run.id, text }),
       onError: error => showError(errorMessage(error)),
     });
     if (choices) row.append(choices);
@@ -1674,22 +1810,102 @@ function modelDivider(previous, next) {
   return divider;
 }
 
+const initialTranscriptRows = 24;
 let transcriptRows = new Map();
+let transcriptHistory;
+let transcriptIdle;
 const transcriptWork = window.convokeConversationWork.create();
 
-function assistantRowData(message, run, needsInput, lead, liveStatus, steers, pendingQuestion) {
-  return [message, needsInput, steers, pendingQuestion, run?.id, run?.model, run?.status, run?.error, run?.createdAt, run?.finishedAt, run?.usage, run?.contextCompaction,
+function assistantRowData(message, run, needsInput, lead, liveStatus, steers) {
+  return [message, needsInput, steers, run?.id, run?.model, run?.status, run?.error, run?.createdAt, run?.finishedAt, run?.usage, run?.contextCompaction,
     lead?.id, lead?.provider, lead?.model, lead?.reasoningMode, lead?.serviceTier, lead?.status, lead?.usage,
     liveStatus, checklistFor(run, lead?.id),
     window.convokeResponseActivity.signature(run, lead?.id)];
 }
 
-function renderTranscript(chat, { byRun: steersByRun, pending }) {
+function cancelTranscriptIdle() {
+  if (transcriptIdle !== undefined) window.cancelIdleCallback(transcriptIdle);
+  transcriptIdle = undefined;
+}
+
+function prependTranscriptRows(history, until, deadline) {
+  const { target, definitions } = history;
+  const added = [];
+  const end = history.start;
+  while (history.start > until && (!deadline || deadline.timeRemaining() > 3)) {
+    const definition = definitions[--history.start];
+    added.push([definition.key, definition.create()]);
+  }
+  if (history.start === end) return;
+
+  const anchor = target.firstElementChild;
+  const atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
+  const previousTop = atBottom ? 0 : anchor?.getBoundingClientRect().top;
+  const fragment = document.createDocumentFragment();
+  added.reverse();
+  for (const [, { node }] of added) fragment.append(node);
+  target.prepend(fragment);
+  transcriptRows = new Map([...added, ...transcriptRows]);
+  if (atBottom) transcript.scrollTop = transcript.scrollHeight;
+  else if (anchor) transcript.scrollTop += anchor.getBoundingClientRect().top - previousTop;
+}
+
+function scheduleTranscriptHistory() {
+  const history = transcriptHistory;
+  if (!history?.start || document.hidden || document.documentElement.hasAttribute('data-startup')) {
+    cancelTranscriptIdle();
+    return;
+  }
+  if (transcriptIdle !== undefined) return;
+  transcriptIdle = window.requestIdleCallback(deadline => {
+    transcriptIdle = undefined;
+    if (history !== transcriptHistory || document.hidden) return;
+    // Keep each batch small enough to yield between input, rendering and layout.
+    prependTranscriptRows(history, Math.max(0, history.start - 8), deadline);
+    scheduleTranscriptHistory();
+  });
+}
+
+function renderTranscriptThrough({ messageId, runId }) {
+  const history = transcriptHistory;
+  if (!history?.start) return;
+  if (!messageId && !runId) return;
+  const index = history.definitions.findIndex(row => messageId ? row.messageId === messageId : row.runId === runId);
+  if (index >= 0 && index < history.start) prependTranscriptRows(history, index);
+}
+
+function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
+  const previousHistory = transcriptHistory;
+  cancelTranscriptIdle();
+  transcriptHistory = undefined;
   const target = byId('conversation-inner');
   const chatId = chat?.id ?? '';
-  const sameChat = target.dataset.chatId === chatId;
+  const hasHistoryStatus = target.hasAttribute('data-codex-history-status');
+  if (hasPendingCodexHistory(chat)) {
+    const error = codexHistoryReads.get(chatId)?.error;
+    const status = error ? 'error' : 'loading';
+    if (target.dataset.chatId === chatId && target.dataset.codexHistoryStatus === status) return;
+    transcriptRows.clear();
+    target.dataset.chatId = chatId;
+    target.dataset.codexHistoryStatus = status;
+    target.classList.add('empty');
+    const panel = element('div', 'codex-history-status');
+    const label = element('p', 'codex-history-label');
+    label.setAttribute('role', 'status');
+    label.append(icon(error ? 'alert' : 'refresh'), error ? 'Couldn’t load Codex history.' : 'Loading Codex history…');
+    panel.append(label);
+    if (error) panel.append(element('p', 'codex-history-error', error),
+      makeButton('Try again', 'outline-button', null, () => loadCodexHistory(chat, true)));
+    target.replaceChildren(panel);
+    return;
+  }
+  if (hasHistoryStatus) {
+    delete target.dataset.codexHistoryStatus;
+    target.classList.remove('empty');
+  }
+  const sameChat = target.dataset.chatId === chatId && !hasHistoryStatus;
   const messages = chat?.messages ?? [];
-  if (!messages.length) {
+  if (!messages.length && !optimistic) {
     if (sameChat && target.classList.contains('empty')) return;
     transcriptRows.clear();
     target.dataset.chatId = chatId;
@@ -1699,15 +1915,15 @@ function renderTranscript(chat, { byRun: steersByRun, pending }) {
   }
   const previousRows = sameChat ? transcriptRows : new Map();
   const previousOrder = previousRows.values();
+  const definitions = [];
   const rows = new Map();
   const modelAppearances = new Map();
   let changed = !sameChat;
-  function addRow(key, data, draw) {
-    const signature = JSON.stringify(data);
-    const previous = previousRows.get(key);
-    const row = previous?.signature === signature ? previous : { signature, node: draw() };
-    rows.set(key, row);
-    if (row !== previousOrder.next().value) changed = true;
+  function addRow(key, data, draw, messageId, runId) {
+    definitions.push({ key, messageId, runId, create(previous) {
+      const signature = JSON.stringify(typeof data === 'function' ? data() : data);
+      return previous?.signature === signature ? previous : { signature, node: draw() };
+    } });
   }
   function describeModel(selection) {
     const key = JSON.stringify([Boolean(selection), selection?.provider, selection?.model, selection?.reasoningMode]);
@@ -1724,11 +1940,12 @@ function renderTranscript(chat, { byRun: steersByRun, pending }) {
   function addAssistant(key, message, run, needsInput) {
     const lead = leadAgent(run);
     const appearance = describeModel(lead ?? run?.model ?? message?.participant);
-    const pendingQuestion = run?.status === 'running' && run.pendingQuestion?.agentId === (lead?.id ?? 'lead') ? run.pendingQuestion : null;
-    const liveStatus = pendingQuestion ? '' : window.convokeResponseStatus.label(run, lead?.id);
+    const liveStatus = window.convokeResponseStatus.label(run, lead?.id);
     const steers = steersByRun.get(run?.id) ?? [];
-    addRow(key, [assistantRowData(message, run, needsInput, lead, liveStatus, steers, pendingQuestion), appearance.icon, message?.participant?.name || appearance.name,
-      appearance.model, appearance.reasoning], () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, pendingQuestion));
+    const canContinueUsageLimitedTurn = Boolean(run?.usageLimit && run.id === lastRunId && !run.inherited && !chat?.archived);
+    addRow(key, () => [assistantRowData(message, run, needsInput, lead, liveStatus, steers), appearance.icon, message?.participant?.name || appearance.name,
+      appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn],
+      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn), message?.id, run?.id);
   }
 
   const runs = chat?.runs ?? [];
@@ -1760,13 +1977,13 @@ function renderTranscript(chat, { byRun: steersByRun, pending }) {
         key: [chatId, 'main', message.id].join('/'),
         onEdit: text => mutate('editMessage', { id: chatId, messageId: message.id, text }),
         onSelectVersion: version => mutate('selectMessageVersion', { id: chatId, messageId: message.id, version }),
-      }));
+      }), message.id);
       if (run && !hasAssistant.has(run.id) && lastUserByRun.get(run.id) === message) {
         const pending = { text: leadAgent(run)?.text };
         addAssistant('pending/' + run.id, pending, run, false);
       }
     } else {
-      const needsInput = Boolean(message.requiresInput && lastRunId === run?.id);
+      const needsInput = Boolean(message.requiresInput && run?.status === 'waiting_for_input' && lastRunId === run.id);
       addAssistant('assistant/' + key, message, run, needsInput);
     }
   }
@@ -1774,7 +1991,26 @@ function renderTranscript(chat, { byRun: steersByRun, pending }) {
     const key = 'steering/' + entry.id;
     addRow(key, entry, () => window.convokeFollowUpQueue.steeringMessage(entry, [chatId, 'main', key].join('/')));
   }
+  if (optimistic) {
+    addRow('sending/' + optimistic.id, optimistic, () => window.convokeMessageActions.user({
+      message: optimistic, key: [chatId, 'main', optimistic.id].join('/'), deliveryStatus: 'Sending…',
+    }));
+  }
+  const tail = Math.max(0, definitions.length - initialTranscriptRows);
+  const firstKey = previousRows.keys().next().value;
+  const first = sameChat && firstKey !== undefined
+    ? previousHistory?.start ? definitions.findIndex(row => row.key === firstKey) : 0
+    : -1;
+  const start = first < 0 ? tail : Math.min(first, tail);
+  for (let index = start; index < definitions.length; index++) {
+    const definition = definitions[index];
+    const row = definition.create(previousRows.get(definition.key));
+    rows.set(definition.key, row);
+    if (row !== previousOrder.next().value) changed = true;
+  }
   transcriptRows = rows;
+  transcriptHistory = { target, definitions, start };
+  scheduleTranscriptHistory();
   if (!changed && rows.size === previousRows.size) return;
 
   const bottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
@@ -1820,9 +2056,11 @@ function describeAgent(agent) {
 
 async function jumpFromLibrary({ id, agentId, messageId, runId, eventType }) {
   window.convokeSettings.close();
+  revealSidebarChat(id);
   await mutate('selectConversation', { id, markRead: true });
   const tabId = agentId || 'main';
   window.convokeAgentTabs.openAgent(tabId);
+  if (tabId === 'main') renderTranscriptThrough({ messageId, runId });
   requestAnimationFrame(() => {
     const tab = [...byId('agent-tabs').querySelectorAll('[data-agent-tab]')].find(node => node.dataset.agentTab === tabId);
     const pane = byId(tab?.getAttribute('aria-controls')) ?? byId('chat-deck');
@@ -1838,7 +2076,10 @@ async function jumpFromLibrary({ id, agentId, messageId, runId, eventType }) {
 }
 
 function render() {
+  if (bootstrapping) return;
   const chat = currentConversation();
+  const historyPending = hasPendingCodexHistory(chat);
+  loadCodexHistory(chat);
   window.convokeTurnChanges?.setConversation(chat?.id);
   const project = currentProject();
   const running = activeRun();
@@ -1846,10 +2087,15 @@ function render() {
     approvals: (state.pendingApprovals ?? []).filter(approval => approval.conversationId === chat?.id),
     onDecision: payload => mutate('resolveActionApproval', payload), onError: error => showError(errorMessage(error)),
   });
-  app.classList.toggle('empty-chat', !(chat?.messages?.length));
+  app.classList.toggle('loading-codex-history', historyPending);
   window.convokeLibrary.update(state, {
     onArchive: payload => mutate('archiveConversation', payload),
     onDelete: payload => mutate('deleteConversation', payload),
+    onDeleteProject: async payload => {
+      await mutate('deleteProject', payload);
+      projectExpansion.delete(payload.id);
+      projectChatLimits.delete(payload.id);
+    },
     onJump: jumpFromLibrary,
   });
   renderOnce('breadcrumbs', [chat?.id, chat?.title, chat?.archived, project?.id, project?.name], renderBreadcrumbs);
@@ -1857,7 +2103,8 @@ function render() {
   const sidebarChats = state.conversations.filter(item => !item.archived);
   const agentsByChat = showSidebarAgents ? new Map(sidebarChats.map(item => [item.id, sidebarAgents(item)])) : null;
   renderOnce('sidebar', [state.projects, sidebarChats.map(item => [item.id, item.title, item.projectId,
-    item.updatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]), [...projectExpansion]], () => {
+    item.updatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]),
+    [...projectExpansion], [...projectChatLimits]], () => {
     renderSidebar(agentsByChat);
     syncSidebarSelection(chat?.id, window.convokeAgentTabs.selectedAgent(chat?.id));
   });
@@ -1873,7 +2120,8 @@ function render() {
     }
   });
   renderOnce('access', [state.accessSettings ?? chat?.settings, catalog], () => renderAccessMenu());
-  renderOnce('composer', [chat?.id, project, state.projects, currentSettings(), catalog, Boolean(running), chat?.archived, chat?.runs?.at(-1)?.status, followUpBehavior], renderComposer);
+  renderOnce('composer', [chat?.id, project, state.projects, currentSettings(), catalog, state.providerDiscoveryPending,
+    Boolean(running), chat?.archived, chat?.runs?.at(-1)?.status, followUpBehavior], renderComposer);
   paintLeadFollowUps(chat);
   window.convokeAgentTabs.render({
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider, openSource: viewExternal,
@@ -1885,7 +2133,9 @@ function render() {
     onCancelQueueEdit: (agentId, messageId) => mutate('cancelQueuedMessageEdit', { id: chat?.id, agentId, messageId }),
     onEditQueue: (agentId, messageId, text) => mutate('editQueuedMessage', { id: chat?.id, agentId, messageId, text }),
     onSteerQueue: (agentId, messageId) => mutate('steerQueuedMessage', { id: chat?.id, agentId, messageId }),
-    onAnswerQuestion: (agentId, runId, text, questionId) => mutate('answerQuestion', { id: chat?.id, agentId, runId, questionId, text }),
+    onAnswerQuestion: (agentId, runId, text) => mutate('answerQuestion', { id: chat?.id, agentId, runId, text }),
+    onToggleUsageLimit: (agentId, runId, enabled) => mutate('setUsageLimitAutoContinue', { id: chat?.id, agentId, runId, enabled }),
+    onContinueUsageLimit: (agentId, runId) => mutate('continueUsageLimitedTurn', { id: chat?.id, agentId, runId }),
     getFollowUpMode: () => followUpBehavior,
     composerSendLabel, updateComposerAction,
     onCancel: (_agentId, runId) => mutate('cancelRun', { id: chat?.id, runId }),
@@ -1914,6 +2164,7 @@ function render() {
     state, conversation: chat, project, configuredAgents, formatMarkup, copyButton, describeAgent, statusTag,
     onAddAgent: () => openAgentDialog(),
     onOpenAgent: id => window.convokeAgentTabs.openAgent(id),
+    onOpenConversation: id => jumpFromLibrary({ id }),
     onAgentContext: openAgentContext,
   });
   adjustPrompt();
@@ -2072,6 +2323,7 @@ chatContext.addEventListener('keydown', event => {
 });
 
 document.addEventListener('keydown', event => {
+  if (document.documentElement.hasAttribute('data-startup')) return;
   if (event.target.closest?.('.workbench-terminal-emulator')) return;
   if (event.key === 'Escape' && activeSpeedMenu) {
     activeSpeedMenu.close(true);
@@ -2105,7 +2357,10 @@ document.addEventListener('keydown', event => {
 });
 
 window.addEventListener('resize', closeChatContext);
-document.addEventListener('visibilitychange', scheduleMenuWarmups);
+document.addEventListener('visibilitychange', () => {
+  scheduleMenuWarmups();
+  scheduleTranscriptHistory();
+});
 byId('sidebar').querySelector('.sidebar-scroll').addEventListener('scroll', closeChatContext);
 
 dictation = window.convokeDictation.attach({
@@ -2117,30 +2372,47 @@ window.addEventListener('beforeunload', () => dictation.dispose());
 const sidebarResize = window.convokeSidebarResize(app, byId('sidebar-resize'));
 setSidebar(sidebarExpanded);
 setRightPanel(rightPanelExpanded);
-window.convokeAppearance.apply();
-window.convokeSettings.setup({
+const startupPreferences = window.convokeSettings.setup({
   onOpen: () => showSettings(true), onClose: () => showSettings(false), onPreferences: applyPreferences,
   renderUsage: (host, options) => window.convokeUsage.renderOverview(host, state, options),
   renderAnalytics: host => window.convokeAnalytics.render(host, state), hideAnalytics: host => window.convokeAnalytics.hide(host),
   shortcutActions, getProject: currentProject,
 });
-render();
 
 if (api) {
   api.onProviderState?.(acceptProviderState);
   api.onState(snapshot => {
+    if (Number.isSafeInteger(snapshot?.baseRevision)) {
+      acceptConversationUpdates(snapshot);
+      return;
+    }
     updateSequence++;
-    started = true;
     acceptState(snapshot);
   });
-  report((async () => {
-    const sequence = updateSequence;
-    const snapshot = await api.getState();
-    if (sequence !== updateSequence) return;
-    started = true;
-    acceptState(snapshot, sequence);
-  })());
-} else {
-  render();
-  showError('Convoke’s desktop connection is unavailable.');
 }
+
+const startupWorkspace = api ? loadWorkspaceState(0, false) : Promise.resolve();
+void Promise.all([
+  startupWorkspace.then(() => performance.mark('convoke:startup:workspace')),
+  startupPreferences.then(() => performance.mark('convoke:startup:preferences')),
+]).then(() => {
+  if (api && !started) throw new Error('Convoke received an invalid workspace state.');
+  bootstrapping = false;
+  // Restore docked tools before the chat tabs read their saved layout.
+  window.convokeWorkbench.mount();
+  render();
+  if (!api) showError('Convoke’s desktop connection is unavailable.');
+  window.convokeStartup.finish();
+  // Let the workspace paint before preparing optional visuals and menus.
+  requestAnimationFrame(() => {
+    setTimeout(() => {
+      void api?.workspaceInteractive?.().catch(() => {});
+      scheduleTranscriptHistory();
+      scheduleMenuWarmups();
+      window.convokeAppearance.startBackground();
+    }, 0);
+  });
+}).catch(error => {
+  console.error('Convoke startup:', error);
+  window.convokeStartup.fail();
+});

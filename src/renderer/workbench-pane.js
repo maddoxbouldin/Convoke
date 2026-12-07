@@ -25,6 +25,7 @@ window.convokeWorkbench = (() => {
   let browserView;
   let gitView;
   let remoteView;
+  let sideConversationsView;
   let detailsDialog;
   let scope;
   let tools;
@@ -286,8 +287,11 @@ window.convokeWorkbench = (() => {
     browserView = makeBrowserView();
     gitView = makeGitView();
     remoteView = makeRemoteControlView();
+    sideConversationsView = makeSideConversationsView();
+    const agentsPanel = node('div');
+    agentsPanel.append(agentsSection, sideConversationsView.root);
     const children = {
-      files: filesSection, git: gitView.root, agents: agentsSection, terminals: terminalView.root,
+      files: filesSection, git: gitView.root, agents: agentsPanel, terminals: terminalView.root,
       browsers: browserView.root, 'remote-control': remoteView.root,
     };
     for (const id of ['chats', ...initialOrder]) {
@@ -399,9 +403,14 @@ window.convokeWorkbench = (() => {
     if (drag && ids.has(drag.id)) cancelDrag();
     if (drag) drag.geometry = null;
     const remoteWasVisible = remoteControlMayBeVisible();
+    const agentsWereVisible = toolMayBeVisible('agents');
     docked = new Set(ids);
     syncSidePanels();
-    if (scope?.id === conversationId && !tools && toolsMayBeVisible()) void refreshTools();
+    if (scope?.id === conversationId) {
+      if (!tools && toolsMayBeVisible()) void refreshTools();
+      if (!git && toolMayBeVisible('git')) void refreshGit();
+      if (!agentsWereVisible && toolMayBeVisible('agents')) void refreshSideConversations();
+    }
     if (remoteView.id === conversationId && !remoteWasVisible && remoteControlMayBeVisible()) void refreshRemoteControl();
   }
 
@@ -412,6 +421,7 @@ window.convokeWorkbench = (() => {
 
   function selectTab(id, focus = false) {
     if (!buttons.has(id)) return;
+    if (id === 'agents') void refreshSideConversations();
     if (docked.has(id)) {
       window.convokeAgentTabs?.openTool(id, focus);
       return;
@@ -1350,7 +1360,7 @@ window.convokeWorkbench = (() => {
       tools = snapshot;
       drawTerminalView();
       drawBrowserView();
-      if (finished) void refreshGit();
+      if (finished && toolMayBeVisible('git')) void refreshGit();
     } catch (error) {
       if (scope?.id === id && requestId === toolRequest) {
         message(terminalView.error, error);
@@ -1706,6 +1716,152 @@ window.convokeWorkbench = (() => {
     }
   }
 
+  function makeSideConversationsView() {
+    const root = node('section', 'workspace-panel-section side-conversations');
+    root.hidden = true;
+    const heading = node('div', 'workspace-panel-heading');
+    const title = node('h2', '', 'Side conversations');
+    title.id = 'side-conversations-heading';
+    root.setAttribute('aria-labelledby', title.id);
+    const refresh = button('Refresh side conversations', 'refresh', () => void refreshSideConversations());
+    heading.append(title, refresh);
+    const status = node('p', 'workspace-empty');
+    status.setAttribute('role', 'status');
+    const error = errorNotice();
+    const list = node('ul', 'workspace-panel-list side-conversation-list');
+    root.append(heading, status, error, list);
+    return { root, status, error, list };
+  }
+
+  function renderSideConversationsScope(context) {
+    const { conversation, formatMarkup, onOpenConversation } = context;
+    const view = sideConversationsView;
+    const link = conversation?.nativeSessions?.codex;
+    const linkedId = (link?.kind ?? 'codex') === 'codex' ? link?.id : null;
+    const importedId = conversation?.importedFrom?.providerId === 'codex' ? conversation.importedFrom.id : null;
+    const id = conversation?.id;
+    const key = id && (linkedId || importedId) && api?.listCodexSideConversations && api?.readCodexSideConversation
+      ? JSON.stringify([id, linkedId, link?.home, importedId]) : null;
+    view.formatMarkup = formatMarkup;
+    view.onOpenConversation = onOpenConversation;
+    if (view.parent?.key === key) return;
+    if (detailsDialog?.open && detailsDialog.classList.contains('side-conversation-dialog')) detailsDialog.close();
+    view.parent = { key, id };
+    view.root.hidden = !key;
+    view.status.textContent = '';
+    view.list.replaceChildren();
+    view.list.removeAttribute('aria-busy');
+    message(view.error, null);
+    if (key && toolMayBeVisible('agents')) void refreshSideConversations();
+  }
+
+  function sideConversationRow(parent, item) {
+    const row = node('li');
+    const title = item.title || 'Side conversation';
+    const open = button(title, 'chat', () => void openSideConversation(parent, item), 'workspace-agent-row side-conversation-row');
+    open.removeAttribute('aria-label');
+    open.setAttribute('aria-haspopup', 'dialog');
+    open.dataset.sideConversationId = item.id;
+    const details = node('span', 'workspace-agent-details');
+    details.append(node('span', 'workspace-agent-name', title));
+    const date = new Date(item.updatedAt);
+    if (item.updatedAt && Number.isFinite(+date)) {
+      const time = node('time', 'workspace-agent-branch', date.toLocaleString([], {
+        month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+      }));
+      time.dateTime = date.toISOString();
+      details.append(time);
+    }
+    open.append(details, glyph('chevron-right'));
+    row.append(open);
+    return row;
+  }
+
+  async function refreshSideConversations() {
+    const view = sideConversationsView;
+    const parent = view?.parent;
+    if (!parent?.key || parent.loading) return;
+    parent.loading = true;
+    view.list.setAttribute('aria-busy', 'true');
+    if (!view.list.childElementCount) view.status.textContent = 'Loading side conversations…';
+    message(view.error, null);
+    try {
+      const items = await api.listCodexSideConversations({ id: parent.id });
+      if (view.parent !== parent) return;
+      const signature = JSON.stringify(items);
+      if (parent.signature !== signature) {
+        const focusedId = view.list.contains(document.activeElement) ? document.activeElement.dataset.sideConversationId : null;
+        view.list.replaceChildren(...items.map(item => sideConversationRow(parent, item)));
+        if (focusedId) {
+          const focusedRow = [...view.list.querySelectorAll('[data-side-conversation-id]')]
+            .find(control => control.dataset.sideConversationId === focusedId);
+          focusedRow?.focus({ preventScroll: true });
+        }
+        parent.signature = signature;
+      }
+      view.status.textContent = items.length ? '' : 'No side conversations';
+    } catch (error) {
+      if (view.parent !== parent) return;
+      view.status.textContent = '';
+      message(view.error, error);
+    } finally {
+      parent.loading = false;
+      if (view.parent === parent) view.list.removeAttribute('aria-busy');
+    }
+  }
+
+  async function openSideConversation(parent, item) {
+    const view = sideConversationsView;
+    if (view.parent !== parent) return;
+    const { dialog, content, label } = openDialog(item.title || 'Side conversation', 'side-conversation-dialog');
+    const status = node('p', 'workspace-empty', 'Loading side conversation…');
+    status.setAttribute('role', 'status');
+    const error = errorNotice();
+    const transcript = node('div', 'side-conversation-transcript');
+    content.setAttribute('aria-label', 'Side conversation transcript');
+    content.setAttribute('role', 'region');
+    const imported = button('Open imported chat', 'chat', async () => {
+      imported.disabled = true;
+      try {
+        await view.onOpenConversation(importedId);
+        if (dialog.open) dialog.close();
+      } catch (failure) {
+        message(error, failure);
+      } finally { imported.disabled = false; }
+    }, 'workspace-mini-button', true);
+    let importedId = item.localConversationId;
+    imported.hidden = !importedId || !view.onOpenConversation;
+    content.append(imported, status, error, transcript);
+    dialog.showModal();
+    try {
+      const result = await api.readCodexSideConversation({ id: parent.id, sideId: item.id });
+      if (!dialog.open || view.parent !== parent) return;
+      if (result.title) label.textContent = result.title;
+      importedId = result.localConversationId ?? importedId;
+      imported.hidden = !importedId || !view.onOpenConversation;
+      status.textContent = result.messages.length ? '' : 'No messages available';
+      for (const entry of result.messages) {
+        const user = entry.role === 'user';
+        const row = node('article', user ? 'message user' : 'message assistant');
+        if (user) {
+          row.append(node('span', 'sr-only', 'You'), node('div', 'user-bubble', entry.text));
+        } else {
+          const heading = node('div', 'message-heading');
+          const icon = glyph('codex');
+          icon.classList.add('provider-icon');
+          heading.append(icon, node('strong', '', 'Codex'));
+          row.append(heading, view.formatMarkup(entry.text));
+        }
+        transcript.append(row);
+      }
+      if (result.messages.length) content.tabIndex = 0;
+    } catch (failure) {
+      if (!dialog.open || view.parent !== parent) return;
+      status.textContent = '';
+      message(error, failure);
+    }
+  }
+
   function openDialog(title, className = '') {
     if (detailsDialog?.open) detailsDialog.close();
     const dialog = node('dialog', 'workbench-dialog ' + className);
@@ -1722,7 +1878,7 @@ window.convokeWorkbench = (() => {
     }, { once: true });
     document.body.append(dialog);
     detailsDialog = dialog;
-    return { dialog, content };
+    return { dialog, content, label };
   }
 
   function openDiff(file) {
@@ -1897,6 +2053,7 @@ window.convokeWorkbench = (() => {
   function render(next) {
     if (!boards.size && !mount()) return;
     renderRemoteControlScope(next.conversation);
+    renderSideConversationsScope(next);
     const nextScope = {
       id: next.conversation?.id ?? null,
       projectId: next.project?.id ?? null,
@@ -1922,7 +2079,7 @@ window.convokeWorkbench = (() => {
     drawTerminalView();
     drawBrowserView();
     drawGitView();
-    void refreshGit();
+    if (toolMayBeVisible('git')) void refreshGit();
     if (toolsMayBeVisible()) void refreshTools();
   }
 
@@ -1935,13 +2092,13 @@ window.convokeWorkbench = (() => {
   }
 
   return {
-    render, syncBrowserViewport, getTool, setDockedTools, previewReturn, placeReturnedTool, selectTab,
+    mount, render, syncBrowserViewport, getTool, setDockedTools, previewReturn, placeReturnedTool, selectTab,
     showChats: () => selectTab('chats'),
     showTerminal(conversationId, terminalId) {
       selectedTerminals.set(conversationId, terminalId);
       selectTab('terminals', true);
       if (scope?.id === conversationId) void refreshTools();
     },
-    refreshConfiguration: () => { if (gitView) void refreshGit(); }
+    refreshConfiguration: () => { if (gitView && toolMayBeVisible('git')) void refreshGit(); }
   };
 })();

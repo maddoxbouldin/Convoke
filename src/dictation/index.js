@@ -3,7 +3,7 @@
 const { spawn } = require('node:child_process');
 const { addAbortListener } = require('node:events');
 const os = require('node:os');
-const { ensureRuntime } = require('./runtime');
+const { ensureRuntime, acceleratorReady, localModelIds } = require('./runtime');
 const { readWav } = require('./wav');
 
 const timeoutCode = 'DICTATION_TIMEOUT';
@@ -12,10 +12,9 @@ const acceleratorCode = 'DICTATION_ACCELERATOR_UNAVAILABLE';
 function recognize(runtime, audio, signal, timeoutMs) {
   return new Promise((resolve, reject) => {
     const threads = String(Math.max(1, Math.min(8, os.availableParallelism())));
-    // Use a shorter encoder window for quick dictation with five seconds of padding.
-    // Longer recordings retain the model's full window.
+    // Keep five seconds of padding for the shorter encoder window.
     const shortFrames = Math.ceil((audio.seconds + 5) * 50 / 64) * 64;
-    const context = audio.seconds <= 10 ? String(Math.min(768, Math.max(384, shortFrames))) : '0';
+    const context = shortFrames < 1500 ? String(Math.max(384, shortFrames)) : '0';
     const options = runtime.accelerated
       ? ['-t', '4', '-bs', '5', '-bo', '5', ...(runtime.device == null ? [] : ['-dev', String(runtime.device)])]
       : ['-t', threads, '-ac', context, '-ng', '-nf', '-bs', '1', '-bo', '1', '-np'];
@@ -63,56 +62,83 @@ function recognize(runtime, audio, signal, timeoutMs) {
   });
 }
 
-function createTranscriber({ prepareRuntime = ensureRuntime, runRecognition = recognize } = {}) {
+function createTranscriber({ prepareRuntime = ensureRuntime, runRecognition = recognize,
+  checkAccelerator = acceleratorReady, getModel = () => 'auto', getTrimSilence = () => false, runCloudRecognition } = {}) {
   const active = new Map();
-  let preparing;
-  let preflight;
+  const prepared = new Map();
+  const preflight = new Map();
   let recognitionTail = Promise.resolve();
 
+  function selectedModel() {
+    const model = getModel();
+    return model === 'openai' || localModelIds.includes(model) ? model : 'auto';
+  }
+
   function warmInstalled() {
-    if (!preparing && !preflight) preflight = prepareRuntime({ installedOnly: true }).catch(() => null);
+    const model = selectedModel();
+    if (model === 'openai') return;
+    if (!prepared.has(model) && !preflight.has(model)) {
+      preflight.set(model, prepareRuntime({ modelId: model, installedOnly: true }).catch(() => null));
+    }
+  }
+
+  function prepareModel(model, cpuOnly = false) {
+    const key = cpuOnly ? 'cpu:' + model : model;
+    if (!prepared.has(key)) {
+      const job = Promise.resolve(cpuOnly ? null : preflight.get(model)).then(installed =>
+        installed ?? prepareRuntime({ modelId: model, ...(cpuOnly && { cpuOnly: true }) })
+      ).catch(error => {
+        if (prepared.get(key) === job) prepared.delete(key);
+        throw error;
+      });
+      prepared.set(key, job);
+    }
+    return prepared.get(key);
   }
 
   function prepare() {
-    if (!preparing) {
-      preparing = (preflight ?? Promise.resolve(null)).then(installed => installed ?? prepareRuntime()).catch(err => {
-        preparing = undefined;
-        throw err;
-      });
-    }
-    return preparing;
+    const model = selectedModel();
+    return model === 'openai' ? Promise.resolve() : prepareModel(model);
+  }
+
+  async function prepareCpu(model) {
+    const previous = prepared.get(model);
+    const cpu = await prepareModel('auto', true);
+    if (previous && prepared.get(model) === previous) prepared.set(model, Promise.resolve(cpu));
+    return cpu;
+  }
+
+  function refreshInstalledModels() {
+    prepared.clear();
+    preflight.clear();
   }
 
   async function enqueue(audio, signal) {
+    const model = selectedModel();
+    if (model === 'openai') {
+      signal?.throwIfAborted();
+      if (!runCloudRecognition) throw new Error('OpenAI dictation is unavailable.');
+      return runCloudRecognition(audio.bytes, { signal });
+    }
     // Each CLI invocation loads the model and uses several CPU threads. Serialize chunks
     // across chat lanes so simultaneous recordings do not contend for the same resources.
     const work = recognitionTail.then(async () => {
       signal?.throwIfAborted();
-      let runtime = await prepare();
+      let runtime = await prepareModel(model);
+      if (runtime.accelerated && !await checkAccelerator(runtime)) runtime = await prepareCpu(model);
       signal?.throwIfAborted();
-      const timeoutMs = Math.max(30000, (audio.seconds * 2 + 15) * 1000);
+      const cpuTimeout = selected => ['medium', 'turbo', 'large-v3'].includes(selected.modelId)
+        ? Math.max(16000, (audio.seconds * 2.3 + 7) * 1000) : Math.max(8000, (audio.seconds * 1.25 + 6) * 1000);
+      const timeout = runtime.accelerated ? Math.max(6500, (audio.seconds * .65 + 4.5) * 1000) : cpuTimeout(runtime);
       try {
-        return await runRecognition(runtime, audio, signal, timeoutMs);
+        return await runRecognition(runtime, audio, signal, timeout);
       } catch (error) {
         signal?.throwIfAborted();
-        if (runtime.accelerated && error.code === acceleratorCode) {
-          // Keep the recording available if the device disappears or runs out of memory.
-          preparing = prepareRuntime({ cpuOnly: true });
-          try {
-            runtime = await preparing;
-          } catch (error) {
-            preparing = undefined;
-            throw error;
-          }
-          signal?.throwIfAborted();
-        } else if (error.code !== timeoutCode) throw error;
-      }
-      try {
-        return await runRecognition(runtime, audio, signal, timeoutMs + 15000);
-      } catch (error) {
+        if (!runtime.accelerated || error.code !== acceleratorCode && error.code !== timeoutCode) throw error;
+        // Keep the complete audio and switch engines when CUDA fails or stalls.
+        runtime = await prepareCpu(model);
         signal?.throwIfAborted();
-        if (error.code !== timeoutCode) throw error;
-        throw new Error('Local voice transcription timed out after a retry.', { cause: error });
+        return await runRecognition(runtime, audio, signal, cpuTimeout(runtime));
       }
     });
     recognitionTail = work.catch(() => {});
@@ -137,7 +163,7 @@ function createTranscriber({ prepareRuntime = ensureRuntime, runRecognition = re
     }
     try {
       signal?.throwIfAborted();
-      const audio = readWav(wav);
+      const audio = readWav(wav, { trimSilence: getTrimSilence() === true });
       if (!audio.bytes) return { text: '' };
       return await enqueue(audio, signal);
     } finally {
@@ -152,7 +178,7 @@ function createTranscriber({ prepareRuntime = ensureRuntime, runRecognition = re
   function cancelAll() {
     for (const controller of active.values()) controller.abort();
   }
-  return { transcribe, prepare, warmInstalled, cancel, cancelAll };
+  return { transcribe, prepare, warmInstalled, refreshInstalledModels, cancel, cancelAll };
 }
 
 module.exports = { createTranscriber };

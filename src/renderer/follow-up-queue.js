@@ -69,15 +69,13 @@
       if (label.textContent !== text) label.textContent = label.title = text;
       const editing = message.id === editingId || message.editing === true;
       const blocked = Boolean(message.sending || editing || pending);
-      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…'
-        : message.steerDeferred ? 'Queued for the next reply' : '';
+      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…' : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
       row.item.classList.toggle('is-editing', editing);
       const steerRestriction = (blocked || !onSteer) ? 'Steering is unavailable for this message'
         : paused ? 'Continue previous work to steer'
-          : message.steerDeferred ? 'This message is queued for the next reply'
-          : !canSteer ? 'Steering requires an active turn' : '';
+        : !canSteer ? 'Steering requires an active turn' : '';
       steer.title = steerRestriction || 'Send as soon as the model can accept this message';
       steer.setAttribute('aria-description', steer.title);
       steer.setAttribute('aria-disabled', String(Boolean(steerRestriction)));
@@ -192,7 +190,7 @@
     }
     for (const entry of lane?.queuedMessages ?? []) {
       queued.add(entry.id);
-      if (entry.sending && !seen.has(entry.id)) pending.set(entry.id, entry);
+      if (!lane.queuePaused && (entry.sending || entry.steerDeferred) && !seen.has(entry.id)) pending.set(entry.id, entry);
     }
     for (const entry of optimistic) {
       if (seen.has(entry.id) || queued.has(entry.id) && !entry.fromQueue) continue;

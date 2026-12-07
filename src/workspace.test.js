@@ -68,6 +68,133 @@ function gate() {
   return { promise, release };
 }
 
+test('Codex sync saves and publishes the other chats while a large transcript is still loading', { timeout: 10000 }, async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const slow = gate();
+  const changed = gate();
+  const messages = [{ role: 'user', text: 'Prompt from Codex', createdAt: '2026-12-03T21:02:00.000Z', itemId: 'new-user' },
+    { role: 'assistant', text: 'Reply from Codex', createdAt: '2026-12-03T21:03:00.000Z', itemId: 'new-response' }];
+  const chats = [0, 1, 2, 3].map(i => ({ id: 'linked-' + i, title: 'Linked chat ' + i, titleEdited: true,
+    runs: [], messages: [], updatedAt: '2026-10-27T21:00:00.000Z', nativeSessions: {
+      codex: { id: '6b1c4ed3-7706-4d62-a375-1f54da745d2' + i, adopted: true },
+    } }));
+  const activeConversationId = chats[0].id;
+  store.save({ ...store.load(), activeConversationId, conversations: chats });
+  const savedCheckpoint = store.saveCheckpoint;
+  const failures = [];
+  let writes = 0;
+  store.saveCheckpoint = async state => {
+    if (writes++ === 0) throw new Error('Checkpoint temporarily unavailable');
+    return savedCheckpoint(state);
+  };
+  const workspace = createWorkspace({ store, dataDir, providerImport: { async linked(_provider, link, options) {
+    if (link.id === chats[0].nativeSessions.codex.id) await slow.promise;
+    if (link.id !== chats[3].nativeSessions.codex.id || options?.after === 'new') return { unchanged: true, version: 'new' };
+    return { messages, version: 'new' };
+  } }, publish: state => {
+    if (state.conversations.find(chat => chat.id === chats[3].id)?.messages.length === 2) changed.release();
+  }, reportError: error => failures.push(error.message) });
+  workspace.watchNativeSessions();
+  let timer;
+  try {
+    await Promise.race([changed.promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Codex update waited for the large transcript')), 7500);
+    })]);
+    assert.deepEqual(store.load().conversations[3].messages.map(message => message.text), messages.map(message => message.text));
+    assert.deepEqual(failures, ['Checkpoint temporarily unavailable']);
+    assert.equal(writes, 2);
+  } finally {
+    clearTimeout(timer);
+    slow.release();
+    await workspace.close();
+  }
+});
+
+test('Codex side conversations resolve saved linked and copied imports by identity without changing them', async t => {
+  const dataDir = tempDir(t);
+  const parentId = '615bbd5c-216b-4f09-8178-cfcc36d2b1a1';
+  const sideId = '615bbd5c-216b-4f09-8178-cfcc36d2b1a2';
+  const importId = id => digest('codex:' + id);
+  const time = new Date().toISOString();
+  const side = { id: sideId, title: 'Unreal rendering question', updatedAt: time };
+  const messages = [{ role: 'user', text: 'How does this render pass work?', createdAt: time }];
+  const references = [];
+  const providerImport = {
+    async codexSideConversations(parent) {
+      references.push(parent);
+      return [side];
+    },
+    async codexSideConversation(parent, id) {
+      references.push(parent);
+      return id === sideId ? { ...side, messages, cwd: dataDir } : null;
+    },
+  };
+  const chat = (id, extra = {}) => ({ id, title: side.title, titleEdited: true, messages: [], runs: [], ...extra });
+  const store = createSessionStore(dataDir);
+  const input = { ...store.load(), conversations: [
+    chat('linked-parent', { nativeSessions: { codex: { id: parentId, home: dataDir } } }),
+    chat('copied-parent', { importedFrom: { providerId: 'codex', id: importId(parentId) } }),
+    chat('archived-side', { importedFrom: { providerId: 'codex', id: importId(sideId) }, archived: true }),
+    chat('similar-title'),
+  ] };
+  store.save(input);
+  const workspace = createWorkspace({ store, dataDir, providerImport });
+
+  const mapped = { ...side, localConversationId: 'archived-side' };
+  assert.deepEqual(await workspace.listCodexSideConversations({ id: 'linked-parent' }), [mapped]);
+  assert.deepEqual(await workspace.listCodexSideConversations({ id: 'copied-parent' }), [mapped]);
+  assert.deepEqual(await workspace.listCodexSideConversations({ id: 'similar-title' }), []);
+  assert.deepEqual(await workspace.readCodexSideConversation({ id: 'copied-parent', sideId }), { ...mapped, messages });
+  assert.deepEqual(references, [{ id: parentId, home: dataDir }, { importId: importId(parentId) }, { importId: importId(parentId) }]);
+  await assert.rejects(workspace.readCodexSideConversation({ id: 'linked-parent', sideId: parentId }), /no longer available/);
+  assert.deepEqual(store.load(), input);
+});
+
+test('linked project imports load compressed chat history only when requested, and share concurrent reads', async t => {
+  const dataDir = tempDir(t);
+  const nativeId = '8399f039-e90f-4a87-8894-a4a5e9ed054b';
+  const sourceId = digest('codex:' + nativeId);
+  const time = new Date().toISOString();
+  const waiting = gate();
+  let reads = 0;
+  const providerImport = {
+    async read() {
+      return { conversations: [{ id: sourceId, title: 'Programming 1', createdAt: time, updatedAt: time,
+        messages: [], original: { id: nativeId, home: dataDir }, historyPending: true }],
+      project: { id: 'test-project', name: 'Native project' }, skipped: 0, alreadyImportedIds: [] };
+    },
+    async linked(_provider, link) {
+      assert.equal(link.id, nativeId);
+      reads++;
+      await waiting.promise;
+      return { model: 'default', reasoningMode: 'medium', messages: [{ role: 'user', text: 'Original prompt', createdAt: time }] };
+    },
+  };
+  const options = { providerImport };
+  const original = await open(dataDir, undefined, undefined, catalog, options);
+  const imported = await original.workspace.importProviderConversations({ providerId: 'codex', linkNative: true, providerProjectId: 'test-project' });
+  const chat = imported.state.conversations[0];
+  assert.equal(chat.nativeSessions.codex.historyPending, true);
+  assert.deepEqual(chat.messages, []);
+  assert.equal(reads, 0);
+  await original.workspace.close();
+
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, options);
+  assert.throws(() => workspace.sendMessage({ id: chat.id, text: 'Continue', lead }), /wait for its Codex history/);
+  const request = { id: chat.id, providerId: 'codex' };
+  const requests = [workspace.syncNativeConversation(request), workspace.syncNativeConversation(request)];
+  assert.equal(reads, 1);
+  waiting.release();
+  await Promise.all(requests);
+  const saved = createSessionStore(dataDir).load().conversations[0];
+  assert.equal(saved.nativeSessions.codex.id, nativeId);
+  assert.equal(saved.nativeSessions.codex.historyPending, undefined);
+  assert.deepEqual(saved.messages.map(message => message.text), ['Original prompt']);
+  assert.deepEqual(saved.settings.lead, { ...lead, reasoningMode: 'medium' });
+  await workspace.close();
+});
+
 test('new chats link a native lead once, use it after reopening, and merge provider messages without a second copy', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const nativeId = '8399f039-e90f-4a87-8894-a4a5e9ed054b';
@@ -1215,7 +1342,8 @@ test('provider updates coalesce separately from workspace snapshots', { timeout:
   const first = new Promise(resolve => updates.once('providers', resolve));
   await Promise.all([workspace.refreshProviders(), workspace.refreshUsage()]);
   const { providerRevision, providerStateRevision } = workspace.getState();
-  assert.deepEqual(await first, { providers: catalog, providerRevision, providerUsage: usage, providerStateRevision });
+  assert.deepEqual(await first, { providers: catalog, providerRevision, providerUsage: usage, providerStateRevision,
+    providerDiscoveryPending: false });
 
   const second = new Promise(resolve => updates.once('providers', resolve));
   usage = [{ ...usage[0], windows: [{ label: '5-hour', remainingPercent: 64 }] }];
@@ -1224,6 +1352,34 @@ test('provider updates coalesce separately from workspace snapshots', { timeout:
   assert.equal(workspace.getState().revision, initial.revision);
   assert.equal(workspace.getState().activeConversationId, initial.activeConversationId);
   assert.equal(snapshots.length, 1);
+  await workspace.close();
+});
+
+test('a ready model catalog is published while another provider is still checking', { timeout: 3000 }, async t => {
+  const dataDir = tempDir(t);
+  const pending = gate();
+  const updates = new EventEmitter();
+  const [claude, codex] = catalog;
+  const workspace = createWorkspace({ dataDir, store: createSessionStore(dataDir),
+    publishProviderState: patch => updates.emit('providers', patch),
+    providers: { async list({ onProvider, onCatalogUpdate }) {
+      onProvider(codex);
+      onCatalogUpdate(codex.id, [...codex.models, { id: 'another' }]);
+      await pending.promise;
+      onProvider(claude);
+      return catalog;
+    } },
+  });
+  const first = new Promise(resolve => updates.once('providers', resolve));
+  const refreshing = workspace.refreshProviders({ returnState: false });
+  const { providers } = await first;
+  assert.equal(workspace.getState().providerDiscoveryPending, true);
+  pending.release();
+  assert.deepEqual(providers.find(row => row.id === codex.id).models.map(model => model.id), ['default', 'another']);
+  assert.equal(providers.find(row => row.id === claude.id).status, 'checking');
+  assert.equal(await refreshing, undefined);
+  assert.equal(workspace.getState().providers.find(row => row.id === claude.id).authenticated, true);
+  assert.equal(workspace.getState().providerDiscoveryPending, false);
   await workspace.close();
 });
 
@@ -1616,6 +1772,34 @@ test('pins and project renames survive restart and legacy chats default to unpin
   await reopened.workspace.close();
 });
 
+test('deleting a project moves its chats out and leaves its directory untouched', async t => {
+  const dataDir = tempDir(t);
+  const folder = tempDir(t);
+  const file = path.join(folder, 'keep.txt');
+  fs.writeFileSync(file, 'project file');
+  const { workspace, finished } = await open(dataDir, async () => ({ text: 'Saved reply' }));
+  const project = workspace.createProject({ name: 'Remove this project', folder }).projects[0];
+  const keep = workspace.createProject({ name: 'Keep this project' }).projects.at(-1);
+  const id = workspace.createConversation({ projectId: project.id }).activeConversationId;
+  const archived = workspace.createConversation({ projectId: project.id }).activeConversationId;
+  const other = workspace.createConversation({ projectId: keep.id }).activeConversationId;
+  workspace.archiveConversation({ id: archived, archived: true });
+  workspace.sendMessage({ id, text: 'Keep the transcript', autoDelegate: false });
+  await finished(id);
+  const state = workspace.deleteProject({ id: project.id });
+  assert.deepEqual(state.projects.map(item => item.id), [keep.id]);
+  assert.equal(state.conversations.find(chat => chat.id === archived).projectId, null);
+  assert.equal(state.conversations.find(chat => chat.id === other).projectId, keep.id);
+  await workspace.close();
+  const stored = createSessionStore(dataDir).load();
+  assert.deepEqual(stored.projects.map(item => item.id), [keep.id]);
+  const moved = stored.conversations.find(chat => chat.id === id);
+  assert.equal(moved.projectId, null);
+  assert.deepEqual(moved.messages.map(message => message.text), ['Keep the transcript', 'Saved reply']);
+  assert.equal(stored.conversations.find(chat => chat.id === archived).archived, true);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'project file');
+});
+
 test('marking a chat unread persists and an explicit read clears it without creating a completion', async t => {
   const dataDir = tempDir(t);
   const { workspace } = await open(dataDir);
@@ -1845,6 +2029,26 @@ test('desktop requests, saved repeat turns and user approvals stay with the sele
   await next.workspace.close();
 });
 
+test('confirming an unchanged message gets another selectable answer in the same chat', { timeout: 5000 }, async t => {
+  const { workspace, calls, finished } = await open(tempDir(t), (_input, index) => ({ text: 'Answer ' + index }));
+  const id = workspace.createConversation().activeConversationId;
+  const text = 'Review this draft';
+  workspace.sendMessage({ id, text, autoDelegate: false });
+  await finished(id);
+  const original = workspace.getState().conversations[0].messages[0];
+  workspace.editMessage({ id, messageId: original.id, text });
+  await finished(id);
+  const { conversations } = workspace.getState();
+  assert.deepEqual(conversations.map(chat => chat.id), [id]);
+  const [second, reply] = conversations[0].messages;
+  assert.deepEqual([second.text, second.version, second.versionCount, reply.text], [text, 2, 2, 'Answer 2']);
+  assert.equal(calls.length, 2);
+  assert.doesNotMatch(calls[1].prompt, /Answer 1/);
+  const restored = workspace.selectMessageVersion({ id, messageId: second.id, version: 1 }).conversations[0];
+  assert.deepEqual(restored.messages.map(message => message.text), [text, 'Answer 1']);
+  await workspace.close();
+});
+
 test('explicit forks stay separate and main edits retain selectable history under one chat', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const { workspace, calls, finished } = await open(dataDir, (_, index) => ({ text: 'Answer ' + index, usage: { totalTokens: 7 } }));
@@ -1861,7 +2065,7 @@ test('explicit forks stay separate and main edits retain selectable history unde
   const source = workspace.exportData({ id }).conversation;
   const before = structuredClone(source);
   assert.throws(() => workspace.forkConversation({ id }), /response to fork/);
-  assert.throws(() => workspace.editMessage({ id, messageId: source.messages[0].id, text: ' First prompt ' }), /Change the message/);
+  assert.throws(() => workspace.editMessage({ id, messageId: source.messages[0].id, text: ' ' }), /Message is required/);
   assert.deepEqual(workspace.getState().conversations.map(chat => chat.id), [id]);
   const forkId = workspace.forkConversation({ id, messageId: source.messages[1].id }).activeConversationId;
   const fork = workspace.exportData({ id: forkId }).conversation;
@@ -1953,6 +2157,96 @@ test('main edit versions use new native sessions with the correct prefix and ret
   await workspace.close();
 });
 
+test('editing an unsent Codex message after an active-writer error keeps the original thread', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const nativeId = '8399f039-e90f-4a87-8894-a4a5e9ed054b';
+  const nativeMessages = [];
+  const options = { getNativePreferences: () => ({ nativeSessions: true }),
+    providerImport: { linked: async () => ({ messages: nativeMessages }) } };
+  const { workspace, calls, finished } = await open(dataDir, async (input, index) => {
+    input.onEvent({ type: 'native_session', sessionId: nativeId, home: dataDir });
+    if (index === 2) throw Object.assign(new Error('This Codex chat has an active writer.'), { code: 'CODEX_ACTIVE_WRITER_BEFORE_TURN' });
+    input.onEvent({ type: 'native_turn_started', sessionId: nativeId, turnId: 'turn-' + index });
+    const text = 'Reply ' + index;
+    const createdAt = new Date().toISOString();
+    nativeMessages.push({ role: 'user', text: input.prompt, createdAt }, { role: 'assistant', text, createdAt });
+    return { text };
+  }, undefined, catalog, options);
+  const id = workspace.sendMessage({ id: null, text: 'Review the edit', lead }).activeConversationId;
+  await finished(id);
+  const chat = workspace.exportData({ id }).conversation;
+  const cutoff = chat.messages.at(-1).id;
+  workspace.sendMessage({ id, text: 'Second request' });
+  await finished(id);
+  const rejected = chat.runs.at(-1);
+  assert.equal(rejected.providerErrorCode, 'CODEX_ACTIVE_WRITER_BEFORE_TURN');
+  assert.equal(rejected.nativeSession.turnId, undefined);
+  assert.equal(chat.nativeSessions.codex.lastMessageId, cutoff);
+  workspace.editMessage({ id, messageId: chat.messages.at(-1).id, text: 'Revised second request' });
+  await finished(id);
+  assert.deepEqual(calls.map(call => call.nativeSession.id), [undefined, nativeId, nativeId]);
+  assert.equal(calls[2].prompt, 'Revised second request');
+  assert.equal(chat.nativeSessions.codex.id, nativeId);
+  assert.equal(chat.runs.at(-1).nativeSession.turnId, 'turn-3');
+  assert.equal(chat.messageVersions[0].editions[0].history.runs[0].id, rejected.id);
+  const revised = chat.messages.find(message => message.text === 'Revised second request');
+  workspace.selectMessageVersion({ id, messageId: revised.id, version: 1 });
+  await workspace.syncNativeConversation({ id, providerId: 'codex' });
+  assert.deepEqual(chat.messages.map(message => message.text), ['Review the edit', 'Reply 1', 'Second request']);
+  await workspace.close();
+});
+
+test('reopening repairs a split Codex retry, its title and stored workspace context without discarding replies', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const original = '8399f039-e90f-4a87-8894-a4a5e9ed054b';
+  const split = '4569f466-3638-41b4-9b42-e9c85bef8733';
+  const options = { getNativePreferences: () => ({ nativeSessions: true }),
+    providerImport: { linked: async () => ({ messages: [] }) } };
+  const { workspace, finished } = await open(dataDir, async (input, index) => {
+    input.onEvent({ type: 'native_session', sessionId: original, home: dataDir });
+    return { text: 'Reply ' + index };
+  }, undefined, catalog, options);
+  const firstText = 'Do you think posting YouTube shorts has a lot of potential?';
+  const id = workspace.sendMessage({ id: null, text: firstText, lead }).activeConversationId;
+  await finished(id);
+  assert.equal(workspace.exportData({ id }).conversation.title, 'Posting YouTube shorts');
+  workspace.sendMessage({ id, text: 'What about a second topic?' });
+  await finished(id);
+  await workspace.close();
+
+  const store = createSessionStore(dataDir);
+  const data = store.load();
+  const chat = data.conversations[0];
+  const [, firstReply, secondMessage, secondReply] = chat.messages;
+  const context = '# AGENTS.md instructions\n\n<INSTRUCTIONS>Workspace context.</INSTRUCTIONS>\n\n<environment_context>Fixture</environment_context>';
+  const row = { id: 'context-one', role: 'user', text: context, createdAt: firstReply.createdAt, nativeSource: { providerId: 'codex', id: original } };
+  chat.messages.splice(2, 0, row);
+  chat.messages.push({ ...row, id: 'context-two', nativeSource: { providerId: 'codex', id: split } });
+  chat.title = 'Do you think posting YouTube shorts has a';
+  chat.runs[1].nativeSession.id = split;
+  chat.nativeSessions.codex.id = split;
+  chat.messageVersions = [{ id: 'failed-edition', after: row.id, editions: [{ messageId: 'failed-edition', history: {
+    messages: [{ ...secondMessage, id: 'failed-edition', runId: 'failed-run' }],
+    runs: [{ id: 'failed-run', status: 'failed', error: 'This Codex chat has an active writer.', model: lead, agents: [], events: [] }],
+    nativeSessions: { codex: { id: original, lastMessageId: firstReply.id } },
+  } }, { messageId: secondMessage.id }] }];
+  store.save(data);
+
+  const reopened = await open(dataDir, async () => ({ text: 'Done.' }), undefined, catalog, options);
+  const repaired = reopened.workspace.exportData({ id }).conversation;
+  assert.equal(repaired.title, 'Posting YouTube shorts');
+  assert.equal(repaired.nativeSessions.codex.id, original);
+  assert.deepEqual(repaired.runs.map(run => run.nativeSession.id), [original, split]);
+  assert.equal(repaired.messageVersions[0].after, firstReply.id);
+  assert.deepEqual(repaired.messages.map(message => message.text), [firstText, firstReply.text, secondMessage.text, secondReply.text]);
+  reopened.workspace.sendMessage({ id, text: 'Please follow up.' });
+  await reopened.finished(id);
+  assert.equal(reopened.calls[0].nativeSession.id, original);
+  assert.match(reopened.calls[0].nativeSession.instructions, /Reply 2/);
+  assert.doesNotMatch(reopened.calls[0].nativeSession.instructions, /Workspace context/);
+  await reopened.workspace.close();
+});
+
 test('worker-report forks exclude unfinished parent work and worker edits replay only earlier direct messages', { timeout: 5000 }, async t => {
   const synthesis = gate();
   const { workspace, calls, until, finished } = await open(tempDir(t), async ({ sessionInfo }) => {
@@ -2032,6 +2326,55 @@ test('the first public text publishes immediately and later chunks still batch',
     await chunksSent.promise;
     assert.equal(afterFirst, 'First');
     assert.equal(afterSecond, 'First');
+  } finally {
+    complete.release();
+    await workspace.close();
+  }
+});
+
+test('stream updates publish only changed chats and follow the full-state revision', { timeout: 5000 }, async t => {
+  const started = gate();
+  const complete = gate();
+  const delivered = gate();
+  const streams = [];
+  const updates = [];
+  const capture = state => updates.push(structuredClone(state));
+  const { workspace } = await open(tempDir(t), async ({ onEvent }) => {
+    streams.push(onEvent);
+    if (streams.length === 2) started.release();
+    await complete.promise;
+    return { text: 'Complete reply' };
+  }, undefined, catalog, {
+    publish: capture,
+    publishProviderState: () => {},
+    publishConversationUpdates(update) {
+      capture(update);
+      if (update.conversations.some(chat => chat.runs.at(-1)?.agents.some(agent => agent.text === 'First chunk'))) delivered.release();
+    },
+  });
+  const untouched = workspace.createConversation().activeConversationId;
+  const first = workspace.createConversation().activeConversationId;
+  const second = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id: first, text: 'First run', lead, autoDelegate: false });
+  workspace.sendMessage({ id: second, text: 'Second run', lead, autoDelegate: false });
+  try {
+    await started.promise;
+    streams[0]({ type: 'text_delta', text: 'First' });
+    const immediate = updates.at(-1);
+    assert.equal(immediate.baseRevision, updates.at(-2).revision);
+    assert.ok(immediate.conversations.some(chat => chat.id === first));
+    assert.ok(!immediate.conversations.some(chat => chat.id === untouched));
+    streams[0]({ type: 'text_delta', text: ' chunk' });
+    streams[1]({ type: 'status', text: 'Second run is still working' });
+    await delivered.promise;
+    const batch = updates.at(-1);
+    assert.equal(batch.baseRevision, immediate.revision);
+    assert.ok(batch.revision > batch.baseRevision);
+    assert.deepEqual(batch.conversations.map(chat => chat.id).sort(), [first, second].sort());
+    assert.equal(batch.hasActiveAccessTurns, true);
+    workspace.createProject({ name: 'Publish project state' });
+    assert.equal(updates.at(-1).baseRevision, undefined);
+    assert.equal(updates.at(-1).conversations.length, 3);
   } finally {
     complete.release();
     await workspace.close();
@@ -2309,54 +2652,64 @@ test('structured questions wait after completed work, accept one answer, and kee
   await workspace.close();
 });
 
-test('live structured choices resume the same turn and can also be answered by steering', { timeout: 5000 }, async t => {
+test('a tool question finishes the linked provider turn before a selected answer starts a fresh turn', { timeout: 5000 }, async t => {
   const prompt = 'Can I stop the preview before applying the change?';
   const options = ['Stop the preview', 'Keep it running'];
-  const answers = [];
-  const { workspace, calls, until, finished } = await open(tempDir(t), async ({ requestQuestion, signal }, index) => {
-    if (index > 1) return { text: 'Checked.' };
-    answers.push(await requestQuestion({ prompt, options, recommended: 1 }, signal));
-    answers.push(await requestQuestion({ prompt: 'Which changes should I check?', options: ['All', 'Recent'] }, signal));
-    return { text: 'Continuing.' };
-  });
+  const nativeId = '8399f039-e90f-4a87-8894-a4a5e9ed054b';
+  const dataDir = tempDir(t);
+  let cleanedUp = false;
+  const { workspace, calls, finished } = await open(dataDir, async ({ requestQuestion, onEvent, signal }, index) => {
+    if (index > 1) {
+      assert.ok(cleanedUp);
+      return { text: 'Checked.' };
+    }
+    onEvent({ type: 'native_session', sessionId: nativeId, home: dataDir, grouped: true });
+    onEvent({ type: 'native_turn_started', sessionId: nativeId, turnId: 'question-turn' });
+    onEvent({ type: 'text_delta', text: 'I verified the independent changes.' });
+    onEvent({ type: 'usage', usage: { outputTokens: 42 } });
+    try {
+      await requestQuestion({ prompt, options, recommended: 1 }, signal);
+      signal.throwIfAborted();
+      return { text: 'Do not use this reply.' };
+    } finally { cleanedUp = true; }
+  }, undefined, catalog, { getNativePreferences: () => ({ nativeSessions: true }) });
   const id = workspace.createConversation().activeConversationId;
   workspace.sendMessage({ id, text: 'Apply the change.', lead, autoDelegate: false });
+  workspace.sendMessage({ id, text: 'Check the changed files next.', followUpMode: 'queue' });
+  await finished(id);
   const chat = workspace.exportData({ id }).conversation;
   const run = chat.runs[0];
-  await until(state => Boolean(state.conversations[0].runs[0].pendingQuestion));
-  const question = run.pendingQuestion;
+  const question = chat.messages.at(-1).question;
   assert.deepEqual(question, { id: question.id, agentId: 'lead', prompt, options, recommended: 1 });
-  assert.equal(run.status, 'running');
+  assert.equal(chat.messages.at(-1).text, 'I verified the independent changes.\n\n' + prompt);
+  assert.equal(run.status, 'waiting_for_input');
+  assert.equal(run.usage.outputTokens, 42);
+  assert.equal(run.pendingQuestion, undefined);
+  assert.equal(chat.nativeSessions.codex.lastMessageId, chat.messages[0].id);
+  assert.equal(chat.queuedMessages[0].text, 'Check the changed files next.');
+  assert.equal(calls.length, 1);
   assert.throws(() => workspace.answerQuestion({ id, runId: run.id, questionId: 'stale-question', text: options[0] }), /no longer needs/);
   const answered = workspace.answerQuestion({ id, runId: run.id, questionId: question.id, text: options[0] });
-  assert.equal(answered.followUpResult.mode, 'steer');
-  await until(() => Boolean(run.pendingQuestion && run.pendingQuestion.id !== question.id));
-  const secondQuestion = run.pendingQuestion;
-  const clientMessageId = '698fd1d4-cf92-42d6-a91c-abe4c657aa80';
-  const steered = workspace.sendMessage({ id, text: 'Only the two changed today.', followUpMode: 'steer', clientMessageId });
-  assert.equal(steered.followUpResult.mode, 'steer');
+  const reply = answered.conversations[0].messages.at(-1);
+  assert.equal(reply.followUpMode, undefined);
+  assert.equal(reply.inReplyToQuestion, prompt);
+  assert.equal(reply.text, options[0]);
+  assert.notEqual(reply.runId, run.id);
+  assert.throws(() => workspace.answerQuestion({ id, runId: run.id, text: options[1] }), /no longer needs/);
   await finished(id);
-  assert.equal(calls.length, 1);
-  assert.deepEqual(answers, [options[0], 'Only the two changed today.']);
-  assert.equal(run.pendingQuestion, undefined);
-  const steers = chat.messages.filter(message => message.followUpMode === 'steer');
-  assert.deepEqual(steers.map(message => [message.text, message.runId]), answers.map(answer => [answer, run.id]));
-  assert.equal(steers[1].id, clientMessageId);
-  assert.deepEqual(run.events.filter(event => event.type === 'user_steered').map(event => [event.questionId, event.messageId]),
-    [[question.id, steers[0].id], [secondQuestion.id, steers[1].id]]);
-  assert.throws(() => workspace.answerQuestion({ id, runId: run.id, questionId: secondQuestion.id, text: options[0] }), /no longer needs/);
-  workspace.sendMessage({ id, text: 'Keep those choices in mind.' });
-  await finished(id);
-  assert.match(calls[1].prompt, /"inReplyToQuestion":"Which changes should I check\?"/);
+  assert.equal(calls[1].nativeSession.id, nativeId);
+  assert.match(calls[1].nativeSession.instructions, /Can I stop the preview/);
+  assert.equal(calls[1].prompt, options[0]);
+  assert.equal(calls[2].prompt, 'Check the changed files next.');
   await workspace.close();
 });
 
-test('a sub-agent question is scoped to its lane and clears when its turn is stopped', { timeout: 5000 }, async t => {
-  const { workspace, until, finished } = await open(tempDir(t), async ({ requestQuestion, sessionInfo, signal }, index) => {
+test('typing an answer to a sub-agent question starts a fresh turn in that lane', { timeout: 5000 }, async t => {
+  const { workspace, calls, until, finished } = await open(tempDir(t), async ({ requestQuestion, sessionInfo, signal }, index) => {
     if (index === 1) return { text: 'Ready.' };
     assert.equal(sessionInfo.agentId, worker.id);
-    await requestQuestion({ prompt: 'Which preview?', options: ['First', 'Second'] }, signal);
-    throw new Error('The canceled question must not receive an answer.');
+    if (index === 2) await requestQuestion({ prompt: 'Which preview?', options: ['First', 'Second'] }, signal);
+    return { text: 'Looked at the preview.' };
   });
   const id = workspace.createConversation().activeConversationId;
   workspace.sendMessage({ id, text: 'Prepare this yourself. Do not use sub-agents.', lead, workers: [worker], autoDelegate: false });
@@ -2365,16 +2718,48 @@ test('a sub-agent question is scoped to its lane and clears when its turn is sto
   const chat = workspace.exportData({ id }).conversation;
   const [lane] = chat.agentChats;
   const run = lane.runs.at(-1);
-  await until(() => Boolean(run.pendingQuestion));
-  const questionId = run.pendingQuestion.id;
+  await until(() => Boolean(run.finishedAt));
+  const questionId = lane.messages.at(-1).question.id;
   const request = { id, runId: run.id, questionId, text: 'First' };
   assert.throws(() => workspace.answerQuestion(request), /no longer needs/);
-  workspace.cancelRun({ id, runId: run.id });
-  await until(() => Boolean(run.finishedAt));
-  assert.equal(run.status, 'cancelled');
-  assert.equal(run.pendingQuestion, undefined);
+  assert.equal(run.status, 'waiting_for_input');
+  const sent = workspace.sendAgentMessage({ id, agentId: worker.id, text: 'Use the second preview.', followUpMode: 'steer' });
+  assert.equal(sent.followUpResult, undefined);
   assert.throws(() => workspace.answerQuestion({ ...request, agentId: worker.id }), /no longer needs/);
-  assert.deepEqual(lane.messages.filter(message => message.followUpMode === 'steer'), []);
+  await until(() => Boolean(lane.runs.at(-1).finishedAt));
+  assert.equal(chat.runs.length, 1);
+  assert.equal(lane.runs.length, 2);
+  assert.match(calls[2].prompt, /Which preview/);
+  assert.match(calls[2].prompt, /Use the second preview/);
+  assert.equal(lane.messages.at(-2).inReplyToQuestion, 'Which preview?');
+  await workspace.close();
+});
+
+test('an unanswered question saved by an interrupted turn is recovered as a completed question', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const at = '2025-03-19T09:00:00.000Z';
+  const question = { id: 'choice', agentId: 'lead', prompt: 'Which preview?', options: ['First', 'Second'], recommended: 0 };
+  createSessionStore(dataDir).save({ version: 1, projects: [], activeConversationId: 'chat', conversations: [{
+    id: 'chat', title: 'Preview', settings: { lead, workers: [] },
+    messages: [{ id: 'user', role: 'user', text: 'Check the preview.', createdAt: at, runId: 'run' }],
+    queuedMessages: [{ id: 'queued', text: 'Check the logs too.', createdAt: at, afterRunId: 'run' }],
+    runs: [{ id: 'run', status: 'running', createdAt: at, model: lead, pendingQuestion: question, usage: {},
+      agents: [{ id: 'lead', role: 'lead', status: 'running', text: 'I found two previews.' }],
+      events: [{ type: 'user_question', agentId: 'lead', question, at }] }],
+  }] });
+  const { workspace, calls, finished } = await open(dataDir, async () => ({ text: 'Checked.' }));
+  const chat = workspace.exportData({ id: 'chat' }).conversation;
+  assert.equal(chat.runs[0].status, 'waiting_for_input');
+  assert.equal(chat.runs[0].finishedAt, at);
+  assert.equal(chat.runs[0].agents[0].status, 'waiting_for_input');
+  assert.deepEqual(chat.messages.at(-1).question, question);
+  assert.equal(chat.messages.at(-1).text, 'I found two previews.\n\nWhich preview?');
+  assert.equal(calls.length, 0);
+  workspace.answerQuestion({ id: 'chat', runId: 'run', text: 'First' });
+  await finished('chat');
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].prompt, /Which preview/);
+  assert.equal(chat.queuedMessages[0].text, 'Check the logs too.');
   await workspace.close();
 });
 
@@ -2640,6 +3025,81 @@ test('graceful quit and restart from an interrupted checkpoint preserve partial 
     assert.equal(reopened.calls.length, 0);
     await reopened.workspace.close();
   }
+});
+
+test('an opted-in usage limit sends one Continue after its reset plus one minute, including after reopening', { timeout: 5000 }, async t => {
+  const start = Date.UTC(2030, 0, 1, 12);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+  const dataDir = tempDir(t);
+  const resetAt = new Date(start + 120_000).toISOString();
+  const first = await open(dataDir, () => {
+    throw Object.assign(new Error('You’ve hit your usage limit.'), { usageLimit: { resetAt } });
+  });
+  const id = first.workspace.createConversation().activeConversationId;
+  first.workspace.sendMessage({ id, text: 'Finish the review', lead, autoDelegate: false });
+  await first.finished(id);
+  const run = first.workspace.getState().conversations[0].runs[0];
+  assert.deepEqual(run.usageLimit, { resetAt });
+  assert.equal(run.error, 'You’ve hit your usage limit.');
+  first.workspace.setUsageLimitAutoContinue({ id, runId: run.id, enabled: true });
+  assert.equal(createSessionStore(dataDir).load().conversations[0].runs[0].usageLimit.autoContinue, true);
+  await first.workspace.close();
+
+  t.mock.timers.tick(120_000);
+  const next = await open(dataDir, () => ({ text: 'Review complete.' }));
+  t.mock.timers.tick(59_999);
+  assert.equal(next.calls.length, 0);
+  t.mock.timers.tick(1);
+  await next.until(state => state.conversations[0].runs[1]?.status === 'completed');
+  const chat = next.workspace.getState().conversations[0];
+  assert.deepEqual(chat.messages.filter(message => message.role === 'user').map(message => message.text), ['Finish the review', 'Continue.']);
+  assert.equal(chat.runs[0].usageLimit.continuationMessageId, chat.messages.find(message => message.text === 'Continue.').id);
+  assert.equal(chat.runs[0].usageLimit.autoContinue, false);
+  assert.equal(next.calls.length, 1);
+  assert.throws(() => next.workspace.continueUsageLimitedTurn({ id, runId: run.id }), /no longer/);
+  await next.workspace.close();
+});
+
+test('manual usage-limit continuation works in a worker chat when no reset is known', { timeout: 5000 }, async t => {
+  const { workspace, calls, until } = await open(tempDir(t), (_, number) => {
+    if (number === 1) throw new Error('You’ve hit your usage limit.');
+    return { text: 'Worker continued.' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.updateSettings({ id, workers: [worker] });
+  const lane = () => workspace.getState().conversations[0].agentChats[0];
+  workspace.sendAgentMessage({ id, agentId: worker.id, text: 'Check these notes' });
+  await until(() => lane().runs[0].status === 'failed');
+  const request = { id, agentId: worker.id, runId: lane().runs[0].id };
+  assert.throws(() => workspace.setUsageLimitAutoContinue({ ...request, enabled: true }), /reported reset time/);
+  workspace.continueUsageLimitedTurn(request);
+  await until(() => lane().runs[1]?.status === 'completed');
+  assert.equal(calls[1].provider, worker.provider);
+  assert.deepEqual(lane().messages.map(message => message.text), ['Check these notes', 'Continue.', 'Worker continued.']);
+  assert.throws(() => workspace.continueUsageLimitedTurn(request), /no longer/);
+  await workspace.close();
+});
+
+test('unchecking a scheduled continuation prevents it from sending and leaves manual Continue available', { timeout: 5000 }, async t => {
+  const start = Date.UTC(2030, 0, 1, 12);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+  const resetAt = new Date(start + 60_000).toISOString();
+  const { workspace, calls, finished } = await open(tempDir(t), (_, number) => {
+    if (number === 1) throw Object.assign(new Error('You’ve hit your usage limit.'), { usageLimit: { resetAt } });
+    return { text: 'Done.' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Review this', lead });
+  await finished(id);
+  const runId = workspace.getState().conversations[0].runs[0].id;
+  workspace.setUsageLimitAutoContinue({ id, runId, enabled: true });
+  workspace.setUsageLimitAutoContinue({ id, runId, enabled: false });
+  t.mock.timers.tick(120_001);
+  assert.equal(calls.length, 1);
+  workspace.continueUsageLimitedTurn({ id, runId });
+  await finished(id);
+  assert.equal(calls.length, 2);
+  await workspace.close();
 });
 
 test('quota windows publish before slow providers finish and retain the last valid reading on timeout', async t => {

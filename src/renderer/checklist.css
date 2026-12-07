@@ -22,13 +22,26 @@
   place-content: center;
   color: var(--ink);
 }
-.response-checklist [data-status="in_progress"] .checklist-state::after {
-  content: "";
-  width: 2px;
-  height: 2px;
+.checklist-progress { margin-inline-start: 8px; color: var(--ink); }
+.checklist-dots { display: inline-flex; align-items: center; gap: .75px; vertical-align: middle; }
+.checklist-dots > span {
+  width: 2.5px;
+  height: 2.5px;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: -3px 0 currentColor, 3px 0 currentColor;
+}
+.checklist-progress .checklist-dots { gap: 2px; }
+.checklist-progress .checklist-dots > span { width: 3px; height: 3px; }
+@media (prefers-reduced-motion: no-preference) {
+  .response-checklist[data-live] .checklist-dots > span {
+    animation: checklist-dot-lift 1s ease-in-out var(--checklist-dot-phase) infinite;
+  }
+  .response-checklist[data-live] .checklist-dots > span:nth-child(2) { animation-delay: calc(var(--checklist-dot-phase) + 110ms); }
+  .response-checklist[data-live] .checklist-dots > span:nth-child(3) { animation-delay: calc(var(--checklist-dot-phase) + 220ms); }
+}
+@keyframes checklist-dot-lift {
+  0%, 44%, 100% { transform: translateY(0); }
+  22% { transform: translateY(-2px); }
 }
 .response-checklist [data-status="completed"] .checklist-state {
   display: grid;

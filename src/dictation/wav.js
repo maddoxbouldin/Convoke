@@ -5,10 +5,39 @@ const { isUint8Array } = require('node:util/types');
 const rate = 16000;
 const byteRate = rate * 2;
 const maxAudioBytes = byteRate * 300;
+const quietFrameBytes = byteRate / 50;
+const longPauseBytes = byteRate;
+const pausePaddingBytes = byteRate * .375;
+const quietPeak = 16;
+
+function pauseCuts(samples) {
+  if (samples.length <= longPauseBytes) return [];
+  const cuts = [];
+  let quietStart = 0;
+  let audibleFrame = false;
+  function removeMiddle(end) {
+    if (end - quietStart > longPauseBytes) {
+      cuts.push({ start: quietStart + pausePaddingBytes, end: end - pausePaddingBytes });
+    }
+  }
+  for (let start = 0; start < samples.length; start += quietFrameBytes) {
+    const end = Math.min(start + quietFrameBytes, samples.length);
+    let offset = start;
+    while (offset < end && Math.abs(samples.readInt16LE(offset)) <= quietPeak) offset += 2;
+    if (offset === end) continue;
+    audibleFrame = true;
+    removeMiddle(start);
+    quietStart = end;
+  }
+  // Preserve extremely quiet recordings when there is no clear signal to distinguish from a pause.
+  if (!audibleFrame) return [];
+  removeMiddle(samples.length);
+  return cuts;
+}
 
 // Parse RIFF chunks and forward a canonical header plus PCM samples. Ancillary
 // metadata from the microphone library never reaches the native decoder.
-function readWav(wav) {
+function readWav(wav, { trimSilence = false } = {}) {
   if (!isUint8Array(wav) || wav.byteLength < 44 || wav.byteLength > maxAudioBytes + 65536) {
     throw new Error('Send a PCM WAV recording of up to five minutes.');
   }
@@ -41,7 +70,9 @@ function readWav(wav) {
   let audible = false;
   for (let i = 0; i < samples.length && !audible; i += 2) audible = Math.abs(samples.readInt16LE(i)) > 8;
   if (!audible) return { bytes: null, seconds: 0 };
-  const bytes = Buffer.allocUnsafe(44 + samples.length);
+  const cuts = trimSilence ? pauseCuts(samples) : [];
+  const sampleBytes = samples.length - cuts.reduce((removed, cut) => removed + cut.end - cut.start, 0);
+  const bytes = Buffer.allocUnsafe(44 + sampleBytes);
   bytes.write('RIFF', 0);
   bytes.writeUInt32LE(bytes.length - 8, 4);
   bytes.write('WAVEfmt ', 8);
@@ -53,9 +84,15 @@ function readWav(wav) {
   bytes.writeUInt16LE(2, 32);
   bytes.writeUInt16LE(16, 34);
   bytes.write('data', 36);
-  bytes.writeUInt32LE(samples.length, 40);
-  samples.copy(bytes, 44);
-  return { bytes, seconds: samples.length / byteRate };
+  bytes.writeUInt32LE(sampleBytes, 40);
+  let outputOffset = 44;
+  let inputOffset = 0;
+  for (const cut of cuts) {
+    outputOffset += samples.copy(bytes, outputOffset, inputOffset, cut.start);
+    inputOffset = cut.end;
+  }
+  samples.copy(bytes, outputOffset, inputOffset);
+  return { bytes, seconds: sampleBytes / byteRate };
 }
 
 module.exports = { readWav };

@@ -3,7 +3,7 @@
 const questionToolName = 'ask_user_question';
 const questionTool = {
   type: 'function', name: questionToolName,
-  description: 'Ask the user one question when all remaining work depends on the answer. Include two or three distinct choices and the zero-based index of your recommendation. Convoke also offers a custom answer. This call waits for the user and returns the answer in this turn.',
+  description: 'End this turn and ask one question when all remaining work depends on the answer. Include two or three distinct choices and the zero-based index of your recommendation. Convoke also offers a custom answer. The answer starts a new turn.',
   inputSchema: { type: 'object', properties: {
     question: { type: 'string', minLength: 1, maxLength: 1500 },
     options: { type: 'array', minItems: 2, maxItems: 3, items: { type: 'string', minLength: 1, maxLength: 160 } },
@@ -36,9 +36,9 @@ function withUserQuestionTool(mcp, requestQuestion, signal) {
       if (!question?.options) throw new Error('Enter a question and two or three distinct answer choices.');
       const active = AbortSignal.any([signal, callSignal].filter(Boolean));
       active.throwIfAborted();
-      const answer = await requestQuestion(question, active);
+      await requestQuestion(question, active);
       active.throwIfAborted();
-      return JSON.stringify({ answer });
+      return JSON.stringify({ status: 'waiting_for_input' });
     },
   };
 }

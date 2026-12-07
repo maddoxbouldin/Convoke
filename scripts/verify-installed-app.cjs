@@ -5,6 +5,42 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
+function checkWorkspace(webSocketUrl) {
+  return new Promise(resolve => {
+    const socket = new WebSocket(webSocketUrl);
+    const timer = setTimeout(() => finish(null), 2500);
+
+    function finish(status) {
+      clearTimeout(timer);
+      socket.close();
+      resolve(status);
+    }
+
+    socket.addEventListener('open', () => {
+      socket.send(JSON.stringify({
+        id: 1,
+        method: 'Runtime.evaluate',
+        params: {
+          returnByValue: true,
+          expression: `(() => {
+            const app = document.getElementById('app');
+            const composer = document.getElementById('prompt');
+            const retry = document.getElementById('startup-retry');
+            if (retry && !retry.hidden) return 'failed';
+            return app && !app.inert && !document.documentElement.hasAttribute('data-startup') &&
+              composer && !composer.disabled && composer.getClientRects().length ? 'ready' : 'loading';
+          })()`,
+        },
+      }));
+    }, { once: true });
+    socket.addEventListener('error', () => finish(null), { once: true });
+    socket.addEventListener('message', event => {
+      const response = JSON.parse(event.data);
+      if (response.id === 1) finish(response.result?.result?.value);
+    });
+  });
+}
+
 async function verifyInstalledApp(executable) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-install-check-'));
   const activePort = path.join(dataDir, 'Chromium', 'DevToolsActivePort');
@@ -28,16 +64,21 @@ async function verifyInstalledApp(executable) {
         const [port] = (await fs.readFile(activePort, 'utf8')).split(/\r?\n/);
         const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) });
         const targets = await response.json();
-        if (targets.some(target => target.title === 'Convoke' && target.url.endsWith('/renderer/index.html'))) {
-          console.log('The installed Convoke window loaded.');
-          return;
+        const target = targets.find(target => target.title === 'Convoke' && target.url.split('?')[0].endsWith('/renderer/index.html'));
+        if (target?.webSocketDebuggerUrl) {
+          const status = await checkWorkspace(target.webSocketDebuggerUrl);
+          if (status === 'failed') throw new Error('The installed Convoke app showed a workspace startup error.');
+          if (status === 'ready') {
+            console.log('The installed Convoke workspace opened and the composer is ready.');
+            return;
+          }
         }
       } catch (error) {
         if (error.code !== 'ENOENT' && !['TimeoutError', 'TypeError'].includes(error.name)) throw error;
       }
       await delay(300);
     }
-    throw new Error('The installed Convoke window did not load within 60 seconds.');
+    throw new Error('The installed Convoke workspace did not become interactive within 60 seconds.');
   } finally {
     const stopped = exited.then(() => true, () => true);
     child.kill();

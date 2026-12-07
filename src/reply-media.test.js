@@ -127,3 +127,35 @@ test('reply media supports protected byte-range GET and HEAD requests', async t 
   assert.equal((await media.serve(new Request(url + '?extra=1'))).status, 404);
   assert.equal((await media.serve(new Request('convoke-media://file/unknown'))).status, 404);
 });
+
+test('a run in a repository subfolder can preview an absolute GIF elsewhere in that worktree', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const repo = path.join(dataDir, 'repo');
+  const cwd = path.join(repo, 'Source');
+  const output = path.join(repo, 'Saved');
+  const outside = path.join(dataDir, 'outside');
+  await Promise.all([cwd, output, outside, path.join(repo, '.git')].map(folder => fs.mkdir(folder, { recursive: true })));
+  const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const image = path.join(output, 'two storey.gif');
+  const other = path.join(outside, 'outside.gif');
+  const escaped = path.join(repo, 'linked', 'outside.gif');
+  await Promise.all([image, other, path.join(cwd, 'frame.gif')].map(file => fs.writeFile(file, bytes)));
+  await fs.symlink(outside, path.join(repo, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const target = pathToFileURL(image).href;
+  const references = [target, 'frame.gif', '../Saved/two storey.gif', pathToFileURL(other).href, pathToFileURL(escaped).href];
+  const store = createSessionStore(dataDir);
+  store.save({ ...store.load(), conversations: [{ id: 'chat', messages: [], runs: [{
+    id: 'run', status: 'completed', agents: [{ id: 'lead', role: 'lead', text: references.map(ref => `[Preview](<${ref}>)`).join('\n') }],
+    events: [{ type: 'provider_call_started', agentId: 'lead', phase: 'direct', cwd }],
+  }] }] });
+  const workspace = createWorkspace({ store, dataDir });
+  const media = createReplyMedia({ directory: workspace.replyMediaDirectory });
+  const request = reference => media.resolve({ id: 'chat', runId: 'run', agentId: 'lead', reference });
+
+  const gif = await request(target);
+  assert.equal(gif?.mime, 'image/gif');
+  assert.deepEqual(Buffer.from(await (await media.serve(new Request(gif.url))).arrayBuffer()), bytes);
+  assert.equal((await request('frame.gif'))?.name, 'frame.gif');
+  for (const reference of references.slice(2)) assert.equal(await request(reference), null);
+  await workspace.close();
+});

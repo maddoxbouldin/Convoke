@@ -15,6 +15,7 @@ function server() {
   const originalCwd = require('node:path').join(process.cwd(), 'existing-project');
   const { id, mode, sdkClient, sdkTransport } = require('./mode.json');
   let bridge;
+  let accountReads = 0;
   const send = object => console.log(JSON.stringify(object));
   const emit = (method, params) => send({ method, params: { threadId: id, turnId: 'turn', ...params } });
   require('node:readline').createInterface({ input: process.stdin }).on('line', async line => {
@@ -26,7 +27,13 @@ function server() {
     const permissions = { approvalPolicy: 'never', sandbox: { type: 'readOnly' }, model: 'codex-model' };
     if (msg.method === 'initialize') return reply({ codexHome: process.cwd() });
     if (msg.method === 'initialized') return;
-    if (msg.method === 'account/read') return reply({ account: { type: 'chatgpt' } });
+    if (msg.method === 'account/read') {
+      accountReads++;
+      if (mode === 'routing-timeout' || (mode === 'routing-retry' && accountReads === 1)) {
+        return error('workspace routing discovery timed out');
+      }
+      return reply({ account: { type: 'chatgpt' } });
+    }
     if (msg.method === 'config/read') return reply({ config: {
       mcp_servers: { [msg.params.cwd === originalCwd ? 'projectTool' : 'other']: { enabled: true } },
     } });
@@ -113,6 +120,9 @@ test('Codex creates, groups, and names new durable sessions with the exact user 
   const f = await setup(t, 'start', { group: true, title: 'A chat', instructions: 'Convoke context.', messageId: 'message-id' });
   assert.equal((await f.invoke()).text, 'Answer');
   assert.deepEqual(f.events.find(e => e.type === 'native_session'), { type: 'native_session', sessionId: id, grouped: true, home: f.cwd });
+  assert.deepEqual(f.events.filter(e => e.type.startsWith('native_')).map(e => [e.type, e.sessionId, e.turnId]), [
+    ['native_session', id, undefined], ['native_turn_started', id, 'turn'],
+  ]);
   const requests = await f.requests();
   const get = method => requests.find(r => r.method === method).params;
   assert.deepEqual(get('project/create').roots, []);
@@ -126,6 +136,27 @@ test('Codex creates, groups, and names new durable sessions with the exact user 
   assert.equal(get('thread/name/set').name, 'A chat');
   assert.equal(get('turn/start').clientUserMessageId, 'message-id');
   assert.equal(get('turn/start').input[0].text, 'Current message');
+});
+
+test('Codex retries workspace routing once before starting a single turn', async t => {
+  const f = await setup(t, 'routing-retry', { id });
+  assert.equal((await f.invoke()).text, 'Answer');
+  const requests = await f.requests();
+  assert.deepEqual(requests.filter(r => r.method === 'account/read').map(r => r.params), [
+    { refreshToken: false }, { refreshToken: false },
+  ]);
+  assert.equal(requests.filter(r => r.method === 'thread/resume').length, 1);
+  const turns = requests.filter(r => r.method === 'turn/start');
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].params.input[0].text, 'Current message');
+});
+
+test('Codex reports a repeated workspace routing timeout before touching the thread', async t => {
+  const f = await setup(t, 'routing-timeout', { id });
+  await assert.rejects(f.invoke, /Codex timed out connecting to your ChatGPT workspace/);
+  const requests = await f.requests();
+  assert.equal(requests.filter(r => r.method === 'account/read').length, 2);
+  assert.ok(!requests.some(r => /^(thread|turn)\//.test(r.method)));
 });
 
 test('Codex explains and routes approved host writes while its own sandbox stays read-only', async t => {
@@ -247,11 +278,13 @@ test('linked Codex ownership conflicts explain the retained writer without start
       assert.match(error.message, /background while it is idle/);
       assert.match(error.message, /quit that client and retry in Convoke/);
       assert.match(error.cause.message, /already has an active writer/);
+      assert.equal(error.code, 'CODEX_ACTIVE_WRITER_BEFORE_TURN');
       return true;
     });
     const requests = await fixture.requests();
     const expectedStarts = mode === 'writer-start' ? 1 : 0;
     assert.equal(requests.filter(request => request.method === 'turn/start').length, expectedStarts);
+    assert.equal(fixture.events.some(event => event.type === 'native_turn_started'), false);
     assert.ok(!requests.some(request => ['thread/start', 'thread/fork', 'thread/archive'].includes(request.method)));
   }
 });

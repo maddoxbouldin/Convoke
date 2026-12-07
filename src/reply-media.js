@@ -73,7 +73,7 @@ function createReplyMedia({ directory }) {
     const format = formats[path.extname(requested).toLowerCase()];
     if (!format) return null;
     try {
-      const root = await directory({ ...turn, reference });
+      const root = await directory({ ...turn, reference, absolutePath: path.isAbsolute(requested) });
       if (!root) return null;
       const media = await open(root, requested, format);
       if (!media) return null;

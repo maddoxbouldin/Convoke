@@ -11,7 +11,7 @@
     return node;
   }
 
-  function render({ question, onAnswer, onError, showPrompt = false }) {
+  function render({ question, onAnswer, onError }) {
     if (!question?.options?.length) return null;
 
     const section = document.createElement('section');
@@ -80,11 +80,6 @@
 
     choices.append(...options, other);
     form.append(input, send);
-    if (showPrompt && question.prompt) {
-      const prompt = document.createElement('p');
-      prompt.textContent = question.prompt;
-      section.append(prompt);
-    }
     section.append(choices, form);
     refresh();
     return section;

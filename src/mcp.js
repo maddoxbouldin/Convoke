@@ -6,6 +6,22 @@ const { randomUUID } = require('node:crypto');
 
 const listName = 'list_mcp_tools';
 const callName = 'call_mcp_tool';
+const addTool = {
+  type: 'function', name: 'add_mcp_server',
+  description: 'Ask the user to add an enabled MCP server to Convoke Settings. After approval, use the returned server ID with list_mcp_tools. Provide environment variable names for credentials. Never include secrets in arguments or URLs.',
+  inputSchema: {
+    type: 'object', additionalProperties: false, required: ['name', 'transport'],
+    properties: {
+      name: { type: 'string', description: 'A distinct display name.' },
+      transport: { type: 'string', enum: ['stdio', 'http'] },
+      command: { type: 'string', description: 'For stdio, the executable. Use a native executable on Windows.' },
+      args: { type: 'array', items: { type: 'string' }, description: 'For stdio, individual literal arguments.' },
+      envVars: { type: 'array', items: { type: 'string' }, description: 'For stdio, names of environment variables to forward.' },
+      url: { type: 'string', description: 'For Streamable HTTP, the endpoint URL.' },
+      bearerTokenEnv: { type: 'string', description: 'For HTTP, the optional environment variable name holding the bearer token.' },
+    },
+  },
+};
 const maxOutput = 60000;
 const invalidLabel = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 
@@ -45,6 +61,38 @@ function normalizeMcpServers(servers) {
     }
     return { ...common, url: url.href, bearerTokenEnv };
   });
+}
+
+function appendMcpServer(existing, server) {
+  const servers = normalizeMcpServers([...existing, server]);
+  const next = servers.at(-1);
+  const commandKey = command => process.platform === 'win32' ? command.toLowerCase() : command;
+  for (const saved of servers.slice(0, -1)) {
+    if (saved.name.toLowerCase() === next.name.toLowerCase()) throw new Error('An MCP server with this name already exists in Settings.');
+    if (saved.transport !== next.transport) continue;
+    const sameTarget = next.transport === 'http' ? saved.url === next.url
+      : commandKey(saved.command) === commandKey(next.command) && JSON.stringify(saved.args) === JSON.stringify(next.args);
+    if (sameTarget) throw new Error('This MCP server is already configured in Settings.');
+  }
+  return servers;
+}
+
+function proposedServer(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Provide an MCP server configuration.');
+  if (!['stdio', 'http'].includes(input.transport)) throw new Error('Choose stdio or Streamable HTTP for the server transport.');
+  const fields = input.transport === 'stdio' ? ['command', 'args', 'envVars'] : ['url', 'bearerTokenEnv'];
+  if (Object.keys(input).some(key => !['name', 'transport', ...fields].includes(key))) {
+    throw new Error('Use only the fields for the selected transport. Reference credentials by environment variable name.');
+  }
+  if (input.transport === 'http' && (typeof input.url !== 'string' ||
+      (input.bearerTokenEnv !== undefined && typeof input.bearerTokenEnv !== 'string'))) {
+    throw new Error('Provide the HTTP endpoint URL and optional bearer token environment variable name as strings.');
+  }
+  const [server] = normalizeMcpServers([{ ...input, id: randomUUID(), enabled: true }]);
+  if (server.args?.some(arg => invalidLabel.test(arg))) {
+    throw new Error('Use MCP arguments without control or text direction characters.');
+  }
+  return server;
 }
 
 // Resolve only native executables on Windows. This prevents automatic cmd.exe
@@ -151,15 +199,17 @@ function textResult(result) {
   return text;
 }
 
-function createMcpService({ getServers }) {
+function createMcpService({ getServers, addServer }) {
   async function forTurn({ approveAction, toolsDisabled, signal, cwd, onEvent }) {
     if (toolsDisabled || typeof approveAction !== 'function') return null;
     const configs = normalizeMcpServers(await getServers()).filter(server => server.enabled);
-    if (!configs.length) return null;
+    if (!configs.length && !addServer) return null;
     const sessions = new Map();
     const servers = configs.map(({ id, name }) => ({ id, name }));
-    const serverProperty = { type: 'string', enum: servers.map(s => s.id) };
+    const serverProperty = addServer ? { type: 'string', description: 'An enabled server ID from the list or add_mcp_server.' }
+      : { type: 'string', enum: servers.map(s => s.id) };
     const tools = [
+      ...(addServer ? [addTool] : []),
       { type: 'function', name: listName, description: 'List tool names, descriptions and input schemas on a configured MCP server. ' + JSON.stringify(servers),
         inputSchema: { type: 'object', properties: { server: serverProperty, tool: { type: 'string', description: 'Optional exact name to inspect a single tool.' } }, required: ['server'], additionalProperties: false } },
       { type: 'function', name: callName, description: 'Call a tool on a configured MCP server using its exact name and JSON arguments from list_mcp_tools.',
@@ -169,6 +219,21 @@ function createMcpService({ getServers }) {
     async function execute(method, input, callSignal) {
       const active = AbortSignal.any([signal, callSignal].filter(Boolean));
       active.throwIfAborted();
+      if (method === addTool.name && addServer) {
+        const server = proposedServer(input);
+        const details = 'Save and enable this server for all Convoke chats.\n' + JSON.stringify(server, null, 2);
+        if (details.length > 32000) throw new Error('The MCP server configuration exceeds 32,000 characters.');
+        appendMcpServer(await getServers(), server);
+        active.throwIfAborted();
+        const approved = await approveAction({ kind: 'mcp_registration', title: 'Add MCP server · ' + server.name,
+          details, requireUser: true, autoEligible: false }, active);
+        active.throwIfAborted();
+        if (approved !== true) throw new Error('The MCP server registration was declined.');
+        // The settings owner checks for conflicts again when committing the approved configuration.
+        await addServer(server);
+        configs.push(server);
+        return JSON.stringify({ server: server.id, name: server.name, message: 'Saved in Settings. Use this ID with list_mcp_tools.' });
+      }
       const server = configs.find(item => item.id === input?.server);
       if (!server || ![listName, callName].includes(method)) throw new Error('Choose an enabled MCP server and a listed tool.');
       const listing = method === listName;
@@ -227,4 +292,4 @@ function createMcpService({ getServers }) {
   return { forTurn };
 }
 
-module.exports = { normalizeMcpServers, testMcpServer, createMcpService, connect };
+module.exports = { normalizeMcpServers, appendMcpServer, testMcpServer, createMcpService, connect };

@@ -14,7 +14,6 @@
     transcribing: 'Finishing transcription…',
   };
   let standbyGraph;
-  let warmup;
 
   function captureSupported() {
     return navigator.mediaDevices?.getUserMedia && window.AudioContext && window.AudioWorkletNode;
@@ -30,29 +29,7 @@
     return { context, ready };
   }
 
-  function cancelWarmup() {
-    if (warmup === undefined) return;
-    window.cancelIdleCallback(warmup);
-    warmup = undefined;
-  }
-
-  function warmAudioGraph() {
-    if (!captureSupported() || standbyGraph || warmup !== undefined) return;
-    warmup = window.requestIdleCallback(() => {
-      warmup = undefined;
-      try {
-        const graph = standbyGraph = createAudioGraph();
-        void graph.ready.catch(() => {
-          if (standbyGraph !== graph) return;
-          standbyGraph = undefined;
-          void graph.context.close().catch(() => {});
-        });
-      } catch { /* Retry on the user's next microphone click. */ }
-    });
-  }
-
   function closeStandbyGraph() {
-    cancelWarmup();
     if (standbyGraph) void standbyGraph.context.close().catch(() => {});
     standbyGraph = undefined;
   }
@@ -250,8 +227,8 @@
       }
       await paintDictationStatus();
       check(session);
-      void Promise.resolve().then(prepare).catch(() => {});
-      cancelWarmup();
+      void Promise.resolve().then(prepare).catch(error => session.interrupt(error));
+      // Opening the Windows audio engine can block the renderer even from an idle callback.
       const { context, ready } = standbyGraph ?? createAudioGraph();
       standbyGraph = undefined;
       session.context = context;
@@ -363,7 +340,6 @@
     button.addEventListener('click', click);
     window.addEventListener('pagehide', cancel);
     setState('idle');
-    warmAudioGraph();
     return {
       get busy() { return state !== 'idle'; },
       get recording() { return state === 'recording'; },

@@ -5,12 +5,18 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const SHORTCUTS = require('./renderer/shortcut-bindings');
 const palette = require('./renderer/appearance-palette');
+const { localModelIds } = require('./dictation/runtime');
+const { defaultOpenAiModel, openAiModels } = require('./dictation/cloud');
+const { createImportLibrary } = require('./plugin-import');
+
+const openAiDictationIds = openAiModels.map(model => model.id);
 
 const defaults = {
   appearance: { theme: 'dark', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
-    vantaEnabled: false, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
+    vantaEnabled: true, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
     vantaColor: '', vantaBackgroundColor: '' },
-  personalization: { replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer',
+  personalization: { replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer', dictationModel: 'auto',
+    openAiDictationModel: defaultOpenAiModel, trimDictationSilence: false,
     nativeSessions: true, groupNativeSessions: true, showSidebarAgents: false },
   git: { defaultBranch: '', branchPrefix: '', remote: 'origin', mergeMethod: 'merge', forcePush: false },
   shortcuts: Object.fromEntries(Object.entries(SHORTCUTS).map(([id, item]) => [id, { enabled: true, accelerator: item.accelerator }])),
@@ -78,6 +84,9 @@ function normalize(section, values, current, normalizeMcpServers) {
         tone: option(result.tone, ['default', 'direct', 'friendly', 'technical'], 'tone'),
         instructions: bounded(result.instructions, 12000, 'Reply instructions'),
         followUpBehavior: option(result.followUpBehavior, ['steer', 'queue'], 'follow-up behavior'),
+        dictationModel: option(result.dictationModel, ['auto', ...localModelIds, 'openai'], 'dictation model'),
+        openAiDictationModel: option(result.openAiDictationModel, openAiDictationIds, 'OpenAI dictation model'),
+        trimDictationSilence: result.trimDictationSilence === true,
         nativeSessions: result.nativeSessions !== false, groupNativeSessions: result.groupNativeSessions !== false,
         showSidebarAgents: result.showSidebarAgents === true };
     case 'git':
@@ -124,14 +133,24 @@ function readSkill(markdown) {
   return { ...data, body: markdown.slice(header?.[0].length ?? 0).trim(), enabled: data.enabled !== false };
 }
 
+function readSkillFile(file, fallback) {
+  const markdown = readText(file, 22000);
+  if (!markdown) return null;
+  const data = readSkill(markdown);
+  return { ...data, name: typeof data.name === 'string' ? data.name : fallback,
+    description: typeof data.description === 'string' ? data.description : '', path: file };
+}
+
 function createPreferences({ dataDir, normalizeMcpServers = values => values, reportError = console.error }) {
   const file = path.join(dataDir, 'preferences.json');
   const markdownFile = path.join(dataDir, 'AGENTS.md');
   const skillsDir = path.join(dataDir, 'skills');
   let current = structuredClone(defaults);
+  let imports = [];
   fs.mkdirSync(dataDir, { recursive: true });
   try {
     const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Array.isArray(stored.imports)) imports = stored.imports;
     for (const section of Object.keys(defaults)) {
       let values = stored[section];
       if (values == null) continue;
@@ -146,6 +165,16 @@ function createPreferences({ dataDir, normalizeMcpServers = values => values, re
 
   function get() { return structuredClone(current); }
 
+  function persist(after, entries) {
+    replaceFile(file, JSON.stringify({ version: 1, ...after, imports: entries }, null, 2));
+    current = after;
+    imports = entries;
+  }
+
+  const library = createImportLibrary({ dataDir, readSkillFile, localSkills: listLocalSkills,
+    registry: () => imports, servers: () => current.mcpServers,
+    commit: (entries, mcpServers) => persist({ ...current, mcpServers }, entries) });
+
   function update({ section, values } = {}) {
     if (!Object.hasOwn(defaults, section)) throw new Error('Unknown settings section.');
     const next = normalize(section, values, current[section], normalizeMcpServers);
@@ -154,8 +183,17 @@ function createPreferences({ dataDir, normalizeMcpServers = values => values, re
       throw new Error(`Choose colors with at least ${palette.minimumContrast}:1 contrast.`);
     }
     const after = { ...current, [section]: next };
-    replaceFile(file, JSON.stringify({ version: 1, ...after }, null, 2));
-    current = after;
+    let entries = imports;
+    if (section === 'mcpServers' && imports.length) {
+      const ids = new Set(next.map(server => server.id));
+      entries = imports.map(entry => {
+        if (!entry.enabled && next.some(server => server.enabled && entry.mcpServers.includes(server.id))) {
+          throw new Error('Enable the owning plugin before enabling its MCP server.');
+        }
+        return { ...entry, mcpServers: entry.mcpServers.filter(id => ids.has(id)) };
+      });
+    }
+    persist(after, entries);
     return get();
   }
 
@@ -174,19 +212,18 @@ function createPreferences({ dataDir, normalizeMcpServers = values => values, re
     return folder;
   }
 
-  function listSkills() {
+  function listLocalSkills() {
     const directory = fs.lstatSync(skillsDir, { throwIfNoEntry: false });
     if (!directory?.isDirectory() || directory.isSymbolicLink()) return [];
     return fs.readdirSync(skillsDir, { withFileTypes: true }).filter(item => item.isDirectory() && item.name.length <= 64 && skillIdPattern.test(item.name))
       .map(item => {
         const file = path.join(skillFolder(item.name), 'SKILL.md');
-        const markdown = readText(file, 22000);
-        if (!markdown) return null;
-        const data = readSkill(markdown);
-        return { id: item.name, ...data, name: typeof data.name === 'string' ? data.name : item.name,
-          description: typeof data.description === 'string' ? data.description : '', path: file };
-      }).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+        const data = readSkillFile(file, item.name);
+        return data && { id: item.name, ...data };
+      }).filter(Boolean);
   }
+
+  function listSkills() { return [...listLocalSkills(), ...library.listSkills()].sort((a, b) => a.name.localeCompare(b.name)); }
 
   function saveSkill({ id, name, description, body, enabled = true } = {}) {
     const title = bounded(name, 100, 'Skill name').trim();
@@ -196,15 +233,19 @@ function createPreferences({ dataDir, normalizeMcpServers = values => values, re
     const key = id ?? title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 64).replace(/-$/, '');
     const directory = fs.lstatSync(skillsDir, { throwIfNoEntry: false });
     if (directory && (!directory.isDirectory() || directory.isSymbolicLink())) throw new Error('The skills directory is unavailable.');
-    const folder = skillFolder(key);
-    const file = path.join(folder, 'SKILL.md');
+    const imported = library.editableFile(key);
+    const file = imported ?? path.join(skillFolder(key), 'SKILL.md');
     if (!id && fs.existsSync(file)) throw new Error('A skill with this name already exists. Edit it from the list.');
-    fs.mkdirSync(folder, { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     replaceFile(file, `---\nname: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(overview)}\nenabled: ${enabled === true}\n---\n\n${content}\n`);
     return listSkills();
   }
 
   function removeSkill({ id } = {}) {
+    if (library.editableFile(id)) {
+      library.remove(library.owner(id));
+      return listSkills();
+    }
     const folder = skillFolder(id);
     const file = path.join(folder, 'SKILL.md');
     if (fs.lstatSync(skillsDir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('The skills directory is unavailable.');
@@ -227,11 +268,14 @@ function createPreferences({ dataDir, normalizeMcpServers = values => values, re
     const tones = { direct: 'Use plain, direct language.', friendly: 'Use a warm and conversational tone.', technical: 'Use precise terminology suited to a technical reader.' };
     const lengths = { concise: 'Keep replies concise and focused on the requested result.', detailed: 'Include relevant reasoning, examples, and implementation details.' };
     const parts = [tones[tone], lengths[replyStyle], instructions.trim(), text && text !== instructionTemplate.trim() && text,
-      ...skills.map(skill => `Skill $${skill.id}\n${skill.body}`)].filter(Boolean);
+      ...skills.map(skill => `Skill $${skill.id}\nSkill directory: ${path.dirname(skill.path)}\n${skill.body}`)].filter(Boolean);
     return parts.length ? 'Convoke user instructions:\n' + parts.join('\n\n').slice(0, 60000) : '';
   }
 
-  return { get, update, getAgentInstructions, saveAgentInstructions, listSkills, saveSkill, removeSkill, importSkill, promptInstructions };
+  return { get, update, getAgentInstructions, saveAgentInstructions, listSkills, saveSkill, removeSkill, importSkill, promptInstructions,
+    importSkillFolder(source) { library.install(source, 'skill'); return listSkills(); },
+    importPlugin(source) { library.install(source, 'plugin'); return library.listPlugins(); },
+    listPlugins: library.listPlugins, setPluginEnabled: library.setPluginEnabled, removePlugin: library.removePlugin };
 }
 
 module.exports = { createPreferences, SHORTCUTS };

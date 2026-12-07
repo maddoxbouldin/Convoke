@@ -304,7 +304,7 @@ window.convokeAttachments = (() => {
       void add(files);
     });
     update();
-    return { update, beginSend, ids: () => visibleItems().map(entry => entry.id), get busy() { return importing || sendPending(); },
+    return { update, beginSend, visible: () => [...visibleItems()], ids: () => visibleItems().map(entry => entry.id), get busy() { return importing || sendPending(); },
       enabled(value) { enabled = value; update(); } };
   }
 

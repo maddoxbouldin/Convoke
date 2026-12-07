@@ -3,6 +3,8 @@
 window.convokeTerminal = (() => {
   const fontSize = 15;
   const lineHeight = 1.15;
+  const root = document.documentElement;
+  const forcedColors = matchMedia('(forced-colors: active)');
   let loading;
 
   function loadAsset(tag, url) {
@@ -49,6 +51,11 @@ window.convokeTerminal = (() => {
     return supportedSize(Math.floor((viewport.clientWidth - 34) / cellWidth), Math.floor((viewport.clientHeight - 16) / cellHeight));
   }
 
+  function selectionTheme() {
+    const selection = getComputedStyle(root, '::selection');
+    return { selectionBackground: selection.backgroundColor, selectionForeground: selection.color };
+  }
+
   function create(host, size, { title, onInput, onError }) {
     const terminal = new window.Terminal({
       ...size,
@@ -63,11 +70,25 @@ window.convokeTerminal = (() => {
         background: '#202221',
         foreground: '#eeece6',
         cursor: '#a9ceba',
-        selectionBackground: '#444c48',
+        ...selectionTheme(),
       },
     });
     const fit = new window.FitAddon.FitAddon();
     terminal.loadAddon(fit);
+    const updateSelectionTheme = () => {
+      terminal.options.theme = { ...terminal.options.theme, ...selectionTheme() };
+    };
+    const themeObserver = new MutationObserver(updateSelectionTheme);
+    terminal.loadAddon({
+      activate() {
+        themeObserver.observe(root, { attributeFilter: ['data-theme'] });
+        forcedColors.addEventListener('change', updateSelectionTheme);
+      },
+      dispose() {
+        themeObserver.disconnect();
+        forcedColors.removeEventListener('change', updateSelectionTheme);
+      },
+    });
     terminal.open(host);
     terminal.textarea.setAttribute('aria-label', title + ' terminal input');
     terminal.onData(onInput);

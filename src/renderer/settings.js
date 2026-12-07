@@ -10,6 +10,7 @@
     ['git', 'Git', 'fork', 'Set defaults for worktrees, pull requests, merges, and pushes.'],
     ['shortcuts', 'Keyboard shortcuts', 'keyboard', 'Assign shortcuts and choose which ones are active.'],
     ['skills', 'Skills', 'skills', 'Manage reusable instructions that agents can load when needed.'],
+    ['plugins', 'Plugins', 'archive', 'Import bundles of skills and MCP server configurations.'],
   ];
 
   const icons = {
@@ -35,7 +36,10 @@
   let previousFocus;
   let capture = null;
   let refreshColors;
+  let refreshDictationModels;
   let closeFontPicker;
+  let refreshMcpServers;
+  let refreshSkills;
 
   function element(tag, className, content) {
     const node = document.createElement(tag);
@@ -114,7 +118,9 @@
     message(line, 'Saving…');
     const operation = pendingUpdate.then(async () => {
       try {
-        adoptPreferences(await request('updatePreferences', { section, values: typeof values === 'function' ? values() : values }));
+        const previousMcpServers = section === 'mcpServers' ? preferences.mcpServers || [] : undefined;
+        adoptPreferences(await request('updatePreferences', { section, values: typeof values === 'function' ? values() : values,
+          ...(previousMcpServers && { previousMcpServers }) }));
         message(line, 'Saved.');
         return true;
       } catch (error) {
@@ -157,7 +163,8 @@
     const description = element('div', 'settings-row-description');
     description.append(element('strong', '', title));
     if (detail) description.append(element('p', 'settings-muted', detail));
-    entry.append(description, control);
+    entry.append(description);
+    if (control) entry.append(control);
     return entry;
   }
 
@@ -551,6 +558,240 @@
     return { editor, control };
   }
 
+  function dictationSettings(host) {
+    const dictation = group(host, 'Dictation');
+    const trimLabel = 'Trim long pauses';
+    const trim = switchControl(preferences.personalization?.trimDictationSilence === true, trimLabel);
+    const trimStatus = status();
+    dictation.append(row(trimLabel, 'Shorten quiet gaps longer than one second while keeping about ¾ second of pause.', trim), trimStatus);
+    trim.addEventListener('change', async () => {
+      trim.disabled = true;
+      if (!await savePreferences('personalization', { trimDictationSilence: trim.checked }, trimStatus)) {
+        trim.checked = preferences.personalization?.trimDictationSilence === true;
+      }
+      trim.disabled = false;
+    });
+    const models = element('div', 'settings-dictation-models');
+    models.setAttribute('role', 'radiogroup');
+    models.setAttribute('aria-label', 'Dictation model');
+    const localModels = element('div', 'settings-local-dictation-models');
+    const catalogStatus = status();
+    const dictationStatus = status();
+    const retry = button('Retry model list', () => void loadModels());
+    retry.hidden = true;
+    const downloads = new Set();
+    const options = new Map();
+    let loading = false;
+    let pendingSelection;
+    let catalogVersion = 0;
+
+    const openAi = element('div', 'settings-form settings-openai-dictation');
+    const cloudModel = select([], '');
+    cloudModel.setAttribute('aria-label', 'OpenAI transcription model');
+    const cloudDetail = element('p', 'settings-muted');
+    const pricing = button('OpenAI pricing', async () => {
+      try { await request('openExternal', { url: pricing.dataset.url }); }
+      catch (error) { message(dictationStatus, errorText(error), true); }
+    });
+    pricing.hidden = true;
+    openAi.append(row('OpenAI transcription model', '', cloudModel), actions(cloudDetail, pricing));
+    const keyForm = element('form', 'settings-form');
+    const key = input('', { type: 'password', autocomplete: 'new-password', maxLength: 1024, required: true, spellcheck: false });
+    const keyStatus = status();
+    const saveKey = saveButton('Save key');
+    const removeKey = button('Remove key', () => void changeKey(null));
+    let configured = false;
+    let savingKey = false;
+    let keyRevision = 0;
+
+    function updateChoices() {
+      const selected = pendingSelection ?? preferences.personalization?.dictationModel ?? 'auto';
+      for (const [id, entry] of options) {
+        const { choice, download, model } = entry;
+        choice.checked = id === selected;
+        choice.disabled = Boolean(pendingSelection) || Boolean(model && !model.installed);
+        if (!download) continue;
+        const installing = downloads.has(id);
+        download.hidden = model.installed;
+        download.disabled = installing;
+        download.textContent = installing ? 'Downloading…' : 'Download';
+      }
+    }
+
+    function modelRow(id, label, detail, model) {
+      const wrapper = element('div', 'settings-row settings-dictation-row');
+      const control = element('label', 'settings-dictation-choice');
+      const choice = input(id, { type: 'radio', name: 'dictation-model' });
+      choice.className = '';
+      choice.setAttribute('aria-label', label);
+      const description = element('span', 'settings-row-description');
+      description.append(element('strong', '', label));
+      if (detail) {
+        const note = element('span', 'settings-muted', detail);
+        note.id = 'settings-field-' + ++fieldSequence;
+        choice.setAttribute('aria-describedby', note.id);
+        description.append(note);
+      }
+      control.append(choice, description);
+      wrapper.append(control);
+      choice.addEventListener('change', async () => {
+        if (!choice.checked || pendingSelection) return;
+        pendingSelection = id;
+        updateChoices();
+        await savePreferences('personalization', { dictationModel: id }, dictationStatus);
+        pendingSelection = undefined;
+        updateChoices();
+        void showOpenAiSettings();
+      });
+      const entry = { choice, model, wrapper };
+      if (model) {
+        const download = button('Download', () => void downloadModel(id), 'outline-button settings-dictation-download');
+        download.setAttribute('aria-label', 'Download ' + label);
+        entry.download = download;
+        wrapper.append(download);
+      }
+      options.set(id, entry);
+      return wrapper;
+    }
+
+    function displaySize(bytes) {
+      if (!Number.isFinite(bytes) || bytes <= 0) return '';
+      return bytes >= 1e9 ? (bytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' GB'
+        : Math.round(bytes / 1e6) + ' MB';
+    }
+
+    function addLocalModel(model) {
+      const detail = [model.description, displaySize(model.sizeBytes)].filter(Boolean).join(' · ');
+      const entry = options.get(model.id);
+      const updated = modelRow(model.id, model.label, detail, model);
+      updated.classList.toggle('settings-dictation-uninstalled', !model.installed);
+      if (entry) entry.wrapper.replaceWith(updated);
+      else localModels.append(updated);
+    }
+
+    async function downloadModel(id) {
+      const entry = options.get(id);
+      if (!entry?.model || entry.model.installed || downloads.has(id)) return;
+      downloads.add(id);
+      updateChoices();
+      message(dictationStatus, 'Downloading ' + entry.model.label + '…');
+      try {
+        const installed = await request('downloadDictationModel', { id });
+        catalogVersion++;
+        addLocalModel(installed);
+        message(dictationStatus, installed.label + ' is ready to use.');
+      } catch (error) {
+        message(dictationStatus, errorText(error), true);
+      } finally {
+        downloads.delete(id);
+        updateChoices();
+      }
+    }
+
+    function updateCloudDetail() {
+      const selected = cloudModel.selectedOptions[0];
+      cloudDetail.textContent = selected?.dataset.detail ?? '';
+    }
+
+    async function loadModels() {
+      if (loading) return;
+      loading = true;
+      retry.hidden = true;
+      if (!localModels.children.length) message(catalogStatus, 'Checking installed Whisper models…');
+      const version = catalogVersion;
+      try {
+        const catalog = await request('getDictationModels');
+        if (version !== catalogVersion) return;
+        for (const model of catalog.local) addLocalModel(model);
+        cloudModel.replaceChildren(...catalog.cloud.map(model => {
+          const label = [model.label, model.rate, model.deprecated ? 'Legacy' : ''].filter(Boolean).join(' · ');
+          const choice = new Option(label, model.id);
+          choice.dataset.detail = [model.id, model.description].filter(Boolean).join(' · ');
+          return choice;
+        }));
+        cloudModel.value = preferences.personalization?.openAiDictationModel ?? 'gpt-transcribe';
+        if (cloudModel.selectedIndex < 0 && cloudModel.options.length) cloudModel.selectedIndex = 0;
+        cloudModel.disabled = !cloudModel.options.length;
+        updateCloudDetail();
+        pricing.dataset.url = catalog.pricingUrl ?? '';
+        pricing.hidden = !catalog.pricingUrl;
+        message(catalogStatus);
+      } catch (error) {
+        message(catalogStatus, errorText(error), true);
+        retry.hidden = false;
+      } finally {
+        loading = false;
+        updateChoices();
+        if (version !== catalogVersion) void loadModels();
+      }
+    }
+
+    cloudModel.disabled = true;
+    cloudModel.addEventListener('change', async () => {
+      cloudModel.disabled = true;
+      if (!await savePreferences('personalization', { openAiDictationModel: cloudModel.value }, dictationStatus)) {
+        cloudModel.value = preferences.personalization?.openAiDictationModel ?? 'gpt-transcribe';
+      }
+      cloudModel.disabled = false;
+      updateCloudDetail();
+    });
+
+    function showKeyStatus() {
+      key.placeholder = configured ? 'Saved. Enter a key to replace it.' : 'Enter an OpenAI API key';
+      key.disabled = saveKey.disabled = savingKey;
+      removeKey.disabled = savingKey || !configured;
+    }
+
+    async function showOpenAiSettings() {
+      openAi.hidden = preferences.personalization?.dictationModel !== 'openai';
+      const revision = ++keyRevision;
+      if (openAi.hidden) {
+        key.value = '';
+        return;
+      }
+      try {
+        const result = await request('getDictationApiKeyStatus');
+        if (revision !== keyRevision) return;
+        configured = result?.configured === true;
+        showKeyStatus();
+      } catch (error) {
+        if (revision === keyRevision) message(keyStatus, errorText(error), true);
+      }
+    }
+
+    async function changeKey(apiKey) {
+      if (savingKey) return;
+      savingKey = true;
+      keyRevision++;
+      showKeyStatus();
+      message(keyStatus, apiKey === null ? 'Removing…' : 'Saving…');
+      try {
+        const result = await request('setDictationApiKey', { apiKey });
+        configured = result?.configured === true;
+        key.value = '';
+        message(keyStatus, configured ? 'Key saved.' : 'Key removed.');
+      } catch (error) {
+        message(keyStatus, errorText(error), true);
+      } finally {
+        savingKey = false;
+        showKeyStatus();
+      }
+    }
+
+    const keyHelp = 'With OpenAI selected, Convoke sends your dictation recordings to OpenAI using this key. API charges may apply.';
+    keyForm.append(field('OpenAI API key', key, keyHelp), actions(saveKey, removeKey, keyStatus));
+    onSubmit(keyForm, () => changeKey(key.value));
+    showKeyStatus();
+    openAi.append(keyForm);
+    models.append(modelRow('auto', 'Automatic', 'Choose an installed Whisper model for your hardware.'),
+      localModels, modelRow('openai', 'OpenAI API', 'Use your own key for online transcription.'));
+    dictation.append(models, catalogStatus, retry, dictationStatus, openAi);
+    updateChoices();
+    void showOpenAiSettings();
+    refreshDictationModels = loadModels;
+    void loadModels();
+  }
+
   function personalization(host) {
     const behavior = group(host, 'Chat behavior');
     const followUps = select([['steer', 'Steer'], ['queue', 'Queue']], preferences.personalization?.followUpBehavior ?? 'steer');
@@ -594,6 +835,8 @@
         toggle.disabled = false;
       });
     }
+
+    dictationSettings(host);
 
     const reply = group(host, 'Reply preferences');
     const form = element('form', 'settings-form');
@@ -669,7 +912,7 @@
     }));
   }
 
-  function managementList(host, title, addLabel, edit, add) {
+  function managementList(host, title, addLabel, edit, add, editLabel = 'Edit') {
     const box = group(host, title);
     const top = actions();
     const addButton = button(addLabel, add);
@@ -680,12 +923,12 @@
     const notice = status();
     box.append(top, list, notice);
     host.append(editor);
-    function draw(entries, empty, description) {
+    function draw(entries, empty, description, canEdit = () => true) {
       list.replaceChildren();
       if (!entries.length) list.append(element('p', 'settings-muted settings-empty', empty));
       for (const item of entries) {
-        const label = button('Edit', () => edit(item));
-        label.setAttribute('aria-label', 'Edit ' + item.name);
+        const label = canEdit(item) ? button(editLabel, () => edit(item)) : null;
+        label?.setAttribute('aria-label', editLabel + ' ' + item.name);
         const detail = description(item);
         list.append(row(item.name, item.enabled ? detail : ['Disabled', detail].filter(Boolean).join(' · '), label));
       }
@@ -710,6 +953,7 @@
     function draw() {
       view.draw(entries(), 'No MCP servers configured.', item => item.transport === 'stdio' ? item.command : item.url);
     }
+    refreshMcpServers = draw;
 
     function edit(server) {
       const version = ++editorVersion;
@@ -822,24 +1066,34 @@
     let editorVersion = 0;
     const view = managementList(host, 'Installed skills', 'Create skill', edit, () => edit());
     const add = view.top.firstElementChild;
-    const importButton = button('Import SKILL.md', () => void perform(importButton, view.notice, 'Opening file picker…', async () => {
-      const result = await request('importSkill');
-      if (result) {
-        entries = result;
-        draw();
-      }
-      message(view.notice, result ? 'Skill imported.' : '');
-    }));
+    const importButton = button('Import SKILL.md', () => void importFrom('importSkill', importButton, 'Opening file picker…'));
+    const importFolder = button('Import skill folder', () => void importFrom('importSkillFolder', importFolder, 'Opening folder picker…'));
+    importFolder.prepend(icon('folder-plus'));
     const retry = button('Reload skills', () => void load());
     retry.hidden = true;
-    view.top.append(importButton, retry);
+    view.top.append(importButton, importFolder, retry);
 
     function draw() {
-      view.draw(entries, 'No skills installed.', item => ['$' + item.id, item.description].filter(Boolean).join(' · '));
+      view.draw(entries, 'No skills installed.', item => ['$' + item.id, item.description,
+        item.pluginId && 'From plugin ' + item.pluginId].filter(Boolean).join(' · '), item => !item.pluginId);
+    }
+
+    async function importFrom(method, control, progress) {
+      importButton.disabled = importFolder.disabled = retry.disabled = true;
+      await perform(control, view.notice, progress, async () => {
+        const result = await request(method);
+        if (result) {
+          entries = result;
+          retry.hidden = true;
+          draw();
+        }
+        message(view.notice, result ? 'Skill imported.' : '');
+      });
+      importButton.disabled = importFolder.disabled = retry.disabled = false;
     }
 
     async function load() {
-      add.disabled = importButton.disabled = true;
+      add.disabled = importButton.disabled = importFolder.disabled = true;
       retry.hidden = true;
       await perform(retry, view.notice, 'Loading skills…', async () => {
         try {
@@ -851,7 +1105,7 @@
           throw error;
         }
       });
-      add.disabled = importButton.disabled = false;
+      add.disabled = importButton.disabled = importFolder.disabled = false;
     }
 
     function edit(skill) {
@@ -897,6 +1151,107 @@
       }));
       box.append(form);
       name.focus();
+      box.scrollIntoView({ block: 'nearest' });
+    }
+    refreshSkills = load;
+    void load();
+  }
+
+  function plugins(host) {
+    let entries = [];
+    const view = managementList(host, 'Installed plugins', 'Import plugin folder', manage, () => void importPlugin(), 'Manage');
+    const importButton = view.top.firstElementChild;
+    importButton.firstElementChild.replaceWith(icon('folder-plus'));
+    const retry = button('Reload plugins', () => void load());
+    retry.hidden = true;
+    view.top.append(retry);
+
+    function draw() {
+      view.draw(entries, 'No plugins installed.', item => [item.enabled && 'Enabled', item.version && 'v' + item.version,
+        item.description].filter(Boolean).join(' · '));
+    }
+
+    function adopt(result) {
+      entries = result;
+      draw();
+      void refreshSkills?.();
+    }
+
+    async function load() {
+      importButton.disabled = true;
+      retry.hidden = true;
+      await perform(retry, view.notice, 'Loading plugins…', async () => {
+        try {
+          entries = await request('listPlugins');
+          draw();
+          message(view.notice);
+        } catch (error) {
+          retry.hidden = false;
+          throw error;
+        }
+      });
+      importButton.disabled = false;
+    }
+
+    async function importPlugin() {
+      retry.disabled = true;
+      await perform(importButton, view.notice, 'Opening folder picker…', async () => {
+        const result = await request('importPlugin');
+        if (result) {
+          retry.hidden = true;
+          adopt(result);
+        }
+        message(view.notice, result ? 'Plugin imported.' : '');
+      });
+      retry.disabled = false;
+    }
+
+    function manage(plugin) {
+      view.editor.replaceChildren();
+      message(view.notice);
+      const box = group(view.editor, plugin.name);
+      const details = element('div', 'settings-form');
+      const enabled = switchControl(plugin.enabled, 'Enable ' + plugin.name);
+      const line = status();
+      const confirm = element('div', 'settings-confirm');
+      confirm.hidden = true;
+      const remove = button('Remove plugin', () => confirmRemove(confirm, plugin.name, control => perform(control, line, 'Removing…', async () => {
+        enabled.disabled = remove.disabled = true;
+        try {
+          adopt(await request('removePlugin', { id: plugin.id }));
+          if (box.isConnected) closeEditor();
+          message(view.notice, 'Removed ' + plugin.name + '.');
+        } finally {
+          enabled.disabled = remove.disabled = false;
+        }
+      })), 'outline-button settings-danger');
+
+      function closeEditor() {
+        view.editor.replaceChildren();
+        importButton.focus();
+      }
+
+      enabled.addEventListener('change', () => void perform(enabled, line, 'Saving…', async () => {
+        confirm.hidden = true;
+        remove.disabled = true;
+        try {
+          adopt(await request('updatePlugin', { id: plugin.id, enabled: enabled.checked }));
+          message(line, enabled.checked ? 'Plugin enabled.' : 'Plugin disabled.');
+        } finally {
+          enabled.checked = entries.some(item => item.id === plugin.id && item.enabled);
+          remove.disabled = false;
+        }
+      }));
+      if (plugin.path) details.append(element('p', 'settings-path', plugin.path));
+      details.append(row('Enabled', '', enabled));
+      if (plugin.skills.length) details.append(row('Bundled skills', plugin.skills.map(id => '$' + id).join(', ')));
+      if (plugin.mcpServers.length) {
+        const names = plugin.mcpServers.map(id => preferences.mcpServers?.find(server => server.id === id)?.name ?? id);
+        details.append(row('Bundled MCP servers', names.join(', ') + '. Manage these connections in MCP servers.'));
+      }
+      details.append(actions(button('Close', closeEditor), remove), confirm, line);
+      box.append(details);
+      enabled.focus();
       box.scrollIntoView({ block: 'nearest' });
     }
     void load();
@@ -1019,9 +1374,18 @@
 
   function setup(configuration = {}) {
     options = configuration;
-    if (container) return loadPreferences().catch(() => null);
+    window.convoke?.onMcpServersChanged?.(mcpServers => {
+      if (!preferences) return;
+      preferences = { ...preferences, mcpServers };
+      refreshMcpServers?.();
+    });
+    return loadPreferences().catch(() => null);
+  }
+
+  function mount() {
+    if (container) return;
     container = document.getElementById('settings-view');
-    if (!container) return Promise.resolve();
+    if (!container) return;
     container.classList.add('settings-view');
     container.setAttribute('aria-labelledby', 'settings-heading');
     const nav = element('aside', 'settings-nav');
@@ -1079,7 +1443,6 @@
         capture.keydown(event);
       }
     }, true);
-    return loadPreferences().catch(() => null);
   }
 
   async function populate(id, view, pageOptions) {
@@ -1090,6 +1453,7 @@
     }
     if (view.built) {
       if (id === 'appearance') refreshColors?.();
+      if (id === 'personalization') void refreshDictationModels?.();
       return;
     }
     if (view.loading) return;
@@ -1098,7 +1462,7 @@
     try {
       await loadPreferences();
       view.host.replaceChildren();
-      const render = { appearance, personalization, mcp, git, shortcuts, skills }[id];
+      const render = { appearance, personalization, mcp, git, shortcuts, skills, plugins }[id];
       render(view.host);
       view.built = true;
     } catch (error) {
@@ -1139,6 +1503,7 @@
   }
 
   function open(id = 'usage', pageOptions = {}) {
+    mount();
     if (!container) return;
     if (!isOpen()) {
       previousFocus = document.activeElement;

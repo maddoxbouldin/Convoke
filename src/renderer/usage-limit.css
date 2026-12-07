@@ -1,0 +1,15 @@
+.message-usage-limit {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--red);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--red-soft) 45%, var(--surface));
+}
+.message-usage-limit .message-failure { overflow-wrap: anywhere; }
+.usage-limit-auto { display: flex; align-items: start; gap: 7px; color: var(--ink); font-size: 12px; }
+.usage-limit-auto input { flex: none; accent-color: var(--red); }
+.usage-limit-detail { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.usage-limit-continue { justify-self: end; }
+.usage-limit-continue:disabled { opacity: .55; }

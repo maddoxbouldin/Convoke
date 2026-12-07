@@ -1,8 +1,3 @@
-:is(.conversation-inner, .agent-conversation-messages) ::selection {
-  background: light-dark(#c8ddf2, #183751);
-  color: light-dark(#14283d, #edf6ff);
-}
-
 .transcript-selection-action {
   position: fixed;
   z-index: 20;
@@ -18,10 +13,3 @@
 
 .transcript-selection-action:hover { background: var(--hover); }
 .transcript-selection-action:disabled { color: var(--dim); cursor: progress; }
-
-@media (forced-colors: active) {
-  :is(.conversation-inner, .agent-conversation-messages) ::selection {
-    background: Highlight;
-    color: HighlightText;
-  }
-}

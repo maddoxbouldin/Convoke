@@ -58,6 +58,18 @@
   --focus: var(--dim);
 }
 
+:root::selection {
+  background-color: light-dark(#c8ddf2, #183751);
+  color: light-dark(#14283d, #edf6ff);
+}
+
+@media (forced-colors: active) {
+  :root::selection {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+}
+
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }

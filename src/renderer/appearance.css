@@ -41,6 +41,24 @@
   --active: color-mix(in srgb, var(--window), var(--ink) calc(13% * var(--palette-blend, 1)));
 }
 
+:root::selection {
+  background-color: light-dark(#c8ddf2, #183751);
+  color: light-dark(#14283d, #edf6ff);
+}
+
+@media (forced-colors: active) {
+  :root::selection {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  /* xterm paints selected text and its background with the resolved system colors. */
+  .workbench-terminal-emulator .xterm-selection > div,
+  .workbench-terminal-emulator .xterm-rows .xterm-decoration-top {
+    forced-color-adjust: none;
+  }
+}
+
 .new-chat:hover { background: var(--surface); border-color: var(--border-strong); }
 .user-bubble { background: var(--hover); }
 .drop-target { background: var(--hover); outline-color: var(--muted); }

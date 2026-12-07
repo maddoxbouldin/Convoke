@@ -1,10 +1,12 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-startup>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data: convoke-media:; media-src 'self' convoke-media:; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Convoke</title>
+  <script src="./startup.js"></script>
+  <link rel="stylesheet" href="./startup.css">
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./workspace.css">
   <link rel="stylesheet" href="./workbench-pane.css">
@@ -28,6 +30,7 @@
   <link rel="stylesheet" href="./settings-analytics.css">
   <link rel="stylesheet" href="./response-activity.css">
   <link rel="stylesheet" href="./agent-question.css">
+  <link rel="stylesheet" href="./usage-limit.css">
   <link rel="stylesheet" href="./checklist.css">
   <link rel="stylesheet" href="./reply-media.css">
   <link rel="stylesheet" href="./attachments.css">
@@ -116,6 +119,14 @@
     <symbol id="i-window-restore" viewBox="0 0 16 16"><path d="M6 5V3h7v7h-2M3 6h7v7H3z"/></symbol>
     <symbol id="i-window-close" viewBox="0 0 16 16"><path d="m3.5 3.5 9 9m0-9-9 9"/></symbol>
   </svg>
+  <div class="startup-screen" id="startup-screen">
+    <div class="startup-brand">
+      <svg class="startup-mark" aria-hidden="true"><use href="#i-mark"></use></svg>
+      <span>Convoke</span>
+    </div>
+    <p id="startup-status" role="status">Opening workspace…</p>
+    <button id="startup-retry" class="outline-button" type="button" hidden>Try again</button>
+  </div>
   <header class="window-chrome" aria-label="Convoke window">
     <button class="icon-button window-sidebar-toggle" id="show-sidebar" type="button" title="Show sidebar" aria-label="Show sidebar" aria-controls="sidebar" aria-expanded="false" hidden><svg aria-hidden="true"><use href="#i-sidebar"></use></svg></button>
     <nav class="application-menu" id="application-menu" aria-label="Application menu">
@@ -158,7 +169,7 @@
       </div>
     </div>
   </header>
-  <div class="app" id="app">
+  <div class="app" id="app" inert aria-busy="true">
     <aside class="sidebar" id="sidebar" aria-label="Workspace">
       <div class="sidebar-heading"><span>Convoke</span><button class="icon-button" id="hide-sidebar" type="button" title="Hide sidebar" aria-label="Hide sidebar" aria-controls="sidebar" aria-expanded="true"><svg aria-hidden="true"><use href="#i-sidebar"></use></svg></button></div>
       <div class="sidebar-workbench" id="sidebar-workbench">
@@ -385,6 +396,7 @@
   <script src="./checklist.js" defer></script>
   <script src="./conversation-work.js" defer></script>
   <script src="./agent-question.js" defer></script>
+  <script src="./usage-limit.js" defer></script>
   <script src="./response-status.js" defer></script>
   <script src="./image-viewer.js" defer></script>
   <script src="./attachments.js" defer></script>

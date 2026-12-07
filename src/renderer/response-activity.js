@@ -373,9 +373,9 @@ window.convokeResponseActivity = (() => {
     return Number.isFinite(parsed) ? parsed : undefined;
   }
 
-  function workLabel(elapsed) {
+  function workLabel(elapsed, live = false) {
     if (elapsed == null) return 'Activity';
-    return 'Worked for ' + durationLabel(elapsed);
+    return (live ? 'Working for ' : 'Worked for ') + durationLabel(elapsed);
   }
 
   function durationLabel(elapsed) {
@@ -765,13 +765,12 @@ window.convokeResponseActivity = (() => {
   }
 
   function drawRows(box, rows, options) {
-    const { run, key, live, formatMarkup, reveal } = options;
+    const { key, live, formatMarkup, reveal } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
     const visible = rows.filter(row => {
-      if (row.type === 'reply' || row.type === 'commentary') return row.text.trim();
-      // The active question is rendered after the activity as an interactive card.
-      return row.type !== 'question' || !live || run?.pendingQuestion?.id !== row.question.id;
+      if (row.type === 'question') return !live;
+      return row.type !== 'reply' && row.type !== 'commentary' || row.text.trim();
     });
     const currentThinking = live && visible.findLast(row => row.type === 'reasoning' && !row.section.finished);
     const progress = live && claudeProgress(visible);
@@ -844,7 +843,7 @@ window.convokeResponseActivity = (() => {
       const { rows } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
-        drawRows(box, rows, { run, key, live, formatMarkup, openSource, reveal });
+        drawRows(box, rows, { key, live, formatMarkup, openSource, reveal });
         // Keep the response heading next to the assistant's first visible activity.
         while (box.firstElementChild?.classList.contains('response-steer-message')) {
           leadingSteers.push(box.firstElementChild);
@@ -868,7 +867,7 @@ window.convokeResponseActivity = (() => {
     const work = archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
-    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, reveal: (_key, markup) => markup });
+    drawRows(body, work, { key, live: false, formatMarkup, openSource, reveal: (_key, markup) => markup });
     return { body, elapsed };
   }
 

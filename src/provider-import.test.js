@@ -10,6 +10,7 @@ const { createSessionStore } = require('./session-store');
 const { createWorkspace } = require('./workspace');
 const { openOriginal } = require('./providers/open-original');
 const { createReplyMedia } = require('./reply-media');
+const { digest, externalMessages, stripCodexContext } = require('./native-conversations');
 
 const timestamp = '2026-09-03T12:00:00.000Z';
 const later = '2026-09-03T12:01:00.000Z';
@@ -81,12 +82,15 @@ test('linked Codex notices new desktop replies automatically and both import mod
   workspace.watchNativeSessions();
   const external = codexItem('assistant', 'This exact reply came from Codex Desktop.\n\n' + preview,
     { id: 'desktop-final', phase: 'final_answer' });
+  external.timestamp = '2026-09-03T12:03:00.000Z';
+  const newPrompt = codexItem('user', 'Another message sent from the actual Codex chat', { id: 'desktop-user' });
+  newPrompt.timestamp = '2026-09-03T12:02:00.000Z';
   const newRecords = [
-    { timestamp: later, type: 'turn_context', payload: { model: 'gpt-codex-fixture', effort: 'xhigh' } },
-    codexItem('user', 'Another message sent from the actual Codex chat', { id: 'desktop-user' }), external,
+    { timestamp: newPrompt.timestamp, type: 'turn_context', payload: { model: 'gpt-codex-fixture', effort: 'xhigh' } },
+    newPrompt, external,
   ];
   for (const file of [linkedFile, copiedFile]) fs.appendFileSync(file, '\n' + newRecords.map(record => JSON.stringify(record)).join('\n') + '\n');
-  for (let count = 0; count < 60 && linked.messages.length < 4; count++) {
+  for (let count = 0; count < 60 && published === before; count++) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.equal(published, before + 1);
@@ -154,6 +158,64 @@ test('whole Codex project import creates one destination and reuses a copied cha
   assert.equal(workspace.workbenchDirectory({ id: retained.id }), fs.realpathSync.native(cwd));
   assert.deepEqual(fs.readFileSync(original), originalBefore);
   await workspace.close();
+});
+
+test('Codex imports compressed active and archived chats and loads linked project transcripts on demand', async t => {
+  const { zstdCompressSync } = require('node:zlib');
+  const { DatabaseSync } = require('node:sqlite');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const workspace = path.join(options.dir, 'Compressed project');
+  const projectId = uuid(170);
+  const chats = [
+    { id: uuid(171), title: 'Programming 1', folder: 'sessions' },
+    { id: uuid(172), title: 'Programming 2', folder: 'archived_sessions' },
+  ];
+  for (const { id, title, folder } of chats) {
+    const rollout = path.join(home, folder, `rollout-${id}.jsonl.zst`);
+    fs.mkdirSync(path.dirname(rollout), { recursive: true });
+    const records = [codexMeta(id, { cwd: workspace }), codexItem('user', title),
+      { type: 'ignored', payload: 'x'.repeat(600 * 1024) },
+      { type: 'turn_context', payload: { model: 'gpt-fixture', effort: 'high' } },
+      codexItem('assistant', 'Reply after the catalog preview', { phase: 'final_answer' })];
+    fs.writeFileSync(rollout, zstdCompressSync(records.map(row => JSON.stringify(row)).join('\n')));
+  }
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec(`CREATE TABLE projects (id TEXT, name TEXT, position INTEGER);
+      CREATE TABLE project_roots (project_id TEXT, path TEXT, position INTEGER);
+      CREATE TABLE threads (id TEXT, project_id TEXT, model TEXT, reasoning_effort TEXT);`);
+    db.prepare('INSERT INTO projects VALUES (?, ?, ?)').run(projectId, 'Compressed project', 0);
+    db.prepare('INSERT INTO project_roots VALUES (?, ?, ?)').run(projectId, workspace, 0);
+    const thread = db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?)');
+    for (const { id } of chats) thread.run(id, projectId, 'gpt-fixture', 'high');
+  } finally { db.close(); }
+
+  const importer = createProviderImport(options);
+  const listing = await importer.list('codex');
+  const [project] = listing.projects;
+  assert.equal(project.conversationCount, 2);
+  assert.deepEqual(listing.conversations.map(row => row.title).sort(), chats.map(row => row.title));
+
+  const linked = await importer.read('codex', [], new Set(), { linkNative: true, providerProjectId: project.id });
+  assert.equal(linked.skipped, 0);
+  assert.deepEqual(linked.conversations.map(row => row.original.id).sort(), chats.map(row => row.id));
+  const directoryCache = new Map();
+  for (const row of linked.conversations) {
+    assert.equal(row.historyPending, true);
+    assert.deepEqual(row.messages, []);
+    assert.equal(row.model, 'gpt-fixture');
+    assert.equal(row.reasoningMode, 'high');
+    const full = await importer.linked('codex', row.original, { directoryCache });
+    assert.deepEqual(full.messages.map(message => message.text), [row.title, 'Reply after the catalog preview']);
+    assert.equal(full.reasoningMode, 'high');
+    assert.deepEqual(await importer.linked('codex', row.original, { after: full.version }), {
+      unchanged: true, version: full.version,
+    });
+  }
+  const copy = await importer.read('codex', [listing.conversations[0].id], new Set());
+  assert.equal(copy.conversations[0].historyPending, undefined);
+  assert.equal(copy.conversations[0].messages.length, 2);
 });
 
 test('whole Claude Code project import can keep local copies and link them on a later import', async t => {
@@ -271,6 +333,212 @@ test('Codex catalog reads its title index, deduplicates archives and excludes Co
   assert.equal(loaded.conversations[0].original, undefined);
   assert.deepEqual(loaded.conversations[0].messages.map(message => [message.role, message.text, message.createdAt]),
     [['user', 'Preserve β in code.', timestamp], ['assistant', 'This is visible.', later]]);
+});
+
+test('Codex skips attached side chats without dropping regular forks or main chats', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const main = uuid(130);
+  const side = uuid(131);
+  const dbOnlySide = uuid(132);
+  const fork = uuid(133);
+  const inherited = { forked_from_id: main, history_mode: 'paginated', forked_from_ordinal_exclusive: 12,
+    history_base: { thread_id: main, end_ordinal_exclusive: 12 } };
+  const writeSession = (id, metadata, prompt) => write(path.join(home, 'sessions', `rollout-${id}.jsonl`),
+    [codexMeta(id, metadata), codexItem('user', prompt)]);
+  writeSession(main, {}, 'Main discussion');
+  writeSession(side, { ...inherited, attached_thread: true }, 'Side-chat setup');
+  writeSession(dbOnlySide, inherited, 'Other side-chat setup');
+  writeSession(fork, inherited, 'A regular fork');
+  write(path.join(home, 'session_index.jsonl'), [{ id: side, thread_name: 'Visible side title', updated_at: later }]);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT, attached_thread_parent_id TEXT, title TEXT)');
+    const insert = db.prepare('INSERT INTO threads VALUES (?, ?, ?)');
+    insert.run(main, null, 'Main discussion');
+    insert.run(side, main, 'Stored side title');
+    insert.run(dbOnlySide, main, 'Second side title');
+    insert.run(fork, '', 'A regular fork');
+  } finally { db.close(); }
+
+  const importer = createProviderImport(options);
+  const catalog = await importer.list('codex');
+  assert.deepEqual(catalog.conversations.map(row => row.title).sort(), ['A regular fork', 'Main discussion']);
+  assert.equal(await importer.linked('codex', { id: side }), null);
+  assert.equal(await importer.linked('codex', { id: dbOnlySide }), null);
+  assert.equal((await importer.linked('codex', { id: fork })).historyBase, main);
+  const exclusions = await importer.codexAttachedImports();
+  assert.deepEqual([...exclusions.nativeIds].sort(), [side, dbOnlySide]);
+  assert.deepEqual(exclusions.sources.get(side), { nativeId: side, parentId: main, sourceTitle: 'Visible side title' });
+  assert.deepEqual(exclusions.sources.get(dbOnlySide), { nativeId: dbOnlySide, parentId: main, sourceTitle: 'Second side title' });
+});
+
+test('linked and detached parents see only their read-only Codex side histories, including archived and empty threads', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { zstdCompressSync } = require('node:zlib');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const [parent, other, child, empty, projected, mismatch, unregistered] = [201, 202, 203, 204, 205, 206, 207].map(uuid);
+  const boundary = 'Side conversation boundary.\n\nEverything before this boundary is inherited.';
+  const archive = path.join(home, 'archived_sessions', 'rollout-' + child + '.jsonl.zst');
+  fs.mkdirSync(path.dirname(archive), { recursive: true });
+  const rows = [
+    codexMeta(child, { attached_thread: true, forked_from_id: parent, cwd: options.dir }),
+    codexItem('user', 'Inherited parent request'), codexItem('assistant', 'Inherited answer'),
+    codexItem('user', '', { content: [boundary, 'Actual side question'].map(text => ({ type: 'input_text', text })),
+      internal_chat_message_metadata_passthrough: { content_item_kinds: ['unknown', 'user.text'] } }),
+    codexItem('assistant', 'Progress', { phase: 'commentary' }),
+    codexItem('assistant', 'Actual side reply', { phase: 'final_answer' }),
+  ];
+  const bytes = zstdCompressSync(Buffer.from(rows.map(row => JSON.stringify(row)).join('\n')));
+  fs.writeFileSync(archive, bytes);
+  const file = (id, p, messages) => write(path.join(home, 'sessions', 'rollout-' + id + '.jsonl'),
+    [codexMeta(id, { attached_thread: true, forked_from_id: p, history_mode: 'paginated' }), ...messages]);
+  file(empty, parent, [codexItem('user', boundary)]);
+  file(mismatch, other, [codexItem('user', 'Wrong parent')]);
+  file(unregistered, parent, [codexItem('user', 'Unverified attachment')]);
+  write(path.join(home, 'session_index.jsonl'), [{ id: child, thread_name: 'Renamed side chat', updated_at: later }]);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT, attached_thread_parent_id TEXT, name TEXT, updated_at INTEGER, rollout_path TEXT)');
+    const insert = db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)');
+    insert.run(child, parent, 'Original name', 100, archive.replace('.zst', ''));
+    insert.run(empty, parent, 'Empty side chat', 100, null);
+    insert.run(projected, other, 'Projection only', 100, null);
+    insert.run(mismatch, parent, 'Moved side chat', 100, null);
+  } finally { db.close(); }
+  const history = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
+  try {
+    history.exec('CREATE TABLE thread_items (thread_id TEXT, item_type TEXT, item_json TEXT, created_at_ms INTEGER, rollout_ordinal INTEGER)');
+    const add = history.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?)');
+    for (const [id, text] of [[parent, 'Parent only'], [projected, 'Projected answer']]) {
+      add.run(id, 'agentMessage', JSON.stringify({ type: 'agentMessage', text, phase: 'final_answer' }), Date.parse(later), 2);
+    }
+  } finally { history.close(); }
+  const importer = createProviderImport(options);
+  const chats = await importer.codexSideConversations({ id: parent.toUpperCase() });
+  assert.deepEqual(chats.map(chat => chat.id), [child, empty, mismatch]);
+  assert.equal(chats[0].title, 'Renamed side chat');
+  assert.equal(chats[1].updatedAt, new Date(100000).toISOString());
+  const detached = { importId: digest('codex:' + parent), home };
+  assert.deepEqual(await importer.codexSideConversations(detached), chats);
+  const saved = await importer.codexSideConversation(detached, child);
+  assert.equal(saved.cwd, options.dir);
+  assert.deepEqual(saved.messages.map(m => [m.role, m.text]), [['user', 'Actual side question'], ['assistant', 'Actual side reply']]);
+  for (const id of [empty, mismatch]) assert.deepEqual((await importer.codexSideConversation(detached, id)).messages, []);
+  assert.deepEqual((await importer.codexSideConversation({ id: other }, projected)).messages.map(m => m.text), ['Projected answer']);
+  assert.equal(await importer.codexSideConversation({ id: other }, child), null);
+  assert.equal(await importer.codexSideConversation(detached, unregistered), null);
+  assert.equal(await importer.codexSideConversation(detached, '../outside'), null);
+  assert.deepEqual(await importer.codexSideConversations({ id: parent, home: options.dataDir }), []);
+  assert.deepEqual(fs.readFileSync(archive), bytes);
+});
+
+test('Codex ignores contextual user blocks while preserving typed prompts and native message identities', async t => {
+  const options = fixture(t);
+  const nativeId = uuid(19);
+  const instructions = '# AGENTS.md instructions\n\n<INSTRUCTIONS>\nRead the project notes.\n</INSTRUCTIONS>';
+  const environment = '<environment_context>\n<cwd>/example</cwd>\n</environment_context>';
+  const metadata = instructions + '\n\n' + environment;
+  const combined = metadata + '\n\nCheck the project notes.';
+  const archivedKey = digest(JSON.stringify(['user', timestamp, combined]));
+  const input = (...texts) => texts.map(text => ({ type: 'input_text', text }));
+  const file = path.join(options.homes.codex, 'sessions', `rollout-${nativeId}.jsonl`);
+  write(file, [
+    codexMeta(nativeId),
+    codexItem('user', metadata),
+    codexItem('user', '', { content: input('# AGENTS.md instructions for /example\n\nRead the project notes.', environment) }),
+    codexItem('user', combined),
+    codexItem('assistant', 'Notes reviewed.'),
+    codexItem('user', '', { content: input(environment, 'Explain the AGENTS.md instructions.', environment), id: 'explicit-prompt' }),
+    codexItem('user', instructions, { id: 'literal-example',
+      internal_chat_message_metadata_passthrough: { content_item_kinds: ['user.text'] } }),
+    codexItem('user', '', { content: input('A page-open event', 'A real question including side-chat text.'),
+      internal_chat_message_metadata_passthrough: { content_item_kinds: ['additional_content.codex_apps_open_page', 'unknown'] } }),
+    codexItem('user', 'A plugin recommendation', {
+      internal_chat_message_metadata_passthrough: { content_item_kinds: ['plugins.recommendations'] } }),
+    codexItem('user', '<external_codex_apps_open_page>Page opened</external_codex_apps_open_page>'),
+    codexItem('user', '```xml\n' + environment + '\n```'),
+  ]);
+  const importer = createProviderImport(options);
+  const { conversations: [row] } = await importer.list('codex');
+  assert.equal(row.title, 'Check the project notes.');
+  assert.equal(row.preview, row.title);
+  const expected = ['Check the project notes.', 'Notes reviewed.', 'Explain the AGENTS.md instructions.', instructions,
+    'A real question including side-chat text.', '```xml\n' + environment + '\n```'];
+  const copied = await importer.read('codex', [row.id], new Set());
+  assert.deepEqual(copied.conversations[0].messages.map(message => message.text), expected);
+  const linked = await importer.linked('codex', { id: nativeId });
+  assert.deepEqual(linked.messages.map(message => message.text), expected);
+  const remote = externalMessages({ messages: [{ nativeSource: { id: nativeId, key: archivedKey } }], runs: [] },
+    'codex', nativeId, linked.messages);
+  assert.deepEqual(remote.map(message => message.text), expected.slice(1));
+  assert.equal(remote[1].nativeSource.itemId, 'explicit-prompt');
+  assert.equal(remote[2].nativeSource.explicitUserText, true);
+  assert.equal(stripCodexContext(metadata), '');
+  assert.equal(stripCodexContext(combined), 'Check the project notes.');
+  assert.equal(stripCodexContext('Explain the <environment_context> tag.'), 'Explain the <environment_context> tag.');
+});
+
+test('legacy plugin envelopes stay out of Codex titles and transcripts while literal user input survives', async t => {
+  const { zstdCompressSync } = require('node:zlib');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const plugin = '<recommended_plugins>\nHere is a list of plugins that are available but not installed.\n\n' +
+    '- Box (box@openai-curated-remote)\n</recommended_plugins>';
+  const generatedTitle = plugin.replace(/\s+/g, ' ').slice(0, 71).trimEnd() + '…';
+  const environment = '<environment_context>\n<cwd>/example</cwd>\n</environment_context>';
+  const wrappers = plugin + '\n\n' + environment;
+  const markerOnly = uuid(301);
+  const real = uuid(302);
+  const literal = uuid(303);
+  const name = id => path.join(home, 'sessions', 'rollout-' + id + '.jsonl');
+  const fallback = message => ({ timestamp, type: 'event_msg', payload: { type: 'user_message', message } });
+  write(name(real), [codexMeta(real), codexItem('user', wrappers), fallback(wrappers),
+    codexItem('user', wrappers + '\n\nActual question'), codexItem('assistant', 'Actual answer')]);
+  const explicit = codexItem('user', plugin, { internal_chat_message_metadata_passthrough: { content_item_kinds: ['user.text'] } });
+  write(name(literal), [codexMeta(literal), explicit]);
+  fs.writeFileSync(name(markerOnly) + '.zst', zstdCompressSync([codexMeta(markerOnly), codexItem('user', wrappers), fallback(wrappers)]
+    .map(record => JSON.stringify(record)).join('\n')));
+  write(path.join(home, 'session_index.jsonl'), [
+    { id: markerOnly, thread_name: generatedTitle }, { id: real, thread_name: generatedTitle },
+    { id: literal, thread_name: '<recommended_plugins>' },
+  ]);
+  const importer = createProviderImport(options);
+  const rows = (await importer.list('codex')).conversations;
+  assert.deepEqual(rows.map(row => row.title).sort(), ['<recommended_plugins>', 'Actual question']);
+  const copy = await importer.read('codex', [rows.find(row => row.title === 'Actual question').id], new Set());
+  assert.deepEqual(copy.conversations[0].messages.map(message => message.text), ['Actual question', 'Actual answer']);
+  const linked = await importer.linked('codex', { id: literal });
+  assert.equal(linked.messages[0].text, plugin);
+  assert.equal(linked.messages[0].explicitUserText, true);
+  assert.equal(stripCodexContext('<recommended_plugins>My example</recommended_plugins>'), '<recommended_plugins>My example</recommended_plugins>');
+});
+
+test('Codex uses the state title and completed user item for an image prompt beyond the preview and record limit', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const id = uuid(304);
+  const question = 'Compare the two photos.';
+  const complete = text => ({ timestamp, type: 'event_msg', payload: { type: 'item_completed', thread_id: id,
+    item: { id: text, type: 'UserMessage', content: [{ type: 'local_image', path: 'reference.png' }, { type: 'text', text }] } } });
+  write(path.join(home, 'sessions', 'rollout-' + id + '.jsonl'), [codexMeta(id), codexItem('user', '', { content: [
+    { type: 'input_image', image_url: 'x'.repeat(9 * 1024 * 1024) }, { type: 'input_text', text: question },
+  ] }), complete(question), codexItem('assistant', 'First answer'), codexItem('user', 'Next prompt'), complete('Next prompt')]);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT)');
+    db.prepare('INSERT INTO threads VALUES (?, ?, ?)').run(id, 'Image comparison', question);
+  } finally { db.close(); }
+  const importer = createProviderImport(options);
+  const [row] = (await importer.list('codex')).conversations;
+  assert.equal(row.title, 'Image comparison');
+  assert.deepEqual(await importer.codexConversationTitles({ ids: [id] }), new Map([[id, 'Image comparison']]));
+  const linked = await importer.linked('codex', { id });
+  assert.deepEqual(linked.messages.map(message => message.text), [question, 'First answer', 'Next prompt']);
+  assert.equal(linked.messages[0].itemId, question);
 });
 
 test('Codex project imports resolve current native assignments across active and archived conversations', async t => {
@@ -448,10 +716,12 @@ test('linked session lookup reads only the saved provider ID, even for Convoke-o
     codexMeta(uuid(99), { cwd: path.join(dataDir, 'provider-workspace') }), codexItem('user', 'Different identity'),
   ]);
   const importer = createProviderImport(options);
-  const original = await importer.linked('codex', { id: session });
+  const directoryCache = new Map();
+  const original = await importer.linked('codex', { id: session }, { directoryCache });
   assert.equal(original.nativeId, session);
   assert.equal(original.messages[0].itemId, 'native-user-id');
-  assert.equal(await importer.linked('codex', { id: other }), null);
+  assert.equal(await importer.linked('codex', { id: other }, { directoryCache }), null);
+  assert.equal(directoryCache.size, 1);
   assert.deepEqual((await importer.list('codex')).conversations, []);
 });
 
@@ -499,6 +769,85 @@ test('linked Codex transcript versions follow appends and archive moves while re
   assert.equal(await importer.linked('codex', link, { after: moved.version }), null);
 });
 
+test('linked Codex follows the active paginated rollout chain and its byte cutoffs across archive and live files', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { zstdCompressSync } = require('node:zlib');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const id = uuid(201);
+  const directory = path.join(home, 'sessions');
+  const base = [codexMeta(id), codexItem('user', 'Original question', { id: 'user-1' }),
+    codexItem('assistant', 'Original answer', { id: 'answer-1' })].map(row => JSON.stringify(row)).join('\n') + '\n';
+  const baseFile = path.join(home, 'archived_sessions', 'rollout-' + id + '.jsonl.zst');
+  fs.mkdirSync(path.dirname(baseFile), { recursive: true });
+  fs.writeFileSync(baseFile, zstdCompressSync(base + JSON.stringify(codexItem('user', 'Discarded after boundary'))));
+  const importer = createProviderImport(options);
+  const original = await importer.linked('codex', { id });
+  const middleId = uuid(202);
+  const midMeta = codexMeta(id, { history_mode: 'paginated', history_base: { thread_id: id, end_byte_offset: Buffer.byteLength(base) } });
+  const middle = write(path.join(directory, 'rollout-' + id + '_' + middleId + '.jsonl'), [
+    midMeta, codexItem('assistant', 'Original answer', { id: 'answer-1' }), codexItem('user', 'Middle question', { id: 'user-2' }),
+    codexItem('assistant', 'Middle answer', { id: 'answer-2' }),
+  ]);
+  write(path.join(directory, 'rollout-' + id + '_' + uuid(203) + '.jsonl'), [
+    midMeta, codexItem('user', 'Discarded sibling'),
+  ]);
+  const imageReply = 'Finished.\n\n![Tower](</art/Tower view.png>)';
+  const tip = write(path.join(directory, 'rollout-' + id + '_' + uuid(204) + '.jsonl'), [
+    codexMeta(id, { history_mode: 'paginated', history_base: { thread_id: middleId, end_byte_offset: fs.statSync(middle).size } }),
+    codexItem('user', 'Final question', { id: 'user-3' }), { type: 'turn_context', payload: { model: 'gpt-6-fixture', effort: 'high' } },
+    codexItem('assistant', imageReply, { id: 'answer-3', phase: 'final_answer' }),
+  ]);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT, rollout_path TEXT)');
+    db.prepare('INSERT INTO threads VALUES (?, ?)').run(id, tip);
+  } finally { db.close(); }
+  const result = await importer.linked('codex', { id }, { after: original.version });
+  assert.equal(result.file, fs.realpathSync(tip));
+  assert.deepEqual(result.messages.map(message => message.text),
+    ['Original question', 'Original answer', 'Middle question', 'Middle answer', 'Final question', imageReply]);
+  assert.deepEqual([result.messages.at(-1).itemId, result.model, result.reasoningMode], ['answer-3', 'gpt-6-fixture', 'high']);
+  assert.deepEqual(await importer.linked('codex', { id }, { after: result.version }), { unchanged: true, version: result.version });
+  const [row] = (await importer.list('codex')).conversations;
+  const reference = await importer.read('codex', [row.id], new Set(), { linkNative: true });
+  assert.deepEqual(reference.conversations[0].messages, result.messages);
+});
+
+test('Codex rereads the rollout set after rotation and verifies identity and profile for state paths', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const id = uuid(211);
+  const directory = path.join(home, 'sessions');
+  write(path.join(directory, 'rollout-' + id + '.jsonl'), [codexMeta(id), codexItem('user', 'Existing user message')]);
+  const importer = createProviderImport(options);
+  const original = await importer.linked('codex', { id });
+  const current = write(path.join(directory, 'rollout-' + id + '_' + uuid(212) + '.jsonl'),
+    [codexMeta(id, { timestamp: later }), codexItem('assistant', 'Reply in a segment with no user item')]);
+  write(path.join(directory, 'rollout-' + id + '_' + uuid(213) + '.jsonl'), [codexMeta(uuid(299)), codexItem('user', 'Wrong chat')]);
+  write(path.join(directory, 'rollout-' + id + '_' + uuid(214) + '.jsonl'), [codexItem('user', 'Missing identity')]);
+  const changed = await importer.linked('codex', { id }, { after: original.version });
+  assert.equal(changed.file, fs.realpathSync(current));
+  const expected = ['Existing user message', 'Reply in a segment with no user item'];
+  assert.deepEqual(changed.messages.map(message => message.text), expected);
+
+  const external = write(path.join(options.dir, 'outside.jsonl'), [codexMeta(id), codexItem('user', 'Outside profile')]);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)');
+  const point = db.prepare('INSERT OR REPLACE INTO threads VALUES (?, ?)');
+  point.run(id, external);
+  assert.deepEqual((await importer.linked('codex', { id })).messages.map(message => message.text), expected);
+  const other = write(path.join(directory, 'rollout-' + uuid(215) + '.jsonl'), [codexMeta(uuid(215)), codexItem('user', 'Different session')]);
+  point.run(id, other);
+  db.close();
+  assert.deepEqual((await importer.linked('codex', { id })).messages.map(message => message.text), expected);
+  write(other, [codexMeta(id, { timestamp: later }), codexItem('user', 'Current state-only continuation', { id: 'canonical' })]);
+  const linked = await importer.linked('codex', { id });
+  assert.equal(linked.file, fs.realpathSync(other));
+  assert.equal(linked.messages.at(-1).itemId, 'canonical');
+});
+
 test('a newly forked paginated Codex session resolves before its first child turn', async t => {
   const options = fixture(t);
   const id = uuid(158);
@@ -526,13 +875,15 @@ test('Codex and Claude imports can reference the original and sync later message
     { role: 'user', text: 'Original question' },
     { role: 'assistant', text: 'Original answer' },
   ];
-  const extra = { role: 'user', text: 'Sent from the provider app' };
+  const extra = { role: 'user', text: 'Sent from the provider app', timestamp: '2026-09-03T12:02:00.000Z' };
   const cwd = fs.mkdirSync(path.join(options.dir, 'Original project', 'Source'), { recursive: true });
   const routes = {
     codex: items => write(path.join(homes.codex, 'sessions', `thread-${session}.jsonl`),
-      [codexMeta(session, { cwd }), ...items.map(item => codexItem(item.role, item.text))]),
+      [codexMeta(session, { cwd }), ...items.map(item => ({ ...codexItem(item.role, item.text),
+        ...(item.timestamp && { timestamp: item.timestamp }) }))]),
     claude: items => write(path.join(homes.claude, 'projects', 'sample', `${session}.jsonl`),
-      items.map((item, index) => claudeItem(session, 60 + index, item.role, item.text, { cwd }))),
+      items.map((item, index) => claudeItem(session, 60 + index, item.role, item.text,
+        { cwd, ...(item.timestamp && { timestamp: item.timestamp }) }))),
   };
   const store = createSessionStore(dataDir);
   const calls = [];
@@ -663,6 +1014,35 @@ test('import only opens enumerated IDs under the chosen provider and skips files
   fs.renameSync(outside, file);
   assert.equal((await importer.read('codex', [row.id], new Set())).skipped, 1);
   await assert.rejects(importer.original('codex', row.id), /no longer available/);
+});
+
+test('a label alone does not make a completed metadata-only file importable', async t => {
+  const options = fixture(t);
+  const { codex, claude } = options.homes;
+  const artifact = uuid(157);
+  const actual = uuid(158);
+  const label = 'review.json';
+  write(path.join(codex, 'sessions', `rollout-${artifact}.jsonl`), [codexMeta(artifact),
+    codexItem('user', '<external_codex_apps_open_page>Page opened</external_codex_apps_open_page>')]);
+  write(path.join(codex, 'sessions', `rollout-${actual}.jsonl`), [codexMeta(actual), codexItem('user', 'Please review this JSON.')]);
+  write(path.join(codex, 'session_index.jsonl'), [
+    { id: artifact, thread_name: 'metadata.json', updated_at: later },
+    { id: actual, thread_name: label, updated_at: later },
+  ]);
+  write(path.join(claude, 'projects', 'example', `${artifact}.jsonl`), [
+    { type: 'summary', sessionId: artifact, summary: 'metadata.json' },
+    claudeItem(artifact, 1, 'user', 'Internal context', { isMeta: true }),
+  ]);
+  write(path.join(claude, 'projects', 'example', `${actual}.jsonl`), [
+    claudeItem(actual, 2, 'user', 'Please review this JSON.'),
+    { type: 'custom-title', sessionId: actual, customTitle: label },
+  ]);
+  const importer = createProviderImport(options);
+  for (const provider of ['codex', 'claude']) {
+    assert.deepEqual((await importer.list(provider)).conversations.map(chat => [chat.title, chat.preview]), [
+      [label, 'Please review this JSON.'],
+    ]);
+  }
 });
 
 test('indexed Codex sessions are selectable when the first user message is beyond the preview range', async t => {

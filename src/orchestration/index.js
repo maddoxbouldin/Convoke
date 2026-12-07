@@ -22,7 +22,8 @@ const browserInstructions = 'When the user needs to see a specific public web pa
   'Convoke requests any required approval and opens the page in a visible browser tab. Continue with your normal reply. ' +
   'Never use this marker for optional links or claim you inspected the opened page.';
 const questionInstructions = `When useful answer choices would unblock your work, use the ${questionToolName} tool instead of printing the question or choices. ` +
-  'Continue once its result returns. If the tool is unavailable, use the response marker described below.';
+  'Finish any independent work first. Asking ends this turn. The answer will arrive as a new user message. ' +
+  'If the tool is unavailable, use the response marker described below.';
 const replyInstructions = 'Keep working on any independent steps while a question is unresolved. When all remaining work depends on the user’s answer, ' +
   'put ' + inputMarker + ' on the first line, a space, and one JSON object with "question", "options", and "recommended". ' +
   'Make "question" a concise question, "options" an array of two or three distinct answers, and "recommended" the zero-based index of the best option. ' +
@@ -82,6 +83,21 @@ async function interruptible(signal, operation) {
   try {
     return await Promise.race([interrupted, operation()]);
   } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+// Give an interrupted provider time to release its process and native session.
+async function waitForQuestionShutdown(signal, operation) {
+  if (!signal) return operation();
+  let timer;
+  const { promise, resolve } = Promise.withResolvers();
+  const onAbort = () => { timer = setTimeout(resolve, 8000); };
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await Promise.race([operation(), promise]);
+  } finally {
+    clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
   }
 }
@@ -310,7 +326,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const peers = (phase === 'worker' || phase === 'agent_chat') && peerConnections.get(id);
       const link = id === 'lead' && !internal && !collaboration ? nativeSession : null;
       const lifetime = new AbortController();
-      const actionSignal = callSignal ? AbortSignal.any([callSignal, lifetime.signal]) : lifetime.signal;
+      const questionShutdown = canQuestion ? new AbortController() : null;
+      const providerSignal = questionShutdown ? AbortSignal.any([callSignal, questionShutdown.signal].filter(Boolean)) : callSignal;
+      const actionSignal = providerSignal ? AbortSignal.any([providerSignal, lifetime.signal]) : lifetime.signal;
       const modelKey = JSON.stringify([agent.provider, agent.model]);
       const model = catalog.find(item => item.id === agent.provider)?.models?.find(item => item.id === agent.model);
       const reasoningMode = phase === 'planning' && model?.reasoningModes?.some(mode => mode.id === 'low') ? 'low' : agent.reasoningMode;
@@ -323,10 +341,11 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       onEvent({ type: 'agent_event', agentId: id, event: { type: 'provider_call_started', ...call, cwd: callCwd } });
       let stream = '';
       let observedUsage;
+      let submittedQuestion;
       let open = true;
       let readingPrefix = true;
       const receive = event => {
-        if (!open || callSignal?.aborted || !event) return;
+        if (!open || providerSignal?.aborted || !event) return;
         if (event.type === 'usage') observedUsage = event.usage;
         if (steering && ['workspace_file', 'command_activity', 'computer_activity', 'mcp_tool_activity'].includes(event.type)) steering.canRestart = false;
         if (event.type === 'context_window' && Number.isSafeInteger(event.tokens) && event.tokens > 0) observedWindows.set(modelKey, event.tokens);
@@ -379,14 +398,14 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           canReplay = false;
           if (steering) steering.canRestart = false;
         }
-        const send = (preparedPrompt, files) => interruptible(callSignal, () => providers.run({
+        const send = (preparedPrompt, files) => interruptible(callSignal, () => waitForQuestionShutdown(questionShutdown?.signal, () => providers.run({
           provider: agent.provider, model: agent.model, reasoningMode, serviceTier: agent.serviceTier,
           prompt: link ? [text, handoff].filter(Boolean).join('\n\n') : preparedPrompt,
           ...(link && { nativeSession: { id: link.id, group: link.group, title: link.title,
             messageId: sessionIdentity.runId, conversationId: sessionIdentity.conversationId,
             home: link.home, cwd: link.cwd, adopted: link.adopted, instructions: preparedPrompt } }),
           ...(!internal && phase !== 'worker' && files.length && { attachments: files }),
-          cwd: callCwd, signal: callSignal, desktopTurnSignal: localDesktop && !internal && phase !== 'worker' ? signal : undefined, onEvent: receive,
+          cwd: callCwd, signal: providerSignal, desktopTurnSignal: localDesktop && !internal && phase !== 'worker' ? signal : undefined, onEvent: receive,
           ...(steering && {
             registerNativeSteer: handler => steering.registerNativeSteer(async entry => {
               const delivered = await handler(entry);
@@ -422,7 +441,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ...(canQuestion && { requestQuestion(question, toolSignal) {
             preventReplay();
             const questionSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
-            return requestQuestion({ agentId: id, ...question }, questionSignal);
+            questionSignal.throwIfAborted();
+            submittedQuestion = requestQuestion({ agentId: id, ...question }, questionSignal);
+            questionShutdown.abort();
           } }),
           accessMode: internal || collaboration ? 'ask' : getAccessPolicy().accessMode, toolsDisabled: reviewing || collaboration,
           ...(!internal && !collaboration && { approveAction: (action, toolSignal) => {
@@ -435,7 +456,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             desktopAllowed: localDesktop && !internal && phase !== 'worker',
             ...(desktopPointerOnly && !internal && phase !== 'worker' && { desktopPointerOnly }),
           },
-        }));
+        })));
         const earlier = phase === 'worker' ? [priorReports.get(id)].filter(Boolean)
           : ['planning', 'direct', 'synthesis'].includes(phase) ? [...priorReports.values()].reverse() : [];
         const permittedHistory = link ? link.history : phase === 'planning' || phase === 'worker'
@@ -463,6 +484,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             break;
           }
           catch (error) {
+            if (submittedQuestion && !callSignal?.aborted) {
+              metrics = error?.usage ?? observedUsage;
+              break;
+            }
             if (callSignal?.aborted || !canCompact || !rows.length || !canReplay || !isContextOverflow(error)) throw error;
             recordUsage(id, error.usage);
             onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'provider_call_finished',
@@ -473,7 +498,12 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             compact();
           }
         }
-        metrics = result?.usage;
+        metrics ??= result?.usage;
+        if (submittedQuestion) {
+          metrics ??= observedUsage;
+          const text = [readReply(stream, true).text.trim(), submittedQuestion.prompt].filter(Boolean).join('\n\n');
+          return { text, requiresInput: true, question: submittedQuestion };
+        }
         const answer = nonempty(result?.text) ? result.text : stream;
         const reply = internal ? { text: answer } : readReply(answer);
         if (!nonempty(reply.text) || reply.text.trim() === inputMarker) throw new Error(`Provider '${agent.provider}' returned an empty response.`);

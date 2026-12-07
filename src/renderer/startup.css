@@ -1,0 +1,46 @@
+.startup-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+}
+
+:root[data-startup] body,
+:root[data-startup] .window-chrome,
+.startup-screen {
+  color: var(--startup-foreground, var(--ink));
+  background: var(--startup-background, var(--window));
+}
+
+:root[data-startup] .window-chrome {
+  position: relative;
+  z-index: 151;
+  border-color: transparent;
+}
+
+:root[data-startup] .window-chrome :is(.window-sidebar-toggle, .application-menu, .window-computer-use, .window-workspace-actions) {
+  visibility: hidden;
+}
+
+.startup-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 24px;
+  font-weight: 680;
+  letter-spacing: -.035em;
+}
+
+.startup-brand .startup-mark {
+  width: 34px;
+  height: 34px;
+  stroke-width: 1.35;
+}
+
+#startup-status {
+  color: color-mix(in srgb, currentColor 70%, transparent);
+  font-size: 13px;
+}

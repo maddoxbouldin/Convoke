@@ -326,7 +326,7 @@ window.convokeMessageActions = (() => {
 
     const sync = () => {
       const text = input.value.trim();
-      send.disabled = editor.pending || !text || text === String(editor.message.text ?? '').trim();
+      send.disabled = editor.pending || (!text && !editor.message.attachments?.length);
       cancel.disabled = editor.pending;
       send.textContent = editor.pending ? 'Sending…' : 'Confirm';
       input.readOnly = editor.pending;

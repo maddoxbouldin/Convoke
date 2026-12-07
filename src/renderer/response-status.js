@@ -21,7 +21,6 @@ window.convokeResponseStatus = (() => {
 
     const agent = run.agents?.find(item => item.id === agentId);
     if (status === 'planning' || agent?.status === 'planning') return 'Planning this turn…';
-    if (run.pendingQuestion?.agentId === agentId) return 'Waiting for your answer…';
     const approvals = run.approvals?.filter(item => item.agentId === agentId) ?? [];
     if (approvals.some(item => item.status === 'pending' && item.kind === 'computer_start')) return 'Waiting for your PC Control approval…';
     if (approvals.some(item => item.status === 'pending')) return 'Waiting for your approval…';

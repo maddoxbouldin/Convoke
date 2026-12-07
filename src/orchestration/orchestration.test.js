@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createOrchestrator } = require('./index');
+const { questionToolName, withUserQuestionTool } = require('../user-question');
 
 const lead = { provider: 'one', model: 'large' };
 const other = { provider: 'two', model: 'small' };
@@ -54,6 +55,41 @@ test('direct turns use the selected model once and stream the lead response', as
   const finish = events.find(event => event.event?.type === 'provider_call_finished').event;
   assert.equal(finish.callId, start.callId);
   assert.deepEqual(finish.usage, result.usage);
+});
+
+test('asking a question closes the provider call and keeps its partial reply and usage', async () => {
+  const parent = new AbortController();
+  const release = Promise.withResolvers();
+  const stopping = Promise.withResolvers();
+  const question = { question: 'Which draft should I use?', options: ['First draft', 'Second draft'], recommended: 1 };
+  const { calls, events, run } = setup(async ({ requestQuestion, signal, onEvent }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    onEvent({ type: 'text_delta', text: 'I reviewed both drafts.' });
+    onEvent({ type: 'usage', usage: { totalTokens: 43 } });
+    try {
+      await tools.execute(questionToolName, question);
+      assert.fail('The tool must end its provider call.');
+    } finally {
+      stopping.resolve(signal.aborted);
+      await release.promise;
+      onEvent({ type: 'text_delta', text: 'Late provider text.' });
+    }
+  });
+  let finished = false;
+  const resultPromise = run({ signal: parent.signal, requestQuestion: request => ({ ...request, id: 'question-one' }) })
+    .finally(() => { finished = true; });
+  try {
+    assert.equal(await stopping.promise, true);
+    assert.equal(parent.signal.aborted, false);
+    assert.equal(finished, false);
+  } finally { release.resolve(); }
+  const result = await resultPromise;
+  assert.equal(calls.length, 1);
+  assert.equal(result.text, 'I reviewed both drafts.\n\nWhich draft should I use?');
+  assert.equal(result.requiresInput, true);
+  assert.equal(result.question.id, 'question-one');
+  assert.deepEqual(result.usage, { totalTokens: 43 });
+  assert.equal(events.find(event => event.event?.type === 'provider_call_finished').event.status, 'completed');
 });
 
 test('registering native steering wakes pending delivery on the same provider call', async () => {

@@ -11,17 +11,29 @@ function createSessionStore(dataDir) {
   let checkpointWrite;
   fs.mkdirSync(dataDir, { recursive: true });
 
+  function emptyState() {
+    return { version: FILE_VERSION, projects: [], conversations: [], activeConversationId: null };
+  }
+
   function load() {
-    let contents;
     try {
-      contents = fs.readFileSync(stateFile, 'utf8');
+      return parse(fs.readFileSync(stateFile, 'utf8'));
     } catch (error) {
-      if (error.code === 'ENOENT') {
-        return { version: FILE_VERSION, projects: [], conversations: [], activeConversationId: null };
-      }
+      if (error.code === 'ENOENT') return emptyState();
       throw error;
     }
+  }
 
+  async function loadAsync() {
+    try {
+      return parse(await fs.promises.readFile(stateFile, 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') return emptyState();
+      throw error;
+    }
+  }
+
+  function parse(contents) {
     let state;
     try {
       state = JSON.parse(contents);
@@ -68,7 +80,7 @@ function createSessionStore(dataDir) {
     return checkpointWrite;
   }
 
-  return { load, save, saveCheckpoint };
+  return { load, loadAsync, save, saveCheckpoint };
 }
 
 module.exports = { createSessionStore };

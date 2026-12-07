@@ -129,6 +129,17 @@
 .settings-view .outline-button:disabled:hover { background: var(--surface); }
 .settings-group > .settings-status { margin-top: 8px; }
 
+.settings-local-dictation-models:not(:empty) { border-block: 1px solid var(--border); }
+.settings-local-dictation-models > .settings-row:last-child { padding-bottom: 8px; }
+.settings-dictation-choice { display: flex; flex: 1 1 155px; align-items: center; min-width: 0; gap: 10px; cursor: pointer; }
+.settings-dictation-choice input { flex: 0 0 auto; margin: 0; accent-color: var(--green); }
+.settings-dictation-choice:has(input:disabled) { cursor: default; }
+.settings-dictation-choice .settings-muted { display: block; margin-top: 2px; }
+.settings-dictation-uninstalled .settings-row-description strong { color: var(--muted); }
+.settings-dictation-download.outline-button { color: var(--green); background: var(--green-soft); border-color: var(--green); }
+.settings-dictation-download.outline-button:hover:not(:disabled) { background: color-mix(in srgb, var(--green-soft) 84%, var(--green)); }
+.settings-openai-dictation { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+
 .settings-form,
 .settings-field,
 .settings-markdown-editor { display: grid; min-width: 0; gap: 10px; }

@@ -2,6 +2,8 @@
 
 (() => {
   const openTurns = new Set();
+  const liveLabels = new Map();
+  let clock;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -20,22 +22,64 @@
     return svg;
   }
 
+  function workDates(run, agentId, report) {
+    if (!report) return { startedAt: Date.parse(run.createdAt), endedAt: Date.parse(run.finishedAt) };
+    const events = (run.events ?? []).filter(event => event.agentId === agentId);
+    const started = events.find(event => event.type === 'agent_status' && ['running', 'planning'].includes(event.status)) ??
+      events.find(event => event.type === 'provider_call_started');
+    const ended = events.findLast(event => event.type === 'agent_status' && ['completed', 'cancelled', 'failed', 'waiting_for_input'].includes(event.status)) ??
+      events.findLast(event => event.type === 'provider_call_finished');
+    return { startedAt: Date.parse(started?.at ?? run.createdAt), endedAt: Date.parse(ended?.at ?? run.finishedAt) };
+  }
+
+  function updateClock() {
+    const now = Date.now();
+    for (const [label, startedAt] of liveLabels) {
+      if (!label.isConnected) {
+        liveLabels.delete(label);
+        continue;
+      }
+      const text = window.convokeResponseActivity.workLabel(Math.max(0, now - startedAt), true);
+      if (label.textContent !== text) label.textContent = text;
+    }
+    if (!liveLabels.size) {
+      clearInterval(clock);
+      clock = undefined;
+    }
+  }
+
+  function renderLive({ run, agentId, report }) {
+    const { startedAt } = workDates(run, agentId, report);
+    const elapsed = Number.isFinite(startedAt) ? Math.max(0, Date.now() - startedAt) : null;
+    const text = elapsed == null ? 'Working' : window.convokeResponseActivity.workLabel(elapsed, true);
+    const label = element('p', 'response-activity-toggle response-work-clock', text);
+    if (elapsed != null) {
+      liveLabels.set(label, startedAt);
+      clock ??= setInterval(updateClock, 1000);
+    }
+    return label;
+  }
+
   function create() {
     const turnViews = new Map();
 
     function renderTurn(key, record, { openSource, formatMarkup }) {
-      const { run, agentId, text, steers } = record;
+      const { run, agentId, text, steers, report } = record;
       if (!run) return null;
       const activity = window.convokeResponseActivity;
       const revision = JSON.stringify([run.status, run.finishedAt, run.events?.length, run.events?.at(-1)?.updatedAt, steers]);
       const previous = turnViews.get(key);
       const unchanged = previous?.revision === revision && previous.agentId === agentId && previous.text === text;
-      const info = unchanged ? previous.info : activity.historyInfo(record);
+      const { startedAt, endedAt } = workDates(run, agentId, report);
+      const exactElapsed = endedAt >= startedAt ? endedAt - startedAt : null;
+      let info = unchanged ? previous.info : undefined;
+      if (exactElapsed === null) info ??= activity.historyInfo(record);
       const entry = { revision, agentId, text, info, openSource, formatMarkup };
       turnViews.delete(key);
       turnViews.set(key, entry);
       if (turnViews.size > 800) turnViews.delete(turnViews.keys().next().value);
-      if (!info.hasWork) return null;
+      const elapsed = exactElapsed ?? info?.elapsed;
+      if (elapsed == null && !info?.hasWork) return null;
 
       const previousBox = previous?.box?.deref();
       if (previousBox && unchanged && previous.openSource === openSource && previous.formatMarkup === formatMarkup) {
@@ -45,7 +89,7 @@
       const box = element('details', 'response-activity-history');
       const toggle = element('summary', 'response-activity-toggle');
       const body = element('div', 'response-activity-history-body');
-      toggle.append(element('span', 'response-activity-label', activity.workLabel(info.elapsed)),
+      toggle.append(element('span', 'response-activity-label', activity.workLabel(elapsed)),
         icon('chevron-right', 'response-activity-caret'));
       box.append(toggle, body);
       box.dataset.workHistory = '';
@@ -57,6 +101,7 @@
         populated = true;
         const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, formatMarkup });
         if (work) body.append(...work.childNodes);
+        else body.append(element('p', 'response-work-empty', 'No activity details were recorded.'));
       }
       if (box.open) populate();
       box.addEventListener('toggle', () => {
@@ -72,5 +117,5 @@
     return { renderTurn };
   }
 
-  window.convokeConversationWork = { create };
+  window.convokeConversationWork = { create, renderLive };
 })();

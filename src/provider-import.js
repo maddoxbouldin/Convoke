@@ -5,15 +5,22 @@ const { constants } = require('node:fs');
 const { createHash } = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
+const { createZstdDecompress } = require('node:zlib');
+const { digest, stripCodexContext, isCodexPluginContext } = require('./native-conversations');
 
 const sources = {
-  codex: { homeEnv: 'CODEX_HOME', roots: [['sessions', 3], ['archived_sessions', 0]], records: /"type"\s*:\s*"(?:session_meta|turn_context|task_started|task_complete|turn_started|turn_complete|turn_aborted|message|user_message|agent_message)"/ },
+  codex: { homeEnv: 'CODEX_HOME', roots: [['sessions', 3], ['archived_sessions', 0]], records: /"type"\s*:\s*"(?:session_meta|turn_context|task_started|task_complete|turn_started|turn_complete|turn_aborted|message|user_message|agent_message|UserMessage)"/ },
   claude: { homeEnv: 'CLAUDE_CONFIG_DIR', roots: [['projects', 1]], records: /"type"\s*:\s*"(?:user|assistant|custom-title|ai-title|summary)"/ },
 };
-const nativeIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-const filenameIdPattern = /(?:^|-)([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})\.jsonl$/i;
+const uuidPattern = '[a-f\\d]{8}(?:-[a-f\\d]{4}){3}-[a-f\\d]{12}';
+const nativeIdPattern = new RegExp('^' + uuidPattern + '$', 'i');
+const filenameIdPattern = new RegExp('(?:^|-)(' + uuidPattern + ')\\.jsonl(?:\\.zst)?$', 'i');
+// Paginated Codex sessions rotate from <thread>.jsonl to <thread>_<segment>.jsonl.
+const codexFilenamePattern = new RegExp('(?:^|-)(' + uuidPattern + ')(?:_(' + uuidPattern + '))?\\.jsonl(?:\\.zst)?$', 'i');
 const importIdPattern = /^[a-f\d]{64}$/;
+const codexGeneratedUserKind = /^(?:agents_md|environments|additional_content|plugins)\./;
 const maxSelection = 100;
 const maxMessageBytes = 256 * 1024;
 const maxTranscriptBytes = 4 * 1024 * 1024;
@@ -64,12 +71,20 @@ async function directoryEntries(directory) {
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
 }
 
-async function collectFiles(directory, depth, files, matches = () => true) {
+function compressedHistory(file) {
+  return file.endsWith('.jsonl.zst');
+}
+
+function historyFile(providerId, file) {
+  return file.endsWith('.jsonl') || providerId === 'codex' && compressedHistory(file);
+}
+
+async function collectFiles(directory, depth, files, matches) {
   const entries = await directoryEntries(directory);
   for (const entry of entries) {
     const file = path.join(directory, entry.name);
     if (depth > 0 && entry.isDirectory()) await collectFiles(file, depth - 1, files, matches);
-    if (entry.isFile() && entry.name.endsWith('.jsonl') && matches(entry.name)) files.push(file);
+    if (entry.isFile() && matches(entry.name)) files.push(file);
   }
 }
 
@@ -92,8 +107,28 @@ async function openHistory(file, home) {
 
 // Read only the range requested by the caller. Oversized lines in native logs
 // are often embedded media or tool output. Keep memory bounded and resume on the next line.
-async function* records(handle, { start = 0, end, tail = false, complete = true, matcher }) {
-  const buffer = Buffer.allocUnsafe(128 * 1024);
+async function* fileChunks(handle, start, end) {
+  for (let offset = start; offset < end;) {
+    const buffer = Buffer.allocUnsafe(Math.min(end - offset, 128 * 1024));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+    if (!bytesRead) return;
+    offset += bytesRead;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
+function decodeZstd(chunks) {
+  const input = Readable.from(chunks, { objectMode: false });
+  const output = createZstdDecompress({ chunkSize: 128 * 1024 });
+  input.on('error', error => output.destroy(error));
+  output.once('close', () => input.destroy());
+  return input.pipe(output);
+}
+
+async function* records(handle, { start = 0, end, tail = false, complete = true, matcher,
+  compressed = false, limit = Infinity, onTruncate, onOversizedLine }) {
+  const raw = fileChunks(handle, start, end);
+  const chunks = compressed ? decodeZstd(raw) : raw;
   const decoder = new StringDecoder('utf8');
   let partial = '';
   let discard = tail;
@@ -101,24 +136,30 @@ async function* records(handle, { start = 0, end, tail = false, complete = true,
     if (!line || matcher && !matcher.test(line)) return undefined;
     try { return JSON.parse(line); } catch { return undefined; }
   }
-  for (let offset = start; offset < end;) {
-    const { bytesRead } = await handle.read(buffer, 0, Math.min(end - offset, buffer.length), offset);
-    if (!bytesRead) break;
-    offset += bytesRead;
-    const lines = decoder.write(buffer.subarray(0, bytesRead)).split('\n');
+  for await (const chunk of chunks) {
+    if (!limit) { complete = false; onTruncate?.(); break; }
+    const bytes = chunk.subarray(0, limit);
+    if (bytes.length < chunk.length) { complete = false; onTruncate?.(); }
+    limit -= bytes.length;
+    const lines = decoder.write(bytes).split('\n');
     for (const line of lines.slice(0, -1)) {
-      if (!discard && partial.length + line.length <= maxRecord) {
-        const record = parse(partial + line);
-        if (record) yield record;
+      if (!discard) {
+        if (partial.length + line.length > maxRecord) onOversizedLine?.();
+        else {
+          const record = parse(partial + line);
+          if (record) yield record;
+        }
       }
       discard = false;
       partial = '';
     }
     const last = lines.at(-1);
-    if (partial.length + last.length > maxRecord) {
+    if (!discard && partial.length + last.length > maxRecord) {
+      onOversizedLine?.();
       discard = true;
       partial = '';
     } else if (!discard) partial += last;
+    if (bytes.length < chunk.length) break;
   }
   if (complete && !discard) {
     const record = parse(partial + decoder.end());
@@ -133,19 +174,81 @@ function blockText(content, types) {
     .map(block => block.text).join('\n\n').trim();
 }
 
+function codexUserContent(item) {
+  const { content } = item;
+  const types = ['input_text', 'text'];
+  const rawText = blockText(content, types);
+  if (!Array.isArray(content)) return { text: stripCodexContext(rawText), rawText };
+  const kinds = item.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  const classified = Array.isArray(kinds) && kinds.length === content.length;
+  // Older Codex builds emitted an unwrapped AGENTS.md block alongside a separate environment block.
+  const hasEnvironment = content.some(block => typeof block?.text === 'string' && block.text.trimStart().startsWith('<environment_context>'));
+  let explicitUserText = false;
+  const blocks = [];
+  for (const [index, block] of content.entries()) {
+    if (!types.includes(block?.type) || typeof block.text !== 'string') continue;
+    const kind = classified ? kinds[index] : undefined;
+    if (typeof kind === 'string' && kind.startsWith('user.')) {
+      explicitUserText ||= stripCodexContext(block.text) !== block.text;
+      blocks.push(block.text);
+      continue;
+    }
+    if (codexGeneratedUserKind.test(kind) ||
+      hasEnvironment && /^# AGENTS\.md instructions for (?:\/|[a-zA-Z]:[\\/]|\\\\)/.test(block.text.trimStart()) &&
+      stripCodexContext(block.text) === block.text) continue;
+    const text = stripCodexContext(block.text);
+    if (text.trim() && !/^Message Type: (?:NEW_TASK|MESSAGE|FINAL_ANSWER)\b/.test(text.trimStart())) blocks.push(text);
+  }
+  return { text: blocks.join('\n\n').trim(), rawText, explicitUserText };
+}
+
 function codexMessage(record) {
   const item = record.payload;
   if (record.type === 'response_item' && item?.type === 'message') {
     const { role, content, phase } = item;
     if (role !== 'user' && (role !== 'assistant' || phase === 'commentary')) return undefined;
-    const text = blockText(content, role === 'user' ? ['input_text', 'text'] : ['output_text', 'text']);
-    if (!text || role === 'user' && /^(?:# AGENTS\.md instructions for |<environment_context>|<user_instructions>|Message Type: (?:NEW_TASK|MESSAGE|FINAL_ANSWER)\b)/.test(text)) return undefined;
-    return { role, text, createdAt: date(record.timestamp), itemId: item.id };
+    const { text, rawText, explicitUserText } = role === 'user' ? codexUserContent(item)
+      : { text: blockText(content, ['output_text', 'text']) };
+    if (!text) return undefined;
+    return { role, text, createdAt: date(record.timestamp), itemId: item.id,
+      ...(rawText && rawText !== text && { rawText }), ...(explicitUserText && { explicitUserText }) };
   }
   if (record.type === 'event_msg' && ['user_message', 'agent_message'].includes(item?.type) && item.phase !== 'commentary') {
-    const text = blockText(item.message, ['text']);
-    if (text) return { role: item.type === 'user_message' ? 'user' : 'assistant', text, createdAt: date(record.timestamp), fallback: true };
+    const role = item.type === 'user_message' ? 'user' : 'assistant';
+    const rawText = blockText(item.message, ['text']);
+    const text = role === 'user' ? stripCodexContext(rawText) : rawText;
+    if (text) return { role, text, createdAt: date(record.timestamp), fallback: true,
+      ...(rawText !== text && { rawText }) };
   }
+}
+
+// The completed UI item carries the user's text separately from embedded image
+// bytes. It can survive the record size limit even when the raw response item cannot.
+function codexCompletedUser(record, nativeId) {
+  const event = record.payload;
+  if (record.type !== 'event_msg' || event?.type !== 'item_completed' || event.item?.type !== 'UserMessage' ||
+    event.thread_id && event.thread_id !== nativeId) return undefined;
+  const text = blockText(event.item.content, ['text']);
+  if (text) return { role: 'user', text, itemId: event.item.id, createdAt: date(record.timestamp),
+    ...(stripCodexContext(text) !== text && { explicitUserText: true }) };
+}
+
+// Codex installs this synthetic user block at the fork boundary. Earlier items can
+// belong to the parent, and subsequent blocks in the same record can be user input.
+function sideBoundary(record) {
+  const item = record.payload;
+  const boundary = text => typeof text === 'string' && /^Side conversation boundary\.\r?\n\s*Everything before this boundary\b/.test(text);
+  if (record.type === 'event_msg' && item?.type === 'user_message' && boundary(item.message)) return { record: null };
+  if (record.type !== 'response_item' || item?.type !== 'message' || item.role !== 'user') return null;
+  if (typeof item.content === 'string') return boundary(item.content) ? { record: null } : null;
+  if (!Array.isArray(item.content)) return null;
+  const metadata = item.internal_chat_message_metadata_passthrough;
+  const kinds = metadata?.content_item_kinds;
+  const end = item.content.findLastIndex((block, i) => !kinds?.[i]?.startsWith?.('user.') && boundary(block?.text));
+  if (end < 0) return null;
+  const content = item.content.slice(end + 1);
+  return { record: content.length ? { ...record, payload: { ...item, content,
+    ...(Array.isArray(kinds) && { internal_chat_message_metadata_passthrough: { ...metadata, content_item_kinds: kinds.slice(end + 1) } }) } } : null };
 }
 
 function claudeMessage(record) {
@@ -197,10 +300,10 @@ function pathKey(directory) {
   return process.platform === 'win32' ? directory.toLowerCase() : directory;
 }
 
-async function codexProjectDatabase(home) {
+async function readCodexState(home, read, filenamePattern = /^state_\d+\.sqlite$/) {
   const entries = await directoryEntries(home).catch(() => []);
-  const files = entries.filter(entry => entry.isFile() && /^state_\d+\.sqlite$/.test(entry.name))
-    .sort((a, b) => Number(b.name.slice(6, -7)) - Number(a.name.slice(6, -7)));
+  const files = entries.filter(entry => entry.isFile() && filenamePattern.test(entry.name))
+    .sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }));
   for (const file of files) {
     const filename = path.join(home, file.name);
     let db;
@@ -210,16 +313,111 @@ async function codexProjectDatabase(home) {
       const { DatabaseSync } = require('node:sqlite');
       db = new DatabaseSync(resolved, { readOnly: true });
       db.exec('BEGIN');
-      const projects = db.prepare('SELECT id, name FROM projects ORDER BY position').all();
-      const roots = db.prepare('SELECT project_id, path FROM project_roots ORDER BY position').all();
-      const assignments = db.prepare('SELECT id, project_id FROM threads WHERE project_id IS NOT NULL').all();
+      const result = read(db);
       db.exec('COMMIT');
-      return { projects, roots, assignments };
+      return result;
     } catch {
-      // Older Codex state databases do not have project tables.
+      // Older Codex state databases may not have the requested tables or columns.
     } finally { db?.close(); }
   }
   return null;
+}
+
+async function readCodexTitles(home, ids) {
+  if (!ids.length) return new Map();
+  return await readCodexState(home, db => {
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(column => column.name));
+    const fields = ['name', 'title', 'first_user_message'].filter(key => columns.has(key));
+    const titles = new Map();
+    if (!fields.length) return titles;
+    const rows = db.prepare('SELECT id, ' + fields.map(key => 'substr(' + key + ', 1, 512) AS ' + key).join(', ') +
+      ' FROM threads WHERE id IN (SELECT value FROM json_each(?))').iterate(JSON.stringify(ids));
+    for (const row of rows) {
+      const title = fields.map(key => compact(row[key], 120)).find(Boolean);
+      if (title) titles.set(row.id.toLowerCase(), title);
+    }
+    return titles;
+  }) ?? new Map();
+}
+
+async function codexLinkedState(home) {
+  return await readCodexState(home, db => {
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(column => column.name));
+    const fields = ['rollout_path', 'attached_thread_parent_id'].filter(key => columns.has(key));
+    const rows = new Map();
+    if (!fields.length) return rows;
+    for (const row of db.prepare('SELECT id, ' + fields.join(', ') + ' FROM threads').iterate()) {
+      if (typeof row.id !== 'string') continue;
+      const file = absoluteDirectory(row.rollout_path);
+      const allowed = file && historyFile('codex', file) && sources.codex.roots.some(([dir]) => isInside(path.join(home, dir), file));
+      rows.set(row.id.toLowerCase(), { file: allowed ? file : undefined,
+        attached: nativeIdPattern.test(row.attached_thread_parent_id || '') && row.attached_thread_parent_id.toLowerCase() !== row.id.toLowerCase() });
+    }
+    return rows;
+  }) ?? new Map();
+}
+
+async function codexAttachments(home) {
+  const rows = await readCodexState(home, db => {
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(column => column.name));
+    const fields = ['id', 'attached_thread_parent_id', ...['title', 'name', 'updated_at_ms', 'updated_at', 'rollout_path'].filter(key => columns.has(key))];
+    return db.prepare('SELECT ' + fields.join(', ') + ' FROM threads WHERE attached_thread_parent_id IS NOT NULL').all();
+  });
+  const attachments = new Map();
+  for (const { id, attached_thread_parent_id: parent, title, name, updated_at_ms, updated_at, rollout_path } of rows ?? []) {
+    if (typeof id !== 'string' || !nativeIdPattern.test(id) ||
+        typeof parent !== 'string' || !nativeIdPattern.test(parent) || id.toLowerCase() === parent.toLowerCase()) continue;
+    const millis = updated_at_ms ?? (typeof updated_at === 'number' ? updated_at * 1000 : undefined);
+    const updatedAt = Number.isFinite(millis) && Math.abs(millis) <= 8.64e15 ? new Date(millis).toISOString() : date(updated_at);
+    attachments.set(id.toLowerCase(), { parentId: parent.toLowerCase(), title: compact(name, 120) || title,
+      updatedAt, rolloutPath: absoluteDirectory(rollout_path) });
+  }
+  return attachments;
+}
+
+async function codexProjectedSideMessages(home, id) {
+  return await readCodexState(home, db => {
+    const messages = [];
+    let bytes = 0;
+    const rows = db.prepare(`SELECT item_json, created_at_ms FROM thread_items
+      WHERE thread_id = ? AND item_type IN ('userMessage', 'agentMessage') AND length(CAST(item_json AS BLOB)) <= ?
+      ORDER BY rollout_ordinal`).iterate(id, maxRecord);
+    for (const row of rows) {
+      let item;
+      try { item = JSON.parse(row.item_json); } catch { continue; }
+      if (item?.type !== 'userMessage' && item?.type !== 'agentMessage') continue;
+      const user = item.type === 'userMessage';
+      let record = { type: 'response_item', payload: { type: 'message', role: user ? 'user' : 'assistant', phase: item.phase,
+        content: user ? item.content : item.text } };
+      const boundary = sideBoundary(record);
+      if (boundary) {
+        messages.length = 0;
+        bytes = 0;
+        record = boundary.record;
+        if (!record) continue;
+      }
+      const message = codexMessage(record);
+      if (!message) continue;
+      const size = Buffer.byteLength(message.text);
+      if (size > maxMessageBytes || (bytes += size) > maxTranscriptBytes) return [];
+      const time = new Date(row.created_at_ms);
+      messages.push({ role: message.role, text: message.text,
+        ...(Number.isFinite(row.created_at_ms) && Number.isFinite(time.getTime()) && { createdAt: time.toISOString() }) });
+    }
+    return messages;
+  }, /^thread_history_\d+\.sqlite$/) ?? [];
+}
+
+function codexProjectDatabase(home) {
+  return readCodexState(home, db => {
+    const projects = db.prepare('SELECT id, name FROM projects ORDER BY position').all();
+    const roots = db.prepare('SELECT project_id, path FROM project_roots ORDER BY position').all();
+    const assignments = db.prepare('SELECT id, project_id FROM threads WHERE project_id IS NOT NULL').all();
+    let selections = [];
+    try { selections = db.prepare('SELECT id, model, reasoning_effort FROM threads WHERE model IS NOT NULL').all(); }
+    catch { /* Older state versions may omit model selection columns. */ }
+    return { projects, roots, assignments, selections };
+  });
 }
 
 async function codexDesktopState(home) {
@@ -283,7 +481,7 @@ async function codexProjects(home) {
       projectsWithAssignments.add(projectKey(entry.projectId));
     }
   }
-  return source => {
+  function projectFor(source) {
     const id = source.nativeId.toLowerCase();
     if (assigned.has(id)) return projects.get(assigned.get(id));
     if (projectless.has(id)) return undefined;
@@ -309,7 +507,16 @@ async function codexProjects(home) {
     // Use the established project only when exactly one matching record has explicit members.
     const established = [...matches].filter(([key]) => projectsWithAssignments.has(key));
     return established.length === 1 ? established[0][1] : undefined;
-  };
+  }
+  const selections = new Map();
+  for (const { id, model, reasoning_effort } of db?.selections ?? []) {
+    const selectedModel = recordedModel(model);
+    if (selectedModel && typeof id === 'string') {
+      const reasoningMode = recordedEffort(reasoning_effort);
+      selections.set(id.toLowerCase(), { model: selectedModel, ...(reasoningMode && { reasoningMode }) });
+    }
+  }
+  return { projectFor, selections };
 }
 
 function claudeProjects(home) {
@@ -337,6 +544,8 @@ function claudeProjects(home) {
 function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
   const catalog = new Map();
   const linkedFiles = new Map();
+  const codexSegmentCache = new Map();
+  let cachedSegmentBytes = 0;
   const pending = new Map();
   const managed = ['provider-workspace', 'Workspaces'].map(folder => path.resolve(dataDir, folder));
 
@@ -344,30 +553,38 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return typeof workdir === 'string' && path.isAbsolute(workdir) && managed.some(root => isInside(root, workdir));
   }
 
-  async function inspect(providerId, source, index, linkedId) {
+  async function inspect(providerId, source, index, linkedId, nativeTitles) {
     const { file, home } = source;
     const opened = await openHistory(file, home);
     if (!opened) return null;
     const { handle, stat } = opened;
-    const end = Math.min(stat.size, headSize);
+    const compressed = providerId === 'codex' && compressedHistory(file);
+    const end = compressed ? stat.size : Math.min(stat.size, headSize);
+    let truncated = end < stat.size;
     const matcher = sources[providerId].records;
-    let nativeId = path.basename(file).match(filenameIdPattern)?.[1];
+    let nativeId = providerId === 'codex' && linkedId ? undefined :
+      path.basename(file).match(providerId === 'codex' ? codexFilenamePattern : filenameIdPattern)?.[1];
     let workspace;
     let startedAt;
     let first;
+    let pluginText;
     let forkedFrom;
     let forkHasBaseHistory = false;
+    let base;
     const titles = {};
     try {
-      for await (const record of records(handle, { end, complete: end === stat.size, matcher })) {
+      for await (const record of records(handle, { end, complete: end === stat.size, matcher,
+        compressed, limit: compressed ? headSize : Infinity, onTruncate: () => { truncated = true; } })) {
         if (providerId === 'codex') {
           const item = record.payload;
           if (record.type === 'session_meta') {
-            if (item?.parent_thread_id || item?.source?.subagent || item?.thread_source === 'subagent' ||
+            if (item?.attached_thread === true || item?.parent_thread_id || item?.source?.subagent || item?.thread_source === 'subagent' ||
               !linkedId && (isManaged(item?.cwd) || /convoke/i.test(item?.originator || '') ||
                 /You are working in Convoke\./.test(item?.base_instructions || ''))) return null;
             if (typeof item?.id === 'string' && nativeIdPattern.test(item.id)) {
               nativeId = item.id;
+              if (linkedId && nativeId.toLowerCase() !== linkedId) return null;
+              if (item.history_mode === 'paginated' && nativeIdPattern.test(item.history_base?.thread_id || '')) base = item.history_base;
               if (typeof item.forked_from_id === 'string' && nativeIdPattern.test(item.forked_from_id)) {
                 forkedFrom = item.forked_from_id;
                 forkHasBaseHistory = item.history_mode === 'paginated' && item.history_base?.thread_id === forkedFrom &&
@@ -386,7 +603,12 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
           if (typeof record.sessionId === 'string' && nativeIdPattern.test(record.sessionId)) nativeId ||= record.sessionId;
           Object.assign(titles, claudeTitle(record));
         }
-        const message = providerId === 'codex' ? codexMessage(record) : claudeMessage(record);
+        const message = providerId === 'codex' ? codexMessage(record) ?? codexCompletedUser(record, nativeId) : claudeMessage(record);
+        if (providerId === 'codex' && !pluginText && !message?.explicitUserText && record.payload?.role === 'user') {
+          const content = record.payload.content;
+          const marker = Array.isArray(content) ? content.find(block => isCodexPluginContext(block?.text))?.text : content;
+          if (isCodexPluginContext(marker)) pluginText = marker;
+        }
         if (!first && message?.role === 'user') first = message;
       }
       if (providerId === 'claude' && end < stat.size) {
@@ -397,12 +619,16 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
       }
     } finally { await handle.close(); }
     if (!nativeIdPattern.test(nativeId || '') || linkedId && nativeId.toLowerCase() !== linkedId) return null;
+    if (!linkedId && !first && !forkedFrom && !truncated) return null;
     const indexed = index.get(nativeId.toLowerCase());
-    const title = compact(indexed?.thread_name, 120) || titles.custom || titles.generated || compact(first?.text, 72) ||
-      (linkedId && forkedFrom ? 'Codex fork' : '');
+    const importedPluginTitle = pluginText && !first?.explicitUserText ? compact(pluginText, 72) : '';
+    const sourceTitle = [compact(indexed?.thread_name, 120), nativeTitles?.get(nativeId.toLowerCase())]
+      .find(value => value && value !== importedPluginTitle);
+    const title = sourceTitle || titles.custom || titles.generated || compact(first?.text, 72) ||
+      (linkedId && forkedFrom ? 'Codex fork' : linkedId && (truncated || providerId === 'codex') ? 'Linked conversation' : '');
     if (!title) return null;
-    return { ...source, id: idFor(providerId, nativeId), nativeId, cwd: workspace, inode: stat.ino, device: stat.dev,
-      forkedFrom, forkHasBaseHistory,
+    return { ...source, id: idFor(providerId, nativeId), nativeId, cwd: workspace, inode: stat.ino, device: stat.dev, compressed,
+      forkedFrom, forkHasBaseHistory, base,
       title, preview: compact(first?.text, 250), createdAt: startedAt || first?.createdAt || stat.mtime.toISOString(),
       updatedAt: date(indexed?.updated_at) || stat.mtime.toISOString() };
   }
@@ -415,6 +641,11 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
       if (error.code !== 'ENOENT') throw error;
       return null;
     });
+  }
+
+  async function codexConversationTitles({ home: reportedHome, ids }) {
+    const home = await providerHome('codex', reportedHome);
+    return home ? readCodexTitles(home, ids.filter(id => typeof id === 'string' && nativeIdPattern.test(id)).map(id => id.toLowerCase())) : new Map();
   }
 
   async function scan(providerId) {
@@ -431,20 +662,24 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     for (const [name, depth] of source.roots) {
       const directory = path.join(home, name);
       const entry = await fs.lstat(directory).catch(error => { if (error.code !== 'ENOENT') throw error; });
-      if (entry?.isDirectory()) await collectFiles(directory, depth, files);
+      if (entry?.isDirectory()) await collectFiles(directory, depth, files, file => historyFile(providerId, file));
     }
-    const [index, projectFor] = providerId === 'codex' ? await Promise.all([codexIndex(home), codexProjects(home)]) :
-      [new Map(), claudeProjects(home)];
+    const [index, { projectFor, selections }, attachedIds, nativeTitles] = providerId === 'codex' ?
+      await Promise.all([codexIndex(home), codexProjects(home), codexAttachments(home),
+        readCodexTitles(home, files.map(file => path.basename(file).match(codexFilenamePattern)?.[1]?.toLowerCase()).filter(Boolean))]) :
+      [new Map(), { projectFor: claudeProjects(home) }, new Map()];
     for (let i = 0; i < files.length; i += 6) {
-      const results = await Promise.allSettled(files.slice(i, i + 6).map(file => inspect(providerId, { file, home }, index)));
+      const results = await Promise.allSettled(files.slice(i, i + 6).map(file => inspect(providerId, { file, home }, index, undefined, nativeTitles)));
       for (const result of results) {
         if (result.status === 'rejected') { skipped += 1; continue; }
         const row = result.value;
-        if (row && (!found.has(row.id) || found.get(row.id).updatedAt < row.updatedAt)) found.set(row.id, row);
+        if (row && !attachedIds.has(row.nativeId.toLowerCase()) &&
+          (!found.has(row.id) || found.get(row.id).updatedAt < row.updatedAt)) found.set(row.id, row);
       }
     }
     const conversations = [...found.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(row => {
       const project = projectFor(row);
+      Object.assign(row, selections?.get(row.nativeId.toLowerCase()));
       if (project) {
         project.conversationCount += 1;
         projects.set(project.id, project);
@@ -468,29 +703,65 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return pending.get(providerId);
   }
 
-  async function transcript(providerId, source, { retainNativeIds = false, includeVersion = false } = {}) {
+  async function transcript(providerId, source, { retainNativeIds = false, sideParent, segment, byteLimit = Infinity } = {}) {
     const opened = await openHistory(source.file, source.home);
     if (!opened) return null;
     const { handle, stat } = opened;
     const messages = [];
     const itemIds = new Set();
     let bytes = 0;
+    let retainedFrom = 0;
     let turnSelection;
     let answered = false;
+    let skippedOversizedLine = false;
+    let sideIdentity = false;
+    let sideReady = false;
+    let sideCwd;
     try {
-      if (stat.ino !== source.inode || stat.dev !== source.device) return null;
-      for await (const record of records(handle, { end: stat.size, matcher: sources[providerId].records })) {
+      if (!sideParent && (stat.ino !== source.inode || stat.dev !== source.device)) return null;
+      const compressed = providerId === 'codex' && compressedHistory(source.file);
+      for await (let record of records(handle, { end: compressed ? stat.size : Math.min(stat.size, byteLimit),
+        limit: compressed ? byteLimit : Infinity, matcher: sources[providerId].records, compressed,
+        onOversizedLine: () => { skippedOversizedLine = true; } })) {
+        if (segment && record.type === 'session_meta' && record.payload?.id?.toLowerCase() !== source.nativeId.toLowerCase()) return null;
+        if (sideParent) {
+          if (record.type === 'session_meta') {
+            const meta = record.payload;
+            if (typeof meta?.id !== 'string' || meta.id.toLowerCase() !== source.id ||
+              [meta.forked_from_id, meta.history_base?.thread_id].some(id => id != null && String(id).toLowerCase() !== sideParent)) return null;
+            sideIdentity = true;
+            sideCwd = absoluteDirectory(meta.cwd);
+            sideReady = meta.history_mode === 'paginated' || !meta.forked_from_id && !meta.history_base;
+          }
+          if (!sideIdentity) continue;
+          const boundary = sideBoundary(record);
+          if (boundary) {
+            messages.length = 0;
+            itemIds.clear();
+            bytes = 0;
+            turnSelection = undefined;
+            answered = false;
+            sideReady = true;
+            record = boundary.record;
+            if (!record) continue;
+          }
+          if (!sideReady) continue;
+        }
         if (providerId === 'codex') {
           if (record.type === 'turn_context') {
+            skippedOversizedLine = false;
             const model = recordedModel(record.payload?.model);
             turnSelection = model ? { model, reasoningMode: recordedEffort(record.payload?.effort) } : undefined;
             answered = false;
           } else if (record.type === 'event_msg' && ['task_started', 'task_complete', 'turn_started', 'turn_complete', 'turn_aborted'].includes(record.payload?.type)) {
+            skippedOversizedLine = false;
             turnSelection = undefined;
             answered = false;
           }
         }
-        const message = providerId === 'codex' ? codexMessage(record) : claudeMessage(record);
+        const message = providerId === 'codex' ? codexMessage(record) ??
+          (skippedOversizedLine && !sideParent && codexCompletedUser(record, source.nativeId)) : claudeMessage(record);
+        if (message?.role === 'user') skippedOversizedLine = false;
         if (!message || message.itemId && itemIds.has(message.itemId)) continue;
         if (providerId === 'codex') {
           if (message.role === 'assistant') {
@@ -504,20 +775,35 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
         }
         if (message.itemId) itemIds.add(message.itemId);
         const size = Buffer.byteLength(message.text);
-        if (size > maxMessageBytes || (bytes += size) > maxTranscriptBytes) return null;
+        if (size > maxMessageBytes) {
+          if (segment) continue;
+          return null;
+        }
+        bytes += size;
+        if (segment) {
+          while (bytes > maxTranscriptBytes) {
+            bytes -= Buffer.byteLength(messages[retainedFrom].text);
+            messages[retainedFrom++] = null;
+          }
+          if (retainedFrom > 1024 && retainedFrom * 2 > messages.length) {
+            messages.splice(0, retainedFrom);
+            retainedFrom = 0;
+          }
+        } else if (bytes > maxTranscriptBytes) return null;
         messages.push(message);
       }
     } finally { await handle.close(); }
+    if (retainedFrom) messages.splice(0, retainedFrom);
     const recordedRoles = new Set(messages.filter(message => !message.fallback).map(message => message.role));
     const visible = messages.filter(message => !message.fallback || !recordedRoles.has(message.role));
-    const transcript = visible.map(({ role, text, createdAt, model, reasoningMode, itemId }) =>
-      ({ role, text, createdAt: createdAt || source.createdAt, model, ...(reasoningMode && { reasoningMode }),
-        ...(retainNativeIds && { itemId }) }));
-    if (!(retainNativeIds && source.forkedFrom) && !transcript.some(message => message.role === 'user')) return null;
+    const transcript = visible.map(({ role, text, createdAt = source.createdAt, model, reasoningMode, itemId, rawText, explicitUserText }) =>
+      ({ role, text, createdAt, model, ...(reasoningMode && { reasoningMode }), ...(explicitUserText && { explicitUserText }),
+        ...(retainNativeIds && { itemId, ...(!itemId && rawText && { nativeKey: digest(JSON.stringify([role, createdAt, rawText])) }) }) }));
+    if (sideParent ? !sideIdentity : !segment && !(retainNativeIds && source.forkedFrom) && !transcript.some(message => message.role === 'user')) return null;
     const latest = visible.findLast(message => message.role === 'assistant' && !message.apiError);
     return { id: source.id, title: source.title, createdAt: source.createdAt, updatedAt: source.updatedAt, messages: transcript, bytes,
       ...(latest?.model && { model: latest.model, ...(latest.reasoningMode && { reasoningMode: latest.reasoningMode }) }),
-      ...(includeVersion && { version: historyVersion(source.file, stat) }) };
+      ...(sideCwd && { cwd: sideCwd }) };
   }
 
   async function read(providerId, ids, importedIds, { linkNative = false, providerProjectId } = {}) {
@@ -537,16 +823,33 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     const known = catalog.get(providerId);
     const conversations = [];
     const alreadyImportedIds = [];
+    const directoryCache = new Map();
     let skipped = 0;
     let bytes = 0;
     for (const id of new Set(ids)) {
       if (importedIds.has(id)) { alreadyImportedIds.push(id); skipped += 1; continue; }
       const row = known?.get(id);
-      const item = row && await transcript(providerId, row, { retainNativeIds: linkNative }).catch(() => null);
+      const lazy = project && linkNative && row?.compressed;
+      let item;
+      if (lazy) {
+        item = { id, title: row.title, createdAt: row.createdAt, updatedAt: row.updatedAt,
+          messages: [], bytes: 0, historyPending: true, model: row.model, reasoningMode: row.reasoningMode };
+      } else if (row && providerId === 'codex' && linkNative) {
+        const opened = await openHistory(row.file, row.home).catch(() => null);
+        if (opened) {
+          await opened.handle.close();
+          if (opened.stat.ino === row.inode && opened.stat.dev === row.device) {
+            const full = await linkedCodex(row.home, row.nativeId.toLowerCase(), undefined, directoryCache);
+            if (full) item = { id, title: row.title, createdAt: full.createdAt, updatedAt: full.updatedAt, messages: full.messages,
+              bytes: full.bytes, model: full.model, reasoningMode: full.reasoningMode, cwd: full.cwd };
+          }
+        }
+      } else if (row) item = await transcript(providerId, row, { retainNativeIds: linkNative }).catch(() => null);
       if (!item || !project && bytes + item.bytes > maxBatchBytes) { skipped += 1; continue; }
       bytes += item.bytes;
-      conversations.push({ ...item, ...(row.cwd && { cwd: row.cwd }),
-        ...(linkNative && { original: { id: row.nativeId, home: row.home, cwd: row.cwd } }) });
+      const cwd = item.cwd || row.cwd;
+      conversations.push({ ...item, ...(cwd && { cwd }),
+        ...(linkNative && { original: { id: row.nativeId, home: row.home, cwd } }) });
     }
     return { conversations, skipped, alreadyImportedIds, ...(project && { project }) };
   }
@@ -569,7 +872,148 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     throw new Error('The original conversation is no longer available in this provider profile.');
   }
 
-  async function linked(providerId, { id, home: reportedHome }, { after } = {}) {
+  async function searchLinkedPaths(providerId, home, matches = () => true) {
+    const files = [];
+    for (const [name, depth] of sources[providerId].roots) {
+      const directory = path.join(home, name);
+      if (!(await fs.lstat(directory).catch(() => null))?.isDirectory()) continue;
+      await collectFiles(directory, depth, files, file => historyFile(providerId, file) && matches(file));
+    }
+    return files;
+  }
+
+  async function linkedDirectory(providerId, home, directoryCache) {
+    const key = JSON.stringify([providerId, home]);
+    if (directoryCache?.has(key)) return directoryCache.get(key);
+    const lookup = Promise.all([searchLinkedPaths(providerId, home),
+      providerId === 'codex' ? codexLinkedState(home) : null]).then(([files, state]) => {
+      const byId = new Map();
+      const pattern = providerId === 'codex' ? codexFilenamePattern : filenameIdPattern;
+      for (const file of files) {
+        const id = path.basename(file).match(pattern)?.[1].toLowerCase();
+        if (!id) continue;
+        if (!byId.has(id)) byId.set(id, []);
+        byId.get(id).push(file);
+      }
+      return { byId, state };
+    });
+    directoryCache?.set(key, lookup);
+    return lookup;
+  }
+
+  async function linkedPaths(providerId, home, nativeId) {
+    const pattern = providerId === 'codex' ? codexFilenamePattern : filenameIdPattern;
+    return searchLinkedPaths(providerId, home, file => file.match(pattern)?.[1].toLowerCase() === nativeId);
+  }
+
+  async function linkedCodex(home, nativeId, after, directoryCache) {
+    const { byId, state } = await linkedDirectory('codex', home, directoryCache);
+    const current = state.get(nativeId);
+    if (current?.attached) return null;
+    const canonical = current?.file;
+    const files = new Map();
+    for (const file of byId.get(nativeId) ?? []) files.set(pathKey(file), file);
+    if (canonical) {
+      files.set(pathKey(canonical), canonical);
+      if (!compressedHistory(canonical)) files.set(pathKey(canonical + '.zst'), canonical + '.zst');
+    }
+    const candidates = [];
+    for (const file of [...files.values()].sort()) {
+      const opened = await openHistory(file, home).catch(() => null);
+      if (!opened) continue;
+      await opened.handle.close();
+      const stamp = historyVersion(file, opened.stat);
+      const priority = !canonical ? 0 : pathKey(file) === pathKey(canonical) ? 2 : Number(pathKey(file) === pathKey(canonical + '.zst'));
+      candidates.push({ file, stamp, priority });
+    }
+    if (!candidates.length) return null;
+    const version = digest(JSON.stringify([nativeId, canonical, candidates.map(entry => entry.stamp)]));
+    if (after === version) return { unchanged: true, version };
+
+    let segments = [];
+    let incomplete = false;
+    for (const entry of candidates) {
+      const cacheKey = nativeId + ':' + entry.stamp;
+      let cached = codexSegmentCache.get(cacheKey);
+      if (!cached) {
+        const source = await inspect('codex', { file: entry.file, home }, new Map(), nativeId).catch(() => { incomplete = true; });
+        if (!source) continue;
+        cached = { source };
+      }
+      const name = path.basename(entry.file).match(codexFilenamePattern);
+      segments.push({ ...entry, cacheKey, cached, segmentId: (name?.[2] || name?.[1])?.toLowerCase() });
+    }
+    if (!segments.length) return null;
+    segments.sort((a, b) => a.cached.source.createdAt.localeCompare(b.cached.source.createdAt) ||
+      a.priority - b.priority || a.file.localeCompare(b.file));
+    const tip = segments.reduce((best, entry) => entry.priority && entry.priority >= (best?.priority ?? 0) ? entry : best, null);
+    if (tip?.cached.source.base) {
+      // The active ancestry can omit a discarded sibling. Never follow a history base into a different native chat.
+      const chain = [tip];
+      const visited = new Set([tip.segmentId]);
+      let base = tip.cached.source.base;
+      while (base && !visited.has(base.thread_id.toLowerCase())) {
+        const parentId = base.thread_id.toLowerCase();
+        const parent = segments.findLast(entry => entry.segmentId === parentId);
+        if (!parent) break;
+        if (Number.isSafeInteger(base.end_byte_offset) && base.end_byte_offset >= 0) parent.byteLimit = base.end_byte_offset;
+        visited.add(parentId);
+        chain.push(parent);
+        base = parent.cached.source.base;
+      }
+      segments = chain.reverse();
+    }
+    const seen = new Map();
+    const messages = [];
+    let bytes = 0;
+    let latest;
+    let first;
+    for (const entry of segments) {
+      const { file, byteLimit = Infinity, cacheKey } = entry;
+      let { cached } = entry;
+      if (!cached.result || cached.byteLimit !== byteLimit) {
+        const result = await transcript('codex', cached.source, { retainNativeIds: true, segment: true, byteLimit }).catch(() => null);
+        if (!result) { incomplete = true; continue; }
+        cached = { source: cached.source, result, byteLimit };
+        cachedSegmentBytes += result.bytes - (codexSegmentCache.get(cacheKey)?.result.bytes ?? 0);
+        codexSegmentCache.set(cacheKey, cached);
+      }
+      const { result, source } = cached;
+      first ??= result;
+      if (!latest || entry === tip || !latest.current) latest = { result, source, file, current: entry === tip };
+      const occurrences = new Map();
+      for (const message of result.messages) {
+        const key = message.itemId || message.nativeKey || digest(JSON.stringify([message.role, message.createdAt, message.text]));
+        const count = (occurrences.get(key) ?? 0) + 1;
+        occurrences.set(key, count);
+        if (count <= (seen.get(key) ?? 0)) continue;
+        seen.set(key, count);
+        messages.push(message);
+        bytes += Buffer.byteLength(message.text);
+      }
+    }
+    // Stable history is immutable between stat changes. Keep only a bounded set of parsed visible messages.
+    while (codexSegmentCache.size > 256 || cachedSegmentBytes > maxBatchBytes * 4) {
+      const oldest = codexSegmentCache.keys().next().value;
+      cachedSegmentBytes -= codexSegmentCache.get(oldest).result?.bytes ?? 0;
+      codexSegmentCache.delete(oldest);
+    }
+    if (!latest) return null;
+    let start = 0;
+    if (bytes > maxTranscriptBytes) {
+      while (start < messages.length && (bytes > maxTranscriptBytes || messages[start].role !== 'user')) {
+        bytes -= Buffer.byteLength(messages[start++].text);
+      }
+    }
+    const { source, result, file } = latest;
+    const answer = messages.findLast(message => message.role === 'assistant');
+    return { ...result, bytes, messages: start ? messages.slice(start) : messages, version: incomplete ? undefined : version,
+      model: answer?.model, reasoningMode: answer?.reasoningMode,
+      createdAt: first.createdAt, home, nativeId, cwd: source.cwd, file,
+      ...(source.forkHasBaseHistory && { historyBase: source.forkedFrom }) };
+  }
+
+  async function linked(providerId, { id, home: reportedHome }, { after, directoryCache } = {}) {
     if (providerId === 'copilot-cli') {
       const { readCopilotHistory } = require('./providers/copilot-history');
       return readCopilotHistory({ id, home: reportedHome || homes[providerId] }, { openHistory, records });
@@ -593,46 +1037,95 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     const nativeId = id.toLowerCase();
     const home = await providerHome(providerId, reportedHome);
     if (!home) return null;
+    if (providerId === 'codex') return linkedCodex(home, nativeId, after, directoryCache);
     const key = JSON.stringify([providerId, home, nativeId]);
     const cached = linkedFiles.get(key);
-    const includeVersion = providerId === 'codex';
     const read = async file => {
       const source = await inspect(providerId, { file, home }, new Map(), nativeId).catch(() => null);
-      const result = source && await transcript(providerId, source, { retainNativeIds: true, includeVersion }).catch(() => null);
+      if (!source) return null;
+      const result = await transcript(providerId, source, { retainNativeIds: true }).catch(() => null);
       return result && { ...result, home, nativeId, cwd: source.cwd, file,
         ...(source.forkHasBaseHistory && { historyBase: source.forkedFrom }) };
     };
     if (cached) {
-      if (includeVersion && typeof after === 'string') {
-        const opened = await openHistory(cached, home).catch(() => null);
-        if (opened) {
-          const version = historyVersion(cached, opened.stat);
-          await opened.handle.close();
-          if (version === after) return { unchanged: true, version };
-        }
-      }
       const result = await read(cached);
       if (result) return result;
       linkedFiles.delete(key);
     }
-    for (const [name, depth] of sources[providerId].roots) {
-      const directory = path.join(home, name);
-      if (!(await fs.lstat(directory).catch(() => null))?.isDirectory()) continue;
-      const files = [];
-      await collectFiles(directory, depth, files, file => file.toLowerCase().endsWith(nativeId + '.jsonl'));
-      for (const file of files) {
-        const result = await read(file);
-        if (result) {
-          linkedFiles.set(key, file);
-          if (linkedFiles.size > 256) linkedFiles.delete(linkedFiles.keys().next().value);
-          return result;
-        }
+    for (const file of await linkedPaths(providerId, home, nativeId, directoryCache)) {
+      const result = await read(file);
+      if (result) {
+        linkedFiles.set(key, file);
+        if (linkedFiles.size > 256) linkedFiles.delete(linkedFiles.keys().next().value);
+        return result;
       }
     }
     return null;
   }
 
-  return { list, read, original, linked };
+  async function codexAttachedImports() {
+    const home = await providerHome('codex');
+    const [attachments, index] = home ? await Promise.all([codexAttachments(home), codexIndex(home)]) : [new Map(), new Map()];
+    const sources = new Map();
+    const importedIds = new Set();
+    for (const [nativeId, { parentId, title }] of attachments) {
+      sources.set(nativeId, { nativeId, parentId, sourceTitle: compact(index.get(nativeId)?.thread_name, 120) || compact(title, 120) });
+      importedIds.add(idFor('codex', nativeId));
+    }
+    return { home, nativeIds: new Set(sources.keys()), importedIds, sources };
+  }
+
+  async function codexSideRows(parent, sideId) {
+    const direct = typeof parent?.id === 'string' && nativeIdPattern.test(parent.id) ? parent.id.toLowerCase() : undefined;
+    if (!direct && (parent?.id != null || typeof parent?.importId !== 'string' || !importIdPattern.test(parent.importId))) return [];
+    const home = await providerHome('codex', parent.home);
+    if (!home) return [];
+    const attachments = await codexAttachments(home);
+    const matches = [...attachments].filter(([id, { parentId }]) => (!sideId || id === sideId) &&
+      (direct ? parentId === direct : idFor('codex', parentId) === parent.importId));
+    if (!matches.length) return [];
+    const index = await codexIndex(home);
+    return matches.map(([id, entry]) => {
+      const indexed = index.get(id);
+      const updatedAt = date(indexed?.updated_at) || entry.updatedAt;
+      const title = compact(indexed?.thread_name, 120) || compact(entry.title, 120) || 'Codex side chat';
+      return { home, parentId: entry.parentId, rolloutPath: entry.rolloutPath, row: { id, title, ...(updatedAt && { updatedAt }) } };
+    }).sort((a, b) => (b.row.updatedAt || '').localeCompare(a.row.updatedAt || '') || a.row.id.localeCompare(b.row.id));
+  }
+
+  async function codexSideConversations(parent) {
+    return (await codexSideRows(parent)).map(entry => entry.row);
+  }
+
+  async function codexSideConversation(parent, sideId) {
+    if (typeof sideId !== 'string' || !nativeIdPattern.test(sideId)) return null;
+    const id = sideId.toLowerCase();
+    const [match] = await codexSideRows(parent, id);
+    if (!match) return null;
+    const { home, parentId, rolloutPath, row } = match;
+    const attempted = new Set();
+    const read = async file => {
+      if (attempted.has(file)) return null;
+      attempted.add(file);
+      return transcript('codex', { file, home, id }, { sideParent: parentId }).catch(() => null);
+    };
+    let result;
+    if (rolloutPath && historyFile('codex', rolloutPath) &&
+      sources.codex.roots.some(([dir]) => isInside(path.join(home, dir), rolloutPath))) {
+      result = await read(rolloutPath);
+      if (!result && !compressedHistory(rolloutPath)) result = await read(rolloutPath + '.zst');
+    }
+    if (!result) {
+      for (const file of await linkedPaths('codex', home, id)) {
+        result = await read(file);
+        if (result) break;
+      }
+    }
+    const messages = result?.messages.length ? result.messages : await codexProjectedSideMessages(home, id);
+    return { ...row, messages, ...(result?.cwd && { cwd: result.cwd }) };
+  }
+
+  return { list, read, original, linked, codexConversationTitles, codexAttachedImports, codexSideConversations, codexSideConversation };
 }
 
 module.exports = { createProviderImport };

@@ -128,6 +128,20 @@
 .workbench-git-code { color: var(--green); flex: 0 0 auto; min-width: 15px; }
 .workbench-dialog { width: min(430px, calc(100% - 28px)); }
 .workbench-dialog-content { overflow: auto; max-height: min(645px, calc(100dvh - 100px)); padding: 12px; }
+.side-conversations { margin-block-start: 16px; }
+.side-conversations .workspace-empty:empty, .side-conversation-dialog .workspace-empty:empty { display: none; }
+.side-conversation-list { margin: 0; padding: 0; list-style: none; }
+.side-conversation-row { width: 100%; border: 0; background: transparent; color: var(--ink); }
+.side-conversation-row:focus-visible { outline-offset: -2px; }
+.side-conversation-row > svg { flex: none; width: 14px; height: 14px; color: var(--muted); }
+.side-conversation-dialog { width: min(700px, calc(100% - 28px)); }
+.side-conversation-dialog .agent-work-heading { gap: 8px; }
+.side-conversation-dialog .agent-work-heading h2 { min-width: 0; overflow-wrap: anywhere; }
+.side-conversation-dialog .agent-work-heading button { flex: none; }
+.side-conversation-dialog .workbench-dialog-content { padding: 16px 18px; }
+.side-conversation-transcript:not(:empty) { margin-block-start: 10px; }
+.side-conversation-transcript .message { grid-template-columns: minmax(0, 1fr); margin-block-end: 18px; }
+.side-conversation-transcript .message:last-child { margin-block-end: 0; }
 .workbench-diff-dialog { width: min(920px, calc(100% - 28px)); }
 .workbench-diff-dialog .workbench-input { width: auto; margin-bottom: 7px; }
 .workbench-diff-output { max-height: min(540px, calc(100dvh - 150px)); font-size: 12px; }

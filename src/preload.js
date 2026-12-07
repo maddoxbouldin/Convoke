@@ -1,18 +1,22 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const methods = [
-  'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'setConversationPinned',
+  'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'deleteProject', 'setConversationPinned',
   'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'chooseFolder',
   'selectMessageVersion',
   'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'openOriginalConversation', 'syncNativeConversation', 'resumeQueue', 'removeQueuedMessage',
+  'listCodexSideConversations', 'readCodexSideConversation',
   'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
+  'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   'exportConversation', 'exportAllConversations', 'exportUsage', 'importUsage', 'openExternal', 'copyText', 'prepareDictation', 'transcribeAudio', 'cancelDictationAudio', 'readAloud', 'stopReadAloud',
-  'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow', 'editWindow',
+  'getDictationApiKeyStatus', 'setDictationApiKey', 'getDictationModels', 'downloadDictationModel',
+  'workspaceInteractive', 'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow', 'editWindow',
   'getComputerControlState', 'stopComputerControl',
   'archiveConversation', 'deleteConversation', 'resolveActionApproval',
   'siteIcon',
   'stageAttachment', 'stageSelection', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia',
   'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
+  'importSkillFolder', 'listPlugins', 'importPlugin', 'updatePlugin', 'removePlugin',
   'providerOptions', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
   'gitStatus', 'gitDiff', 'createWorktree', 'pullRequest', 'mergeBranch', 'pushBranch', 'toolsState',
   'terminalOpen', 'terminalRun', 'terminalStop', 'terminalClose', 'terminalRename', 'terminalRead', 'terminalInput', 'terminalResize',
@@ -35,6 +39,7 @@ function subscribe(channel, callback) {
 
 api.onState = callback => subscribe('convoke:state', callback);
 api.onProviderState = callback => subscribe('convoke:provider-state', callback);
+api.onMcpServersChanged = callback => subscribe('convoke:mcp-servers-changed', callback);
 api.onWindowState = callback => subscribe('convoke:window-state', callback);
 api.onComputerControlState = callback => subscribe('convoke:computer-control-state', callback);
 api.onWorkbenchChange = callback => subscribe('convoke:workbench-change', callback);

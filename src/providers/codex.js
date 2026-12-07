@@ -9,6 +9,7 @@ const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
 const { reasoningModes, usageWindow, usageSummary, imageInputCapability } = require('./capabilities');
+const { detectUsageLimit } = require('../usage-limit');
 
 // Use a private stdio server, never the shared daemon or its thread list.
 const args = ['app-server', '--stdio', '-c', 'web_search="disabled"', '-c', 'notify=[]'];
@@ -17,7 +18,26 @@ for (const feature of ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v
   args.push('-c', `features.${feature}=false`);
 }
 const loginMessage = 'Sign in with your ChatGPT account using codex login.';
+const routingTimeout = 'workspace routing discovery timed out';
 const activeNativeSessions = new Set();
+
+async function readAccount(call, signal) {
+  const read = () => call('account/read', { refreshToken: false });
+  signal?.throwIfAborted();
+  try {
+    return await read();
+  } catch (error) {
+    if (error.message !== routingTimeout) throw error;
+  }
+  // A workspace lookup is read-only and happens before a thread or turn is started.
+  signal?.throwIfAborted();
+  try {
+    return await read();
+  } catch (error) {
+    if (error.message !== routingTimeout) throw error;
+    throw new Error('Codex timed out connecting to your ChatGPT workspace. Try again in a moment.', { cause: error });
+  }
+}
 
 async function connect(command, options, work) {
   return communicate(command, args, options, async ({ ask, send }) => {
@@ -29,7 +49,8 @@ async function connect(command, options, work) {
     const initialized = await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
       capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
-    const { account } = await call('account/read', { refreshToken: false });
+    const { account } = await readAccount(call, options.signal);
+    options.signal?.throwIfAborted();
     return work(call, account, initialized?.codexHome);
   });
 }
@@ -120,6 +141,7 @@ async function run(command, options) {
   let hostBridge;
   let queuedMessages;
   let releaseSteer;
+  let rateLimits;
   let turnFinished = false;
   let resolveTurn;
   const completed = new Promise(resolve => { resolveTurn = resolve; });
@@ -144,6 +166,10 @@ async function run(command, options) {
   }
   async function onMessage(msg, send) {
     let p = msg.params || {};
+    if (msg.method === 'account/rateLimits/updated') {
+      rateLimits = p.rateLimits;
+      return;
+    }
     if (nativeSession && threadId && p.threadId === threadId) {
       // The server can stream before replying to turn/start. Handle only
       // messages from the turn it actually assigned to this request.
@@ -295,6 +321,7 @@ async function run(command, options) {
       if (nativeSession) {
         if (!expectedTurnId) throw new Error('Codex did not confirm the new turn.');
         activeTurnId = expectedTurnId;
+        onEvent({ type: 'native_turn_started', sessionId: threadId, turnId: activeTurnId });
         const queued = queuedMessages;
         queuedMessages = undefined;
         for (const [msg, send] of queued) await onMessage(msg, send);
@@ -313,7 +340,13 @@ async function run(command, options) {
       });
       const turn = await completed;
       if (turn.status !== 'completed') {
-        throw Object.assign(new Error(turn.error?.message || `Codex turn ${turn.status}.`), { code: turn.error?.codexErrorInfo });
+        const error = new Error(turn.error?.message || `Codex turn ${turn.status}.`);
+        error.code = turn.error?.codexErrorInfo;
+        const windows = [rateLimits?.primary, rateLimits?.secondary].filter(row => row?.usedPercent === 100)
+          .map(row => ({ remainingPercent: 0, resetAt: row.resetsAt }));
+        const limit = detectUsageLimit(error, { windows });
+        if (limit) error.usageLimit = limit;
+        throw error;
       }
       const chunks = [...messages.values()].filter(item => item.phase !== 'commentary');
       const text = chunks.map(item => item.text).join('\n\n');
@@ -321,12 +354,13 @@ async function run(command, options) {
       return { text, usage };
     });
   } catch (error) {
-    const writerConflict = nativeSession?.id && /\balready has an active writer\b/i.test(error.message);
+    const writerConflict = claimedSession && /\balready has an active writer\b/i.test(error.message);
     const failure = writerConflict
       ? new Error('This Codex chat has an active writer (another app or Codex session). ' +
         'A client can keep the chat open in the background while it is idle. Close the chat in Codex, the IDE extension, or the CLI that opened it. ' +
         'If the message persists, quit that client and retry in Convoke.', { cause: error })
       : error;
+    if (writerConflict && !activeTurnId) failure.code = 'CODEX_ACTIVE_WRITER_BEFORE_TURN';
     failure.usage = usage;
     throw failure;
   }

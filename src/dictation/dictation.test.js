@@ -2,9 +2,13 @@
 
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const { createSegments, joinTranscript, makeWav } = require('../renderer/dictation');
 const { createTranscriber } = require('./index');
+const { ensureRuntime, listLocalModels, downloadLocalModel, localModelIds } = require('./runtime');
 const { readWav } = require('./wav');
 
 function collect() {
@@ -50,7 +54,69 @@ test('transcript merging removes overlaps without dropping repeated words across
 const audibleWav = () => makeWav(new Int16Array(1600).fill(1000));
 const timedOut = () => Object.assign(new Error('Local voice transcription timed out.'), { code: 'DICTATION_TIMEOUT' });
 
-test('startup checks the installed accelerator and only prepares missing files on demand', async () => {
+function wavWithLevels(...levels) {
+  const length = levels.reduce((samples, [seconds]) => samples + seconds * 16000, 0);
+  const samples = new Int16Array(length);
+  let offset = 0;
+  for (const [seconds, level] of levels) {
+    const end = offset + seconds * 16000;
+    samples.fill(level, offset, end);
+    offset = end;
+  }
+  return makeWav(samples);
+}
+
+test('pause trimming shortens only gaps longer than one second and preserves the PCM format', () => {
+  const wav = wavWithLevels([.2, 500], [.6, 0], [.2, -300], [1, 0], [.2, 500], [1.6, 12], [.2, -300]);
+  const expected = wavWithLevels([.2, 500], [.6, 0], [.2, -300], [1, 0], [.2, 500], [.75, 12], [.2, -300]);
+  assert.deepEqual(readWav(wav).bytes, Buffer.from(wav));
+  const trimmed = readWav(wav, { trimSilence: true });
+  assert.equal(trimmed.seconds, 3.15);
+  assert.deepEqual(trimmed.bytes, Buffer.from(expected));
+  assert.deepEqual(readWav(trimmed.bytes), trimmed);
+});
+
+test('pause trimming preserves low-level recordings and isolated transients', () => {
+  const lowLevel = wavWithLevels([2, 12]);
+  assert.deepEqual(readWav(lowLevel, { trimSilence: true }), readWav(lowLevel));
+  const samples = new Int16Array(32000);
+  samples[0] = 500;
+  samples[16000] = -17;
+  samples[31999] = -300;
+  const transient = makeWav(samples);
+  assert.deepEqual(readWav(transient, { trimSilence: true }), readWav(transient));
+  assert.deepEqual(readWav(wavWithLevels([2, 0]), { trimSilence: true }), { bytes: null, seconds: 0 });
+});
+
+test('the optional pause trim applies to both local and OpenAI dictation', async () => {
+  const wav = wavWithLevels([1.4, 0], [.2, 500], [1.2, 0]);
+  const expected = Buffer.from(wavWithLevels([.75, 0], [.2, 500], [.75, 0]));
+  const seen = [];
+  let trimSilence = false;
+  let model = 'small';
+  const transcriber = createTranscriber({
+    getModel: () => model,
+    getTrimSilence: () => trimSilence,
+    prepareRuntime: async () => ({}),
+    async runRecognition(_runtime, audio) {
+      seen.push(audio.bytes);
+      return { text: 'Local transcript' };
+    },
+    async runCloudRecognition(bytes) {
+      seen.push(bytes);
+      return { text: 'OpenAI transcript' };
+    },
+  });
+
+  await transcriber.transcribe(wav);
+  trimSilence = true;
+  await transcriber.transcribe(wav);
+  model = 'openai';
+  await transcriber.transcribe(wav);
+  assert.deepEqual(seen, [Buffer.from(wav), expected, expected]);
+});
+
+test('startup checks the installed accelerator and retries selection when recording starts', async () => {
   const runtime = { accelerated: true };
   const requests = [];
   const transcriber = createTranscriber({
@@ -65,9 +131,9 @@ test('startup checks the installed accelerator and only prepares missing files o
   });
   transcriber.warmInstalled();
   transcriber.warmInstalled();
-  assert.deepEqual(requests, [{ installedOnly: true }]);
+  assert.deepEqual(requests, [{ modelId: 'auto', installedOnly: true }]);
   assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'Recognized' });
-  assert.deepEqual(requests, [{ installedOnly: true }, undefined]);
+  assert.deepEqual(requests, [{ modelId: 'auto', installedOnly: true }, { modelId: 'auto' }]);
 });
 
 test('an unavailable GPU retries its audio with the CPU runtime and keeps that runtime for the next chunk', async () => {
@@ -89,40 +155,131 @@ test('an unavailable GPU retries its audio with the CPU runtime and keeps that r
 
   assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'Recognized' });
   assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'Recognized' });
-  assert.deepEqual(prepared, [undefined, { cpuOnly: true }]);
+  assert.deepEqual(prepared, [{ modelId: 'auto' }, { modelId: 'auto', cpuOnly: true }]);
   assert.deepEqual(attempted.map(({ runtime }) => runtime), [accelerated, cpu, cpu]);
   assert.equal(attempted[0].audio, attempted[1].audio);
 });
 
-test('a timed-out chunk retries once with the same audio and a longer deadline', async () => {
-  const runtime = {};
+test('a CUDA timeout switches to CPU with the same complete audio and a bounded deadline', async () => {
+  const accelerator = { accelerated: true };
+  const cpu = { accelerated: false };
   const attempts = [];
-  const transcriber = createTranscriber({ prepareRuntime: async () => runtime,
-    async runRecognition(selected, audio, _signal, timeout) {
-      assert.equal(selected, runtime);
-      attempts.push({ audio, timeout });
-      if (attempts.length === 1) throw timedOut();
+  const transcriber = createTranscriber({ prepareRuntime: async options => options?.cpuOnly ? cpu : accelerator,
+    async runRecognition(runtime, audio, _signal, timeout) {
+      attempts.push({ runtime, audio, timeout });
+      if (runtime.accelerated) throw timedOut();
       return { text: 'Recovered transcript' };
     },
   });
 
   assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'Recovered transcript' });
-  assert.deepEqual(attempts.map(attempt => attempt.timeout), [30000, 45000]);
+  assert.deepEqual(attempts.map(attempt => [attempt.runtime, attempt.timeout]), [[accelerator, 6500], [cpu, 8000]]);
   assert.equal(attempts[0].audio, attempts[1].audio);
 });
 
-test('a second timeout reports failure and errors other than timeout do not retry', async () => {
+test('CPU transcriptions report a timeout without re-running the same failed chunk', async () => {
   let failure = timedOut();
   let attempts = 0;
   const transcriber = createTranscriber({ prepareRuntime: async () => ({}),
     async runRecognition() { attempts++; throw failure; },
   });
 
-  await assert.rejects(transcriber.transcribe(audibleWav()), /timed out after a retry/);
-  assert.equal(attempts, 2);
+  await assert.rejects(transcriber.transcribe(audibleWav()), failure);
+  assert.equal(attempts, 1);
   failure = new Error('Cannot open model');
   await assert.rejects(transcriber.transcribe(audibleWav()), failure);
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 2);
+});
+
+test('a saved GPU runtime checks available memory before it starts a process', async () => {
+  const accelerator = { accelerated: true, device: 0 };
+  const cpu = { accelerated: false };
+  const requests = [];
+  const transcriber = createTranscriber({
+    async prepareRuntime(options) {
+      requests.push(options);
+      return options?.cpuOnly ? cpu : accelerator;
+    },
+    async checkAccelerator(runtime) {
+      assert.equal(runtime, accelerator);
+      return false;
+    },
+    async runRecognition(runtime) {
+      assert.equal(runtime, cpu);
+      return { text: 'CPU result' };
+    },
+  });
+  assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'CPU result' });
+  assert.deepEqual(requests, [{ modelId: 'auto' }, { modelId: 'auto', cpuOnly: true }]);
+});
+
+test('changing the speech model chooses the current runtime and OpenAI requires explicit selection', async () => {
+  let model = 'openai';
+  const calls = [];
+  const transcriber = createTranscriber({
+    getModel: () => model,
+    async prepareRuntime(options) {
+      calls.push(['prepare', options]);
+      return { accelerated: options.modelId === 'turbo' };
+    },
+    async runRecognition(runtime) {
+      calls.push(['local', runtime.accelerated]);
+      return { text: 'Local' };
+    },
+    async runCloudRecognition(wav, { signal }) {
+      calls.push(['cloud']);
+      assert.equal(signal?.aborted, false);
+      assert.deepEqual(wav, readWav(audibleWav()).bytes);
+      return { text: 'OpenAI' };
+    },
+  });
+
+  transcriber.warmInstalled();
+  await transcriber.prepare();
+  assert.deepEqual(await transcriber.transcribe(audibleWav(), { requestId: randomUUID() }), { text: 'OpenAI' });
+  assert.deepEqual(calls, [['cloud']]);
+  model = 'small';
+  assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'Local' });
+  model = 'turbo';
+  assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'Local' });
+  model = 'medium';
+  assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'Local' });
+  assert.deepEqual(calls, [['cloud'], ['prepare', { modelId: 'small' }], ['local', false],
+    ['prepare', { modelId: 'turbo' }], ['local', true], ['prepare', { modelId: 'medium' }], ['local', false]]);
+});
+
+test('an installed model download refreshes Automatic selection', async () => {
+  let model = 'small';
+  const transcriber = createTranscriber({
+    async prepareRuntime() { return { modelId: model }; },
+    async runRecognition(runtime) { return { text: runtime.modelId }; },
+  });
+  assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'small' });
+  model = 'turbo';
+  transcriber.refreshInstalledModels();
+  assert.deepEqual(await transcriber.transcribe(audibleWav()), { text: 'turbo' });
+});
+
+test('the local catalog lists missing weights and recording never downloads them implicitly', {
+  skip: process.platform !== 'win32' || process.arch !== 'x64',
+}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-whisper-test-'));
+  const original = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = root;
+  t.after(async () => {
+    if (original === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = original;
+    await fs.rmdir(root);
+  });
+  const models = await listLocalModels();
+  assert.ok(models.length > 2);
+  assert.deepEqual(models.map(model => model.id), localModelIds);
+  assert.ok(models.every(model => model.installed === false && model.sizeBytes > 0));
+  assert.equal(await ensureRuntime({ installedOnly: true, cpuOnly: true }), null);
+  await assert.rejects(ensureRuntime({ cpuOnly: true }), /Download a Whisper model/);
+  await assert.rejects(ensureRuntime({ modelId: 'base' }), /Download Whisper Base/);
+  await assert.rejects(downloadLocalModel('../outside'), /Unknown Whisper model/);
+  assert.deepEqual(await fs.readdir(root), []);
 });
 
 test('overlapping dictations serialize native work and scheduled chunks can be cancelled', async () => {

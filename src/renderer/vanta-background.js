@@ -44,6 +44,9 @@ window.convokeVanta = (() => {
     if (window.VANTA?.NET) return Promise.resolve();
     netScripts ??= (window.THREE ? Promise.resolve() : loadScript('three-r134.min.js'))
       .then(() => loadScript('vanta-net-0.5.24.min.js'))
+      .then(() => {
+        if (!window.VANTA?.NET) throw new Error('The Vanta NET effect did not load.');
+      })
       .catch(error => { netScripts = undefined; throw error; });
     return netScripts;
   }
@@ -199,7 +202,8 @@ window.convokeVanta = (() => {
       animation = requestAnimationFrame(() => {
         animation = null;
         if (!effect || !canAnimate()) return;
-        if (!root.classList.contains('docking-chat-tab') && !app.classList.contains('sidebar-resizing')) {
+        if (!root.matches('.docking-chat-tab, .dragging-workbench-tab') &&
+            !app.classList.contains('sidebar-resizing') && !document.body.classList.contains('workbench-resizing')) {
           if (needsResize) {
             needsResize = false;
             effect.resize();
@@ -221,29 +225,35 @@ window.convokeVanta = (() => {
     }
     if (effect) { scheduleFrame(); return; }
     if (idle !== null || starting) return;
-    idle = window.requestIdleCallback(async () => {
+    idle = window.requestIdleCallback(deadline => {
       idle = null;
       if (!canAnimate()) return;
-      const startingFor = desired;
-      starting = true;
+      if (deadline.timeRemaining() < 8) {
+        updateActivity();
+        return;
+      }
+      const config = desired;
+      if (config.style === 'net' && !window.VANTA?.NET) {
+        starting = true;
+        void prepareNet().catch(() => {
+          if (desired === config) unavailable = config;
+        }).finally(() => {
+          starting = false;
+          updateActivity();
+        });
+        return;
+      }
       try {
-        if (startingFor.style === 'net') await prepareNet();
-        if (!canAnimate() || desired !== startingFor) return;
         layer.hidden = false;
-        effect = startingFor.style === 'net' ? mountNet(startingFor) : mountCanvas(startingFor);
-        layer.style.backgroundColor = startingFor.backgroundHex;
+        effect = config.style === 'net' ? mountNet(config) : mountCanvas(config);
+        layer.style.backgroundColor = config.backgroundHex;
         effect.draw();
         root.setAttribute('data-vanta-background', '');
         needsResize = false;
         scheduleFrame();
       } catch {
-        if (desired === startingFor) {
-          unavailable = desired;
-          releaseEffect();
-        }
-      } finally {
-        starting = false;
-        if (desired !== startingFor) updateActivity();
+        unavailable = config;
+        releaseEffect();
       }
     });
   }

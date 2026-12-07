@@ -15,6 +15,7 @@ const { reasoningModes, usageWindow, usageSummary, imageInputCapability, knownIm
 const { scopedPath } = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
 const { questionToolName } = require('../user-question');
+const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
 
 const transportArgs = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -309,6 +310,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   let lastUsageReport;
   let confirmedSession = false;
   let sentPrompt = prompt;
+  let quotaNotice;
+  const rejectedWindows = new Map();
   function observedUsage() {
     const combined = {};
     for (const raw of calls.values()) {
@@ -356,6 +359,14 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
       return;
     }
     if (msg.parent_tool_use_id) return;
+    if (msg.type === 'rate_limit_event') {
+      const info = msg.rate_limit_info;
+      const key = info?.rateLimitType ?? '';
+      if (info?.status === 'rejected' && !info.isUsingOverage && !/^allowed/.test(info.overageStatus || '')) {
+        rejectedWindows.set(key, { remainingPercent: 0, resetAt: info.resetsAt });
+      } else rejectedWindows.delete(key);
+      return;
+    }
     if (!toolsDisabled) observeChecklist(msg);
     reasoning.claude(msg, summariesRequested);
     if (msg.type === 'assistant' && Array.isArray(msg.message?.content)) {
@@ -413,9 +424,10 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     if (msg.type === 'assistant' && msg.message?.id && msg.message.usage) {
       calls.set(msg.message.id, { ...calls.get(msg.message.id), ...msg.message.usage });
     }
-    if (msg.type === 'assistant' && !sawDelta) {
+    if (msg.type === 'assistant' && (msg.isApiErrorMessage || !sawDelta)) {
       const text = (msg.message?.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
-      if (text) { streamed += text; onEvent({ type: 'text_delta', text }); }
+      if (msg.isApiErrorMessage && detectUsageLimit(text)) quotaNotice = text;
+      else if (text && !sawDelta) { streamed += text; onEvent({ type: 'text_delta', text }); }
     }
     if (msg.type === 'result') resolveResult(msg);
   };
@@ -443,9 +455,11 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     const cost = runOptions.nativeSession?.id ? undefined : result.total_cost_usd;
     const usage = { ...observedUsage(), ...normalizedUsage(result.usage, cost) };
     onEvent({ type: 'usage', usage });
-    if (result.is_error || result.subtype !== 'success') {
-      const err = new Error(result.errors?.join('\n') || result.result || streamed || `Claude turn ${result.subtype}.`);
+    if (result.is_error || result.subtype !== 'success' || quotaNotice && (!result.result || quotaNotice === result.result)) {
+      const err = new Error(quotaNotice || result.errors?.join('\n') || result.result || streamed || `Claude turn ${result.subtype}.`);
       err.usage = usage;
+      const limit = detectUsageLimit(err, { windows: [...rejectedWindows.values()] });
+      if (limit) err.usageLimit = limit;
       throw err;
     }
     if (sessionId && !confirmedSession) throw new Error('Claude Code did not confirm the native session ID.');

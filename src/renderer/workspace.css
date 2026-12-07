@@ -86,6 +86,14 @@
 .app.empty-chat .conversation-inner.empty { min-height: 0; padding-top: 0; padding-bottom: 18px; }
 
 .welcome-title { font-size: clamp(24px, 3vw, 39px); font-weight: 580; line-height: 1.18; letter-spacing: -.045em; text-align: center; animation: welcome-in 210ms ease both; text-wrap: balance; }
+.app.loading-codex-history #conversation-scroll > .composer-area { display: none; }
+.codex-history-status { display: grid; justify-items: center; gap: 9px; max-width: 44ch; text-align: center; }
+.codex-history-label { display: flex; align-items: center; gap: 7px; color: var(--dim); font-weight: 600; }
+.codex-history-label svg { width: 15px; height: 15px; }
+.codex-history-error { color: var(--muted); overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: no-preference) {
+  .codex-history-status:not(:has(button)) .codex-history-label svg { animation: agent-status-spin 1.2s linear infinite; }
+}
 .app.empty-chat .composer-area { padding-top: 0; padding-bottom: 0; }
 .app.empty-chat .model-popover { max-height: min(360px, 45vh); }
 .composer-submit { display: flex; align-items: center; justify-content: flex-end; gap: 5px; min-width: 0; }
@@ -193,9 +201,7 @@
 .chat-row-actions { display: grid; place-items: center; }
 .chat-row-actions > * { grid-area: 1 / 1; }
 .sidebar-row .chat-row-actions > .chat-row-menu { opacity: 0; transition: opacity 120ms ease; }
-.sidebar-row:hover .chat-row-actions > .chat-row-menu,
-.sidebar-row:focus-within .chat-row-actions > .chat-row-menu,
-.sidebar-row .chat-row-actions > .chat-row-menu[aria-expanded="true"] { opacity: 1; }
+.sidebar-row:is(:hover, :has(:focus-visible)) .chat-row-actions > .chat-row-menu { opacity: 1; }
 .chat-row-status { pointer-events: none; }
 .chat-status-dot { width: 6px; height: 6px; border-radius: 50%; }
 .chat-status-dot.completed, .chat-status-dot.unread { background: #4679c7; }
@@ -204,7 +210,7 @@
 @media (prefers-reduced-motion: reduce) { .sidebar-row .chat-row-actions > .chat-row-menu { transition: none; } }
 
 
-.sidebar-row:hover .chat-row-status, .sidebar-row:focus-within .chat-row-status { opacity: 0; }
+.sidebar-row:is(:hover, :has(:focus-visible)) .chat-row-status { opacity: 0; }
 #project-dialog::backdrop { background: #29231f32; }
 #project-dialog .dialog-heading h2 { margin-top: 0; }
 .sidebar-library-actions { display: flex; align-items: center; gap: 2px; }

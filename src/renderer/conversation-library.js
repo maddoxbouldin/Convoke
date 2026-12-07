@@ -131,6 +131,21 @@ window.convokeLibrary = (() => {
     box.querySelector('input').focus();
   }
 
+  function deleteProjectConfirmation(id) {
+    const project = state.projects?.find(item => item.id === id);
+    if (!project || busy || !handlers.onDeleteProject) return;
+    open('delete-project', 'Delete project');
+    const actions = el('div', 'cl-actions');
+    const cancel = button('Cancel', 'outline-button', () => { if (!busy) dialog.close(); });
+    const confirm = button('Delete project', 'primary-button cl-danger', () => {
+      void act(() => handlers.onDeleteProject({ id }), () => dialog.close());
+    });
+    actions.append(cancel, confirm);
+    body.append(el('p', 'cl-chat-name', project.name),
+      el('p', 'cl-caption', 'Chats in this project will move to No Project. Files on disk will stay where they are.'), actions);
+    cancel.focus();
+  }
+
   function openArchive() {
     open('archive', 'Archived conversations');
     results = el('div', 'cl-list');
@@ -264,5 +279,5 @@ window.convokeLibrary = (() => {
     if (mode === 'search') drawSearch();
   }
 
-  return { update, openSearch, openArchive, deleteConfirmation };
+  return { update, openSearch, openArchive, deleteConfirmation, deleteProjectConfirmation };
 })();

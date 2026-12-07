@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { isIP } = require('node:net');
+const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
 const { createWorkspace } = require('./workspace');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
@@ -18,6 +19,8 @@ const { createLocalModels } = require('./providers/local-models');
 const { archiveProviders } = require('./provider-archive');
 const { createOrchestrator } = require('./orchestration');
 const { createTranscriber } = require('./dictation');
+const { listLocalModels, downloadLocalModel, localModelIds } = require('./dictation/runtime');
+const { createCloudDictation, openAiModels, openAiPricingUrl } = require('./dictation/cloud');
 const { createAttachmentStore, referencedAttachments } = require('./attachments');
 const { createActivityScreenshots } = require('./activity-screenshots');
 const { createReplyMedia, scheme: replyMediaScheme } = require('./reply-media');
@@ -30,7 +33,7 @@ const { openDesktopApp, captureDesktop, viewDesktop } = require('./workbench/des
 const { createWorkbench } = require('./workbench');
 const { createPreferences } = require('./preferences');
 const palette = require('./renderer/appearance-palette');
-const { createMcpService, normalizeMcpServers, testMcpServer } = require('./mcp');
+const { appendMcpServer, createMcpService, normalizeMcpServers, testMcpServer } = require('./mcp');
 const { createLiveRoomBridge } = require('./live-room-bridge');
 const { isLiveRoomInvite } = require('./live-room');
 const { createRemoteControl } = require('./remote-control');
@@ -57,7 +60,8 @@ const dataDir = process.env.CONVOKE_DATA_DIR
     : installedWindows ? path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'Convoke', 'Data')
       : path.join(app.isPackaged ? portableRoot : sourceRoot, 'Data');
 const rendererFile = path.join(__dirname, 'renderer', 'index.html');
-const rendererUrl = pathToFileURL(rendererFile).href;
+const rendererFileUrl = pathToFileURL(rendererFile).href;
+let rendererUrl;
 const icon = path.join(sourceRoot, 'assets', 'convoke.ico');
 const appId = 'Convoke.Desktop';
 const quotaPollInterval = 150_000;
@@ -75,6 +79,7 @@ app.setPath('sessionData', chromiumDir);
 
 let window;
 let workspace;
+let workspaceReady;
 let computerControl;
 let pcOverlay;
 let workbench;
@@ -90,8 +95,27 @@ let qrEncoder;
 let warmingQr = false;
 let quotaPoll;
 let nextQuotaPollAt;
+let backgroundServicesStarted = false;
+const startupTasks = new Set();
 let pendingInvite = process.argv.find(isLiveRoomInvite) || '';
-const dictation = createTranscriber();
+const credentialStorage = {
+  async encrypt(value) {
+    if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('System credential encryption is unavailable.');
+    return safeStorage.encryptStringAsync(value);
+  },
+  async decrypt(buffer) {
+    const value = await safeStorage.decryptStringAsync(buffer);
+    if (value.isTemporarilyUnavailable) throw new Error('System credential encryption is temporarily unavailable.');
+    return value.result;
+  },
+};
+const cloudDictation = createCloudDictation({ dataDir, ...credentialStorage,
+  fetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }) });
+const dictation = createTranscriber({ getModel: () => preferences?.get().personalization.dictationModel,
+  getTrimSilence: () => preferences?.get().personalization.trimDictationSilence === true,
+  runCloudRecognition: (wav, options) => cloudDictation.transcribe(wav, {
+    ...options, model: preferences?.get().personalization.openAiDictationModel,
+  }) });
 protocol.registerSchemesAsPrivileged([{ scheme: replyMediaScheme, privileges: { standard: true, secure: true, stream: true } }]);
 const replyMedia = createReplyMedia({ directory: query => workspace.replyMediaDirectory(query) });
 const attachmentStore = createAttachmentStore(dataDir);
@@ -177,7 +201,40 @@ function pollProviderQuota() {
   }
   nextQuotaPollAt = performance.now() + quotaPollInterval;
   scheduleQuotaPoll();
-  void workspace.refreshUsage().catch(error => console.error('Could not refresh provider limits', error));
+  void workspace.refreshUsage({ returnState: false }).catch(error => console.error('Could not refresh provider limits', error));
+}
+
+function deferStartupTask(task, delay) {
+  const timer = setTimeout(() => {
+    startupTasks.delete(timer);
+    if (!shutdown && window && !window.isDestroyed()) task();
+  }, delay).unref();
+  startupTasks.add(timer);
+}
+
+function warmDictationWhenIdle() {
+  // The preflight can hash hundreds of megabytes of local model files. Starting
+  // dictation also prepares its runtime, so a busy desktop can skip this work.
+  const remaining = quotaQuietSeconds - powerMonitor.getSystemIdleTime();
+  if (remaining > 0) deferStartupTask(warmDictationWhenIdle, remaining * 1000);
+  else dictation.warmInstalled();
+}
+
+function startBackgroundServices() {
+  if (backgroundServicesStarted || shutdown) return;
+  backgroundServicesStarted = true;
+  // Wait for the restored workspace to paint, then separate the CLI checks,
+  // provider history scans, and optional dictation preflight.
+  deferStartupTask(() => {
+    void workspace.refreshProviders({ returnState: false }).catch(error => console.error('Could not check providers', error));
+  }, 250);
+  deferStartupTask(() => {
+    void workspace.refreshUsage({ refresh: false, returnState: false }).catch(error => console.error('Could not refresh provider limits', error));
+    nextQuotaPollAt = performance.now() + quotaPollInterval;
+    scheduleQuotaPoll();
+  }, 3000);
+  deferStartupTask(() => workspace.watchNativeSessions(), 6000);
+  deferStartupTask(warmDictationWhenIdle, 12000);
 }
 
 async function siteIcon({ hostname } = {}) {
@@ -222,7 +279,8 @@ const detectedConnections = [
 
 function isMainRenderer(webContents, details) {
   return !!window && webContents === window.webContents && details?.isMainFrame === true &&
-    (details.requestingUrl || webContents.getURL()) === rendererUrl;
+    webContents.getURL() === rendererUrl &&
+    (!details.requestingUrl || details.requestingUrl === rendererUrl || details.requestingUrl === rendererFileUrl);
 }
 
 function openAgentBrowser(request) {
@@ -231,13 +289,15 @@ function openAgentBrowser(request) {
 
 function registerIpc() {
   const methods = [
-    'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'setConversationPinned',
+    'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'deleteProject', 'setConversationPinned',
     'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'resolveActionApproval',
     'selectMessageVersion',
     'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'resumeQueue', 'removeQueuedMessage',
+    'listCodexSideConversations', 'readCodexSideConversation',
     'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
+    'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   ];
-  const actions = Object.fromEntries(methods.map(method => [method, workspace[method]]));
+  const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
   for (const [suffix, method] of Object.entries({ State: 'state', Addresses: 'addresses', Host: 'host', Join: 'join',
     Leave: 'leave', Send: 'send', Contribute: 'contribute', RequestWorker: 'requestWorker' })) {
     actions['liveRoom' + suffix] = payload => liveRoom[method](payload);
@@ -270,13 +330,22 @@ function registerIpc() {
   // The state subscription delivers changes. Avoid copying the chat history back
   // through each refresh invocation as well.
   for (const method of ['refreshProviders', 'refreshUsage']) {
-    actions[method] = async () => { await workspace[method](); };
+    actions[method] = () => workspace[method]({ returnState: false });
   }
   actions.siteIcon = siteIcon;
   actions.getPreferences = () => preferences.get();
-  actions.updatePreferences = payload => {
+  actions.updatePreferences = async payload => {
+    const model = payload?.section === 'personalization' && payload.values?.dictationModel;
+    if (localModelIds.includes(model) && !(await listLocalModels()).some(row => row.id === model && row.installed)) {
+      throw new Error('Download this Whisper model before selecting it.');
+    }
+    if (payload?.section === 'mcpServers' && Object.hasOwn(payload, 'previousMcpServers') &&
+        !isDeepStrictEqual(payload.previousMcpServers, preferences.get().mcpServers)) {
+      throw new Error('The MCP server list changed. Review the updated list and save again.');
+    }
     const updated = preferences.update(payload);
     if (payload.section === 'appearance') pcOverlay?.refreshAppearance();
+    if (payload.section === 'mcpServers') emit('mcp-servers-changed', updated.mcpServers);
     return updated;
   };
   actions.getAgentInstructions = () => preferences.getAgentInstructions();
@@ -288,6 +357,28 @@ function registerIpc() {
     const choice = await dialog.showOpenDialog(window, { title: 'Import a Markdown skill', properties: ['openFile'],
       filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }] });
     return choice.canceled ? null : preferences.importSkill(choice.filePaths[0]);
+  };
+  actions.importSkillFolder = async () => {
+    const choice = await dialog.showOpenDialog(window, { title: 'Import a skill folder', properties: ['openDirectory'] });
+    return choice.canceled ? null : preferences.importSkillFolder(choice.filePaths[0]);
+  };
+  actions.listPlugins = () => preferences.listPlugins();
+  actions.importPlugin = async () => {
+    const choice = await dialog.showOpenDialog(window, { title: 'Import a plugin folder', properties: ['openDirectory'] });
+    if (choice.canceled) return null;
+    const plugins = await preferences.importPlugin(choice.filePaths[0]);
+    emit('mcp-servers-changed', preferences.get().mcpServers);
+    return plugins;
+  };
+  actions.updatePlugin = payload => {
+    const plugins = preferences.setPluginEnabled(payload);
+    emit('mcp-servers-changed', preferences.get().mcpServers);
+    return plugins;
+  };
+  actions.removePlugin = payload => {
+    const plugins = preferences.removePlugin(payload);
+    emit('mcp-servers-changed', preferences.get().mcpServers);
+    return plugins;
   };
   actions.testMcpServer = payload => testMcpServer(payload, { cwd: path.join(dataDir, 'provider-workspace') });
   actions.startProviderSetup = ({ kind } = {}) => providerSetup(kind, { dataDir, openExternal: url => shell.openExternal(url) });
@@ -317,14 +408,14 @@ function registerIpc() {
     if (connected && !state.providers.some(provider => provider.id === id)) state = await workspace.refreshProviders();
     const provider = state.providers.find(item => item.id === id) ?? connected;
     if (!provider?.authenticated) throw new Error(provider?.message || detected?.description || 'The provider could not be connected.');
-    void workspace.refreshUsage();
+    void workspace.refreshUsage({ returnState: false });
     return { provider, state };
   };
   actions.disconnectProvider = async ({ id } = {}) => {
     await connections.remove(id);
     let state = await workspace.refreshProviders();
     if (state.providers.some(provider => provider.id === id)) state = await workspace.refreshProviders();
-    void workspace.refreshUsage();
+    void workspace.refreshUsage({ returnState: false });
     return { state };
   };
   actions.localDiscover = () => localModels.discover();
@@ -380,6 +471,7 @@ function registerIpc() {
     const answer = await dialog.showOpenDialog(window, { title: 'Choose project folder', properties: ['openDirectory'] });
     return answer.canceled ? null : { path: answer.filePaths[0] };
   };
+  actions.workspaceInteractive = startBackgroundServices;
   actions.getWindowState = () => ({ maximized: window.isMaximized() });
   actions.minimizeWindow = () => window.minimize();
   actions.toggleWindowMaximize = () => {
@@ -391,9 +483,22 @@ function registerIpc() {
     if (!['undo', 'redo', 'cut', 'copy', 'paste', 'selectAll'].includes(command)) throw new Error('Unknown edit command.');
     window.webContents[command]();
   };
-  actions.prepareDictation = async () => { await dictation.prepare(); };
+  actions.prepareDictation = async () => {
+    if (preferences.get().personalization.dictationModel === 'openai' && !(await cloudDictation.status()).configured) {
+      throw new Error('Add an OpenAI API key in Settings → Personalization → Dictation.');
+    }
+    await dictation.prepare();
+  };
   actions.transcribeAudio = ({ wav, requestId } = {}) => dictation.transcribe(wav, { requestId });
   actions.cancelDictationAudio = ({ requestId } = {}) => dictation.cancel(requestId);
+  actions.getDictationApiKeyStatus = () => cloudDictation.status();
+  actions.setDictationApiKey = payload => cloudDictation.setKey(payload);
+  actions.getDictationModels = async () => ({ local: await listLocalModels(), cloud: openAiModels, pricingUrl: openAiPricingUrl });
+  actions.downloadDictationModel = async ({ id } = {}) => {
+    const model = await downloadLocalModel(id);
+    dictation.refreshInstalledModels();
+    return model;
+  };
   actions.readAloud = ({ text } = {}) => speechOutput.speak(text);
   actions.stopReadAloud = () => speechOutput.stop();
   actions.copyText = ({ text }) => {
@@ -450,21 +555,30 @@ function registerIpc() {
     const archive = await readUsageArchive(answer.filePaths[0]);
     return { imported: true, ...workspace.importUsage(archive) };
   };
+  const startupActions = new Set(['getPreferences', 'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow']);
   for (const [method, action] of Object.entries(actions)) {
     ipcMain.handle('convoke:' + method, (event, payload) => {
       if (event.sender !== window?.webContents || event.senderFrame !== event.sender.mainFrame) {
         throw new Error('Convoke only accepts requests from its main window.');
       }
-      return action(payload);
+      return startupActions.has(method) ? action(payload) : workspaceReady.then(() => action(payload));
     });
   }
 }
 
 function createWindow() {
+  const appearance = effectiveAppearance();
+  const location = new URL(rendererFileUrl);
+  location.search = new URLSearchParams({
+    startupTheme: appearance.theme,
+    startupBackground: appearance.backgroundColor,
+    startupForeground: appearance.foregroundColor,
+  }).toString();
+  rendererUrl = location.href;
   window = new BrowserWindow({
     title: 'Convoke',
     width: 1450, height: 940, minWidth: 780, minHeight: 570, show: false,
-    frame: false, backgroundColor: effectiveAppearance().backgroundColor, icon,
+    frame: false, backgroundColor: appearance.backgroundColor, icon,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false,
@@ -494,24 +608,121 @@ function createWindow() {
     const factor = Math.max(0.7, Math.min(1.5, step / 20));
     if (Math.abs(factor - current) < 0.001) return;
     owner.webContents.setZoomFactor(factor);
-    workbench.refreshBrowserViewport();
+    workbench?.refreshBrowserViewport();
   });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('will-attach-webview', event => event.preventDefault());
   window.webContents.on('did-start-navigation', event => {
-    if (event.isMainFrame && !event.isSameDocument) workbench.browserViewport({ bounds: null });
+    if (event.isMainFrame && !event.isSameDocument) workbench?.browserViewport({ bounds: null });
   });
   window.webContents.on('render-process-gone', () => {
     dictation.cancelAll();
-    workbench.browserViewport({ bounds: null });
+    workbench?.browserViewport({ bounds: null });
   });
   window.once('ready-to-show', () => window?.show());
   window.once('closed', () => {
     window = undefined;
     app.quit();
   });
-  return window.loadFile(rendererFile);
+  return window.loadURL(rendererUrl);
+}
+
+async function initializeWorkspace() {
+  const store = createSessionStore(dataDir);
+  const savedState = await store.loadAsync();
+  if (shutdown) return;
+  const mcp = createMcpService({
+    getServers: () => preferences.get().mcpServers,
+    addServer(server) {
+      const values = appendMcpServer(preferences.get().mcpServers, server);
+      const updated = preferences.update({ section: 'mcpServers', values });
+      emit('mcp-servers-changed', updated.mcpServers);
+    },
+  });
+  connections = createConnections({ dataDir, ...credentialStorage });
+  localModels = createLocalModels({ catalogFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }), onProgress: detail => {
+    if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:local-progress', detail);
+  } });
+  if (['win32', 'darwin'].includes(process.platform)) {
+    const input = createPcInput({ screen, desktopCapturer, systemPreferences });
+    pcOverlay = createPcOverlay({ BrowserWindow, ipcMain, screen, globalShortcut, getAppearance: effectiveAppearance,
+      onStop: reason => computerControl?.stop(reason === 'display-removed' ? 'The approved display is no longer connected.' : undefined) });
+    nativeTheme.on('updated', pcOverlay.refreshAppearance);
+    computerControl = createPcControl({ input, overlay: pcOverlay,
+      currentDisplay: () => window && !window.isDestroyed() ? screen.getDisplayMatching(window.getBounds()).id : screen.getPrimaryDisplay().id,
+      onChange: state => emit('computer-control-state', state) });
+    powerMonitor.on('lock-screen', () => computerControl.stop('The screen locked.'));
+    powerMonitor.on('suspend', () => computerControl.stop('The computer went to sleep.'));
+  }
+  const sessionRoot = (provider, cwd) => convokeSessionRoot(dataDir, provider, cwd);
+  providers = archiveProviders({ providers: createProviders({ dataDir, connections, localModels, mcp, attachmentStore, computerControl,
+    retainActivityScreenshot: activityScreenshots.retain,
+    desktopDispatch: (name, args, context) => {
+      if (name.startsWith('computer_')) {
+        if (!computerControl) throw new Error('Computer Use is unavailable on this device.');
+        return computerControl.dispatch(name, args, context);
+      }
+      const { conversationId, signal, cwd } = context;
+      if (name === 'identify_calculator_button') return calculatorKey(args.key, null, signal);
+      if (name === 'identify_notepad_window') return notepadWindow(args.state, null, signal);
+      if (name === 'desktop_notepad_window') return notepadWindow(args.state, args.target, signal);
+      if (name === 'desktop_calculator_key') return calculatorKey(args.key, args.target, signal);
+      if (name === 'desktop_view' || name === 'desktop_capture') {
+        const capture = () => name === 'desktop_view' ? viewDesktop(signal) : captureDesktop(args.destination, signal);
+        return computerControl ? computerControl.withCapture(capture, signal) : capture();
+      }
+      if (name === 'desktop_open') return openDesktopApp(args.app, cwd, signal);
+      if (name === 'browser_visit') return openAgentBrowser({ url: args.url, conversationId, signal });
+      return workbench.browserInteract({ name, ...args, conversationId, signal });
+    },
+    webFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }),
+  }), sessionRoot });
+  const publishWorkspaceUpdate = state => {
+    emit('state', state);
+    liveRoom?.refreshSoon();
+  };
+  workspace = createWorkspace({
+    store, savedState, dataDir, providers, sessionRoot,
+    getGitPreferences: () => preferences.get().git,
+    getNativePreferences: () => preferences.get().personalization,
+    isShared: chat => liveRoom?.isShared(chat) === true,
+    orchestrator: createOrchestrator({
+      providers,
+      openBrowser: openAgentBrowser,
+      getInstructions: text => preferences.promptInstructions(text),
+    }),
+    publish: publishWorkspaceUpdate,
+    publishConversationUpdates: publishWorkspaceUpdate,
+    publishProviderState: state => emit('provider-state', state),
+    reportError: error => console.error('Convoke data error', error),
+  });
+  powerMonitor.on('resume', workspace.scheduleUsageContinuations);
+  liveRoom = createLiveRoomBridge({ workspace, providers, dataDir, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'),
+    publish: state => emit('live-room-state', state), notifyError: message => emit('live-room-error', message),
+    async confirm({ provider, model, name, prompt }) {
+      if (!window || window.isDestroyed()) return false;
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'question', buttons: ['Decline', 'Run worker'], defaultId: 0, cancelId: 0,
+        title: 'Live Room worker', message: `${name} asked to use ${model}`,
+        detail: `Convoke will send the request and recent shared messages to ${provider} using your account.\n\n${prompt.slice(0, 1200)}${prompt.length > 1200 ? '…' : ''}`,
+      });
+      return response === 1;
+    },
+  });
+  remoteControl = createRemoteControl({ workspace, getAppearance: phoneAppearance, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'), onChange: state => {
+    if (state.status !== 'ready') remoteQr = undefined;
+    emit('remote-control-state', state);
+  } });
+  workbench = createWorkbench({
+    dataDir,
+    resolveCwd: conversationId => workspace.workbenchDirectory({ id: conversationId }),
+    getGitPreferences: () => preferences.get().git,
+    getParentWindow: () => window,
+    onChange: detail => {
+      if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:workbench-change', detail);
+    },
+  });
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -529,7 +740,6 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform === 'win32' && app.isPackaged && !process.env.CONVOKE_DATA_DIR) app.setAsDefaultProtocolClient('convoke');
     Menu.setApplicationMenu(null);
     preferences = createPreferences({ dataDir, normalizeMcpServers });
-    const mcp = createMcpService({ getServers: () => preferences.get().mcpServers });
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
       const media = details?.mediaTypes;
       callback(isMainRenderer(contents, details) &&
@@ -539,105 +749,12 @@ if (!app.requestSingleInstanceLock()) {
       isMainRenderer(contents, details) &&
         (permission === 'fullscreen' || permission === 'local-fonts' || permission === 'media' && details.mediaType === 'audio')
     );
-    connections = createConnections({ dataDir,
-      async encrypt(value) {
-        if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('System credential encryption is unavailable.');
-        return safeStorage.encryptStringAsync(value);
-      },
-      async decrypt(buffer) {
-        const value = await safeStorage.decryptStringAsync(buffer);
-        if (value.isTemporarilyUnavailable) throw new Error('System credential encryption is temporarily unavailable.');
-        return value.result;
-      },
-    });
-    localModels = createLocalModels({ catalogFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }), onProgress: detail => {
-      if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:local-progress', detail);
-    } });
-    if (['win32', 'darwin'].includes(process.platform)) {
-      const input = createPcInput({ screen, desktopCapturer, systemPreferences });
-      pcOverlay = createPcOverlay({ BrowserWindow, ipcMain, screen, globalShortcut, getAppearance: effectiveAppearance,
-        onStop: reason => computerControl?.stop(reason === 'display-removed' ? 'The approved display is no longer connected.' : undefined) });
-      nativeTheme.on('updated', pcOverlay.refreshAppearance);
-      computerControl = createPcControl({ input, overlay: pcOverlay,
-        currentDisplay: () => window && !window.isDestroyed() ? screen.getDisplayMatching(window.getBounds()).id : screen.getPrimaryDisplay().id,
-        onChange: state => emit('computer-control-state', state) });
-      powerMonitor.on('lock-screen', () => computerControl.stop('The screen locked.'));
-      powerMonitor.on('suspend', () => computerControl.stop('The computer went to sleep.'));
-    }
-    const sessionRoot = (provider, cwd) => convokeSessionRoot(dataDir, provider, cwd);
-    providers = archiveProviders({ providers: createProviders({ dataDir, connections, localModels, mcp, attachmentStore, computerControl,
-      retainActivityScreenshot: activityScreenshots.retain,
-      desktopDispatch: (name, args, context) => {
-        if (name.startsWith('computer_')) {
-          if (!computerControl) throw new Error('Computer Use is unavailable on this device.');
-          return computerControl.dispatch(name, args, context);
-        }
-        const { conversationId, signal, cwd } = context;
-        if (name === 'identify_calculator_button') return calculatorKey(args.key, null, signal);
-        if (name === 'identify_notepad_window') return notepadWindow(args.state, null, signal);
-        if (name === 'desktop_notepad_window') return notepadWindow(args.state, args.target, signal);
-        if (name === 'desktop_calculator_key') return calculatorKey(args.key, args.target, signal);
-        if (name === 'desktop_view' || name === 'desktop_capture') {
-          const capture = () => name === 'desktop_view' ? viewDesktop(signal) : captureDesktop(args.destination, signal);
-          return computerControl ? computerControl.withCapture(capture, signal) : capture();
-        }
-        if (name === 'desktop_open') return openDesktopApp(args.app, cwd, signal);
-        if (name === 'browser_visit') return openAgentBrowser({ url: args.url, conversationId, signal });
-        return workbench.browserInteract({ name, ...args, conversationId, signal });
-      },
-      webFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }),
-    }), sessionRoot });
-    workspace = createWorkspace({
-      store: createSessionStore(dataDir), dataDir, providers, sessionRoot,
-      getGitPreferences: () => preferences.get().git,
-      getNativePreferences: () => preferences.get().personalization,
-      isShared: chat => liveRoom?.isShared(chat) === true,
-      orchestrator: createOrchestrator({
-        providers,
-        openBrowser: openAgentBrowser,
-        getInstructions: text => preferences.promptInstructions(text),
-      }),
-      publish: state => {
-        emit('state', state);
-        liveRoom?.refreshSoon();
-      },
-      publishProviderState: state => emit('provider-state', state),
-      reportError: error => console.error('Convoke data error', error),
-    });
-    liveRoom = createLiveRoomBridge({ workspace, providers, dataDir, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'),
-      publish: state => emit('live-room-state', state), notifyError: message => emit('live-room-error', message),
-      async confirm({ provider, model, name, prompt }) {
-        if (!window || window.isDestroyed()) return false;
-        const { response } = await dialog.showMessageBox(window, {
-          type: 'question', buttons: ['Decline', 'Run worker'], defaultId: 0, cancelId: 0,
-          title: 'Live Room worker', message: `${name} asked to use ${model}`,
-          detail: `Convoke will send the request and recent shared messages to ${provider} using your account.\n\n${prompt.slice(0, 1200)}${prompt.length > 1200 ? '…' : ''}`,
-        });
-        return response === 1;
-      },
-    });
-    remoteControl = createRemoteControl({ workspace, getAppearance: phoneAppearance, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'), onChange: state => {
-      if (state.status !== 'ready') remoteQr = undefined;
-      emit('remote-control-state', state);
-    } });
-    workbench = createWorkbench({
-      dataDir,
-      resolveCwd: conversationId => workspace.workbenchDirectory({ id: conversationId }),
-      getGitPreferences: () => preferences.get().git,
-      getParentWindow: () => window,
-      onChange: detail => {
-        if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:workbench-change', detail);
-      },
-    });
     registerIpc();
-    await createWindow();
-    dictation.warmInstalled();
-    workspace.watchNativeSessions();
-    void workspace.refreshProviders();
-    void workspace.refreshUsage({ refresh: false });
-    nextQuotaPollAt = performance.now() + quotaPollInterval;
-    scheduleQuotaPoll();
+    workspaceReady = initializeWorkspace();
+    await Promise.all([createWindow(), workspaceReady]);
   }).catch(error => {
+    if (shutdown) return;
+    console.error('Convoke startup failed:', error);
     dialog.showErrorBox('Convoke could not start', error.message);
     app.exit(1);
   });
@@ -647,7 +764,13 @@ if (!app.requestSingleInstanceLock()) {
     dictation.cancelAll();
     speechOutput.stop();
     clearTimeout(quotaPoll);
-    if (!workspace || shutdown === 'done') return;
+    for (const timer of startupTasks) clearTimeout(timer);
+    startupTasks.clear();
+    if (!workspace) {
+      shutdown = 'done';
+      return;
+    }
+    if (shutdown === 'done') return;
     event.preventDefault();
     if (shutdown) return;
     shutdown = Promise.resolve().then(() => {

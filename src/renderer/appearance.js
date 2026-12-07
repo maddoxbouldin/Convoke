@@ -7,6 +7,7 @@ window.convokeAppearance = (() => {
   const vanta = window.convokeVanta;
   let preferences = {};
   let loaded = false;
+  let backgroundReady = false;
 
   function fontFamily(name) {
     return typeof name === 'string' && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,59}$/u.test(name) ? `"${name}"` : '';
@@ -29,9 +30,15 @@ window.convokeAppearance = (() => {
     set('--palette-blend', customized ? String(palette.blendScale(backgroundColor, foregroundColor)) : '');
     const font = fontFamily(preferences.fontFamily);
     set('--custom-font', font ? `${font}, var(--default-ui)` : '');
-    if (loaded) vanta.apply(preferences, mode);
+    if (loaded && backgroundReady) vanta.apply(preferences, mode);
   }
 
   system.addEventListener('change', () => apply(loaded ? preferences : undefined));
-  return { apply, fontFamily, vantaDefaults: vanta.defaults };
+  return {
+    apply, fontFamily, vantaDefaults: vanta.defaults,
+    startBackground() {
+      backgroundReady = true;
+      if (loaded) vanta.apply(preferences, root.dataset.theme);
+    },
+  };
 })();

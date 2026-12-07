@@ -14,6 +14,7 @@ const codex = require('./codex');
 const claude = require('./claude');
 const { streamTurn } = require('./hosted-http');
 const { modelRow } = require('./hosted-catalog');
+const { detectUsageLimit } = require('../usage-limit');
 
 function setTestEnv(t, key, value) {
   const previous = process.env[key];
@@ -24,6 +25,78 @@ function setTestEnv(t, key, value) {
     else process.env[key] = previous;
   });
 }
+
+test('usage limit detection respects scope and the provider’s reset evidence', () => {
+  const failedAt = new Date(2030, 8, 10, 8, 0).getTime();
+  const usageLimitCode = Object.assign(new Error('Quota exhausted.'), { code: 'usageLimitExceeded' });
+  const wrapped = new Error(usageLimitCode.message, { cause: usageLimitCode });
+  const windows = [
+    { remainingPercent: 0, resetAt: '2030-09-11T18:00:00.000Z' },
+    { remainingPercent: 0, resetAt: '2030-09-13T18:00:00.000Z' },
+    { remainingPercent: 40, resetAt: '2030-09-20T18:00:00.000Z' },
+  ];
+  assert.deepEqual(detectUsageLimit(wrapped, { windows }, failedAt), { resetAt: '2030-09-13T18:00:00.000Z' });
+  assert.deepEqual(detectUsageLimit(wrapped, { windows: windows.concat({ remainingPercent: 0 }) }, failedAt), {});
+  assert.deepEqual(detectUsageLimit(wrapped, { windows: [{ ...windows[0], windowMinutes: 300 }] }, failedAt), {});
+  assert.deepEqual(detectUsageLimit('You’ve hit your usage limit. Try again at 9:33 AM.', null, failedAt),
+    { resetAt: new Date(2030, 8, 10, 9, 33).toISOString() });
+  assert.deepEqual(detectUsageLimit('You’ve hit your usage limit. Try again at Sep 12th, 2030 10:57 AM.', null, failedAt),
+    { resetAt: new Date(2030, 8, 12, 10, 57).toISOString() });
+  assert.deepEqual(detectUsageLimit('You’ve hit your usage limit. Try again at Sep 31st, 2030 10:57 AM.', null, failedAt), {});
+  assert.deepEqual(detectUsageLimit('You’ve hit your limit · resets 4pm (Asia/Kuala_Lumpur)', null, failedAt), {});
+  assert.deepEqual(detectUsageLimit('Your workspace is out of credits. Ask your workspace owner to refill.', { windows }, failedAt), {});
+  assert.equal(detectUsageLimit('The network timed out.', { windows }, failedAt), null);
+  assert.equal(detectUsageLimit('Provider returned HTTP 429. Check rate limits or account credit.', null, failedAt), null);
+});
+
+test('both subscription CLIs retain native quota reset metadata on failed turns', { timeout: 7000 }, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-failed-quota-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const fixture = path.join(cwd, 'quota.cjs');
+  function nativeQuotaFixture() {
+    const [kind, mode] = process.argv.slice(2);
+    const send = message => console.log(JSON.stringify(message));
+    const reset = 1900000000;
+    if (kind !== 'codex' && mode === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const msg = JSON.parse(line);
+      const reply = result => send({ id: msg.id, result });
+      if (kind === 'codex') {
+        if (msg.method === 'initialize') return reply({});
+        if (msg.method === 'account/read') return reply({ account: { type: 'chatgpt' } });
+        if (msg.method === 'config/read') return reply({ config: {} });
+        if (msg.method === 'thread/start') return reply({ thread: { id: 'quota-thread', ephemeral: true } });
+        if (msg.method !== 'turn/start') return;
+        reply({ turn: { id: 'quota-turn' } });
+        send({ method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent: 100, resetsAt: reset } } } });
+        return send({ method: 'turn/completed', params: { threadId: 'quota-thread', turn: { id: 'quota-turn', status: 'failed',
+          error: { message: 'You’ve hit your usage limit.', codexErrorInfo: 'usageLimitExceeded' } } } });
+      }
+      if (msg.type === 'control_request') return send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id,
+        response: { models: [{ value: 'haiku', resolvedModel: 'claude-haiku-5-5' }] } } });
+      const notice = 'You’ve hit your limit · resets 4pm (Asia/Kuala_Lumpur)';
+      send({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: reset, rateLimitType: 'five_hour', isUsingOverage: false } });
+      send({ type: 'assistant', isApiErrorMessage: true, error: 'rate_limit', message: { content: [{ type: 'text', text: notice }] } });
+      return send({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Claude turn failed.'] });
+    });
+  }
+  await fs.writeFile(fixture, '(' + nativeQuotaFixture.toString() + ')();');
+  const base = { cwd, privateCwd: cwd, prompt: 'Fixture prompt', onEvent: () => {} };
+  const expected = { resetAt: new Date(1900000000000).toISOString() };
+  await assert.rejects(codex.run({ file: process.execPath, prefix: [fixture, 'codex'] }, { ...base, model: 'default' }), error => {
+    assert.match(error.message, /you’ve hit your usage limit/i);
+    assert.deepEqual(error.usageLimit, expected);
+    return true;
+  });
+  const events = [];
+  await assert.rejects(claude.run({ file: process.execPath, prefix: [fixture, 'claude'] }, { ...base, model: 'claude-haiku-5-5',
+    onEvent: event => events.push(event) }), error => {
+    assert.match(error.message, /you’ve hit your limit/i);
+    assert.deepEqual(error.usageLimit, expected);
+    return true;
+  });
+  assert.equal(events.some(event => event.type === 'text_delta'), false);
+});
 
 test('Claude persists only designated leads, resumes their UUID and refuses concurrent or mismatched sessions', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-session-'));
@@ -307,18 +380,19 @@ test('both selected excerpts reach the model after file attachments consume thei
   assert.equal(textFiles[2].truncated, true);
 });
 
-test('managed questions return the selected answer to the same streamed provider turn', async t => {
+test('managed questions stop the streamed provider before it can request another inference', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-question-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const selected = modelRow('compatible', { id: 'question-model' });
   const question = 'Should I stop the preview?';
   const choices = ['Stop it now', 'Leave it running'];
   const requests = [];
+  const controller = new AbortController();
   t.mock.method(global, 'fetch', async (_url, options) => {
     requests.push(JSON.parse(options.body).messages[0].content);
-    const text = requests.length === 1 ? '[[CONVOKE_MCP]]\n' + JSON.stringify({
+    const text = '[[CONVOKE_MCP]]\n' + JSON.stringify({
       name: 'ask_user_question', input: { question, options: choices, recommended: 1 },
-    }) : 'I will leave the preview running.';
+    });
     const chunk = { choices: [{ delta: { content: text }, finish_reason: 'stop' }] };
     return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n');
   });
@@ -327,17 +401,16 @@ test('managed questions return the selected answer to the same streamed provider
     run: options => streamTurn({ kind: 'compatible', baseUrl: 'https://example.invalid/v1' }, options),
   } });
   const visible = [];
-  const result = await providers.run({ provider: 'fixture', model: selected.id, prompt: 'Check the preview.',
-    onEvent: event => visible.push(event), requestQuestion: (request, signal) => {
+  await assert.rejects(providers.run({ provider: 'fixture', model: selected.id, prompt: 'Check the preview.',
+    signal: controller.signal, onEvent: event => visible.push(event), requestQuestion: (request, signal) => {
       assert.deepEqual(request, { prompt: question, options: choices, recommended: 1 });
       assert.equal(signal.aborted, false);
       assert.equal(requests.length, 1);
-      return choices[1];
-    } });
+      controller.abort();
+    } }), { name: 'AbortError' });
   assert.match(requests[0], /ask_user_question/);
-  assert.match(requests[1], /"result":"\{\\"answer\\":\\"Leave it running\\"\}"/);
-  assert.equal(result.text, 'I will leave the preview running.');
-  assert.deepEqual(visible.filter(event => event.type === 'text_delta').map(event => event.text), [result.text]);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(visible.filter(event => event.type === 'text_delta'), []);
 });
 
 test('pending steering enters the next managed MCP inference after a tool completes', { timeout: 5000 }, async t => {

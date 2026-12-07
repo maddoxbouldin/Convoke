@@ -13,6 +13,8 @@
 .response-activity-row { min-width: 0; }
 .response-activity-history { min-width: 0; }
 .response-activity-history > .response-activity-toggle { font-weight: 600; }
+.response-work-clock { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.response-work-empty { margin: 3px 0 5px; color: var(--muted); font-size: 12px; }
 .response-activity-history-body, .response-activity-branch {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
