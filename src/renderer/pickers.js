@@ -324,42 +324,84 @@
     if (local) local.draft = null;
   }
 
-  function revealCurrent(host) {
-    const provider = host.querySelector('[data-current-provider]');
-    if (!provider) return;
-    expanders.get(provider.querySelector('.cvp-provider-toggle'))?.(true);
-    expanders.get(provider.querySelector('[data-current-section]'))?.(true);
-    expanders.get(provider.querySelector('.cvp-model-line.selected'))?.(true);
+  function revealCurrent(host, opening, selection) {
+    const provider = host.querySelector('[data-current-provider]') || (opening && !selection?.provider ? host.firstElementChild : null);
+    const path = new Set();
+    if (provider) {
+      for (const selector of ['.cvp-provider-toggle', '[data-current-section]', '.cvp-model-line.selected']) {
+        const control = provider.querySelector(selector);
+        expanders.get(control)?.(true);
+        if (control) path.add(control);
+      }
+    }
+    if (opening) {
+      for (const control of host.querySelectorAll('[aria-expanded="true"]')) {
+        if (!path.has(control)) expanders.get(control)?.(false);
+      }
+    }
   }
 
-  function render(host, options) {
+  function scrollToSelection(host, local, { selection, providers }) {
+    local.cancelScroll?.();
+    const item = providers?.find(provider => provider.id === selection?.provider);
+    if (!providerReady(item) || !modelOptions(item).some(model => model.id === selection.model)) return;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const move = () => {
+      if (host.hidden || !host.isConnected) return cancel();
+      const row = host.querySelector('.cvp-model-line.selected');
+      if (!row?.getClientRects().length) return;
+      const container = host.getBoundingClientRect();
+      const visible = row.parentElement.getBoundingClientRect();
+      const target = visible.height < host.clientHeight ? visible : row.getBoundingClientRect();
+      if (target.top < container.top + 6 || target.bottom > container.bottom - 6) {
+        host.scrollTop += target.top - container.top - Math.max(6, (host.clientHeight - target.height) / 2);
+      }
+      cancel();
+    };
+    const observer = new MutationObserver(move);
+    observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+    const frame = requestAnimationFrame(move);
+    controller.signal.addEventListener('abort', () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      if (local.cancelScroll === cancel) local.cancelScroll = null;
+    }, { once: true });
+    local.cancelScroll = cancel;
+    for (const event of ['pointerdown', 'wheel', 'keydown']) host.addEventListener(event, cancel, { signal: controller.signal });
+  }
+
+  function render(host, options, { opening = false } = {}) {
     if (!host) return;
     const local = hostState(host);
+    if (opening) {
+      local.expanded.clear();
+      local.groups.clear();
+    }
     local.onSelect = options.onSelect;
     local.onFindLocal = options.onFindLocal;
     const selectionKey = JSON.stringify(options.selection);
     const draft = local.draft;
     local.draft = null;
-    if (matches(local, options, selectionKey) && host.firstChild) {
-      revealCurrent(host);
-      return;
+    if (!matches(local, options, selectionKey) || !host.firstChild) {
+      local.providers = options.providers;
+      local.selectionKey = selectionKey;
+      host.classList.add('cvp-picker');
+      if (draft && matches(draft, options, selectionKey)) {
+        draft.preparing = false;
+        while (draft.work.length) draft.work.shift()(performance.now() + 4);
+        host.replaceChildren(draft.root);
+        for (const start of draft.afterMount.splice(0)) start();
+      } else {
+        const root = document.createDocumentFragment();
+        for (const group of providerGroups(options.providers)) {
+          root.append(providerSection(group, options, local));
+        }
+        host.replaceChildren(root);
+      }
     }
-    local.providers = options.providers;
-    local.selectionKey = selectionKey;
-    host.classList.add('cvp-picker');
-    if (draft && matches(draft, options, selectionKey)) {
-      draft.preparing = false;
-      while (draft.work.length) draft.work.shift()(performance.now() + 4);
-      host.replaceChildren(draft.root);
-      for (const start of draft.afterMount.splice(0)) start();
-      revealCurrent(host);
-      return;
-    }
-    const root = document.createDocumentFragment();
-    for (const group of providerGroups(options.providers)) {
-      root.append(providerSection(group, options, local));
-    }
-    host.replaceChildren(root);
+    revealCurrent(host, opening, options.selection);
+    if (opening) scrollToSelection(host, local, options);
   }
 
   window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, providerReady, modelOptions, providerIcon, providerGroups };

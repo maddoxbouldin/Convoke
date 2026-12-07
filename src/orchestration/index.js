@@ -8,6 +8,7 @@ const { parseVerdict } = require('../action-approvals');
 const { requestsComputerUse, requestsPointerOnly, isComputerAction } = require('./computer-turn');
 const { requestsDelegation, requestsSolo } = require('./delegation-turn');
 const { createPeerMessaging } = require('./peer-messaging');
+const { validateModel, workerModels } = require('./model-selection');
 const { normalizeQuestion, questionToolName } = require('../user-question');
 
 const usageFields = [
@@ -29,7 +30,8 @@ const replyInstructions = 'Keep working on any independent steps while a questio
   'Make "question" a concise question, "options" an array of two or three distinct answers, and "recommended" the zero-based index of the best option. ' +
   'After that line, summarize work already completed if relevant. The app displays the question at the end with those choices and a custom reply option. ' +
   'If useful choices do not apply, put ' + inputMarker + ' alone on the first line and ask the question in plain text. ' +
-  'Use plain text or Markdown for other replies, including optional follow-up questions.';
+  'Use plain text or Markdown for other replies, including optional follow-up questions. ' +
+  'After the work is complete, give one self-contained final response with the relevant results.';
 
 function questionChoices(value) {
   if (value.length > 8192) return null;
@@ -106,37 +108,12 @@ function nonempty(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function validateModel(catalog, selection) {
-  const provider = catalog.find(item => item.id === selection?.provider);
-  if (!provider) throw new Error(`Unknown provider '${selection?.provider ?? ''}'.`);
-  if (provider.installed === false) throw new Error(`Provider '${provider.id}' is not installed.`);
-  if (provider.authenticated === false) throw new Error(`Sign in to provider '${provider.id}'.`);
-  const model = provider.models?.find(item => item.id === selection.model && !item.creditOnly);
-  if (!model) {
-    throw new Error(`Model '${selection.model ?? ''}' is unavailable for provider '${provider.id}'.`);
-  }
-  if (selection.serviceTier && !model.serviceTiers?.some(tier => tier.id === selection.serviceTier)) {
-    throw new Error('The selected speed is unavailable for ' + model.id + '.');
-  }
-  if (selection.reasoningMode && !model.reasoningModes?.some(mode => mode.id === selection.reasoningMode)) {
-    throw new Error('The selected reasoning mode is unavailable for ' + model.id + '.');
-  }
-}
-
 function workerConfig(worker) {
   const { id, label, provider, model, instructions, reasoningMode, serviceTier } = worker;
   return { id, label, provider, model, instructions, ...(serviceTier && { serviceTier }), ...(reasoningMode ? { reasoningMode } : {}) };
 }
 
 function plannerPrompt(context, manual, reusable, catalog, requestTitle, desktopAllowed, previousComputerTurn) {
-  const models = catalog
-    .filter(item => item.installed !== false && item.authenticated !== false && item.models?.length)
-    .map(item => ({
-      provider: item.id,
-      models: item.models.filter(model => !model.creditOnly).map(model => ({
-        id: model.id, reasoningModes: (model.reasoningModes ?? []).map(mode => mode.id),
-      })),
-    }));
   return [
     'You are the lead agent in Convoke. Design the worker roster for this turn.',
     'Your only task in this call is planning. Do not carry out the actual request or modify files.',
@@ -153,10 +130,10 @@ function plannerPrompt(context, manual, reusable, catalog, requestTitle, desktop
         workerConfig({ ...worker, label: excerpt(worker.label, 100), instructions: undefined }))),
     ] : []),
     `Select at most ${maxNewWorkers} previous or new workers in addition to configured workers. Honor the user’s delegation request and any worker limit they give. If automatic delegation is enabled and the user requests no specific delegation, use an empty array when the lead can handle the work alone.`,
-    'Use only the provider/model pairs supplied below. Give distinct assignments grounded in the request. Assign non-overlapping file ownership if workers will edit files.',
+    'Use only the provider/model pairs supplied below. Identify the requested model by its label or resolved ID if shown, then copy its id exactly into the model field. Give distinct assignments grounded in the request. Assign non-overlapping file ownership if workers will edit files.',
     'Respect the existing worker assignments and the user’s model preferences.',
     'For a new worker you may give a reasoningMode from the corresponding list. Keep an existing worker’s explicitly selected model and reasoning mode.', 
-    'Available models\n' + JSON.stringify(models),
+    'Available models\n' + JSON.stringify(workerModels(catalog)),
     'Configured workers\n' + JSON.stringify(manual.map(workerConfig)),
     context,
   ].join('\n\n');
@@ -182,7 +159,7 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed) {
       throw new Error('The plan contains an unknown or repeated worker id.');
     }
     const selection = previous || ((existing?.reasoningMode || existing?.serviceTier) ? existing : entry);
-    validateModel(catalog, selection);
+    const model = validateModel(catalog, selection, selection === entry);
     if (!existing && ++added > maxNewWorkers) throw new Error('The plan exceeds the new worker limit.');
     const id = existing?.id ?? previous?.id ?? randomUUID();
     seen.add(id);
@@ -191,7 +168,7 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed) {
       instructions = existing.instructions + '\n\nLead assignment for this turn\n' + instructions;
     }
     workers.set(id, workerConfig({ id, label: previous?.label ?? entry.label.trim(), provider: selection.provider,
-      model: selection.model, reasoningMode: selection.reasoningMode, serviceTier: previous?.serviceTier ?? existing?.serviceTier, instructions }));
+      model: model.id, reasoningMode: selection.reasoningMode, serviceTier: previous?.serviceTier ?? existing?.serviceTier, instructions }));
   }
   return { workers: [...workers.values()], title: plan.title };
 }
@@ -206,7 +183,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
   async function run({ lead, workers = [], autoDelegate = false, automaticPlanning = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
     history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, requestQuestion, safetyReviewer, registerSteer, notifySteerReady,
     getAccessPolicy = () => ({ accessMode, safetyReviewer }), collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree, nativeSession,
-    providerHandoff }) {
+    providerHandoff, getWorkerCatalog, refreshWorkerCatalog }) {
     if (!nonempty(text) && attachments.length) {
       text = attachments.every(item => item.kind === 'selection') ? 'Review the selected text.' : 'Review the attached files.';
     }
@@ -222,6 +199,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     const leadOnly = computerTurn || directWorker || requestsSolo(text);
     const turnWorkers = leadOnly ? [] : workers;
     const planTurn = !leadOnly && (automaticPlanning || (autoDelegate && requestsDelegation(text, priorWorkers)));
+    const allowWorkerLaunch = !leadOnly && !collaboration && (autoDelegate || automaticPlanning);
     validateModel(catalog, directWorker || lead);
     const ids = new Set(['lead']);
     for (const worker of turnWorkers) {
@@ -264,20 +242,75 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     function configure(worker) {
       update(worker.id, { ...workerConfig(worker), role: 'worker', status: 'queued', text: '', usage: {} });
     }
-    function connectWorker(worker) {
+    function connectWorker(worker, workerSignal = signal) {
       if (collaboration || computerTurn) return;
       const peer = peerMessaging.connect(peerScope, { id: worker.id, label: worker.label,
         onMessage: event => onEvent({ type: 'agent_peer_message', agentId: worker.id, ...event }),
-      }, signal);
+      }, workerSignal);
       if (peer) peerConnections.set(worker.id, peer);
     }
-    function dispatchWorker(id, operation) {
+    function dispatchWorker(id, operation, workerSignal = signal) {
+      if (workerSignal?.aborted) throw abortError();
       if (collaboration || !withWorkerWorktree) return operation();
       return withWorkerWorktree(agents.get(id), worktree => {
-        if (signal?.aborted) throw abortError();
+        if (workerSignal?.aborted) throw abortError();
         if (worktree) update(id, { worktree });
         return operation();
       });
+    }
+    async function runWorker(worker, workerSignal = signal) {
+      if (workerSignal?.aborted) throw abortError();
+      update(worker.id, { status: 'running' });
+      const assignment = worker.instructions || 'Complete the part of the user request that applies to your role.';
+      onEvent({ type: 'agent_assignment', agentId: worker.id, senderAgentId: 'lead', text: assignment });
+      const reportSource = { ...workerConfig(worker), instructions: assignment };
+      const prompt = context => [
+        `Convoke has dispatched you as the worker named ${JSON.stringify(worker.label)}. Your response will be delivered to the lead.`,
+        'The quoted conversation below is background from the lead. The lead collects and combines results. Other workers receive their own assignments.',
+        'Background conversation\n' + JSON.stringify(context),
+        'Worker assignment\n' + assignment,
+        'Perform only your own assignment now. Use relevant details from the background. Return your finding or work product directly. Mention a limitation only if it prevented your own assigned work.',
+      ].join('\n\n');
+      try {
+        const report = await dispatchWorker(worker.id, () => steerableInvoke(worker.id, prompt, 'worker', workerSignal), workerSignal);
+        update(worker.id, { status: 'completed', text: report.text });
+        const { worktree } = agents.get(worker.id);
+        return { ...reportSource, status: 'completed', ...report, ...(worktree && { worktree }) };
+      } catch (error) {
+        if (signal?.aborted) throw abortError();
+        if (workerSignal?.aborted) {
+          update(worker.id, { status: 'cancelled' });
+          throw abortError();
+        }
+        const message = error?.message || String(error);
+        update(worker.id, { status: 'failed', error: message });
+        const { worktree, text: partialText } = agents.get(worker.id);
+        return { ...reportSource, status: 'failed', error: message, partialText, ...(worktree && { worktree }) };
+      } finally { peerConnections.get(worker.id)?.close(); }
+    }
+
+    let workerCatalogRefresh;
+    async function launchWorker(entry, workerSignal) {
+      if (!nonempty(entry?.label) || !nonempty(entry.instructions)) throw new Error('A worker needs a label and instructions.');
+      workerSignal.throwIfAborted();
+      let model;
+      try { model = validateModel(getWorkerCatalog?.() ?? catalog, entry, true); }
+      catch (error) {
+        if (entry.provider !== 'claude' || !refreshWorkerCatalog || computerTurn) throw error;
+        const updated = await interruptible(workerSignal, () => workerCatalogRefresh ??= Promise.resolve()
+          .then(refreshWorkerCatalog).finally(() => { workerCatalogRefresh = undefined; }));
+        model = validateModel(updated, entry, true);
+      }
+      workerSignal.throwIfAborted();
+      if (computerTurn) throw new Error('Computer Use stays with the lead for this turn.');
+      if ([...agents.values()].filter(agent => agent.role === 'worker').length >= turnWorkers.length + maxNewWorkers) {
+        throw new Error('This turn has reached its worker limit.');
+      }
+      const worker = workerConfig({ id: randomUUID(), label: entry.label.trim(), provider: entry.provider,
+        model: model.id, reasoningMode: entry.reasoningMode, instructions: entry.instructions.trim() });
+      configure(worker);
+      connectWorker(worker, workerSignal);
+      return runWorker(worker, workerSignal);
     }
     function recordUsage(id, metrics) {
       usage = addUsage(usage, metrics);
@@ -323,6 +356,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const reviewing = phase === 'review';
       const internal = reviewing || phase === 'planning';
       const canQuestion = requestQuestion && !collaboration && ['direct', 'agent_chat', 'synthesis'].includes(phase);
+      const canLaunch = id === 'lead' && !internal && allowWorkerLaunch && !computerTurn;
+      const liveWorkers = new Set();
       const peers = (phase === 'worker' || phase === 'agent_chat') && peerConnections.get(id);
       const link = id === 'lead' && !internal && !collaboration ? nativeSession : null;
       const lifetime = new AbortController();
@@ -365,7 +400,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             }
             if (visible) {
               agent.text += visible;
-              onEvent({ type: 'text_delta', agentId: id, text: visible });
+              onEvent({ type: 'text_delta', agentId: id, text: visible, ...(typeof event.sectionId === 'string' && { sectionId: event.sectionId }) });
             }
           }
         } else {
@@ -386,7 +421,11 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         ].join('\n');
         const buildPrompt = rows => {
           const body = typeof prompt === 'function' ? prompt(contextFor(rows, link)) : prompt;
-          return internal ? body : [canQuestion && questionInstructions, peerInstructions,
+          const workerInstructions = id === 'lead' && !collaboration && [
+            'Report workers only when Convoke actually dispatched them. Shell commands and external CLIs do not launch Convoke workers.',
+            canLaunch && 'If the user asks for a worker or requests a different worker model while this turn is running, use launch_convoke_worker to dispatch it in the Agents panel. Specify the connected provider and requested model name. Confirm the actual result before reporting that a worker ran. If it cannot use the requested model, respect the user’s instructions before substituting.',
+          ].filter(Boolean).join(' ');
+          return internal ? body : [canQuestion && questionInstructions, peerInstructions, workerInstructions,
             replyInstructions, personalInstructions,
             handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
             !link && handoff,
@@ -444,6 +483,15 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             questionSignal.throwIfAborted();
             submittedQuestion = requestQuestion({ agentId: id, ...question }, questionSignal);
             questionShutdown.abort();
+          } }),
+          ...(canLaunch && { launchWorker(entry, toolSignal) {
+            preventReplay();
+            const workerSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
+            const work = launchWorker(entry, workerSignal);
+            liveWorkers.add(work);
+            const release = () => liveWorkers.delete(work);
+            work.then(release, release);
+            return work;
           } }),
           accessMode: internal || collaboration ? 'ask' : getAccessPolicy().accessMode, toolsDisabled: reviewing || collaboration,
           ...(!internal && !collaboration && { approveAction: (action, toolSignal) => {
@@ -516,6 +564,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       } finally {
         open = false;
         lifetime.abort();
+        if (liveWorkers.size) await Promise.allSettled(liveWorkers);
         recordUsage(id, metrics);
         const event = { type: 'provider_call_finished', ...call, status, usage: addUsage({}, metrics) };
         if (message) event.text = message;
@@ -525,14 +574,14 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
 
     const leadDirections = [];
     const requiresNewTurn = direction => localDesktop && (desktopPointerOnly || (!computerTurn && requestsComputerUse(direction)));
-    async function steerableInvoke(id, prompt, phase) {
-      if (!registerSteer || collaboration) return invoke(id, prompt, phase);
+    async function steerableInvoke(id, prompt, phase, callSignal = signal) {
+      if (!registerSteer) return invoke(id, prompt, phase, callSignal);
       const directions = id === 'lead' ? leadDirections : [];
       let partial = '';
       for (;;) {
         const revision = directions.length;
         const interrupt = new AbortController();
-        const attemptSignal = signal ? AbortSignal.any([signal, interrupt.signal]) : interrupt.signal;
+        const attemptSignal = callSignal ? AbortSignal.any([callSignal, interrupt.signal]) : interrupt.signal;
         let native;
         let continuation;
         const steering = {
@@ -557,7 +606,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           },
         };
         const unregister = registerSteer(id, async entry => {
-          if (signal?.aborted) return false;
+          if (callSignal?.aborted) return false;
           if (steering.deferred) return 'deferred';
           if (requiresNewTurn(entry.text)) return false;
           if (continuation && !attemptSignal.aborted) {
@@ -579,7 +628,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         try {
           return await invoke(id, prepared, phase, attemptSignal, steering);
         } catch (error) {
-          if (signal?.aborted || !interrupt.signal.aborted || directions.length === revision) throw error;
+          if (callSignal?.aborted || !interrupt.signal.aborted || directions.length === revision) throw error;
           partial = excerpt(agents.get(id).text || partial, 8000);
           update(id, { text: '' });
         } finally { unregister(); }
@@ -624,7 +673,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     });
     // During planning and delegation a main-chat steer belongs to the lead's
     // upcoming answer. Do not disclose it to other workers or safety reviewers.
-    const releaseLead = !directWorker && !collaboration ? registerSteer?.('lead', entry => {
+    const releaseLead = !directWorker ? registerSteer?.('lead', entry => {
       if (signal?.aborted || requiresNewTurn(entry.text)) return false;
       leadDirections.push(entry.text);
       return true;
@@ -660,32 +709,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         configure(worker);
         connectWorker(worker);
       }
-      const reports = await Promise.all(roster.map(async worker => {
-        if (signal?.aborted) throw abortError();
-        update(worker.id, { status: 'running' });
-        const assignment = worker.instructions || 'Complete the part of the user request that applies to your role.';
-        onEvent({ type: 'agent_assignment', agentId: worker.id, senderAgentId: 'lead', text: assignment });
-        const reportSource = { ...workerConfig(worker), instructions: assignment };
-        const prompt = context => [
-          `Convoke has dispatched you as the worker named ${JSON.stringify(worker.label)}. Your response will be delivered to the lead.`,
-          'The quoted conversation below is background from the lead. The lead collects and combines results. Other workers receive their own assignments.',
-          'Background conversation\n' + JSON.stringify(context),
-          'Worker assignment\n' + assignment,
-          'Perform only your own assignment now. Use relevant details from the background. Return your finding or work product directly. Mention a limitation only if it prevented your own assigned work.',
-        ].join('\n\n');
-        try {
-          const report = await dispatchWorker(worker.id, () => steerableInvoke(worker.id, prompt, 'worker'));
-          update(worker.id, { status: 'completed', text: report.text });
-          const { worktree } = agents.get(worker.id);
-          return { ...reportSource, status: 'completed', ...report, ...(worktree && { worktree }) };
-        } catch (error) {
-          if (signal?.aborted) throw abortError();
-          const message = error?.message || String(error);
-          update(worker.id, { status: 'failed', error: message });
-          const { worktree, text: partialText } = agents.get(worker.id);
-          return { ...reportSource, status: 'failed', error: message, partialText, ...(worktree && { worktree }) };
-        } finally { peerConnections.get(worker.id)?.close(); }
-      }));
+      const reports = await Promise.all(roster.map(worker => runWorker(worker)));
       const prompt = context => reports.length
         ? [
           'You are the lead in Convoke. The app has already dispatched the workers for this turn and collected the following results. Your remaining task is to deliver the final answer.',

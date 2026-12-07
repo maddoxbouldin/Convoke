@@ -26,6 +26,7 @@ window.convokeWorkbench = (() => {
   let gitView;
   let remoteView;
   let sideConversationsView;
+  let recoveredClaudeWorkersView;
   let detailsDialog;
   let scope;
   let tools;
@@ -287,9 +288,10 @@ window.convokeWorkbench = (() => {
     browserView = makeBrowserView();
     gitView = makeGitView();
     remoteView = makeRemoteControlView();
-    sideConversationsView = makeSideConversationsView();
+    sideConversationsView = makeHistoryView('Side conversations', 'side-conversations-heading', refreshSideConversations);
+    recoveredClaudeWorkersView = makeHistoryView('External Claude workers', 'recovered-claude-workers-heading', refreshRecoveredClaudeWorkers);
     const agentsPanel = node('div');
-    agentsPanel.append(agentsSection, sideConversationsView.root);
+    agentsPanel.append(agentsSection, recoveredClaudeWorkersView.root, sideConversationsView.root);
     const children = {
       files: filesSection, git: gitView.root, agents: agentsPanel, terminals: terminalView.root,
       browsers: browserView.root, 'remote-control': remoteView.root,
@@ -409,7 +411,7 @@ window.convokeWorkbench = (() => {
     if (scope?.id === conversationId) {
       if (!tools && toolsMayBeVisible()) void refreshTools();
       if (!git && toolMayBeVisible('git')) void refreshGit();
-      if (!agentsWereVisible && toolMayBeVisible('agents')) void refreshSideConversations();
+      if (!agentsWereVisible && toolMayBeVisible('agents')) refreshAgentHistory();
     }
     if (remoteView.id === conversationId && !remoteWasVisible && remoteControlMayBeVisible()) void refreshRemoteControl();
   }
@@ -421,7 +423,7 @@ window.convokeWorkbench = (() => {
 
   function selectTab(id, focus = false) {
     if (!buttons.has(id)) return;
-    if (id === 'agents') void refreshSideConversations();
+    if (id === 'agents') refreshAgentHistory();
     if (docked.has(id)) {
       window.convokeAgentTabs?.openTool(id, focus);
       return;
@@ -1387,6 +1389,15 @@ window.convokeWorkbench = (() => {
     const toggleLabel = node('label', 'workbench-remote-toggle');
     toggleLabel.append(node('span', '', 'Allow phone access'), toggle);
     toggle.addEventListener('change', () => void updateRemoteControl(toggle.checked));
+    const approvals = node('input', 'settings-switch');
+    approvals.type = 'checkbox';
+    approvals.setAttribute('role', 'switch');
+    const approvalsLabel = node('label', 'workbench-remote-toggle');
+    approvalsLabel.append(node('span', '', 'Allow phone approvals'), approvals);
+    const approvalsNote = node('p', 'workbench-remote-detail', 'The phone link can steer or stop desktop turns and manage permissions for this chat.');
+    approvalsNote.id = 'workbench-remote-approvals-note';
+    approvals.setAttribute('aria-describedby', approvalsNote.id);
+    approvals.addEventListener('change', () => void updateRemoteControl(true, approvals.checked));
 
     const mode = node('select', 'workbench-input');
     mode.append(new Option('Local network', 'lan'), new Option('Internet', 'internet'));
@@ -1400,7 +1411,7 @@ window.convokeWorkbench = (() => {
     toggle.setAttribute('aria-describedby', accessNote.id);
     mode.addEventListener('change', () => changeRemoteConnection(mode.value, ''));
     address.addEventListener('change', () => changeRemoteConnection(mode.value, address.value));
-    controls.append(toggleLabel, fieldLabel('Connection', mode), addressLabel, connection, accessNote);
+    controls.append(toggleLabel, fieldLabel('Connection', mode), addressLabel, connection, accessNote, approvalsLabel, approvalsNote);
 
     const error = errorNotice();
     const retry = button('Try again', 'refresh', () => {
@@ -1425,7 +1436,7 @@ window.convokeWorkbench = (() => {
     access.append(qr, linkRow, copied);
     root.append(heading, controls, status, error, retry, access);
     return {
-      root, controls, status, toggle, mode, address, addressLabel, connection, error, retry, access, qr, link, copied,
+      root, controls, status, toggle, approvals, approvalsLabel, approvalsNote, mode, address, addressLabel, connection, error, retry, access, qr, link, copied,
       revision: 0, draftMode: 'lan', draftAddress: '',
       available: typeof api?.remoteControlState === 'function' && typeof api?.remoteControlSetEnabled === 'function',
     };
@@ -1473,6 +1484,9 @@ window.convokeWorkbench = (() => {
     view.controls.hidden = !usable || !state;
     view.toggle.checked = currentUpdate?.enabled ?? enabled;
     view.toggle.disabled = !usable || !state || (busy ? !currentUpdate?.enabled : Boolean(newerChange));
+    view.approvalsLabel.hidden = view.approvalsNote.hidden = !enabled;
+    view.approvals.checked = currentUpdate?.phoneApprovals ?? (state?.phoneApprovals === true);
+    view.approvals.disabled = !editable || !enabled;
     view.mode.disabled = !editable;
     view.mode.value = (currentUpdate?.enabled ? currentUpdate.mode : null) ?? (connected ? state.mode : view.draftMode);
 
@@ -1546,11 +1560,12 @@ window.convokeWorkbench = (() => {
     }
   }
 
-  async function updateRemoteControl(enabled) {
+  async function updateRemoteControl(enabled, phoneApprovals) {
     const view = remoteView;
     const { id, mode, address, archived, state, update } = view;
     if (!id || archived || !state || (update && (update.id !== id || enabled || !update.enabled))) return;
     const payload = { id, enabled, mode: mode.value };
+    if (typeof phoneApprovals === 'boolean') payload.phoneApprovals = phoneApprovals;
     if (payload.mode === 'lan' && address.value) payload.address = address.value;
     const operation = { ...payload, revision: Math.max(view.change?.revision ?? -1, state.revision ?? -1) };
     view.update = operation;
@@ -1716,14 +1731,14 @@ window.convokeWorkbench = (() => {
     }
   }
 
-  function makeSideConversationsView() {
+  function makeHistoryView(headingText, headingId, refreshHistory) {
     const root = node('section', 'workspace-panel-section side-conversations');
     root.hidden = true;
     const heading = node('div', 'workspace-panel-heading');
-    const title = node('h2', '', 'Side conversations');
-    title.id = 'side-conversations-heading';
+    const title = node('h2', '', headingText);
+    title.id = headingId;
     root.setAttribute('aria-labelledby', title.id);
-    const refresh = button('Refresh side conversations', 'refresh', () => void refreshSideConversations());
+    const refresh = button('Refresh ' + headingText.toLowerCase(), 'refresh', () => void refreshHistory());
     heading.append(title, refresh);
     const status = node('p', 'workspace-empty');
     status.setAttribute('role', 'status');
@@ -1731,6 +1746,11 @@ window.convokeWorkbench = (() => {
     const list = node('ul', 'workspace-panel-list side-conversation-list');
     root.append(heading, status, error, list);
     return { root, status, error, list };
+  }
+
+  function refreshAgentHistory() {
+    void refreshSideConversations();
+    void refreshRecoveredClaudeWorkers();
   }
 
   function renderSideConversationsScope(context) {
@@ -1756,14 +1776,22 @@ window.convokeWorkbench = (() => {
   }
 
   function sideConversationRow(parent, item) {
+    return historyRow(item, {
+      fallback: 'Side conversation', icon: 'chat', dataKey: 'sideConversationId', opensDialog: true,
+      onOpen: () => void openSideConversation(parent, item),
+    });
+  }
+
+  function historyRow(item, { fallback, icon, dataKey, subtitle, opensDialog, onOpen }) {
     const row = node('li');
-    const title = item.title || 'Side conversation';
-    const open = button(title, 'chat', () => void openSideConversation(parent, item), 'workspace-agent-row side-conversation-row');
+    const title = item.title || fallback;
+    const open = button(title, icon, onOpen, 'workspace-agent-row side-conversation-row');
     open.removeAttribute('aria-label');
-    open.setAttribute('aria-haspopup', 'dialog');
-    open.dataset.sideConversationId = item.id;
+    if (opensDialog) open.setAttribute('aria-haspopup', 'dialog');
+    open.dataset[dataKey] = item.id;
     const details = node('span', 'workspace-agent-details');
     details.append(node('span', 'workspace-agent-name', title));
+    if (subtitle) details.append(node('span', 'workspace-agent-branch', subtitle));
     const date = new Date(item.updatedAt);
     if (item.updatedAt && Number.isFinite(+date)) {
       const time = node('time', 'workspace-agent-branch', date.toLocaleString([], {
@@ -1840,25 +1868,93 @@ window.convokeWorkbench = (() => {
       importedId = result.localConversationId ?? importedId;
       imported.hidden = !importedId || !view.onOpenConversation;
       status.textContent = result.messages.length ? '' : 'No messages available';
-      for (const entry of result.messages) {
-        const user = entry.role === 'user';
-        const row = node('article', user ? 'message user' : 'message assistant');
-        if (user) {
-          row.append(node('span', 'sr-only', 'You'), node('div', 'user-bubble', entry.text));
-        } else {
-          const heading = node('div', 'message-heading');
-          const icon = glyph('codex');
-          icon.classList.add('provider-icon');
-          heading.append(icon, node('strong', '', 'Codex'));
-          row.append(heading, view.formatMarkup(entry.text));
-        }
-        transcript.append(row);
-      }
+      appendReadOnlyMessages(transcript, result.messages, view.formatMarkup, 'Codex', 'codex', 'You');
       if (result.messages.length) content.tabIndex = 0;
     } catch (failure) {
       if (!dialog.open || view.parent !== parent) return;
       status.textContent = '';
       message(error, failure);
+    }
+  }
+
+  function renderRecoveredClaudeScope({ conversation, onOpenRecoveredWorker }) {
+    const view = recoveredClaudeWorkersView;
+    const id = api?.listRecoveredClaudeWorkers && api?.readRecoveredClaudeWorker ? conversation?.id : undefined;
+    const latest = conversation?.runs?.at(-1);
+    const completedRunId = latest?.status === 'completed' ? latest.id : undefined;
+    view.onOpen = onOpenRecoveredWorker;
+    if (view.parent?.id === id) {
+      if (id && completedRunId && view.parent.completedRunId !== completedRunId && toolMayBeVisible('agents')) {
+        if (view.parent.loading) view.parent.refreshAfterLoad = true;
+        else void refreshRecoveredClaudeWorkers();
+      }
+      if (view.parent) view.parent.completedRunId = completedRunId;
+      return;
+    }
+    view.parent = { id, completedRunId };
+    view.root.hidden = true;
+    view.status.textContent = '';
+    message(view.error, null);
+    view.list.replaceChildren();
+    view.list.removeAttribute('aria-busy');
+    if (id && toolMayBeVisible('agents')) void refreshRecoveredClaudeWorkers();
+  }
+
+  async function refreshRecoveredClaudeWorkers() {
+    const view = recoveredClaudeWorkersView;
+    const parent = view?.parent;
+    if (!parent?.id || parent.loading) return;
+    parent.loading = true;
+    view.list.setAttribute('aria-busy', 'true');
+    message(view.error, null);
+    try {
+      const items = await api.listRecoveredClaudeWorkers({ id: parent.id });
+      if (view.parent !== parent) return;
+      const signature = JSON.stringify(items);
+      if (parent.signature !== signature) {
+        const focused = view.list.contains(document.activeElement) && document.activeElement.dataset.recoveredWorkerId;
+        view.list.replaceChildren(...items.map(item => historyRow(item, {
+          fallback: 'Claude worker', icon: 'claude', dataKey: 'recoveredWorkerId', subtitle: item.model,
+          onOpen: () => {
+            if (view.parent !== parent) return;
+            view.onOpen?.(item, () => api.readRecoveredClaudeWorker({ id: parent.id, workerId: item.id }));
+          },
+        })));
+        if (focused) {
+          [...view.list.querySelectorAll('[data-recovered-worker-id]')]
+            .find(control => control.dataset.recoveredWorkerId === focused)?.focus({ preventScroll: true });
+        }
+        parent.signature = signature;
+      }
+      view.root.hidden = items.length === 0;
+    } catch (error) {
+      if (view.parent === parent && !view.root.hidden) message(view.error, error);
+    } finally {
+      parent.loading = false;
+      if (view.parent === parent) {
+        view.list.removeAttribute('aria-busy');
+        if (parent.refreshAfterLoad) {
+          parent.refreshAfterLoad = false;
+          if (toolMayBeVisible('agents')) void refreshRecoveredClaudeWorkers();
+        }
+      }
+    }
+  }
+
+  function appendReadOnlyMessages(transcript, messages, formatMarkup, provider, providerIcon, userLabel) {
+    for (const entry of messages) {
+      const user = entry.role === 'user';
+      const row = node('article', user ? 'message user' : 'message assistant');
+      if (user) {
+        row.append(node('span', 'sr-only', userLabel), node('div', 'user-bubble', entry.text));
+      } else {
+        const heading = node('div', 'message-heading');
+        const icon = glyph(providerIcon);
+        icon.classList.add('provider-icon');
+        heading.append(icon, node('strong', '', provider));
+        row.append(heading, formatMarkup(entry.text));
+      }
+      transcript.append(row);
     }
   }
 
@@ -2054,6 +2150,7 @@ window.convokeWorkbench = (() => {
     if (!boards.size && !mount()) return;
     renderRemoteControlScope(next.conversation);
     renderSideConversationsScope(next);
+    renderRecoveredClaudeScope(next);
     const nextScope = {
       id: next.conversation?.id ?? null,
       projectId: next.project?.id ?? null,

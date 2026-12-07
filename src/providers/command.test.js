@@ -7,6 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { commandAvailable, runCommand } = require('./command');
 const { observeFiles } = require('./command-files');
+const { workerLaunchToolName } = require('./worker-launch-tool');
 
 const windows = process.platform === 'win32';
 const reason = 'Verify the exact command in a temporary folder.';
@@ -31,6 +32,34 @@ test('the provider gate reviews the exact command before any side effect', async
   }
   assert.match(await runCommand(input, { cwd, accessMode: 'ask', approveAction: () => true }), /Exit code: 0/);
   assert.ok((await fs.stat(path.join(cwd, 'proof.txt'))).size > 0);
+});
+
+test('literal Claude shell delegation routes to the tracked launcher before approval or execution', async () => {
+  const decisions = [];
+  const events = [];
+  const options = { cwd: process.cwd(), accessMode: 'full', mcp: { tools: [{ name: workerLaunchToolName }] },
+    approveAction: action => { decisions.push(action.command); return false; }, onEvent: event => events.push(event) };
+  for (const [command, purpose] of [
+    ["'Act as the visual design sub-agent for this place.' | claude -p --model claude-opus-5-5 --max-turns 1 --effort low --output-format json", reason],
+    ["claude --model claude-opus-5-5 --print 'You are the preview worker.'", reason],
+    [String.raw`& 'C:\Program Files\Claude\claude.exe' -p 'Review the design.'`, 'Dispatch the visual sub-agent for a design review.'],
+  ]) {
+    await assert.rejects(runCommand({ command, reason: purpose }, options), /Use launch_convoke_worker with the Claude provider/);
+  }
+  assert.deepEqual(decisions, []);
+  assert.deepEqual(events, []);
+
+  const ordinary = [
+    "Write-Output 'Example: Act as the worker | claude -p --model claude-opus-5-5'",
+    "# claude -p 'Act as a sub-agent'\nGet-Date",
+    'claude --version', 'claude auth login',
+    "claude -p 'Explain how the term sub-agent is used.'",
+    "Write-Output 'Act as a worker.'; claude -p 'Explain this unrelated issue.'",
+  ];
+  for (const command of ordinary) await assert.rejects(runCommand({ command, reason }, options), /declined/);
+  assert.deepEqual(decisions, ordinary);
+  assert.deepEqual(events, []);
+  await assert.rejects(runCommand({ command: "claude -p 'Act as a worker.'", reason }, { ...options, mcp: undefined }), /declined/);
 });
 
 test('review and planning configurations cannot run commands, and a cancelled approval stays cancelled', async () => {

@@ -42,6 +42,33 @@
 
 .add-attachment { flex: 0 0 30px; justify-content: center; padding: 0; }
 .add-attachment svg { width: 17px; height: 17px; }
+[data-attachment-drop-target] { position: relative; }
+.attachment-drop-hint {
+  display: none;
+  position: absolute;
+  inset: 8px;
+  z-index: 5;
+  place-items: center;
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  pointer-events: none;
+}
+[data-attachment-drop-active] > .attachment-drop-hint { display: grid; }
+.attachment-drop-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 95%;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 600;
+}
+.attachment-drop-caption svg { width: 16px; height: 16px; flex: none; color: var(--muted); }
 .composer-attachments:has(.attachment-strip[hidden]) { display: none; }
 .attachment-strip {
   display: flex;

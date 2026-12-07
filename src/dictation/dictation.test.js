@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createSegments, joinTranscript, makeWav } = require('../renderer/dictation');
+const { createSegments, joinTranscript, makeWav, insertTranscript } = require('../renderer/dictation');
 const { createTranscriber } = require('./index');
 const { ensureRuntime, listLocalModels, downloadLocalModel, localModelIds } = require('./runtime');
 const { readWav } = require('./wav');
@@ -49,6 +49,38 @@ test('transcript merging removes overlaps without dropping repeated words across
     'Open the blue folder, then check the notes.');
   assert.equal(joinTranscript('Wait.', 'Wait again.', false), 'Wait. Wait again.');
   assert.equal(joinTranscript('Previous phrase.', '', true), 'Previous phrase.');
+});
+
+test('dictation inserts at the current caret or replaces the selection without losing surrounding text', () => {
+  const input = new EventTarget();
+  const insertions = [];
+  input.setRangeText = (...range) => insertions.push(range);
+  let updates = 0;
+  input.addEventListener('input', event => {
+    assert.equal(event.bubbles, true);
+    updates++;
+  });
+
+  Object.assign(input, { value: 'left right', selectionStart: 4, selectionEnd: 4 });
+  insertTranscript(input, 'spoken');
+  Object.assign(input, { value: 'left old right', selectionStart: 5, selectionEnd: 8 });
+  insertTranscript(input, 'replacement');
+  Object.assign(input, { value: 'left.', selectionStart: 4, selectionEnd: 4 });
+  insertTranscript(input, 'spoken');
+  Object.assign(input, { value: 'right', selectionStart: 0, selectionEnd: 0 });
+  insertTranscript(input, 'spoken');
+  Object.assign(input, { value: 'left', selectionStart: 4, selectionEnd: 4 });
+  insertTranscript(input, 'spoken');
+  insertTranscript(input, '');
+
+  assert.deepEqual(insertions, [
+    [' spoken', 4, 4, 'end'],
+    ['replacement', 5, 8, 'end'],
+    [' spoken', 4, 4, 'end'],
+    ['spoken ', 0, 0, 'end'],
+    [' spoken', 4, 4, 'end'],
+  ]);
+  assert.equal(updates, 5);
 });
 
 const audibleWav = () => makeWav(new Int16Array(1600).fill(1000));

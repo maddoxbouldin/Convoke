@@ -1,6 +1,6 @@
 'use strict';
 
-window.convokeResponseStatus = (() => {
+(() => {
   const activeStatuses = new Set(['planning', 'queued', 'running']);
   const toolLabels = new Map([
     ['command_activity', 'Running a command…'],
@@ -96,5 +96,7 @@ window.convokeResponseStatus = (() => {
     return line;
   }
 
-  return { label, render };
+  const responseStatus = { label, render };
+  if (typeof module === 'object' && module.exports) module.exports = responseStatus;
+  else window.convokeResponseStatus = responseStatus;
 })();

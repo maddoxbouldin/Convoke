@@ -6,9 +6,9 @@ window.convokeAttachments = (() => {
   const previews = new Map();
   const imageGroups = new WeakMap();
   const composers = new WeakMap();
-  const maxFiles = 8;
-  const maxBytes = 16 * 1024 * 1024;
+  const dropTargets = new WeakMap();
   let nextReviewId = 0;
+  let activeDropTarget;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -134,7 +134,44 @@ window.convokeAttachments = (() => {
     return strip;
   }
 
-  function attach({ input, anchor = input, button, key, onChange, onError }) {
+  function markDropTarget(target) {
+    if (activeDropTarget === target) return;
+    activeDropTarget?.removeAttribute('data-attachment-drop-active');
+    activeDropTarget = target;
+    activeDropTarget?.setAttribute('data-attachment-drop-active', '');
+  }
+
+  function filesFromDrop(transfer) {
+    const items = Array.from(transfer.items ?? []).filter(item => item.kind === 'file');
+    if (!items.length) return Array.from(transfer.files ?? []);
+    return items.filter(item => !item.webkitGetAsEntry?.()?.isDirectory).map(item => item.getAsFile()).filter(Boolean);
+  }
+
+  function handleFileDrag(event) {
+    const transfer = event.dataTransfer;
+    if (!Array.from(transfer?.types ?? []).includes('Files')) return;
+    event.preventDefault();
+
+    const target = event.target.closest?.('[data-attachment-drop-target]');
+    const controller = dropTargets.get(target);
+    const available = controller?.canDrop();
+    if (event.type === 'drop') {
+      markDropTarget(null);
+      if (available) controller.drop(filesFromDrop(transfer));
+    } else {
+      transfer.dropEffect = available ? 'copy' : 'none';
+      markDropTarget(available ? target : null);
+    }
+  }
+
+  for (const type of ['dragenter', 'dragover', 'drop']) window.addEventListener(type, handleFileDrag, true);
+  window.addEventListener('dragleave', event => {
+    if (activeDropTarget && (!(event.relatedTarget instanceof Node) || !activeDropTarget.contains(event.relatedTarget))) markDropTarget(null);
+  }, true);
+  window.addEventListener('dragend', () => markDropTarget(null));
+  window.addEventListener('blur', () => markDropTarget(null));
+
+  function attach({ input, anchor = input, dropTarget = input.form, button, key, onChange, onError }) {
     const filePicker = element('input');
     filePicker.type = 'file';
     filePicker.multiple = true;
@@ -217,12 +254,13 @@ window.convokeAttachments = (() => {
         host.replaceChildren(visible, review);
         visible.scrollLeft = left;
       }
-      button.disabled = !enabled || importing || sendPending() || entries.length >= maxFiles;
+      button.disabled = !enabled || importing || sendPending();
+      if (button.disabled && activeDropTarget === dropTarget) markDropTarget(null);
       button.setAttribute('aria-busy', String(importing));
       for (const control of host.querySelectorAll('.attachment-remove, .attachment-selection-clear')) control.disabled = !enabled || importing;
     }
 
-    async function addToDraft(entries, load, size) {
+    async function addToDraft(entries, load) {
       if (!enabled || importing || sendPending()) return false;
       const usedKey = key();
       importing = true;
@@ -230,13 +268,8 @@ window.convokeAttachments = (() => {
       onChange();
       try {
         for (const value of entries) {
-          const current = items(usedKey);
-          if (current.length >= maxFiles || current.reduce((sum, item) => sum + item.size, 0) + size(value) > maxBytes) {
-            throw new Error('Attach up to eight files totaling 16 MB per message.');
-          }
           const entry = await load(value);
           drafts.set(usedKey, [...items(usedKey), entry]);
-          update();
         }
         return true;
       } catch (error) {
@@ -254,20 +287,19 @@ window.convokeAttachments = (() => {
       const api = window.convoke;
       if (!api?.stageAttachment) return;
       return addToDraft(files, async file => {
-        if (!file.size || file.size > 5 * 1024 * 1024) throw new Error('Attachments can be up to 5 MB each.');
+        if (file.size > 5 * 1024 * 1024) throw new Error('Attachments can be up to 5 MB each.');
         const name = file.name || 'Pasted image';
         return api.stageAttachment({ name, bytes: new Uint8Array(await file.arrayBuffer()) });
-      }, file => file.size);
+      });
     }
 
     function canAddSelection() {
-      return enabled && !importing && !sendPending() && items().length < maxFiles && typeof window.convoke?.stageSelection === 'function';
+      return enabled && !importing && !sendPending() && typeof window.convoke?.stageSelection === 'function';
     }
 
     async function addSelection(text) {
       if (!canAddSelection() || typeof text !== 'string' || !text.trim()) return false;
-      return addToDraft([text], async selectionText => ({ ...await window.convoke.stageSelection({ text: selectionText }), selectionText }),
-        value => new TextEncoder().encode(value).length);
+      return addToDraft([text], async selectionText => ({ ...await window.convoke.stageSelection({ text: selectionText }), selectionText }));
     }
 
     function beginSend(ids) {
@@ -289,6 +321,22 @@ window.convokeAttachments = (() => {
     }
 
     if (input.form) composers.set(input.form, { canAddSelection, addSelection });
+    if (dropTarget) {
+      const hint = element('div', 'attachment-drop-hint');
+      hint.setAttribute('aria-hidden', 'true');
+      const caption = element('span', 'attachment-drop-caption');
+      caption.append(icon('file'), element('span', '', 'Drop files to attach'));
+      hint.append(caption);
+      dropTarget.append(hint);
+      dropTarget.setAttribute('data-attachment-drop-target', '');
+      dropTargets.set(dropTarget, {
+        canDrop: () => !button.disabled && typeof window.convoke?.stageAttachment === 'function',
+        drop(files) {
+          if (files.length) void add(files);
+          else onError(new Error('Drop files from your computer to attach them.'));
+        },
+      });
+    }
 
     button.addEventListener('click', () => filePicker.click());
     filePicker.addEventListener('change', () => {

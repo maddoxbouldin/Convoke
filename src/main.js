@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { isIP } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
+const { createComposerDrafts } = require('./composer-drafts');
 const { createWorkspace } = require('./workspace');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
@@ -119,6 +120,7 @@ const dictation = createTranscriber({ getModel: () => preferences?.get().persona
 protocol.registerSchemesAsPrivileged([{ scheme: replyMediaScheme, privileges: { standard: true, secure: true, stream: true } }]);
 const replyMedia = createReplyMedia({ directory: query => workspace.replyMediaDirectory(query) });
 const attachmentStore = createAttachmentStore(dataDir);
+const composerDrafts = createComposerDrafts(dataDir);
 const activityScreenshots = createActivityScreenshots();
 const speechOutput = createSpeechOutput();
 const siteIcons = new Map();
@@ -293,7 +295,7 @@ function registerIpc() {
     'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'resolveActionApproval',
     'selectMessageVersion',
     'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'resumeQueue', 'removeQueuedMessage',
-    'listCodexSideConversations', 'readCodexSideConversation',
+    'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
     'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
     'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   ];
@@ -317,14 +319,26 @@ function registerIpc() {
   actions.stageSelection = payload => attachmentStore.stageSelection(payload);
   actions.discardAttachment = payload => attachmentStore.discard(payload);
   actions.attachmentPreview = payload => attachmentStore.preview(payload);
+  actions.getComposerDrafts = () => composerDrafts.restore(() => workspace.getState().conversations);
+  actions.saveComposerDraft = payload => composerDrafts.save(payload, payload?.text);
   actions.activityScreenshot = payload => activityScreenshots.preview(payload);
   actions.replyMedia = payload => replyMedia.resolve(payload);
+  const reportDraftError = error => console.error('Convoke could not save a composer draft:', error);
   for (const method of ['sendMessage', 'sendAgentMessage']) {
-    actions[method] = async ({ attachmentIds, ...payload } = {}) => {
-      const attachments = await attachmentStore.persist(attachmentIds);
-      const state = await workspace[method]({ ...payload, attachments });
-      attachmentStore.sent(attachmentIds);
-      return state;
+    actions[method] = async ({ attachmentIds, composerDraft, ...payload } = {}) => {
+      const draft = { conversationId: payload.id, agentId: payload.agentId };
+      const tracksDraft = typeof composerDraft === 'string' && Boolean(payload.clientMessageId);
+      if (tracksDraft) await composerDrafts.beginSend(draft, payload.clientMessageId, composerDraft).catch(reportDraftError);
+      try {
+        const attachments = await attachmentStore.persist(attachmentIds);
+        const state = await workspace[method]({ ...payload, attachments });
+        attachmentStore.sent(attachmentIds);
+        if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, true).catch(reportDraftError);
+        return state;
+      } catch (error) {
+        if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, false).catch(reportDraftError);
+        throw error;
+      }
     };
   }
   // The state subscription delivers changes. Avoid copying the chat history back
@@ -455,6 +469,7 @@ function registerIpc() {
   actions.deleteConversation = async payload => {
     const deleting = workspace.getState().conversations.find(chat => chat.id === payload?.id);
     const state = await workspace.deleteConversation(payload);
+    await composerDrafts.removeConversation(payload.id).catch(reportDraftError);
     remoteControl.revoke(payload.id);
     activityScreenshots.clearConversation(payload.id);
     if (deleting) {
@@ -777,7 +792,7 @@ if (!app.requestSingleInstanceLock()) {
       if (pcOverlay) nativeTheme.removeListener('updated', pcOverlay.refreshAppearance);
       computerControl?.dispose();
       liveRoom?.leave();
-      return Promise.all([remoteControl?.close(), workspace.close(), closeSetup()]);
+      return Promise.all([remoteControl?.close(), workspace.close(), closeSetup(), composerDrafts.flush()]);
     }).finally(() => providers.close()).finally(() => workbench?.dispose()).catch(error => {
       dialog.showErrorBox('Convoke could not save its data', error.message);
     }).finally(() => {

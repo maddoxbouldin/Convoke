@@ -8,6 +8,7 @@ const defaultSettings = () => ({ lead: null, workers: [], autoDelegate: true });
 const dragType = 'application/x-convoke-conversation';
 const app = byId('app');
 const prompt = byId('prompt');
+const showError = window.convokeComposerError(byId('error-banner'), prompt);
 const transcript = byId('conversation-scroll');
 const projectMenu = byId('project-menu');
 const modelMenu = byId('model-menu');
@@ -20,8 +21,8 @@ const popovers = {
 
 let state = { conversations: [], projects: [], providers: [], providerUsage: [], activeConversationId: null };
 let draftSettings = defaultSettings();
+const pendingLeadSelections = new Map();
 let draftProject = null;
-let statusMessage = '';
 let currentMenu = null;
 let openChatContext = null;
 let sending = false;
@@ -148,7 +149,9 @@ function currentProject() {
 }
 
 function currentSettings() {
-  return currentConversation()?.settings ?? draftSettings;
+  const chat = currentConversation();
+  const pending = pendingLeadSelections.get(chat?.id);
+  return pending ? { ...chat.settings, lead: pending.lead } : chat?.settings ?? draftSettings;
 }
 
 function activeRun() {
@@ -229,13 +232,6 @@ function renderOnce(name, data, draw) {
   if (snapshotSignatures[name] === signature) return;
   snapshotSignatures[name] = signature;
   draw();
-}
-
-function showError(message) {
-  statusMessage = message || '';
-  const target = byId('error-banner');
-  target.textContent = statusMessage;
-  target.hidden = !statusMessage;
 }
 
 function applyPreferences(preferences) {
@@ -352,6 +348,7 @@ function acceptState(snapshot, sequence = null) {
   if (state.activeConversationId !== previous) {
     leadFollowUpReason = undefined;
     activeSpeedMenu?.close();
+    if (currentMenu === 'model') closeMenu();
     dictation?.cancel();
     leadHistory?.restore();
     leadSlash?.reset();
@@ -517,7 +514,7 @@ function openMenu(name) {
   entry.element.hidden = false;
   entry.button.setAttribute('aria-expanded', 'true');
   if (name === 'project') renderProjectMenu();
-  if (name === 'model') renderModelMenu();
+  if (name === 'model') renderModelMenu(true);
   if (name === 'access') renderAccessMenu(true);
   if (name === 'notifications') renderNotifications();
 }
@@ -553,10 +550,35 @@ function menuChoice(label, iconName, action, { checked, note, disabled, provider
 
 async function updateSettings(change) {
   const chat = currentConversation();
-  if (chat) await mutate('updateSettings', { id: chat.id, ...change });
-  else {
+  if (!chat) {
     draftSettings = { ...draftSettings, ...change };
     render();
+    return;
+  }
+  if (!change.lead) {
+    await mutate('updateSettings', { id: chat.id, ...change });
+    return;
+  }
+
+  const id = chat.id;
+  const previous = pendingLeadSelections.get(id);
+  const save = (previous?.save.catch(() => {}) ?? Promise.resolve())
+    .then(() => mutate('updateSettings', { id, ...change }));
+  const attempt = { lead: change.lead, save };
+  pendingLeadSelections.set(id, attempt);
+  renderLeadModelControl(resolvedLead());
+  try {
+    await save;
+  } catch (error) {
+    if (pendingLeadSelections.get(id) === attempt && state.activeConversationId === id) throw error;
+  } finally {
+    if (pendingLeadSelections.get(id) === attempt) {
+      pendingLeadSelections.delete(id);
+      if (state.activeConversationId === id) {
+        renderLeadModelControl(resolvedLead());
+        if (currentMenu === 'model') renderModelMenu();
+      }
+    }
   }
 }
 
@@ -793,8 +815,8 @@ function leadModelMenuOptions() {
   };
 }
 
-function renderModelMenu() {
-  window.convokePickers.render(modelMenu, leadModelMenuOptions());
+function renderModelMenu(opening = false) {
+  window.convokePickers.render(modelMenu, leadModelMenuOptions(), { opening });
 }
 
 function renderBreadcrumbs() {
@@ -1281,14 +1303,14 @@ async function submitProject(event) {
   if (!name) return;
   const button = event.submitter ?? byId('project-form').querySelector('[type=submit]');
   const projectsBefore = new Set(state.projects.map(project => project.id));
-  const target = state.activeConversationId;
+  const assignToDraft = state.activeConversationId === null;
   projectPending = true;
   button.disabled = true;
   byId('project-error').hidden = true;
   try {
     const result = await mutate('createProject', { name, folder: projectFolder || undefined });
     const created = result?.projects?.find(project => !projectsBefore.has(project.id) && project.name === name) ?? state.projects.find(project => !projectsBefore.has(project.id) && project.name === name);
-    if (created && target === state.activeConversationId) await changeProject(created.id);
+    if (created && assignToDraft && state.activeConversationId === null) await changeProject(created.id);
     byId('project-dialog').close();
     prompt.focus();
   } catch (error) {
@@ -1373,11 +1395,12 @@ function warmAgentModelMenu() {
 function setAgentModelMenu(open, focusButton = false) {
   const host = byId('agent-model-menu');
   const button = byId('agent-model-button');
+  const opening = open && host.hidden;
   button.setAttribute('aria-expanded', String(open));
   host.hidden = !open;
   if (open) {
     stopWarmingMenu(host);
-    window.convokePickers.render(host, agentModelMenuOptions());
+    window.convokePickers.render(host, agentModelMenuOptions(), { opening });
   } else if (byId('agent-dialog').open) {
     warmAgentModelMenu();
   } else {
@@ -1436,18 +1459,21 @@ async function submitAgent(event) {
   }
 }
 
-function renderComposer() {
-  const project = currentProject();
-  const settings = currentSettings();
-  const lead = resolvedLead(settings);
+function renderLeadModelControl(lead) {
   const modelName = [modelLabel(lead), reasoningLabel(lead)].filter(Boolean).join(' · ');
-  byId('composer-project').textContent = project?.name || 'No Project';
-  byId('project-picker').title = project?.folder || project?.name || 'Choose project';
   renderSelectionLabel(byId('composer-model'), lead, 'Choose model');
   renderSpeedControl(byId('composer-speed'), lead, next => report(updateSettings({ lead: next })));
   byId('model-picker').title = lead ? providerName(lead.provider) + ' · ' + modelName : 'Choose lead model';
   byId('composer-provider-icon').setAttribute('class', 'provider-' + (lead?.provider ?? ''));
   byId('composer-provider-icon').firstElementChild.setAttribute('href', '#i-' + providerIconName(lead?.provider));
+}
+
+function renderComposer() {
+  const project = currentProject();
+  const settings = currentSettings();
+  byId('composer-project').textContent = project?.name || 'No Project';
+  byId('project-picker').title = project?.folder || project?.name || 'Choose project';
+  renderLeadModelControl(resolvedLead(settings));
   byId('add-agent').setAttribute('aria-label', 'Add sub-agent');
   byId('add-agent').title = 'Add sub-agent';
   adjustPrompt();
@@ -1619,7 +1645,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
   const originalDraft = prompt.value;
   const originalProject = currentProjectId();
   const running = activeRun();
-  const clientMessageId = !running || followUpMode === 'steer' ? crypto.randomUUID() : undefined;
+  const clientMessageId = crypto.randomUUID();
   promptDrafts.delete(draftKey);
   sending = true;
   adjustPrompt();
@@ -1638,7 +1664,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
       optimisticLeadMessage = { chatId: draftKey, message: { id: clientMessageId, text, attachments } };
       paintLeadFollowUps();
       transcript.scrollTop = transcript.scrollHeight;
-    } else if (clientMessageId) {
+    } else if (followUpMode === 'steer') {
       optimisticLeadSteers.set(clientMessageId, {
         id: clientMessageId, chatId: draftKey, text, attachmentCount: attachmentIds.length,
       });
@@ -1647,7 +1673,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
     }
     const workers = (settings.workers ?? []).map(worker => resolveSavedModel(worker) ?? worker);
     const { followUpResult } = await mutate('sendMessage', { id: draftKey, projectId: originalProject, text, attachmentIds, lead, workers,
-      autoDelegate: settings.autoDelegate !== false, followUpMode, ...(clientMessageId && { clientMessageId }) });
+      autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: originalDraft });
     finishAttachments?.(true);
     if ((state.activeConversationId ?? null) === draftKey) {
       leadFollowUpReason = followUpResult?.reason;
@@ -1736,11 +1762,12 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   if (message?.id) row.dataset.messageId = message.id;
   if (run?.id) row.dataset.runId = run.id;
   const agentId = leadAgent(run)?.id;
+  const text = run?.status === 'completed' ? window.convokeResponseActivity.completedAnswer(run, agentId, message?.text) : message?.text;
   const activityKey = JSON.stringify([chatId, 'main', run?.id ?? message?.id]);
   const heading = element('div', 'message-heading');
   heading.append(providerIcon(lead?.provider), element('strong', '', participant?.name || appearance.name));
   if (lead?.model) heading.append(element('span', 'message-model', [appearance.model, appearance.reasoning].filter(Boolean).join(' · ')));
-  const metadata = window.convokeResponseActivity.metadata({ run, agentId, text: message?.text, key: activityKey,
+  const metadata = window.convokeResponseActivity.metadata({ run, agentId, text, key: activityKey,
     live: run?.status === 'running' });
   if (metadata) heading.append(metadata);
   row.append(heading);
@@ -1755,21 +1782,21 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   if (run?.status === 'running') {
     row.append(window.convokeConversationWork.renderLive({ run, agentId }));
   } else if (run) {
-    const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text: message?.text, steers }, { openSource: viewExternal, formatMarkup });
+    const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text, steers }, { openSource: viewExternal, formatMarkup });
     if (worked) row.append(worked);
   }
   const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
-    text: message?.text, steers, openSource: viewExternal, formatMarkup, allAgentChanges: true,
+    text, steers, openSource: viewExternal, formatMarkup, allAgentChanges: true,
     formatAnswer: run?.status === 'running' ? formatMarkup : text => formatReplyMarkup(text,
       { id: chatId, runId: run?.id, agentId, messageId: message?.id }) });
   heading.before(...leadingSteers);
   if (activity) row.append(activity);
   const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId), { live: run?.status === 'running' });
   if (checklist) row.append(checklist);
-  if (message?.text && run?.status !== 'running') {
+  if (text && run?.status !== 'running') {
     const messageId = message.id;
     row.append(window.convokeMessageActions.assistant({
-      text: message.text,
+      text,
       createdAt: message.createdAt ?? run?.finishedAt ?? run?.createdAt,
       key: [chatId, 'main', messageId ?? run?.id].join('/'),
       onCopy: copyText,
@@ -2125,8 +2152,8 @@ function render() {
   paintLeadFollowUps(chat);
   window.convokeAgentTabs.render({
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider, openSource: viewExternal,
-    onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId) => mutate('sendAgentMessage',
-      { id: chat?.id, agentId, text, attachmentIds, followUpMode, ...(clientMessageId && { clientMessageId }) }),
+    onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft) => mutate('sendAgentMessage',
+      { id: chat?.id, agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft }),
     onResumeQueue: agentId => mutate('resumeQueue', { id: chat?.id, agentId }),
     onRemoveQueued: (agentId, messageId) => mutate('removeQueuedMessage', { id: chat?.id, agentId, messageId }),
     onBeginQueueEdit: (agentId, messageId) => mutate('beginQueuedMessageEdit', { id: chat?.id, agentId, messageId }),
@@ -2164,6 +2191,7 @@ function render() {
     state, conversation: chat, project, configuredAgents, formatMarkup, copyButton, describeAgent, statusTag,
     onAddAgent: () => openAgentDialog(),
     onOpenAgent: id => window.convokeAgentTabs.openAgent(id),
+    onOpenRecoveredWorker: (worker, load) => window.convokeAgentTabs.openRecoveredWorker(worker, load),
     onOpenConversation: id => jumpFromLibrary({ id }),
     onAgentContext: openAgentContext,
   });
@@ -2272,9 +2300,18 @@ leadSlash = window.convokeSlashCommands.attach({
   onOpen: () => { closeMenu(); closeChatContext(); },
   onError: error => showError(errorMessage(error)),
 });
-prompt.addEventListener('input', adjustPrompt);
+prompt.addEventListener('input', () => {
+  if (!leadQueueEdit) {
+    const conversationId = state.activeConversationId ?? null;
+    const text = prompt.value;
+    promptDrafts.set(conversationId, text);
+    void api?.saveComposerDraft?.({ conversationId, text }).catch(error => console.error('Convoke composer draft:', error));
+  }
+  adjustPrompt();
+});
 leadAttachments = window.convokeAttachments.attach({
   input: prompt, anchor: byId('composer').querySelector('.composer-project-row'),
+  dropTarget: byId('main-conversation'),
   button: byId('add-attachment'), key: leadAttachmentKey,
   onChange: adjustPrompt, onError: error => showError(errorMessage(error)) });
 prompt.addEventListener('keydown', event => {
@@ -2392,11 +2429,24 @@ if (api) {
 }
 
 const startupWorkspace = api ? loadWorkspaceState(0, false) : Promise.resolve();
+const startupDrafts = api?.getComposerDrafts?.().catch(error => {
+  console.error('Convoke composer drafts:', error);
+  return [];
+});
 void Promise.all([
   startupWorkspace.then(() => performance.mark('convoke:startup:workspace')),
   startupPreferences.then(() => performance.mark('convoke:startup:preferences')),
-]).then(() => {
+  startupDrafts,
+]).then(([, , savedDrafts]) => {
   if (api && !started) throw new Error('Convoke received an invalid workspace state.');
+  const agentDrafts = [];
+  for (const draft of savedDrafts ?? []) {
+    if (draft.agentId) agentDrafts.push(draft);
+    else promptDrafts.set(draft.conversationId, draft.text);
+  }
+  prompt.value = promptDrafts.get(state.activeConversationId ?? null) ?? '';
+  prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+  window.convokeAgentTabs.restoreDrafts(agentDrafts);
   bootstrapping = false;
   // Restore docked tools before the chat tabs read their saved layout.
   window.convokeWorkbench.mount();

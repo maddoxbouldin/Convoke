@@ -34,8 +34,12 @@ window.convokeResponseActivity = (() => {
   }
 
   function timelineType(type) {
-    return activityTypes.has(type) || reasoningTypes.has(type) || commentaryTypes.has(type) ||
+    return interruptsReply(type) || reasoningTypes.has(type) || commentaryTypes.has(type) ||
       ['text_delta', 'provider_call_started', 'provider_call_finished', 'user_question', 'agent_peer_message'].includes(type);
+  }
+
+  function interruptsReply(type) {
+    return type === 'action_approval' || activityTypes.has(type);
   }
 
   function signature(run, agentId) {
@@ -452,6 +456,7 @@ window.convokeResponseActivity = (() => {
     let currentCall;
     let legacyReasoning;
     let activeReasoning;
+    let replyInterrupted = false;
     function finishReasoning(section, at) {
       if (!section || section.finished) return;
       section.finished = true;
@@ -461,6 +466,7 @@ window.convokeResponseActivity = (() => {
     for (const [index, event] of entries.entries()) {
       const call = event.callId ?? currentCall ?? event.phase ?? '';
       const previous = rows.at(-1);
+      if (interruptsReply(event.type)) replyInterrupted = true;
       if (reasoningTypes.has(event.type)) {
         const id = event.sectionId == null ? legacyReasoning : JSON.stringify([call, event.sectionId]);
         let section = reasoning.get(id);
@@ -507,8 +513,12 @@ window.convokeResponseActivity = (() => {
       } else if (event.type === 'user_question' && event.question?.prompt) {
         rows.push({ key: 'question/' + event.question.id, type: 'question', question: event.question });
       } else if (event.type === 'text_delta' && event.text) {
-        if (previous?.type === 'reply' && previous.call === call) previous.text += event.text;
-        else rows.push({ key: 'reply/' + index, type: 'reply', call, text: event.text });
+        if (!replyInterrupted && previous?.type === 'reply' && previous.call === call && previous.sectionId === event.sectionId) {
+          previous.text += event.text;
+        } else {
+          rows.push({ key: 'reply/' + index, type: 'reply', call, sectionId: event.sectionId, text: event.text });
+        }
+        replyInterrupted = false;
       } else if (commentaryTypes.has(event.type) && event.text) {
         const id = JSON.stringify([call, event.sectionId ?? index]);
         if (!commentary.has(id)) commentary.set(id, { text: '', rows: [] });
@@ -557,6 +567,28 @@ window.convokeResponseActivity = (() => {
       timestamp(finalEvent?.updatedAt ?? finalEvent?.at) ?? timestamp(run?.finishedAt);
     const elapsed = startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt ? endedAt - startedAt : null;
     return { rows: visibleRows, elapsed };
+  }
+
+  function completedAnswer(run, agentId, text) {
+    if (!text?.includes('\n\n')) return text;
+    const provider = run?.agents?.find(agent => agent.id === agentId)?.provider ?? run?.model?.provider;
+    if (provider !== 'codex' && provider !== 'ollama') return text;
+    // Older adapters saved a blank-line join of replies from before and after tools.
+    // Only separate them if the recorded stream exactly reconstructs that saved text.
+    const segments = [];
+    let split = true;
+    for (const event of relevant(run, agentId, type => type === 'text_delta' || interruptsReply(type))) {
+      if (event.type !== 'text_delta') {
+        split = true;
+      } else if (event.text) {
+        if (event.sectionId != null) return text;
+        if (split) segments.push(event.text);
+        else segments[segments.length - 1] += event.text;
+        split = false;
+      }
+    }
+    const replies = segments.map(segment => segment.trim()).filter(Boolean);
+    return replies.length > 1 && replies.join('\n\n') === text.trim() ? replies.at(-1) : text;
   }
 
   function reconcileLiveReply(rows, text) {
@@ -941,5 +973,5 @@ window.convokeResponseActivity = (() => {
     return line;
   }
 
-  return { render, signature, metadata, historyInfo, history, workLabel };
+  return { render, signature, metadata, historyInfo, history, workLabel, completedAnswer };
 })();

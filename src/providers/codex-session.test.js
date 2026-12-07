@@ -56,6 +56,22 @@ function server() {
       if (mode === 'resume') emit('item/agentMessage/delta', { itemId: 'old', turnId: 'old-turn', delta: 'Do not replay' });
       emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 56 }, last: { totalTokens: 6 } } });
       reply({ turn: { id: 'turn' } });
+      if (mode === 'segmented-reply' || mode === 'unphased-reply' || mode === 'snapshot-reply') {
+        const items = [
+          { id: 'progress', type: 'agentMessage', phase: 'commentary', text: 'Checking the connection.' },
+          { id: 'approval', type: 'agentMessage', text: 'Waiting for approval.' },
+          { id: 'answer', type: 'agentMessage', ...(mode !== 'unphased-reply' && { phase: 'final_answer' }),
+            text: 'The server is configured.\n\nThe connection passed its test.' },
+        ];
+        if (mode === 'segmented-reply') items.splice(2, 0, { id: 'draft', type: 'agentMessage', phase: 'final_answer', text: 'First draft.' });
+        for (const item of items) {
+          if (mode === 'snapshot-reply' && item.id === 'answer') continue;
+          emit('item/started', { item: { ...item, text: '' } });
+          emit('item/agentMessage/delta', { itemId: item.id, delta: item.text.slice(0, 14) });
+          emit('item/completed', { item });
+        }
+        return emit('turn/completed', { turn: { id: 'turn', status: 'completed', ...(mode === 'snapshot-reply' && { items }) } });
+      }
       if (mode === 'adopted-write') {
         const { Client } = require(sdkClient);
         const { StreamableHTTPClientTransport } = require(sdkTransport);
@@ -149,6 +165,19 @@ test('Codex retries workspace routing once before starting a single turn', async
   const turns = requests.filter(r => r.method === 'turn/start');
   assert.equal(turns.length, 1);
   assert.equal(turns[0].params.input[0].text, 'Current message');
+});
+
+test('Codex completes with a single final answer and keeps earlier streamed sections distinct', async t => {
+  for (const mode of ['segmented-reply', 'unphased-reply', 'snapshot-reply']) {
+    const f = await setup(t, mode, { id });
+    const response = await f.invoke();
+    assert.equal(response.text, 'The server is configured.\n\nThe connection passed its test.');
+    assert.equal(f.events.filter(event => event.type === 'text_delta' && event.sectionId === 'approval').map(event => event.text).join(''), 'Waiting for approval.');
+    assert.ok(f.events.some(event => event.type === 'assistant_commentary_delta' && event.sectionId === 'progress'));
+    if (mode !== 'snapshot-reply') {
+      assert.equal(f.events.filter(event => event.type === 'text_delta' && event.sectionId === 'answer').map(event => event.text).join(''), response.text);
+    }
+  }
 });
 
 test('Codex reports a repeated workspace routing timeout before touching the thread', async t => {

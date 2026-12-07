@@ -4,7 +4,7 @@ const { communicate } = require('./process');
 const { imageUrl } = require('../attachments');
 const { screenshotResult } = require('./screenshot-result');
 const { createReasoningFeed } = require('./reasoning');
-const { openNativeThread, forkNativeThread, toolDirectory } = require('./codex-session');
+const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory } = require('./codex-session');
 const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
@@ -153,7 +153,7 @@ async function run(command, options) {
     claimedSession = key;
   }
   function message(id) {
-    if (!messages.has(id)) messages.set(id, { text: '', phase: null });
+    if (!messages.has(id)) messages.set(id, { type: 'agentMessage', text: '', phase: null });
     return messages.get(id);
   }
   function executeHostTool(name, input, toolSignal) {
@@ -233,7 +233,7 @@ async function run(command, options) {
       const item = message(p.itemId);
       item.text += p.delta;
       if (item.phase === 'commentary') onEvent({ type: 'assistant_commentary_delta', sectionId: p.itemId, text: p.delta });
-      else onEvent({ type: 'text_delta', text: p.delta });
+      else onEvent({ type: 'text_delta', sectionId: p.itemId, text: p.delta });
     }
     if (msg.method === 'item/completed' && p.item?.type === 'agentMessage') {
       const item = message(p.item.id);
@@ -242,7 +242,7 @@ async function run(command, options) {
       if (item.phase === 'commentary') {
         if (text !== item.text) onEvent({ type: 'assistant_commentary', sectionId: p.item.id, text });
       } else if (text.startsWith(item.text) && text.length > item.text.length) {
-        onEvent({ type: 'text_delta', text: text.slice(item.text.length) });
+        onEvent({ type: 'text_delta', sectionId: p.item.id, text: text.slice(item.text.length) });
       }
       item.text = text;
     }
@@ -348,9 +348,14 @@ async function run(command, options) {
         if (limit) error.usageLimit = limit;
         throw error;
       }
-      const chunks = [...messages.values()].filter(item => item.phase !== 'commentary');
-      const text = chunks.map(item => item.text).join('\n\n');
-      if (!text.trim()) throw new Error('Codex finished without an answer.');
+      for (const item of turn.items ?? []) {
+        if (item.type !== 'agentMessage') continue;
+        const streamed = message(item.id);
+        streamed.phase = item.phase ?? streamed.phase;
+        streamed.text = item.text ?? streamed.text;
+      }
+      const text = finalAnswer({ ...turn, items: [...messages.values()] })?.text;
+      if (!text?.trim()) throw new Error('Codex finished without an answer.');
       return { text, usage };
     });
   } catch (error) {

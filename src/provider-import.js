@@ -79,11 +79,16 @@ function historyFile(providerId, file) {
   return file.endsWith('.jsonl') || providerId === 'codex' && compressedHistory(file);
 }
 
-async function collectFiles(directory, depth, files, matches) {
-  const entries = await directoryEntries(directory);
-  for (const entry of entries) {
+async function collectFiles(directory, depth, files, matches, budget) {
+  if (budget && budget.remaining <= 0) return;
+  const entries = budget ? await fs.opendir(directory).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }) : await directoryEntries(directory);
+  for await (const entry of entries) {
+    if (budget && budget.remaining-- <= 0) break;
     const file = path.join(directory, entry.name);
-    if (depth > 0 && entry.isDirectory()) await collectFiles(file, depth - 1, files, matches);
+    if (depth > 0 && entry.isDirectory()) await collectFiles(file, depth - 1, files, matches, budget);
     if (entry.isFile() && matches(entry.name)) files.push(file);
   }
 }
@@ -703,7 +708,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return pending.get(providerId);
   }
 
-  async function transcript(providerId, source, { retainNativeIds = false, sideParent, segment, byteLimit = Infinity } = {}) {
+  async function transcript(providerId, source, { retainNativeIds = false, sideParent, segment, byteLimit = Infinity, verifiedClaude = false } = {}) {
     const opened = await openHistory(source.file, source.home);
     if (!opened) return null;
     const { handle, stat } = opened;
@@ -761,6 +766,10 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
         }
         const message = providerId === 'codex' ? codexMessage(record) ??
           (skippedOversizedLine && !sideParent && codexCompletedUser(record, source.nativeId)) : claudeMessage(record);
+        if (verifiedClaude && message) {
+          if (typeof record.sessionId !== 'string' || record.sessionId.toLowerCase() !== source.nativeId.toLowerCase()) return null;
+          if (message.apiError) continue;
+        }
         if (message?.role === 'user') skippedOversizedLine = false;
         if (!message || message.itemId && itemIds.has(message.itemId)) continue;
         if (providerId === 'codex') {
@@ -872,12 +881,12 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     throw new Error('The original conversation is no longer available in this provider profile.');
   }
 
-  async function searchLinkedPaths(providerId, home, matches = () => true) {
+  async function searchLinkedPaths(providerId, home, matches = () => true, budget) {
     const files = [];
     for (const [name, depth] of sources[providerId].roots) {
       const directory = path.join(home, name);
       if (!(await fs.lstat(directory).catch(() => null))?.isDirectory()) continue;
-      await collectFiles(directory, depth, files, file => historyFile(providerId, file) && matches(file));
+      await collectFiles(directory, depth, files, file => historyFile(providerId, file) && matches(file), budget);
     }
     return files;
   }
@@ -1063,6 +1072,24 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return null;
   }
 
+  async function claudeWorkerSessions(ids) {
+    const exact = new Set(ids.slice(0, 24).filter(id => typeof id === 'string' && nativeIdPattern.test(id)).map(id => id.toLowerCase()));
+    if (!exact.size) return [];
+    const home = await providerHome('claude');
+    if (!home) return [];
+    const nativeId = filename => filename.toLowerCase().replace(/\.jsonl$/, '');
+    const files = await searchLinkedPaths('claude', home, file => exact.has(nativeId(file)), { remaining: 50_000 });
+    const results = [];
+    for (const file of files.slice(0, exact.size * 2)) {
+      const id = nativeId(path.basename(file));
+      const source = await inspect('claude', { file, home }, new Map(), id).catch(() => null);
+      if (!source) continue;
+      const entry = await transcript('claude', source, { verifiedClaude: true, byteLimit: 2 * 1024 * 1024 }).catch(() => null);
+      if (entry) results.push({ nativeId: id, messages: entry.messages });
+    }
+    return results;
+  }
+
   async function codexAttachedImports() {
     const home = await providerHome('codex');
     const [attachments, index] = home ? await Promise.all([codexAttachments(home), codexIndex(home)]) : [new Map(), new Map()];
@@ -1125,7 +1152,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return { ...row, messages, ...(result?.cwd && { cwd: result.cwd }) };
   }
 
-  return { list, read, original, linked, codexConversationTitles, codexAttachedImports, codexSideConversations, codexSideConversation };
+  return { list, read, original, linked, claudeWorkerSessions, codexConversationTitles, codexAttachedImports, codexSideConversations, codexSideConversation };
 }
 
 module.exports = { createProviderImport };

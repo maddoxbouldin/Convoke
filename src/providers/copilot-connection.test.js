@@ -22,14 +22,19 @@ test('Copilot keeps linked history, resumes the same session, and only executes 
   const proto = CopilotClient.prototype;
   const created = [], resumed = [], sent = [], deleted = [], events = [], executed = [];
   let busy = false, missing = false, fail = false;
-  const session = sessionId => ({
-    sessionId, on() {}, async disconnect() {},
-    async sendAndWait(turn) {
-      sent.push(turn);
-      if (fail) throw new Error('fixture failure');
-      return { data: { content: 'Answer' } };
-    },
-  });
+  const session = sessionId => {
+    let emit;
+    return {
+      sessionId, on(listener) { emit = listener; }, async disconnect() {},
+      async sendAndWait(turn) {
+        sent.push(turn);
+        if (fail) throw new Error('fixture failure');
+        emit({ type: 'assistant.message_delta', data: { messageId: 'progress', deltaContent: 'Checking.' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'answer', deltaContent: 'Ans' } });
+        return { data: { messageId: 'answer', content: 'Answer' } };
+      },
+    };
+  };
   t.mock.method(proto, 'start', async () => {});
   t.mock.method(proto, 'stop', async () => {});
   t.mock.getter(proto, 'rpc', () => ({ sessions: {
@@ -48,7 +53,11 @@ test('Copilot keeps linked history, resumes the same session, and only executes 
   const invoke = (prompt, nativeSession, options) => runCopilot({ cwd: home, model: 'fixture', prompt, nativeSession, mcp,
     onEvent: event => events.push(event), ...options });
   const firstTurn = randomUUID(), nextTurn = randomUUID();
-  await invoke('first', { title: 'Chat "one"', instructions: 'Per-turn context', messageId: firstTurn });
+  const answer = await invoke('first', { title: 'Chat "one"', instructions: 'Per-turn context', messageId: firstTurn });
+  assert.equal(answer.text, 'Answer');
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(({ sectionId, text }) => [sectionId, text]), [
+    ['progress', 'Checking.'], ['answer', 'Ans'], ['answer', 'wer'],
+  ]);
   const linked = events.find(event => event.type === 'native_session');
   assert.deepEqual(linked, { type: 'native_session', sessionId: created[0].sessionId, home, cwd: home });
   assert.equal(created[0].name, 'Chat  one');

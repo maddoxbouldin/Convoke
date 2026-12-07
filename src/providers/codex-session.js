@@ -38,7 +38,10 @@ function readOnly(result) {
 }
 
 function finalAnswer(turn) {
-  return turn?.status === 'completed' && turn.items?.findLast(item => item.type === 'agentMessage' && item.phase !== 'commentary');
+  if (turn?.status !== 'completed') return undefined;
+  const hasText = item => item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim();
+  return turn.items?.findLast(item => item.phase === 'final_answer' && hasText(item)) ??
+    turn.items?.findLast(item => item.phase !== 'commentary' && hasText(item));
 }
 
 async function forkNativeThread(call, options, codexHome) {
@@ -152,4 +155,4 @@ async function openNativeThread(call, options, common, tools, codexHome, claimSe
   return result;
 }
 
-module.exports = { openNativeThread, forkNativeThread, toolDirectory };
+module.exports = { openNativeThread, forkNativeThread, finalAnswer, toolDirectory };

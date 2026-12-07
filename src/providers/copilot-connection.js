@@ -138,6 +138,7 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
       : await client.createSession({ ...config, ...(nativeSession && { sessionId: id, name: name || 'Convoke chat' }) });
     const usage = {};
     let streamed = '';
+    let streamedSection;
     let releaseSteer;
     let finished = false;
     const pending = new Map();
@@ -164,9 +165,14 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
           else receipt.reject(new Error('Copilot could not confirm delivery to the active turn.'));
         } else if (!finished && !releaseSteer) releaseSteer = registerNativeSteer?.(sendSteer);
       }
-      if (event.type === 'assistant.message_delta' && typeof event.data.deltaContent === 'string') {
+      if (event.type === 'assistant.message_delta' && !event.agentId && typeof event.data.deltaContent === 'string') {
+        const sectionId = event.data.messageId;
+        if (sectionId !== streamedSection) {
+          streamed = '';
+          streamedSection = sectionId;
+        }
         streamed += event.data.deltaContent;
-        onEvent({ type: 'text_delta', text: event.data.deltaContent });
+        onEvent({ type: 'text_delta', sectionId, text: event.data.deltaContent });
       }
       if (event.type === 'assistant.usage') {
         for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens']) {
@@ -184,9 +190,11 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
       }
       preventSteerRestart?.();
       const reply = await session.sendAndWait({ prompt, ...(nativeSession?.messageId && { clientTurnId: nativeSession.messageId }) }, 520000);
-      const text = reply?.data.content || streamed;
+      const sectionId = reply?.data.messageId ?? streamedSection;
+      const visible = sectionId === streamedSection ? streamed : '';
+      const text = reply?.data.content || visible;
       if (!text) throw new Error('Copilot did not return a response.');
-      if (text.startsWith(streamed) && text.length > streamed.length) onEvent({ type: 'text_delta', text: text.slice(streamed.length) });
+      if (text.startsWith(visible) && text.length > visible.length) onEvent({ type: 'text_delta', sectionId, text: text.slice(visible.length) });
       if (Number.isFinite(usage.inputTokens) && Number.isFinite(usage.outputTokens)) usage.totalTokens = usage.inputTokens + usage.outputTokens;
       return { text, usage };
     } finally {

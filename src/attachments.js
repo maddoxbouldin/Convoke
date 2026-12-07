@@ -5,36 +5,39 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
 const maxFileBytes = 5 * 1024 * 1024;
-const maxTotalBytes = 16 * 1024 * 1024;
-const maxFiles = 8;
-const draftLimit = 48 * 1024 * 1024;
+// Bound the raw buffers kept in the main process while files are staged.
+const draftMemoryLimit = 48 * 1024 * 1024;
+const draftFileLimit = 96;
+// Preserve room in the provider payload by limiting automatic history carryover.
+const historyFileBudget = 8;
+const historyBytesBudget = 16 * 1024 * 1024;
 const maxTextBytes = 512 * 1024;
 const maxSelectionBytes = 32 * 1024;
 const idFormat = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const textExtensions = new Set('txt md markdown csv tsv json jsonl yaml yml toml xml html htm css js ts jsx tsx c cpp h hpp cs go rs py rb php java kt swift sh ps1 sql log ini cfg env rst vue svelte diff patch'.split(' '));
+const binaryMime = 'application/octet-stream';
+const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 function imageType(bytes) {
   if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
   if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'image/jpeg';
-  if (['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6))) return 'image/gif';
-  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (['GIF87a', 'GIF89a'].includes(bytes.toString('latin1', 0, 6))) return 'image/gif';
+  if (bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
   return null;
 }
 
-function attachmentType(name, bytes) {
+function plainText(bytes) {
+  if (bytes.length > maxTextBytes) return null;
+  try {
+    const text = utf8.decode(bytes);
+    return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) ? null : text;
+  } catch { return null; }
+}
+
+function attachmentType(bytes) {
   const image = imageType(bytes);
   if (image) return image;
-  if (bytes.toString('ascii', 0, 5) === '%PDF-') return 'application/pdf';
-  const extension = name.split('.').at(-1).toLowerCase();
-  if (!textExtensions.has(extension) && !/^(readme|license|makefile|dockerfile|gitignore)$/i.test(name.replace(/^\./, ''))) {
-    throw new Error('Choose an image, a PDF, or a supported text file.');
-  }
-  if (bytes.length > maxTextBytes) throw new Error('Text attachments can be up to 512 KB each.');
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    if (text.includes('\0')) throw new Error('Binary data');
-  } catch { throw new Error('Text attachments must be UTF-8.'); }
-  return 'text/plain';
+  if (bytes.toString('latin1', 0, 5) === '%PDF-') return 'application/pdf';
+  return plainText(bytes) === null ? binaryMime : 'text/plain';
 }
 
 function createAttachmentStore(dataDir) {
@@ -60,7 +63,9 @@ function createAttachmentStore(dataDir) {
   }
 
   function checkDraftRoom(size) {
-    if (staged.size >= 96 || draftBytes + size > draftLimit) throw new Error('Too many open attachments. Remove an attachment from a draft and try again.');
+    if (staged.size >= draftFileLimit || draftBytes + size > draftMemoryLimit) {
+      throw new Error('Up to 48 MB and 96 files can be open across all drafts. Send or remove attachments and try again.');
+    }
   }
 
   function storeDraft(content, name, mime, kind) {
@@ -71,11 +76,11 @@ function createAttachmentStore(dataDir) {
   }
 
   function stage({ name, bytes } = {}) {
-    if (!ArrayBuffer.isView(bytes) || !bytes.byteLength || bytes.byteLength > maxFileBytes) throw new Error('Attachments can be up to 5 MB each.');
+    if (!ArrayBuffer.isView(bytes) || bytes.byteLength > maxFileBytes) throw new Error('Attachments can be up to 5 MB each.');
     const displayName = String(name || 'Attachment').replace(/.*[\\/]/, '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 180) || 'Attachment';
     checkDraftRoom(bytes.byteLength);
     const content = Buffer.from(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-    return storeDraft(content, displayName, attachmentType(displayName, content));
+    return storeDraft(content, displayName, attachmentType(content));
   }
 
   function stageSelection({ text } = {}) {
@@ -87,10 +92,9 @@ function createAttachmentStore(dataDir) {
   }
 
   async function persist(ids = []) {
-    if (!Array.isArray(ids) || ids.length > maxFiles || new Set(ids).size !== ids.length) throw new Error('Attach up to eight files per message.');
+    if (!Array.isArray(ids) || new Set(ids).size !== ids.length) throw new Error('Invalid attachment list.');
     const entries = ids.map(id => staged.get(id));
     if (entries.some(entry => !entry)) throw new Error('An attachment is no longer available. Add it again and retry.');
-    if (entries.reduce((size, entry) => size + entry.metadata.size, 0) > maxTotalBytes) throw new Error('Attachments can total up to 16 MB per message.');
     if (!entries.length) return [];
     await fs.mkdir(directory, { recursive: true });
     if (!(await fs.lstat(directory)).isDirectory()) throw new Error('The attachment folder is unavailable.');
@@ -135,13 +139,14 @@ function createAttachmentStore(dataDir) {
     return mime ? `data:${mime};base64,${bytes.toString('base64')}` : null;
   }
 
-  async function forProvider(attachments = []) {
+  async function forProvider(attachments = [], { binaryReferences = false } = {}) {
     const textFiles = [];
     const selections = [];
     const media = [];
+    const binaryFiles = [];
     const missing = [];
     let textBudget = 72_000;
-    for (const item of attachments.slice(0, maxFiles)) {
+    for (const item of attachments) {
       let bytes;
       try {
         bytes = await read(item.id);
@@ -162,13 +167,18 @@ function createAttachmentStore(dataDir) {
         const size = Math.min(textBudget, 32_000);
         textBudget -= Math.min(text.length, size);
         textFiles.push({ file: item.name, content: text.slice(0, size), ...(text.length > size && { truncated: true }) });
+      } else if (item.mime === binaryMime) {
+        const draft = staged.get(item.id);
+        if (binaryReferences && draft?.commit) await draft.commit;
+        const reference = binaryReferences && (!draft || draft.commit) ? file(item.id) : undefined;
+        binaryFiles.push({ name: item.name, mime: binaryMime, size: bytes.length, ...(reference && { path: reference }) });
       } else {
-        const mime = attachmentType(item.name, bytes);
+        const mime = attachmentType(bytes);
         if (mime !== item.mime) throw new Error('An attachment changed on disk.');
         media.push({ name: item.name, mime, base64: bytes.toString('base64') });
       }
     }
-    return { media, textFiles, selections, missing };
+    return { media, textFiles, selections, missing, ...(binaryFiles.length && { binaryFiles }) };
   }
 
   async function remove(ids) {
@@ -195,8 +205,8 @@ function collectAttachments(current, history) {
   const included = new Set(files.map(item => item.id));
   for (const message of [...history].reverse()) {
     for (const item of message.attachments ?? []) {
-      if (files.length >= maxFiles) return files;
-      if (included.has(item.id) || size + item.size > maxTotalBytes) continue;
+      if (files.length >= historyFileBudget) return files;
+      if (included.has(item.id) || size + item.size > historyBytesBudget) continue;
       files.push(item);
       size += item.size;
       included.add(item.id);
@@ -226,4 +236,4 @@ function referencedAttachments(conversations) {
   return ids;
 }
 
-module.exports = { createAttachmentStore, anthropicContent, collectAttachments, chatImageContent, imageUrl, referencedAttachments };
+module.exports = { createAttachmentStore, anthropicContent, collectAttachments, chatImageContent, imageUrl, referencedAttachments, binaryMime };

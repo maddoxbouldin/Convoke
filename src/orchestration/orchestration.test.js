@@ -30,9 +30,83 @@ function setup(respond, list = async () => catalog) {
   return { calls, events, snapshots, run };
 }
 
+test('an active lead can launch and track a Claude worker after a steer', { timeout: 5000 }, async () => {
+  const opus = { id: 'claude', installed: true, authenticated: true, models: [
+    { id: 'opus', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5' },
+  ] };
+  const leadStarted = Promise.withResolvers();
+  const retryRequested = Promise.withResolvers();
+  const workerStarted = Promise.withResolvers();
+  const workerFinish = Promise.withResolvers();
+  const steers = new Map();
+  let refreshes = 0;
+  let worktreeId;
+  const { run, calls, snapshots, events } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      assert.equal(input.provider, 'claude');
+      assert.equal(input.model, 'opus');
+      assert.equal(input.launchWorker, undefined);
+      assert.equal(input.sessionInfo.desktopAllowed, false);
+      assert.equal(input.cwd, 'D:/sample/worker');
+      workerStarted.resolve(input.sessionInfo.agentId);
+      await workerFinish.promise;
+      return { text: 'The visual review is complete.', usage: { totalTokens: 14 } };
+    }
+    assert.match(input.nativeSession.instructions, /launch_convoke_worker/);
+    input.registerNativeSteer(({ text }) => { retryRequested.resolve(text); return true; });
+    leadStarted.resolve();
+    assert.equal(await retryRequested.promise, 'Use Opus 5.5 for the visuals.');
+    const assignment = { label: 'Visual review', provider: 'claude', instructions: 'Review the visual direction.' };
+    await assert.rejects(input.launchWorker({ ...assignment, model: 'opus-5.5' }), /Sign in/);
+    const report = await input.launchWorker({ ...assignment, model: 'claude-opus-5-5' });
+    assert.equal(report.id, worktreeId);
+    assert.equal(report.status, 'completed');
+    assert.equal(report.text, 'The visual review is complete.');
+    return { text: 'Opus finished the visual review.', usage: { totalTokens: 9 } };
+  });
+  const completed = run({ autoDelegate: true, nativeSession: { id: 'fixture-native', history: [] },
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); },
+    refreshWorkerCatalog: async () => [...catalog, ++refreshes === 1 ? { ...opus, authenticated: false } : opus],
+    withWorkerWorktree(worker, launch) { worktreeId = worker.id; return launch({ cwd: 'D:/sample/worker' }); },
+  });
+  try {
+    await leadStarted.promise;
+    assert.equal(await steers.get('lead')({ id: 'retry', text: 'Use Opus 5.5 for the visuals.' }), true);
+    const id = await workerStarted.promise;
+    const entries = snapshots().filter(agent => agent.id === id);
+    assert.deepEqual(entries.map(agent => agent.status), ['queued', 'running', 'running']);
+    assert.ok(entries.every(agent => agent.provider === 'claude' && agent.model === 'opus'));
+    assert.ok(events.some(event => event.type === 'agent_assignment' && event.agentId === id));
+  } finally { workerFinish.resolve(); }
+  const result = await completed;
+  assert.equal(refreshes, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(result.usage.totalTokens, 23);
+  assert.equal(snapshots().findLast(agent => agent.id === worktreeId).status, 'completed');
+});
+
+test('stopping a worker tool call cancels its tracked agent without stopping the lead', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers();
+  const cancel = new AbortController();
+  const { run, snapshots } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      started.resolve();
+      return new Promise((resolve, reject) => input.signal.addEventListener('abort', () => reject(input.signal.reason), { once: true }));
+    }
+    const pending = input.launchWorker({ label: 'Helper', provider: 'two', model: 'small', instructions: 'Check the title.' }, cancel.signal);
+    await started.promise;
+    cancel.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    return { text: 'The worker was stopped.' };
+  });
+  assert.equal((await run({autoDelegate:true})).text, 'The worker was stopped.');
+  assert.equal(snapshots().findLast(agent => agent.role === 'worker').status, 'cancelled');
+  assert.equal(snapshots().findLast(agent => agent.role === 'lead').status, 'completed');
+});
+
 test('direct turns use the selected model once and stream the lead response', async () => {
   const { calls, events, snapshots, run } = setup(({ onEvent }) => {
-    onEvent({ type: 'text_delta', text: 'The draft reads well.' });
+    onEvent({ type: 'text_delta', sectionId: 'answer', text: 'The draft reads well.' });
     onEvent({ type: 'status', text: 'Review finished' });
     return { usage: { inputTokens: 11, outputTokens: 5, cachedInputTokens: 0, totalTokens: 16 } };
   });
@@ -43,12 +117,13 @@ test('direct turns use the selected model once and stream the lead response', as
   assert.equal(calls[0].cwd, 'D:/sample');
   assert.match(calls[0].prompt, /Draft from prior turn/);
   assert.match(calls[0].prompt, /Assess this draft/);
+  assert.match(calls[0].prompt, /one self-contained final response/);
   assert.equal(result.text, 'The draft reads well.');
   assert.equal(result.usage.totalTokens, 16);
   assert.equal(result.usage.cachedInputTokens, 0);
   assert.deepEqual(snapshots().map(agent => agent.status), ['running', 'completed']);
   assert.equal(snapshots()[1].text, result.text);
-  assert.deepEqual(events.find(event => event.type === 'text_delta'), { type: 'text_delta', agentId: 'lead', text: result.text });
+  assert.deepEqual(events.find(event => event.type === 'text_delta'), { type: 'text_delta', agentId: 'lead', text: result.text, sectionId: 'answer' });
   const start = events.find(event => event.event?.type === 'provider_call_started').event;
   assert.equal(start.phase, 'direct');
   assert.equal(events.find(event => event.event?.type === 'status').event.callId, start.callId);
@@ -355,6 +430,49 @@ test('invalid planner output falls back to explicit workers without dispatching 
   assert.deepEqual(calls.map(item => item.model), ['large', 'small', 'large']);
   assert.equal(events.some(event => event.event?.type === 'warning'), true);
   assert.deepEqual(result, { text: 'Response 3', usage: {} });
+});
+
+const claudeModels = [
+  { id: 'default', label: 'Default', resolvedModel: 'claude-opus-5-5' },
+  { id: 'opus', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5', reasoningModes: [{ id: 'medium' }] },
+  { id: 'opus[1m]', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5[1m]', reasoningModes: [{ id: 'medium' }] },
+  { id: 'haiku', label: 'Haiku 5.5', resolvedModel: 'claude-haiku-5-5', creditOnly: true },
+];
+
+test('the planner resolves advertised Claude model names to worker IDs without changing the requested context window', async () => {
+  const available = [...catalog, { id: 'claude', installed: true, authenticated: true, models: claudeModels }];
+  for (const [name, id] of [['opus-5.5', 'opus'], ['claude-opus-5-5', 'opus'], ['Opus 5.5', 'opus'], ['Opus 5.5 [1M]', 'opus[1m]']]) {
+    const { calls, events, run } = setup(({ prompt, sessionInfo }) => {
+      if (sessionInfo.phase === 'planning') {
+        assert.match(prompt, /"id":"opus".*"label":"Opus 5\.5","resolvedModel":"claude-opus-5-5"/);
+        assert.doesNotMatch(prompt, /claude-haiku-5-5/);
+        return { text: JSON.stringify({ agents: [{ provider: 'claude', model: name, label: 'Reviewer', instructions: 'Review.', reasoningMode: 'medium' }] }) };
+      }
+      return { text: 'Review finished.' };
+    });
+    await run({ text: 'Ask a sub-agent to review the draft.', autoDelegate: true, providerCatalog: available });
+    assert.equal(events.some(event => event.event?.type === 'warning'), false, name);
+    assert.deepEqual(calls.filter(call => call.sessionInfo.phase === 'worker').map(call => [call.provider, call.model, call.reasoningMode]),
+      [['claude', id, 'medium']], name);
+  }
+});
+
+test('Claude names cannot dispatch unavailable, excluded, ambiguous, or other-provider worker models', async () => {
+  const claude = { id: 'claude', installed: true, authenticated: true, models: claudeModels };
+  for (const [provider, model, row] of [
+    ['claude', 'opus-5.6', claude],
+    ['claude', 'haiku-5.5', claude],
+    ['claude', 'claude-haiku-5-5', claude],
+    ['claude', 'opus-5.5', { ...claude, authenticated: false }],
+    ['claude', 'opus-5.5', { ...claude, models: [...claudeModels, { id: 'alternate', resolvedModel: 'claude-opus-5-5' }] }],
+    ['two', 'opus-5.5', claude],
+  ]) {
+    const { calls, events, run } = setup(({ sessionInfo }) => ({ text: sessionInfo.phase === 'planning'
+      ? JSON.stringify({ agents: [{ provider, model, label: 'Reviewer', instructions: 'Review.' }] }) : 'Done.' }));
+    await run({ text: 'Ask a sub-agent to review the draft.', autoDelegate: true, providerCatalog: [...catalog, row] });
+    assert.equal(events.some(event => event.event?.type === 'warning'), true, model);
+    assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'direct'], model);
+  }
 });
 
 test('manual worker failure retains partial output and usage and allows synthesis', async () => {

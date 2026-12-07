@@ -134,6 +134,19 @@
     return previous + ' ' + next;
   }
 
+  function insertTranscript(input, text) {
+    if (!text) return;
+    // The textarea keeps its selection after blur. Read it at completion so edits made during capture are preserved.
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    const before = input.value[start - 1];
+    const after = input.value[end];
+    const leadingSpace = before && !/[\s(\[{“‘]/.test(before) ? ' ' : '';
+    const trailingSpace = after && !/[\s.,!?;:…)\]}”’]/.test(after) ? ' ' : '';
+    input.setRangeText(leadingSpace + text + trailingSpace, start, end, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
   function attach({ input, button, icon, onState = () => {}, onError = () => {},
     prepare = () => window.convoke.prepareDictation?.(),
     transcribe = payload => window.convoke.transcribeAudio(payload),
@@ -195,14 +208,6 @@
       releaseAudio(session);
     }
 
-    function appendTranscript(text) {
-      if (!text) return;
-      // Read the latest draft so typing while the audio is processed is preserved.
-      const space = input.value && !/\s$/.test(input.value) ? ' ' : '';
-      input.value += space + text;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-
     function end(session, error) {
       if (current !== session) return session.failure ?? error;
       current = null;
@@ -211,7 +216,7 @@
       setState('idle');
       if (error && error.name !== 'AbortError') {
         session.failure = session.text ? new Error(error.message + ' The recognized text was kept in your draft.', { cause: error }) : error;
-        appendTranscript(session.text);
+        insertTranscript(input, session.text);
         onError(session.failure);
       }
       return session.failure ?? error;
@@ -303,7 +308,7 @@
       await Promise.all([finishAudio(session), session.processing]);
       check(session);
       if (!session.text) throw new Error('No speech was recognized. Try again.');
-      appendTranscript(session.text);
+      insertTranscript(input, session.text);
       return session.text;
     }
 
@@ -354,7 +359,7 @@
     };
   }
 
-  if (typeof module === 'object') module.exports = { createSegments, makeWav, joinTranscript };
+  if (typeof module === 'object') module.exports = { createSegments, makeWav, joinTranscript, insertTranscript };
   else {
     window.convokeDictation = { attach };
     window.addEventListener('pagehide', closeStandbyGraph);

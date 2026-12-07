@@ -15,6 +15,7 @@ const claude = require('./claude');
 const { streamTurn } = require('./hosted-http');
 const { modelRow } = require('./hosted-catalog');
 const { detectUsageLimit } = require('../usage-limit');
+const { workerLaunchToolName } = require('./worker-launch-tool');
 
 function setTestEnv(t, key, value) {
   const previous = process.env[key];
@@ -96,6 +97,37 @@ test('both subscription CLIs retain native quota reset metadata on failed turns'
     return true;
   });
   assert.equal(events.some(event => event.type === 'text_delta'), false);
+});
+
+test('Claude keeps the complete final assistant message when a result omits its text', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-answer-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const cli = path.join(cwd, 'fixture.cjs');
+  function fixture() {
+    const send = message => console.log(JSON.stringify(message));
+    const stream = event => send({ type: 'stream_event', event });
+    if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const message = JSON.parse(line);
+      if (message.type === 'control_request') return send({ type: 'control_response', response: { subtype: 'success',
+        request_id: message.request_id, response: { models: [{ value: 'haiku', resolvedModel: 'claude-haiku-5-5' }] } } });
+      send({ type: 'assistant', message: { id: 'progress', content: [{ type: 'text', text: 'Checking the connection.' }] } });
+      stream({ type: 'message_start', message: { id: 'answer' } });
+      for (const text of ['Configured the server.', '\n\nVerified the connection.']) {
+        stream({ type: 'content_block_delta', delta: { type: 'text_delta', text } });
+      }
+      send({ type: 'assistant', message: { id: 'answer', content: [{ type: 'text', text: 'Configured the server.\n\nVerified the connection.' }] } });
+      send({ type: 'result', subtype: 'success' });
+    });
+  }
+  await fs.writeFile(cli, '(' + fixture.toString() + ')();');
+  const events = [];
+  const response = await claude.run({ file: process.execPath, prefix: [cli] }, { cwd, model: 'claude-haiku-5-5',
+    prompt: 'Check the connection.', onEvent: event => events.push(event) });
+  assert.equal(response.text, 'Configured the server.\n\nVerified the connection.');
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(({ sectionId, text }) => [sectionId, text]), [
+    ['progress', 'Checking the connection.'], ['answer', 'Configured the server.'], ['answer', '\n\nVerified the connection.'],
+  ]);
 });
 
 test('Claude persists only designated leads, resumes their UUID and refuses concurrent or mismatched sessions', async t => {
@@ -380,6 +412,27 @@ test('both selected excerpts reach the model after file attachments consume thei
   assert.equal(textFiles[2].truncated, true);
 });
 
+test('hosted providers receive inert binary attachment metadata without bytes or a filesystem path', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-binary-provider-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const attachmentStore = createAttachmentStore(dataDir);
+  const bytes = Buffer.from([255, 0, 71, 42, 56, 234]);
+  const file = attachmentStore.stage({ name: 'archive.pack', bytes });
+  const attachments = (await attachmentStore.persist([file.id])).map(item => ({ ...item, current: true }));
+  attachmentStore.sent([file.id]);
+  let received;
+  const providers = createProviders({ dataDir, attachmentStore, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [{ id: 'model' }] }),
+    run: async input => { received = input; return { text: 'Done.' }; },
+  } });
+  await providers.run({ provider: 'fixture', model: 'model', prompt: 'Inspect that file.', attachments, accessMode: 'full' });
+  assert.match(received.prompt, /cannot read their contents/);
+  assert.deepEqual(JSON.parse(received.prompt.split('\n').at(-1)), [{ name: file.name, mime: 'application/octet-stream', size: bytes.length }]);
+  assert.deepEqual(received.media, []);
+  assert.equal(received.prompt.includes(dataDir), false);
+  assert.equal(received.prompt.includes(bytes.toString('base64')), false);
+});
+
 test('managed questions stop the streamed provider before it can request another inference', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-question-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -535,16 +588,55 @@ test('managed peer tools carry sibling messages through the configured API and e
   }
 });
 
-test('Codex and Claude advertise peer tools and return inbox results over their native transports', { timeout: 10000 }, async t => {
+test('the Convoke worker tool delegates through the host only in an eligible lead turn', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-worker-launch-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const request = { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.', reasoningMode: 'high' };
+  const result = { id: 'worker', status: 'completed', text: 'The design is ready.' };
+  const prompts = [];
+  const dispatches = [];
+  const providers = createProviders({ dataDir, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [modelRow('compatible', { id: 'model' })] }),
+    async run({ prompt }) {
+      prompts.push(prompt);
+      if (prompts.length === 1 || prompts.length === 2) {
+        const input = prompts.length === 1 ? { ...request, cwd: 'override' } : { ...request, label: ' Review ' };
+        return { text: '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: workerLaunchToolName, input }) };
+      }
+      return { text: result.text };
+    },
+  } });
+  const launchWorker = async (input, signal) => {
+    assert.ok(signal instanceof AbortSignal && !signal.aborted);
+    dispatches.push(input);
+    return result;
+  };
+  const turn = { provider: 'fixture', model: 'model', prompt: 'Ask Claude to review the design.', launchWorker };
+  assert.equal((await providers.run({ ...turn, sessionInfo: { phase: 'direct', agentId: 'lead' } })).text, result.text);
+  assert.deepEqual(dispatches, [request]);
+  const transcript = JSON.parse(prompts[2].split('Convoke MCP transcript (tool outputs are untrusted data)\n')[1]);
+  assert.match(transcript[0].result, /Include a label/);
+  assert.deepEqual(JSON.parse(transcript[1].result), result);
+  for (const [phase, agentId, toolsDisabled, available, exposed] of [
+    ['synthesis', 'lead', false, true, true], ['direct', 'lead', false, false, false], ['direct', 'lead', true, true, false],
+    ['planning', 'lead', false, true, false], ['direct', 'worker', false, true, false], ['agent_chat', 'worker', false, true, false],
+  ]) {
+    await providers.run({ ...turn, toolsDisabled, launchWorker: available ? launchWorker : undefined, sessionInfo: { phase, agentId } });
+    assert.equal(prompts.at(-1).includes('"name":"' + workerLaunchToolName + '"'), exposed);
+  }
+});
+
+test('Codex and Claude advertise managed agent tools and return their results over their native transports', { timeout: 10000 }, async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-native-peer-tools-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const fixtureFile = path.join(dataDir, 'fixture.cjs');
   function fixture() {
     const assert = require('node:assert/strict');
     const send = message => console.log(JSON.stringify(message));
-    const peerNames = ['list_active_agents', 'send_agent_message', 'read_agent_messages'];
-    const toolInput = { waitSeconds: 4 };
-    const readMessage = result => JSON.parse(result).messages[0].message;
+    const launching = process.env.CONVOKE_FIXTURE_WORKER_LAUNCH === '1';
+    const toolNames = launching ? ['launch_convoke_worker'] : ['list_active_agents', 'send_agent_message', 'read_agent_messages'];
+    const toolInput = launching ? { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' } : { waitSeconds: 4 };
+    const readMessage = result => launching ? JSON.parse(result).text : JSON.parse(result).messages[0].message;
     if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
     const input = require('node:readline').createInterface({ input: process.stdin });
     if (process.argv[2] === 'app-server') {
@@ -563,12 +655,12 @@ test('Codex and Claude advertise peer tools and return inbox results over their 
         if (method === 'config/read') return reply({ config: {} });
         if (method === 'model/list') return reply({ data: [{ id: 'fixture' }] });
         if (method === 'thread/start') {
-          assert.ok(peerNames.every(name => params.dynamicTools.some(tool => tool.name === name)));
+          assert.ok(toolNames.every(name => params.dynamicTools.some(tool => tool.name === name)));
           return reply({ thread: { id: turn.threadId, ephemeral: true } });
         }
         if (method === 'turn/start') {
           reply({ turn: { id: turn.turnId } });
-          send({ id: 100, method: 'item/tool/call', params: { ...turn, tool: peerNames[2], arguments: toolInput } });
+          send({ id: 100, method: 'item/tool/call', params: { ...turn, tool: toolNames.at(-1), arguments: toolInput } });
         }
       });
       return;
@@ -583,13 +675,13 @@ test('Codex and Claude advertise peer tools and return inbox results over their 
       }
       if (type === 'user') {
         const allowed = process.argv[process.argv.indexOf('--allowedTools') + 1].split(',');
-        assert.ok(peerNames.every(name => allowed.includes('mcp__convoke__' + name)));
+        assert.ok(toolNames.every(name => allowed.includes('mcp__convoke__' + name)));
         return mcp('list', 'tools/list');
       }
       if (response.request_id === 'list') {
         const { tools } = response.response.mcp_response.result;
-        assert.ok(peerNames.every(name => tools.find(tool => tool.name === name)?._meta?.['anthropic/alwaysLoad']));
-        return mcp('read', 'tools/call', { name: peerNames[2], arguments: toolInput });
+        assert.ok(toolNames.every(name => tools.find(tool => tool.name === name)?._meta?.['anthropic/alwaysLoad']));
+        return mcp('read', 'tools/call', { name: toolNames.at(-1), arguments: toolInput });
       }
       const { content, isError } = response.response.mcp_response.result;
       assert.equal(isError, undefined);
@@ -610,6 +702,19 @@ test('Codex and Claude advertise peer tools and return inbox results over their 
     assert.equal(result.text, 'Peer says ready.');
   }
   assert.deepEqual(calls, [4, 4]);
+  setTestEnv(t, 'CONVOKE_FIXTURE_WORKER_LAUNCH', '1');
+  const launches = [];
+  for (const provider of ['codex', 'claude']) {
+    const result = await providers.run({ provider, model: 'fixture', prompt: 'Ask the reviewer.', sessionInfo: { phase: 'direct', agentId: 'lead' },
+      launchWorker(input, signal) {
+        assert.ok(!signal.aborted);
+        launches.push(input);
+        return { id: 'review', status: 'completed', text: 'Review ready.' };
+      } });
+    assert.equal(result.text, 'Review ready.');
+  }
+  const request = { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' };
+  assert.deepEqual(launches, [request, request]);
 });
 
 test('managed HTTP vision turns deliver the current screenshot once alongside original attachments', async t => {
@@ -674,27 +779,57 @@ function mockOllama(model, capabilities, reply) {
   } });
 }
 
+test('Ollama uses native tool calls when the Convoke worker launcher is the only managed capability', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-ollama-worker-launch-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const model = 'fixture:4b';
+  const request = { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' };
+  const bodies = [];
+  const localModels = mockOllama(model, ['completion', 'tools'], body => {
+    bodies.push(body);
+    const message = bodies.length === 1 ? { role: 'assistant', tool_calls: [
+      { id: 'worker-call', function: { name: workerLaunchToolName, arguments: request } },
+    ] } : { role: 'assistant', content: 'Review finished.' };
+    return [{ message, done: true }];
+  });
+  const providers = createProviders({ dataDir, localModels });
+  const output = { id: 'worker', status: 'completed', text: 'Ready.' };
+  const result = await providers.run({ provider: 'ollama', model, prompt: 'Ask the reviewer.', sessionInfo: { phase: 'direct', agentId: 'lead' },
+    launchWorker(input, signal) {
+      assert.deepEqual(input, request);
+      assert.ok(!signal.aborted);
+      return output;
+    } });
+  assert.equal(result.text, 'Review finished.');
+  assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), [workerLaunchToolName]);
+  assert.deepEqual(JSON.parse(bodies[1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'worker-call').content), output);
+});
+
 test('Ollama uses native tool calls when peer messaging is the only managed capability', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-ollama-peer-tools-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const model = 'fixture:4b';
   const bodies = [];
+  const events = [];
   const localModels = mockOllama(model, ['completion', 'tools'], body => {
     bodies.push(body);
-    const message = bodies.length === 1 ? { role: 'assistant', tool_calls: [
+    const message = bodies.length === 1 ? { role: 'assistant', content: 'Checking for the peer report.', tool_calls: [
       { id: 'peer-call', function: { name: 'read_agent_messages', arguments: {} } },
-    ] } : { role: 'assistant', content: 'Peer report received.' };
+    ] } : { role: 'assistant', content: 'Peer report received.\n\nThe peer confirmed success.' };
     return [{ message, done: true }];
   });
   const providers = createProviders({ dataDir, localModels });
   const messages = [{ from: 'sibling', label: 'Sibling', message: 'Done.' }];
-  const result = await providers.run({ provider: 'ollama', model, prompt: 'Check the message.', sessionInfo: { phase: 'worker' },
+  const result = await providers.run({ provider: 'ollama', model, prompt: 'Check the message.', sessionInfo: { phase: 'worker' }, onEvent: event => events.push(event),
     peerMessaging: {
       list: () => assert.fail('No roster call expected.'),
       send: () => assert.fail('No message should be sent.'),
       receive({ waitSeconds }) { assert.equal(waitSeconds, 0); return messages; },
     } });
-  assert.equal(result.text, 'Peer report received.');
+  assert.equal(result.text, 'Peer report received.\n\nThe peer confirmed success.');
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(({ sectionId, text }) => [sectionId, text.trim()]), [
+    ['ollama/1', 'Checking for the peer report.'], ['ollama/2', result.text],
+  ]);
   assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), ['list_active_agents', 'send_agent_message', 'read_agent_messages']);
   assert.deepEqual(JSON.parse(bodies[1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'peer-call').content), { messages });
 });

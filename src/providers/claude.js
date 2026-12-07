@@ -17,6 +17,7 @@ const { commandAvailable, commandTool, runCommand } = require('./command');
 const { questionToolName } = require('../user-question');
 const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
+const { workerLaunchToolName } = require('./worker-launch-tool');
 
 const transportArgs = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
   '--include-partial-messages', '--restricted', '--safe-mode',
@@ -205,7 +206,7 @@ async function commandMessage(message, options) {
     case 'tools/list': {
       const available = [...(commandAvailable(options) ? [commandTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
-        ...((name === questionToolName || isPeerMessagingTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
+        ...((name === questionToolName || name === workerLaunchToolName || isPeerMessagingTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
           { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
     }
@@ -302,7 +303,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   const confirmations = [];
   let resolveResult;
   const completed = new Promise(resolve => { resolveResult = resolve; });
-  let streamed = '';
+  let messageText = '';
+  let messageNumber = 0;
   let sawDelta = false;
   const calls = new Map();
   const pendingCommands = new Map();
@@ -312,6 +314,16 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   let sentPrompt = prompt;
   let quotaNotice;
   const rejectedWindows = new Map();
+  function startMessage(id) {
+    activeMessage = id;
+    messageNumber++;
+    messageText = '';
+    sawDelta = false;
+  }
+  function appendText(text) {
+    messageText += text;
+    onEvent({ type: 'text_delta', sectionId: activeMessage ?? 'claude/' + messageNumber, text });
+  }
   function observedUsage() {
     const combined = {};
     for (const raw of calls.values()) {
@@ -401,8 +413,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     if (msg.type === 'stream_event') {
       const e = msg.event || {};
       if (e.type === 'message_start') {
-        sawDelta = false;
-        activeMessage = e.message?.id;
+        startMessage(e.message?.id);
         if (activeMessage && e.message.usage) {
           calls.set(activeMessage, e.message.usage);
           publishUsage();
@@ -416,18 +427,19 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
         onEvent({ type: 'status', text: `Reading workspace · ${e.content_block.name}` });
       }
       if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
-        streamed += e.delta.text;
         sawDelta = true;
-        onEvent({ type: 'text_delta', text: e.delta.text });
+        appendText(e.delta.text);
       }
     }
-    if (msg.type === 'assistant' && msg.message?.id && msg.message.usage) {
-      calls.set(msg.message.id, { ...calls.get(msg.message.id), ...msg.message.usage });
-    }
-    if (msg.type === 'assistant' && (msg.isApiErrorMessage || !sawDelta)) {
-      const text = (msg.message?.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
-      if (msg.isApiErrorMessage && detectUsageLimit(text)) quotaNotice = text;
-      else if (text && !sawDelta) { streamed += text; onEvent({ type: 'text_delta', text }); }
+    if (msg.type === 'assistant') {
+      const id = msg.message?.id;
+      if (id && id !== activeMessage) startMessage(id);
+      if (id && msg.message.usage) calls.set(id, { ...calls.get(id), ...msg.message.usage });
+      if (msg.isApiErrorMessage || !sawDelta) {
+        const text = (msg.message?.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
+        if (msg.isApiErrorMessage && detectUsageLimit(text)) quotaNotice = text;
+        else if (text && !sawDelta) appendText(text);
+      }
     }
     if (msg.type === 'result') resolveResult(msg);
   };
@@ -456,16 +468,16 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     const usage = { ...observedUsage(), ...normalizedUsage(result.usage, cost) };
     onEvent({ type: 'usage', usage });
     if (result.is_error || result.subtype !== 'success' || quotaNotice && (!result.result || quotaNotice === result.result)) {
-      const err = new Error(quotaNotice || result.errors?.join('\n') || result.result || streamed || `Claude turn ${result.subtype}.`);
+      const err = new Error(quotaNotice || result.errors?.join('\n') || result.result || messageText || `Claude turn ${result.subtype}.`);
       err.usage = usage;
       const limit = detectUsageLimit(err, { windows: [...rejectedWindows.values()] });
       if (limit) err.usageLimit = limit;
       throw err;
     }
     if (sessionId && !confirmedSession) throw new Error('Claude Code did not confirm the native session ID.');
-    const text = result.result || streamed;
+    const text = result.result || messageText;
     if (!text.trim()) throw Object.assign(new Error('Claude finished without an answer.'), { usage });
-    if (!streamed) onEvent({ type: 'text_delta', text });
+    if (!messageText) appendText(text);
     return { text, usage };
   }).catch(err => {
     err.usage ??= observedUsage();

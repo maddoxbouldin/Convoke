@@ -121,6 +121,7 @@ window.convokeAgentTabs = (() => {
       const currentStatus = running?.status ?? (working.has(tab?.status) || mainIsNewer ? tab.status : status ?? tab?.status);
       update(id, { ...lane, lane, status: currentStatus });
     }
+    for (const [id, tab] of layout.recoveredWorkers) entries.set(id, tab);
     for (const tool of layout.tools) {
       const entry = workbenchTab(tool);
       if (entry) entries.set(entry.id, entry);
@@ -582,16 +583,20 @@ window.convokeAgentTabs = (() => {
     input.scrollLeft = draft.scrollLeft;
   }
 
-  function createAgentPane(id) {
+  function createTranscript() {
     const section = make('section', 'agent-conversation');
     const transcript = make('div', 'agent-conversation-scroll');
     const messages = make('div', 'agent-conversation-messages');
     transcript.append(messages);
+    section.append(transcript);
+    return { section, transcript, messages };
+  }
 
+  function createAgentPane(id) {
+    const { section, transcript, messages } = createTranscript();
     const composerArea = make('div', 'agent-composer-area');
     const error = make('div', 'error-banner');
     error.hidden = true;
-    error.setAttribute('role', 'alert');
     const form = make('form', 'composer agent-composer');
     const editBanner = make('div', 'composer-queue-edit');
     editBanner.hidden = true;
@@ -604,6 +609,7 @@ window.convokeAgentTabs = (() => {
     const input = make('textarea');
     input.rows = 2;
     input.spellcheck = true;
+    const showError = window.convokeComposerError(error, input);
     const toolbar = make('div', 'composer-toolbar');
     const description = make('span', 'agent-composer-model');
     const modelText = make('span', 'agent-composer-model-name');
@@ -624,11 +630,11 @@ window.convokeAgentTabs = (() => {
     form.append(editBanner, input, toolbar);
     composerArea.append(error, form);
     transcript.append(composerArea);
-    section.append(transcript);
 
-    const key = JSON.stringify([chatKey, id]);
+    const conversationId = chatKey;
+    const key = JSON.stringify([conversationId, id]);
     writeDraft(input, drafts.get(key));
-    const record = { id, key, section, transcript, messages, input, description, modelText, speed, send, mic, error,
+    const record = { id, key, section, transcript, messages, input, description, modelText, speed, send, mic, showError,
       addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '', optimisticSteers: new Map() };
     record.work = window.convokeConversationWork.create();
     record.queue = window.convokeFollowUpQueue.create({
@@ -639,7 +645,7 @@ window.convokeAgentTabs = (() => {
       onError: error => showPaneError(record, error),
     });
     form.before(record.queue.box);
-    record.attachments = window.convokeAttachments.attach({ input, button: addAttachment, key: () => key,
+    record.attachments = window.convokeAttachments.attach({ input, dropTarget: section, button: addAttachment, key: () => key,
       onChange: () => syncComposer(record), onError: error => showPaneError(record, error) });
     record.attachmentDraft = form.querySelector('.composer-attachments');
     record.slash = window.convokeSlashCommands.attach({
@@ -649,7 +655,12 @@ window.convokeAgentTabs = (() => {
       onError: error => showPaneError(record, error),
     });
     input.addEventListener('input', () => {
-      if (!record.queueEdit) drafts.set(key, readDraft(input));
+      if (!record.queueEdit) {
+        const draft = readDraft(input);
+        drafts.set(key, draft);
+        void window.convoke?.saveComposerDraft?.({ conversationId, agentId: id, text: draft.text })
+          .catch(error => console.error('Convoke composer draft:', error));
+      }
       syncComposer(record);
     });
     form.addEventListener('submit', event => {
@@ -745,14 +756,14 @@ window.convokeAgentTabs = (() => {
   }
 
   function disposeDictation(record) {
-    record.dictation?.dispose();
+    if (!record.dictation) return;
+    record.dictation.dispose();
     record.dictation = null;
     record.mic.hidden = true;
   }
 
   function showPaneError(record, error) {
-    record.error.hidden = !error;
-    record.error.textContent = error?.message || (error ? String(error) : '');
+    record.showError(error?.message || (error ? String(error) : ''));
   }
 
   function refreshQueue(record, steering) {
@@ -904,13 +915,13 @@ window.convokeAgentTabs = (() => {
       if (!text && !attachmentIds.length) return;
       const tab = tabs.get(record.id);
       const running = busyAgent(tab);
-      if (!running || followUpMode === 'steer') clientMessageId = crypto.randomUUID();
+      clientMessageId = crypto.randomUUID();
       if (!running) {
         record.optimisticSend = {
           id: clientMessageId, role: 'user', text, createdAt: new Date().toISOString(),
           attachments: record.attachments.visible?.() ?? [],
         };
-      } else if (clientMessageId) {
+      } else if (followUpMode === 'steer') {
         record.optimisticSteers.set(clientMessageId, { id: clientMessageId, text, attachmentCount: attachmentIds.length });
       }
       finishAttachments = record.attachments.beginSend(attachmentIds);
@@ -926,7 +937,7 @@ window.convokeAgentTabs = (() => {
         } else paintAgentPane(record, tab);
         record.transcript.scrollTop = record.transcript.scrollHeight;
       }
-      const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode, clientMessageId);
+      const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode, clientMessageId, sentDraft.text);
       finishAttachments(true);
       if (agentPanes.get(record.id) === record) {
         record.followUpReason = followUpResult?.reason;
@@ -970,9 +981,10 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  function makeResponse(record, tab, text, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt, steers = []) {
+  function makeResponse(record, tab, messageText, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt, steers = []) {
     const agent = reportAgent ?? run?.agents?.find(item => item.id === tab.id) ?? run?.agents?.[0];
     const status = reportAgent?.status ?? run?.status;
+    const text = status === 'completed' ? window.convokeResponseActivity.completedAnswer(run, tab.id, messageText) : messageText;
     const article = make('article', 'message assistant');
     if (agent?.serviceTier || run?.model?.serviceTier) article.dataset.speed = agent?.serviceTier || run.model.serviceTier;
     article.dataset.messageKey = (reportAgent ? 'report/' : 'reply/') + (run?.id || sourceMessage?.id || '');
@@ -984,7 +996,8 @@ window.convokeAgentTabs = (() => {
     const reviewing = agent?.role === 'reviewer';
     heading.append(glyph(reviewing ? 'shield-check' : ['claude', 'codex'].includes(provider) ? provider : 'agents'), make('strong', '', agent?.label || tab.label));
     const selection = agent?.model ? agent : run?.model;
-    if (selection?.model) heading.append(make('span', 'message-model', context.describeAgentModel(selection)));
+    const model = tab.recovered ? tab.model : selection?.model && context.describeAgentModel(selection);
+    if (model) heading.append(make('span', 'message-model', model));
     const metadata = window.convokeResponseActivity.metadata({ run, agentId: tab.id, text, key: activityKey,
       live: working.has(status) });
     if (metadata) heading.append(metadata);
@@ -1018,7 +1031,7 @@ window.convokeAgentTabs = (() => {
 
     const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
       text, steers, openSource: context.openSource, formatMarkup: context.formatMarkup,
-      formatAnswer: text => context.formatReplyMarkup(text,
+      formatAnswer: text => tab.recovered ? context.formatMarkup(text) : context.formatReplyMarkup(text,
         { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id }) });
     heading.before(...leadingSteers);
     if (activity) article.append(activity);
@@ -1054,7 +1067,7 @@ window.convokeAgentTabs = (() => {
     }
     if (!text && !error && status === 'cancelled') article.append(make('p', 'thinking', 'Cancelled.'));
     if (text && !working.has(status) && (sourceMessage || reportAgent && finished.has(status))) {
-      const fork = reviewing ? null : context.onFork;
+      const fork = reviewing || tab.recovered ? null : context.onFork;
       const sourceRunId = reportAgent ? run?.id : undefined;
       article.append(window.convokeMessageActions.assistant({
         text, createdAt: createdAt ?? run?.finishedAt ?? run?.createdAt,
@@ -1197,6 +1210,28 @@ window.convokeAgentTabs = (() => {
     if (shouldFollow) record.transcript.scrollTop = record.transcript.scrollHeight;
   }
 
+  function paintRecoveredPane(record, tab) {
+    const history = tab.history;
+    if (record.history === history) return;
+    record.history = history;
+    const messages = history.messages ?? [];
+    record.messages.classList.toggle('empty', !messages.length);
+    if (!messages.length) {
+      const empty = make('div', 'agent-conversation-empty');
+      const status = history.error || (history.loading ? 'Loading worker history…' : 'No messages available.');
+      const line = make('p', '', status);
+      line.setAttribute('role', history.error ? 'alert' : 'status');
+      empty.append(line);
+      record.messages.replaceChildren(empty);
+      return;
+    }
+    const rows = messages.map(message => message.role === 'user'
+      ? window.convokeMessageActions.user({ message, key: JSON.stringify([chatKey, tab.id, message.id]) })
+      : makeResponse(record, tab, message.text, null, null, message));
+    record.messages.replaceChildren(...rows);
+    record.transcript.scrollTop = record.transcript.scrollHeight;
+  }
+
   function paint() {
     for (const [id, record] of agentPanes) {
       if (record.queueEdit && (layout.selected !== id || context.conversation?.archived || tabs.get(id)?.role === 'reviewer')) {
@@ -1226,10 +1261,13 @@ window.convokeAgentTabs = (() => {
       if (tab.tool) {
         wanted = tab.panel;
       } else if (id !== mainId) {
-        if (!agentPanes.has(id)) agentPanes.set(id, createAgentPane(id));
+        if (!agentPanes.has(id)) agentPanes.set(id, tab.recovered ? createTranscript() : createAgentPane(id));
         const record = agentPanes.get(id);
-        if (tab.role !== 'reviewer') enableDictation(record);
-        paintAgentPane(record, tab);
+        if (tab.recovered) paintRecoveredPane(record, tab);
+        else {
+          if (tab.role !== 'reviewer') enableDictation(record);
+          paintAgentPane(record, tab);
+        }
         wanted = record.section;
       }
       if (slot.content.firstElementChild !== wanted) slot.content.replaceChildren(wanted);
@@ -1311,7 +1349,9 @@ window.convokeAgentTabs = (() => {
       endDrag();
       clearToolDrop();
       stopTabSettling();
-      if (!conversations.has(chatKey)) conversations.set(chatKey, { ids: [mainId, null, null], selected: mainId, order: [], tools: new Set() });
+      if (!conversations.has(chatKey)) conversations.set(chatKey, {
+        ids: [mainId, null, null], selected: mainId, order: [], tools: new Set(), recoveredWorkers: new Map(),
+      });
       layout = conversations.get(chatKey);
     }
     tabs = buildTabs(context.conversation);
@@ -1328,6 +1368,33 @@ window.convokeAgentTabs = (() => {
     selectTab(id);
   }
 
+  function openRecoveredWorker(worker, load) {
+    if (!chatKey || !worker?.id || typeof load !== 'function') return;
+    const owner = layout;
+    const id = 'recovered/' + worker.id;
+    let tab = owner.recoveredWorkers.get(id);
+    if (!tab) {
+      tab = { id, label: worker.title || 'Claude worker', provider: worker.provider || 'claude', model: worker.model,
+        status: worker.status || 'completed', recovered: true };
+      owner.recoveredWorkers.set(id, tab);
+      tabs.set(id, tab);
+      owner.order.push(id);
+    }
+    if (tab.history && !tab.history.error) {
+      selectTab(id, true);
+      return;
+    }
+    tab.history = { loading: true };
+    selectTab(id, true);
+    return Promise.resolve().then(load).then(result => {
+      tab.history = { messages: result.messages };
+    }).catch(error => {
+      tab.history = { error: error?.message || 'Could not load worker history. Select the worker to retry.' };
+    }).finally(() => {
+      if (layout === owner) paint();
+    });
+  }
+
   function selectedAgent(id) {
     return chatKey === id ? layout?.selected : undefined;
   }
@@ -1341,5 +1408,12 @@ window.convokeAgentTabs = (() => {
     selectTab('tool/' + tool, focus);
   }
 
-  return { render, openAgent, selectedAgent, dockAgent, dockTool, openTool, toolDropTarget, previewToolDrop, clearToolDrop };
+  function restoreDrafts(entries) {
+    for (const { conversationId, agentId, text } of entries) {
+      drafts.set(JSON.stringify([conversationId, agentId]), { text, start: text.length, end: text.length, direction: 'none',
+        scrollTop: 0, scrollLeft: 0 });
+    }
+  }
+
+  return { render, restoreDrafts, openAgent, openRecoveredWorker, selectedAgent, dockAgent, dockTool, openTool, toolDropTarget, previewToolDrop, clearToolDrop };
 })();

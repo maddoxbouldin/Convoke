@@ -62,7 +62,7 @@ function handoffRow(row, budget, latestExchange) {
     if (typeof row[key] === 'string' && row[key].trim()) entry[key] = limitText(singleLine(row[key]), 100);
   }
   const attachments = [];
-  for (const item of Array.isArray(row.attachments) ? row.attachments.slice(0, 8) : []) {
+  for (const item of Array.isArray(row.attachments) ? row.attachments : []) {
     if (typeof item?.id !== 'string' || typeof item.name !== 'string' || typeof item.mime !== 'string' ||
         !Number.isSafeInteger(item.size)) continue;
     const { id, name, mime, size } = item;

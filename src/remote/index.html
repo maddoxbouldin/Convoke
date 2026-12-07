@@ -16,10 +16,18 @@
     <symbol id="i-mark" viewBox="0 0 24 24"><path d="M18.5 6.2 13.5 3.3a3 3 0 0 0-3 0L5 6.5A3 3 0 0 0 3.5 9v6A3 3 0 0 0 5 17.6l5.5 3.2a3 3 0 0 0 3 0l5.5-3.2a3 3 0 0 0 1.5-2.6v-3.1"/><path d="M8 9.4 12 7l4 2.4v4.8l-4 2.4-4-2.4V9.4Zm8 0 4.5-2.6M12 16.6V12m0 0-4-2.6m4 2.6 4-2.6"/></symbol>
     <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="10" height="10" rx="2"/><path d="M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5.5 4.5h13a2 2 0 0 1 2 2v8.3a2 2 0 0 1-2 2H10l-4.5 3v-3a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2Z"/></symbol>
+    <symbol id="i-follow-up-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Z"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="3.5" width="10" height="17" rx="2"/><path d="M11 17.5h2"/></symbol>
+    <symbol id="i-agents" viewBox="0 0 24 24"><path d="M15.5 20v-2a3.5 3.5 0 0 0-3.5-3.5H6A3.5 3.5 0 0 0 2.5 18v2m19 0v-2a3.5 3.5 0 0 0-2.5-3.3M16.5 4.2a3.5 3.5 0 0 1 0 6.6"/><circle cx="9" cy="7.5" r="3.5"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-queue-edit" viewBox="0 0 24 24"><path d="m14 6 4 4M5 19l4-.8 10.5-10.5a2.8 2.8 0 0 0-4-4L5 14.2 5 19Z"/></symbol>
+    <symbol id="i-queue-remove" viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3m2 0-1 13H8L7 7m3 3v7m4-7v7"/></symbol>
   </svg>
 
   <div class="shell">
@@ -37,6 +45,10 @@
         </button>
         <h1 id="chat-title" tabindex="-1">Phone access</h1>
         <div class="workspace-actions" id="workspace-actions">
+          <button class="icon-button agents-toggle" id="open-agents" type="button" aria-label="Open Agents" aria-haspopup="dialog" aria-controls="agents-dialog" aria-expanded="false" hidden>
+            <svg aria-hidden="true"><use href="#i-agents"></use></svg>
+            <span class="agents-count" id="agents-count" aria-hidden="true" hidden></span>
+          </button>
           <button class="icon-button security-toggle" id="open-security" type="button" aria-label="Phone connection and permissions" aria-haspopup="dialog" aria-controls="security-dialog" aria-expanded="false" hidden>
             <svg aria-hidden="true"><use href="#i-shield"></use></svg>
           </button>
@@ -56,18 +68,35 @@
       </section>
 
       <div class="composer-area" id="composer-area" hidden>
-        <p class="composer-status" id="composer-status" role="status" hidden></p>
+        <div class="composer-context" id="composer-context">
+          <p class="composer-status" id="composer-status" role="status" hidden></p>
+          <section class="phone-question" id="phone-question" aria-label="Question from the assistant" hidden></section>
+          <section class="follow-up-queue" id="follow-up-queue" aria-labelledby="follow-up-heading" hidden>
+            <h2 id="follow-up-heading">Queued messages</h2>
+            <ul id="follow-up-list"></ul>
+          </section>
+        </div>
         <form class="composer" id="composer" autocomplete="off">
           <label class="screen-reader-only" for="message">Message</label>
           <textarea id="message" rows="2" placeholder="Message the lead agent…" enterkeyhint="enter" maxlength="20000"></textarea>
           <div class="composer-toolbar">
-            <div class="composer-tools" id="composer-tools"></div>
+            <div class="composer-tools" id="composer-tools">
+              <label class="follow-up-mode" id="follow-up-mode" hidden>
+                <span class="screen-reader-only">Follow-up delivery</span>
+                <select id="follow-up-select">
+                  <option value="queue">Queue</option>
+                  <option value="steer">Steer</option>
+                </select>
+                <svg aria-hidden="true"><use href="#i-follow-up-chevron"></use></svg>
+              </label>
+            </div>
             <div class="composer-submit">
-              <div class="model-details" id="model-details" role="group" aria-label="Chat model" hidden>
+              <button class="model-details" id="model-details" type="button" aria-label="Change chat model" aria-haspopup="dialog" aria-controls="models-dialog" aria-expanded="false" hidden>
                 <svg aria-hidden="true"><use href="#i-mark"></use></svg>
                 <span class="model-label" id="model-label"></span>
                 <span class="reasoning-label" id="reasoning-label" hidden></span>
-              </div>
+                <svg class="model-details-arrow" aria-hidden="true"><use href="#i-follow-up-chevron"></use></svg>
+              </button>
               <button class="send-button" id="send" type="submit" aria-label="Send message" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>
                 <svg aria-hidden="true"><use href="#i-send"></use></svg>
               </button>
@@ -105,6 +134,51 @@
     </div>
   </dialog>
 
+  <dialog class="agents-dialog" id="agents-dialog" aria-labelledby="agents-title">
+    <header class="agents-header">
+      <button class="icon-button" id="agents-back" type="button" aria-label="Back to Agents" hidden>
+        <svg aria-hidden="true"><use href="#i-back"></use></svg>
+      </button>
+      <h2 id="agents-title" tabindex="-1">Agents</h2>
+      <button class="icon-button" id="close-agents" type="button" aria-label="Close Agents" autofocus>
+        <svg aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="agents-content" id="agents-content">
+      <ul id="agents-list" class="agents-list"></ul>
+      <section class="agent-detail" id="agent-detail" aria-label="Agent details" hidden>
+        <p class="agent-detail-status" id="agent-detail-status" role="status"></p>
+        <div id="agent-assignment" hidden></div>
+        <div id="agent-report" hidden></div>
+      </section>
+    </div>
+  </dialog>
+
+  <dialog class="models-dialog" id="models-dialog" aria-labelledby="models-title">
+    <header class="models-header">
+      <h2 id="models-title">Chat model</h2>
+      <button class="icon-button" id="close-models" type="button" aria-label="Close model picker">
+        <svg aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <nav class="model-providers" id="model-providers" aria-label="Providers" hidden></nav>
+    <ul class="model-options" id="model-options" aria-label="Models" hidden></ul>
+    <p class="models-status" id="models-status" role="status"></p>
+  </dialog>
+
+  <dialog class="queued-message-dialog security-dialog" id="queued-message-dialog" aria-labelledby="queued-message-title">
+    <form id="queued-message-form">
+      <h2 id="queued-message-title">Edit queued message</h2>
+      <textarea id="queued-message-edit" aria-label="Queued message" rows="4" maxlength="20000"></textarea>
+      <p id="queued-message-confirm" hidden>This message will be removed from the queue.</p>
+      <p class="queued-message-error" id="queued-message-error" role="status" hidden></p>
+      <div class="queued-message-actions">
+        <button class="outline-button" id="queued-message-cancel" type="button">Cancel</button>
+        <button class="outline-button queued-message-confirm" id="queued-message-apply" type="submit">Save edit</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog class="security-dialog" id="security-dialog" aria-labelledby="security-title">
     <header class="security-header">
       <span class="security-mark" aria-hidden="true"><svg><use href="#i-shield"></use></svg></span>
@@ -115,8 +189,9 @@
     </header>
     <dl class="security-details">
       <div><dt>Connection</dt><dd id="security-mode"></dd></div>
-      <div><dt>Permissions</dt><dd>Read enabled chats and send text messages.</dd></div>
     </dl>
+    <section class="phone-permissions" id="phone-permissions" aria-label="Chat permissions"></section>
+    <p class="phone-permission-status" id="phone-permission-status" role="status" hidden></p>
     <button class="outline-button disconnect-button" id="disconnect-browser" type="button">Disconnect this browser</button>
   </dialog>
 </body>

@@ -68,6 +68,43 @@ function gate() {
   return { promise, release };
 }
 
+test('a failed settings save keeps the previous lead model', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, { store });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.updateSettings({ id, lead });
+  const save = store.save;
+  try {
+    store.save = () => { throw new Error('Settings could not be written'); };
+    assert.throws(() => workspace.updateSettings({ id, lead: { provider: 'claude', model: 'default' } }), /Settings could not be written/);
+    assert.deepEqual(workspace.getState().conversations.find(chat => chat.id === id).settings.lead, lead);
+  } finally {
+    store.save = save;
+    await workspace.close();
+  }
+});
+
+test('completed replies persist the final answer and retain separate progress in the activity stream', async t => {
+  const dir = tempDir(t);
+  const { workspace, finished } = await open(dir, async ({ onEvent }) => {
+    onEvent({ type: 'text_delta', sectionId: 'progress', text: 'Waiting ' });
+    onEvent({ type: 'text_delta', sectionId: 'progress', text: 'for approval.' });
+    onEvent({ type: 'text_delta', sectionId: 'answer', text: 'The connection works.' });
+    return { text: 'The connection works.' };
+  });
+  const started = workspace.sendMessage({ id: null, text: 'Verify the connection.', lead });
+  const id = started.activeConversationId;
+  await finished(id);
+  await workspace.close();
+  const chat = createSessionStore(dir).load().conversations.find(conversation => conversation.id === id);
+  assert.deepEqual(chat.messages.filter(message => message.role === 'assistant').map(message => message.text), ['The connection works.']);
+  assert.deepEqual(chat.runs[0].events.filter(event => event.type === 'text_delta').map(({ sectionId, text }) => [sectionId, text]), [
+    ['progress', 'Waiting for approval.'],
+    ['answer', 'The connection works.'],
+  ]);
+});
+
 test('Codex sync saves and publishes the other chats while a large transcript is still loading', { timeout: 10000 }, async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);
@@ -459,6 +496,139 @@ test('the new-chat setting covers native CLI connections while hosted API connec
   assert.equal(calls.at(-1).nativeSession, undefined);
   assert.equal((await send('codex')).nativeSessions, undefined);
   assert.equal(calls.at(-1).nativeSession, undefined);
+  await workspace.close();
+});
+
+test('phone follow-ups queue by default and steer a text-only phone turn through the same transcript', { timeout: 5000 }, async t => {
+  const first = gate();
+  const { workspace, calls } = await open(tempDir(t), async (input, n) => {
+    assert.equal(input.toolsDisabled, true);
+    assert.equal(input.sessionInfo.desktopAllowed, false);
+    assert.equal(input.approveAction, undefined);
+    if (n === 1) {
+      first.release();
+      await new Promise(resolve => input.signal.addEventListener('abort', resolve, { once: true }));
+      return { text: 'Superseded reply' };
+    }
+    assert.match(input.prompt, /Phone correction/);
+    return { text: 'Phone reply' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  const access = { id, active: () => true, allowDesktopActions: () => false };
+  const turn = workspace.sendRemoteText({ ...access, text: 'First phone request' });
+  await first.promise;
+  assert.deepEqual(workspace.remoteLeadControls(access), { canStop: true, stopRunId: turn.runId, canSteer: true });
+  assert.deepEqual(workspace.sendRemoteText({ ...access, text: 'Phone correction' }).followUpResult, { mode: 'queue' });
+  const chat = () => workspace.exportData({ id }).conversation;
+  const messageId = chat().queuedMessages[0].id;
+  assert.deepEqual(workspace.steerRemoteMessage({ ...access, messageId }).followUpResult, { mode: 'steering' });
+  await turn.finished;
+  assert.equal(calls.length, 2);
+  assert.equal(chat().runs.length, 1);
+  assert.deepEqual(chat().messages.map(message => [message.text, message.participant?.id]), [
+    ['First phone request', 'remote-phone'], ['Phone correction', 'remote-phone'], ['Phone reply', undefined],
+  ]);
+  assert.equal(chat().messages[1].id, messageId);
+  assert.equal(chat().messages[1].followUpMode, 'steer');
+  await workspace.close();
+});
+
+test('phone queue cannot steer or stop a desktop run without opt-in and drains with desktop tools disabled', { timeout: 5000 }, async t => {
+  const started = gate();
+  const release = gate();
+  let received = '';
+  const { workspace, calls, until } = await open(tempDir(t), async (input, n) => {
+    if (n === 1) {
+      input.registerNativeSteer(entry => { received = entry.text; return true; });
+      started.release();
+      await release.promise;
+      return { text: 'Desktop reply' };
+    }
+    assert.equal(input.toolsDisabled, true);
+    assert.equal(input.sessionInfo.desktopAllowed, false);
+    assert.equal(input.nativeSession, undefined);
+    return { text: 'Restricted reply' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Desktop request', autoDelegate: false });
+  await started.promise;
+  const chat = () => workspace.exportData({ id }).conversation;
+  const controller = new AbortController();
+  let trusted = false;
+  const access = { id, active: () => !controller.signal.aborted, signal: controller.signal, allowDesktopActions: () => trusted };
+  assert.equal(calls[0].toolsDisabled, false);
+  assert.deepEqual(workspace.remoteLeadControls(access), {});
+  assert.throws(() => workspace.stopRemoteText({ ...access, runId: chat().runs[0].id }), /unavailable/);
+  const denied = workspace.sendRemoteText({ ...access, text: 'Queue these directions', followUpMode: 'steer' });
+  assert.deepEqual(denied.followUpResult, { mode: 'queue', reason: 'steer_unavailable' });
+  workspace.sendRemoteText({ ...access, text: 'Eligible correction' });
+  const [queued, correction] = chat().queuedMessages;
+  assert.deepEqual(workspace.steerRemoteMessage({ ...access, messageId: correction.id }).followUpResult, denied.followUpResult);
+  assert.equal(received, '');
+  trusted = true;
+  assert.equal(workspace.remoteLeadControls(access).stopRunId, chat().runs[0].id);
+  assert.throws(() => workspace.stopRemoteText({ ...access, runId: 'stale' }), /unavailable/);
+  assert.equal(workspace.steerRemoteMessage({ ...access, messageId: correction.id }).followUpResult.mode, 'steering');
+  await until(() => chat().messages.some(message => message.id === correction.id));
+  assert.equal(received, 'Eligible correction');
+  release.release();
+  await until(() => chat().runs.length === 2 && chat().runs[1].status === 'completed');
+  assert.equal(calls.length, 2);
+  assert.equal(chat().messages[3].id, queued.id);
+  assert.equal(chat().messages[3].participant.id, 'remote-phone');
+  await workspace.close();
+});
+
+test('phone queue edits persist in place, preserve desktop draft ownership, and reject stale or claimed messages', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const release = gate();
+  const { workspace, finished } = await open(dataDir, async () => {
+    await release.promise;
+    return { text: 'Desktop reply' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Desktop request', autoDelegate: false });
+  workspace.sendMessage({ id, text: 'Desktop queued draft', followUpMode: 'queue' });
+  const access = { id, active: () => true };
+  workspace.sendRemoteText({ ...access, text: 'Original phone draft' });
+  const chat = () => workspace.exportData({ id }).conversation;
+  const [desktop, phone] = chat().queuedMessages;
+  const edit = (messageId, version, text) => workspace.changeRemoteQueuedMessage({ ...access, messageId, version, text });
+  assert.throws(() => edit(desktop.id, 0, 'Remote rewrite'), /unavailable/);
+  assert.deepEqual(edit(phone.id, 0, 'Revised from phone'), { version: 1 });
+  assert.throws(() => edit(phone.id, 0), /has changed/);
+  assert.equal(chat().queuedMessages[1].id, phone.id);
+  assert.equal(createSessionStore(dataDir).load().conversations[0].queuedMessages[1].text, 'Revised from phone');
+  workspace.beginQueuedMessageEdit({ id, messageId: phone.id });
+  assert.throws(() => edit(phone.id, 1), /unavailable/);
+  workspace.editQueuedMessage({ id, messageId: phone.id, text: 'Revised from desktop' });
+  assert.throws(() => edit(phone.id, 1), /has changed/);
+  assert.deepEqual(edit(phone.id, 2), {});
+  assert.deepEqual(chat().queuedMessages.map(row => row.id), [desktop.id]);
+  assert.throws(() => edit(phone.id, 2), /already being sent or was removed/);
+  workspace.removeQueuedMessage({ id, messageId: desktop.id });
+  release.release();
+  await finished(id);
+  await workspace.close();
+});
+
+test('revoking phone access preserves its waiting follow-up for review without sending it', { timeout: 5000 }, async t => {
+  const release = gate();
+  const { workspace, calls, finished } = await open(tempDir(t), async () => {
+    await release.promise;
+    return { text: 'Desktop reply' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Desktop request', autoDelegate: false });
+  const controller = new AbortController();
+  workspace.sendRemoteText({ id, text: 'Phone follow-up', signal: controller.signal, active: () => !controller.signal.aborted });
+  controller.abort();
+  release.release();
+  await finished(id);
+  const chat = workspace.exportData({ id }).conversation;
+  assert.match(chat.queuePaused, /Phone access ended/);
+  assert.equal(chat.queuedMessages[0].text, 'Phone follow-up');
+  assert.equal(calls.length, 1);
   await workspace.close();
 });
 
@@ -1579,6 +1749,32 @@ test('global immediate permissions reach live turns in other chats while preserv
   await workspace.close();
 });
 
+test('phone permission changes apply only to the specified running desktop turn', { timeout: 5000 }, async t => {
+  const { workspace, until, finished } = await open(tempDir(t), async input => {
+    const allowed = await input.approveAction({ ...listAction, cwd: input.cwd });
+    return { text: allowed ? 'Allowed' : 'Denied' };
+  });
+  const first = workspace.createConversation().activeConversationId;
+  const second = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id: first, text: 'Inspect first', lead, autoDelegate: false });
+  workspace.sendMessage({ id: second, text: 'Inspect second', lead, autoDelegate: false });
+  await until(state => state.pendingApprovals.length === 2);
+  const firstRun = workspace.remoteTurnAccess(first);
+  const secondRun = workspace.remoteTurnAccess(second);
+  assert.equal(firstRun.accessMode, 'ask');
+  assert.throws(() => workspace.updateRemoteTurnAccess({ id: first, runId: secondRun.runId, accessMode: 'full' }), /already changed/);
+  workspace.updateRemoteTurnAccess({ id: first, runId: firstRun.runId, accessMode: 'full' });
+  await finished(first);
+  assert.equal(workspace.remoteTurnAccess(first).accessMode, 'ask');
+  assert.equal(workspace.remoteTurnAccess(second).accessMode, 'ask');
+  assert.equal(workspace.getState().accessSettings, null);
+  const [pending] = workspace.getState().pendingApprovals;
+  assert.equal(pending.conversationId, second);
+  workspace.resolveActionApproval({ conversationId: second, id: pending.id, decision: 'deny' });
+  await finished(second);
+  await workspace.close();
+});
+
 test('applying Ask during an automatic review ends that review and waits for the user', { timeout: 5000 }, async t => {
   const started = gate();
   let reviewSignal;
@@ -2411,15 +2607,55 @@ test('phone messages use the chosen lead in text-only mode and revocation stops 
   const phone = new AbortController();
   const pending = workspace.sendRemoteText({ id, text: 'One more request', active: () => true, signal: phone.signal });
   await secondStarted.promise;
-  assert.throws(() => workspace.sendRemoteText({ id, text: 'Duplicate request', active: () => true }), /already running/);
+  assert.equal(workspace.sendRemoteText({ id, text: 'Queued request', active: () => true }).followUpResult.mode, 'queue');
   phone.abort();
   await pending.finished;
   assert.equal(chat.runs.at(-1).id, pending.runId);
   assert.equal(chat.runs.at(-1).status, 'cancelled');
   assert.equal(calls.at(-1).signal.aborted, true);
+  assert.equal(chat.queuedMessages[0].text, 'Queued request');
+  assert.match(chat.queuePaused, /turn was stopped/);
   workspace.archiveConversation({ id, archived: true });
   assert.throws(() => workspace.sendRemoteText({ id, text: 'After archive', active: () => true }), /Remote Control is off/);
   await workspace.close();
+});
+
+test('phone model selection persists only on the chosen chat and leaves its running turn alone', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const resume = gate();
+  const modelCatalog = [...catalog, { id: 'hosted', installed: true, authenticated: true,
+    models: [{ id: 'model-1', reasoningModes: [{ id: 'high' }] }, { id: 'premium', creditOnly: true }] }];
+  const { workspace, calls } = await open(dataDir, async () => {
+    await resume.promise;
+    return { text: 'Phone model reply.' };
+  }, undefined, modelCatalog);
+  const id = workspace.createConversation().activeConversationId;
+  const otherId = workspace.createConversation().activeConversationId;
+  const access = { id, active: () => true };
+  const choice = { provider: 'hosted', model: 'model-1', reasoningMode: 'high' };
+  const currentLead = (instance, chatId) => instance.getState().conversations.find(chat => chat.id === chatId).settings.lead;
+  const otherLead = currentLead(workspace, otherId);
+  try {
+    assert.throws(() => workspace.setRemoteLeadModel({ id, selection: choice, active: () => false }), /Remote Control is off/);
+    assert.throws(() => workspace.setRemoteLeadModel({ ...access, selection: { provider: 'hosted', model: 'premium' } }), /available/);
+    assert.deepEqual(workspace.setRemoteLeadModel({ ...access, selection: choice }), choice);
+    const running = workspace.sendRemoteText({ ...access, text: 'Try the chosen model' });
+    assert.throws(() => workspace.setRemoteLeadModel({ ...access, selection: lead }), /current turn/);
+    resume.release();
+    await running.finished;
+    assert.equal(calls[0].provider, 'hosted');
+    assert.equal(calls[0].reasoningMode, 'high');
+    assert.equal(calls[0].toolsDisabled, true);
+    assert.deepEqual(currentLead(workspace, otherId), otherLead);
+  } finally {
+    resume.release();
+    await workspace.close();
+  }
+  const { workspace: reopened } = await open(dataDir, undefined, undefined, modelCatalog);
+  try {
+    assert.deepEqual(currentLead(reopened, id), choice);
+    assert.deepEqual(currentLead(reopened, otherId), otherLead);
+  } finally { await reopened.close(); }
 });
 
 test('a delegated worker uses its saved speed for direct follow-ups after reopening', { timeout: 5000 }, async t => {

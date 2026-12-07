@@ -8,6 +8,7 @@ const { liveRuns: liveUsageRuns, usageCatalog } = require('./renderer/usage-data
 const { buildUsageArchive, describeChatUsage, pickRun } = require('./usage-archive');
 const { prepareConversationLogRemoval } = require('./conversation-logs');
 const { createProviderImport } = require('./provider-import');
+const { claudeWorkerCandidates, recoverClaudeWorker } = require('./recovered-claude-workers');
 const { canArchiveImportedCodexArtifact } = require('./imported-artifacts');
 const { containsReplyMediaReference } = require('./reply-media');
 const { convokeSessionRoot, providerIdPattern } = require('./providers/session-paths');
@@ -24,6 +25,7 @@ const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex' };
 const ACTIVE_AGENT_STATES = new Set(['queued', 'planning', 'running']);
 const MAX_WORKERS = 12;
 const DEFAULT_ACCESS_SETTINGS = { accessMode: 'ask', reviewCommands: false, safetyReviewer: null };
+const REMOTE_PHONE = { id: 'remote-phone', name: 'Phone' };
 const SAVED_QUEUE_NOTICE = 'Saved locally until you continue.';
 const DEFAULT_CHAT_TITLE = 'New conversation';
 const genericChatTitle = /^(?:new (?:chat|conversation)|untitled(?: chat| conversation)?)$/i;
@@ -193,6 +195,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let closing = false;
   const liveRuns = new Map();
   const queuedMessageEdits = new WeakSet();
+  const remoteQueueAccess = new WeakMap();
   const activeWorkerCheckouts = new Set();
   const openingNative = new Set();
   const pendingNativeForks = new Set();
@@ -358,6 +361,23 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return returnState ? discovery.then(getState) : discovery;
   }
 
+  async function refreshWorkerCatalog() {
+    const previous = descriptions.find(row => row.id === 'claude');
+    const refreshed = await providers.refreshClaudeCatalog();
+    if (!closing && refreshed) {
+      const index = descriptions.findIndex(row => row.id === 'claude');
+      const current = descriptions[index];
+      if (current === previous && !isDeepStrictEqual(current, refreshed)) {
+        descriptions = [...descriptions];
+        descriptions[index < 0 ? descriptions.length : index] = refreshed;
+        providerRevision += 1;
+        announceProviderState({ providers: descriptions, providerRevision });
+        scheduleUsageContinuations();
+      }
+    }
+    return descriptions;
+  }
+
   function refreshUsage({ refresh = true, returnState = true } = {}) {
     if (closing || typeof providers.usage !== 'function') return Promise.resolve(returnState ? getState() : undefined);
     if (!usageDiscovery) {
@@ -494,6 +514,34 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (!side) throw new Error('This Codex side conversation is no longer available.');
     const { id: sourceId, title, updatedAt, messages } = side;
     return sideConversationWithImport({ id: sourceId, title, updatedAt, messages });
+  }
+
+  async function recoveredClaudeWorkers(conversation, workerId) {
+    const candidates = claudeWorkerCandidates(conversation, workerId);
+    if (!candidates.length || !providerImport.claudeWorkerSessions) return [];
+    const sources = await providerImport.claudeWorkerSessions(candidates.map(item => item.nativeId));
+    if (!saved.conversations.includes(conversation)) return [];
+    return candidates.map(candidate => {
+      for (const source of sources) {
+        const worker = recoverClaudeWorker(candidate, source);
+        if (worker) return worker;
+      }
+      return null;
+    }).filter(Boolean);
+  }
+
+  async function listRecoveredClaudeWorkers({ id } = {}) {
+    return (await recoveredClaudeWorkers(conversationFor(id))).map(({ messages, ...worker }) => worker);
+  }
+
+  async function readRecoveredClaudeWorker({ id, workerId } = {}) {
+    const conversation = conversationFor(id);
+    if (typeof workerId !== 'string' || !/^[a-f0-9]{64}$/.test(workerId)) {
+      throw new Error('This Claude worker is no longer available.');
+    }
+    const [worker] = await recoveredClaudeWorkers(conversation, workerId);
+    if (!worker) throw new Error('This Claude worker is no longer available.');
+    return worker;
   }
 
   function archiveImportedCodexArtifacts() {
@@ -1204,8 +1252,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function updateSettings(patch) {
     const conversation = conversationFor(patch.id);
+    const previous = conversation.settings;
     conversation.settings = settingsFor(conversation, patch);
-    return change();
+    try { return change(); }
+    catch (error) {
+      conversation.settings = previous;
+      throw error;
+    }
   }
 
   function updateAccessSettings({ accessMode, reviewCommands, safetyReviewer, applyToActiveTurns = false } = {}) {
@@ -1240,6 +1293,26 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function canApplyAccess(live) {
     return !live.collaboration && !live.controller.signal.aborted;
+  }
+
+  function remoteTurnAccess(id) {
+    const conversation = conversationFor(id);
+    const run = conversation.runs.findLast(candidate => candidate.status === 'running');
+    const live = run && liveRuns.get(run.id);
+    return {
+      accessMode: (live?.accessPolicy ?? saved.accessSettings ?? readAccessSettings(conversation.settings)).accessMode,
+      ...(live && !live.finishing && canApplyAccess(live) && { runId: run.id }),
+    };
+  }
+
+  function updateRemoteTurnAccess({ id, runId, accessMode }) {
+    if (closing || !accessModes.has(accessMode)) throw new Error('Choose a valid access mode.');
+    if (remoteTurnAccess(id).runId !== runId) throw new Error('This desktop turn has already changed.');
+    const live = liveRuns.get(runId);
+    if (!live || !canApplyAccess(live)) throw new Error('No desktop turn is available for changing permissions.');
+    live.accessPolicy = { ...live.accessPolicy, accessMode, reviewCommands: false };
+    approvals.applyRunAccess(runId, live.accessPolicy);
+    announce(true, conversationFor(id));
   }
 
   function readySelection(selection) {
@@ -1376,7 +1449,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (agent.error) item.text = agent.error;
     } else if (event.type === 'text_delta' && agent) {
       agent.text = (agent.text ?? '') + event.text;
-      item = { type: 'text_delta', agentId, at, text: event.text };
+      item = { type: 'text_delta', agentId, at, text: event.text,
+        ...(event.sectionId != null && { sectionId: event.sectionId }) };
     } else {
       const { agentId: _agentId, ...fields } = event.type === 'agent_event' ? event.event : event;
       item = { ...fields, agentId, at };
@@ -1468,15 +1542,17 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       }
       const result = await orchestrator.run({
         ...details,
-        ...(!details.collaboration && { registerSteer(agentId, handler) {
+        ...((!details.collaboration || details.remotePhone) && { registerSteer(agentId, handler) {
           live.steer.set(agentId, handler);
           void scheduleSteers(conversation, run, agentId);
           return () => { if (live.steer.get(agentId) === handler) live.steer.delete(agentId); };
         }, notifySteerReady(agentId) {
           return scheduleSteers(conversation, run, agentId);
-        }, requestQuestion: (question, signal) => requestQuestion(conversation, lane, run, live, question, signal) }),
+        } }),
         desktopAllowed: !details.collaboration,
-        ...(!details.collaboration && { withWorkerWorktree }),
+        ...(!details.collaboration && { withWorkerWorktree, getWorkerCatalog: () => descriptions,
+          requestQuestion: (question, signal) => requestQuestion(conversation, lane, run, live, question, signal),
+          ...(providers.refreshClaudeCatalog && { refreshWorkerCatalog }) }),
         requestAction: options => approvals.request({ ...options, conversationId: conversation.id, scope, run,
           text: details.text, getAccessPolicy: details.getAccessPolicy }),
         sessionIdentity: { conversationId: conversation.id, runId: run.id },
@@ -1601,10 +1677,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return clientMessageId;
   }
 
-  function submitFollowUp(conversation, lane, run, mode, text, attachments, clientMessageId) {
+  function submitFollowUp(conversation, lane, run, mode, text, attachments, clientMessageId, remoteAccess) {
     if (!['steer', 'queue'].includes(mode)) throw new Error('Choose Steer or Queue for this follow-up.');
     const entry = { id: followUpMessageId(lane, clientMessageId), text, createdAt: new Date().toISOString(), afterRunId: run.id,
-      ...(attachments.length && { attachments }) };
+      ...(attachments.length && { attachments }), ...(remoteAccess && { participant: REMOTE_PHONE }) };
+    if (remoteAccess) remoteQueueAccess.set(entry, remoteAccess);
     (lane.queuedMessages ??= []).push(entry);
     try {
       if (mode === 'steer') return requestSteer(conversation, lane, run, entry);
@@ -1660,7 +1737,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function scheduleSteers(conversation, run, agentId) {
     const live = liveRuns.get(run.id);
-    if (!live || live.finishing || live.collaboration || live.controller.signal.aborted || !live.steer.has(agentId)) return Promise.resolve();
+    if (!live || live.finishing || (live.collaboration && !live.remotePhone) || live.controller.signal.aborted || !live.steer.has(agentId)) return Promise.resolve();
     const running = live.steerPumps.get(agentId);
     if (running) {
       running.ready = true;
@@ -1677,6 +1754,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             const handler = live.steer.get(agentId);
             const entry = nextFollowUp(lane, run.id);
             if (!handler || !entry || entry.attachments?.length) break;
+            const access = remoteQueueAccess.get(entry);
+            if (access && !canSteerRemoteRun(conversation, run, access)) {
+              clearPendingSteer(entry);
+              change();
+              continue;
+            }
             if (!await attemptSteer(conversation, lane, run, live, agentId, handler, entry)) break;
           }
         }
@@ -1714,6 +1797,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     lane.queuedMessages = lane.queuedMessages.filter(item => item !== entry);
     const direct = lane === conversation || lane.runs.includes(run);
     lane.messages.push({ id, role: 'user', text, createdAt, followUpMode: 'steer', steeredAt,
+      ...(entry.participant && { participant: entry.participant }),
       ...(direct ? { runId: run.id } : { sourceRunId: run.id }) });
     const at = new Date().toISOString();
     run.events.push({ type: 'user_steered', agentId, messageId: id, at });
@@ -1739,12 +1823,20 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       lane.queuePaused = 'Restore this private chat before sending queued messages.';
       return;
     }
+    const remoteAccess = remoteQueueAccess.get(next);
+    if (remoteAccess && !remoteAccess.active()) {
+      remoteQueueAccess.delete(next);
+      clearPendingSteer(next);
+      lane.queuePaused = 'Phone access ended. Review the queue before continuing.';
+      return;
+    }
     const index = lane.queuedMessages.indexOf(next);
     lane.queuedMessages.splice(index, 1);
-    const patch = { id: conversation.id, text: next.text, attachments: next.attachments,
-      ...((next.sending || next.steerDeferred) && { clientMessageId: next.id }) };
+    const patch = { id: conversation.id, text: next.text, attachments: next.attachments, clientMessageId: next.id };
     try {
-      if (lane === conversation) sendMessage(patch);
+      if (lane === conversation && next.participant?.id === REMOTE_PHONE.id) {
+        startRemoteTextTurn(conversation, next.text, remoteAccess?.signal, next.id);
+      } else if (lane === conversation) sendMessage(patch);
       else sendAgentMessage({ ...patch, agentId: lane.id });
     } catch (error) {
       clearPendingSteer(next);
@@ -1804,11 +1896,22 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (!queuedMessageEdits.has(entry)) throw new Error('This message is no longer being edited.');
     const message = entry.attachments?.length && typeof text === 'string' && !text.trim()
       ? '' : requiredString(text, 'Message', 200_000);
-    const previousText = entry.text;
-    entry.text = message;
-    try { commit(); }
-    catch (error) { entry.text = previousText; throw error; }
+    writeQueuedMessage(entry, message, commit);
     return completeQueuedMessageEdit(conversation, lane, entry);
+  }
+
+  function writeQueuedMessage(entry, text, save) {
+    const previousText = entry.text;
+    const previousRevision = entry.editRevision;
+    entry.text = text;
+    if (entry.participant?.id === REMOTE_PHONE.id) entry.editRevision = (previousRevision ?? 0) + 1;
+    try { return save(); }
+    catch (error) {
+      entry.text = previousText;
+      if (previousRevision === undefined) delete entry.editRevision;
+      else entry.editRevision = previousRevision;
+      throw error;
+    }
   }
 
   function steerQueuedMessage(request) {
@@ -1823,9 +1926,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function removeQueuedMessage(request) {
     const { lane, entry } = queuedMessageFor(request);
     if (queuedMessageEdits.has(entry)) throw new Error('Finish editing this message before removing it.');
+    const previousQueue = lane.queuedMessages;
+    const previousPause = lane.queuePaused;
     lane.queuedMessages = lane.queuedMessages.filter(item => item !== entry);
     if (!lane.queuedMessages.length) delete lane.queuePaused;
-    return change();
+    try { return change(); }
+    catch (error) {
+      lane.queuedMessages = previousQueue;
+      if (previousPause !== undefined) lane.queuePaused = previousPause;
+      throw error;
+    }
   }
 
   function sendMessage(patch, participant = null, edit = null) {
@@ -1919,13 +2029,104 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     addRoomText(conversation, 'user', text, participant);
   }
 
-  function sendRemoteText({ id, text, active, signal }) {
+  function remoteConversation(id, active, signal) {
     if (closing || signal?.aborted || !active?.()) throw new Error('Remote Control is off for this conversation.');
     const conversation = conversationFor(id);
     if (conversation.archived) throw new Error('Remote Control is off for this conversation.');
     requireLoadedHistory(conversation);
-    if (conversation.runs.some(run => run.status === 'running')) throw new Error('This conversation is already running.');
+    return conversation;
+  }
+
+  function setRemoteLeadModel({ id, selection, active, signal }) {
+    const conversation = remoteConversation(id, active, signal);
+    if (activeLaneRun(conversation, conversation)) throw new Error('Wait for the current turn to finish.');
+    const previous = conversation.settings.lead;
+    const requested = selectionFor(selection, previous.provider);
+    const lead = readySelection(requested);
+    if (lead.provider === previous.provider && lead.model === previous.model && previous.serviceTier) {
+      const provider = descriptions.find(item => item.id === lead.provider);
+      const model = provider?.models.find(item => item.id === lead.model);
+      if (model?.serviceTiers?.some(tier => tier.id === previous.serviceTier)) lead.serviceTier = previous.serviceTier;
+    }
+    if (['provider', 'model', 'reasoningMode', 'serviceTier'].every(key => previous[key] === lead[key])) return lead;
+    conversation.settings.lead = lead;
+    try { commit(); }
+    catch (error) { conversation.settings.lead = previous; throw error; }
+    announce(true, conversation);
+    return lead;
+  }
+
+  function canSteerRemoteRun(conversation, run, access) {
+    const live = liveRuns.get(run?.id);
+    return Boolean(live && !conversation.archived && !isShared(conversation) && !live.finishing && !live.controller.signal.aborted &&
+      access.active() && (live.remotePhone || (!live.collaboration && access.allowDesktopActions?.())));
+  }
+
+  function remoteLeadControls({ id, ...access }) {
+    const conversation = conversationFor(id);
+    const run = activeLaneRun(conversation, conversation);
+    if (!canSteerRemoteRun(conversation, run, access)) return {};
+    return { canStop: true, stopRunId: run.id, ...(!conversation.queuePaused && { canSteer: true }) };
+  }
+
+  function stopRemoteText({ id, runId, ...access }) {
+    const conversation = remoteConversation(id, access.active, access.signal);
+    const run = activeLaneRun(conversation, conversation);
+    if (run?.id !== runId || !canSteerRemoteRun(conversation, run, access)) throw new Error('This running turn is unavailable.');
+    liveRuns.get(runId).controller.abort();
+  }
+
+  function sendRemoteText({ id, text, followUpMode = 'queue', questionRunId, ...access }) {
+    const conversation = remoteConversation(id, access.active, access.signal);
+    if (questionRunId && (conversation.runs.at(-1)?.id !== questionRunId || !waitingQuestion(conversation))) {
+      throw new Error('This question no longer needs an answer.');
+    }
     const message = requiredString(text, 'Message', 64_000);
+    const running = activeLaneRun(conversation, conversation);
+    if (!running) return startRemoteTextTurn(conversation, message, access.signal);
+    const steer = followUpMode === 'steer' && !conversation.queuePaused && canSteerRemoteRun(conversation, running, access);
+    const { followUpResult } = submitFollowUp(conversation, conversation, running, steer ? 'steer' : 'queue', message, [], undefined, access);
+    if (followUpMode === 'steer' && !steer) return remoteQueueResult(conversation);
+    return { followUpResult };
+  }
+
+  function remoteQueueResult(conversation) {
+    return { followUpResult: { mode: 'queue', reason: conversation.queuePaused ? 'queue_paused' : 'steer_unavailable' } };
+  }
+
+  function remoteQueuedMessage({ id, messageId, ...access }) {
+    remoteConversation(id, access.active, access.signal);
+    const { conversation, lane, entry } = queuedMessageFor({ id, messageId });
+    if (entry.participant?.id !== REMOTE_PHONE.id || entry.attachments?.length || queuedMessageEdits.has(entry) || entry.steerDeferred) {
+      throw new Error('This queued message is unavailable.');
+    }
+    return { conversation, lane, entry };
+  }
+
+  function changeRemoteQueuedMessage({ id, messageId, text, version, ...access }) {
+    const { entry } = remoteQueuedMessage({ id, messageId, ...access });
+    if (version !== (entry.editRevision ?? 0)) throw new Error('This queued message has changed.');
+    if (text === undefined) {
+      removeQueuedMessage({ id, messageId });
+      return {};
+    }
+    const message = requiredString(text, 'Message', 20_000);
+    writeQueuedMessage(entry, message, change);
+    return { version: entry.editRevision };
+  }
+
+  function steerRemoteMessage({ id, messageId, ...access }) {
+    const { conversation, lane, entry } = remoteQueuedMessage({ id, messageId, ...access });
+    const run = activeLaneRun(conversation, lane);
+    if (conversation.queuePaused || (run ? !canSteerRemoteRun(conversation, run, access) : isShared(conversation))) {
+      return remoteQueueResult(conversation);
+    }
+    remoteQueueAccess.set(entry, access);
+    const { followUpResult } = requestSteer(conversation, lane, run, entry);
+    return { followUpResult };
+  }
+
+  function startRemoteTextTurn(conversation, text, signal, userMessageId) {
     let lead;
     try {
       lead = readySelection(conversation.settings.lead);
@@ -1933,8 +2134,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       throw Object.assign(new Error('The chat’s model is unavailable.'), { code: 'REMOTE_PROVIDER_UNAVAILABLE' });
     }
     startTurn(conversation, conversation, {
-      text: message, lead, workers: [], cwd: path.join(dataDir, 'provider-workspace'), collaboration: true,
-      participant: { id: 'remote-phone', name: 'Phone' },
+      text, lead, workers: [], cwd: path.join(dataDir, 'provider-workspace'), collaboration: true, remotePhone: true,
+      participant: REMOTE_PHONE, userMessageId,
     });
     const runId = conversation.runs.at(-1).id;
     const { controller, job } = liveRuns.get(runId);
@@ -2202,7 +2403,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     lane.runs.push(run);
     const controller = new AbortController();
     const live = { controller, accessPolicy,
-      collaboration: details.collaboration, steer: new Map(), steerPumps: new Map() };
+      collaboration: details.collaboration, remotePhone: details.remotePhone, steer: new Map(), steerPumps: new Map() };
     liveRuns.set(run.id, live);
     try { change(); }
     catch (error) {
@@ -2591,14 +2792,15 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   recover();
   return {
-    getState, refreshProviders, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker, sendRemoteText,
+    getState, refreshProviders, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
+    sendRemoteText, remoteLeadControls, steerRemoteMessage, changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,
-    listCodexSideConversations, readCodexSideConversation,
+    listCodexSideConversations, readCodexSideConversation, listRecoveredClaudeWorkers, readRecoveredClaudeWorker,
     renameConversation, renameProject, deleteProject, setConversationPinned, updateSettings, updateAccessSettings, sendMessage, sendAgentMessage,
     forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
     editQueuedMessage, steerQueuedMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,
     setUsageLimitAutoContinue, continueUsageLimitedTurn, scheduleUsageContinuations,
-    workbenchDirectory, replyMediaDirectory, resolveActionApproval, exportUsage, importUsage, close,
+    workbenchDirectory, replyMediaDirectory, resolveActionApproval, remoteTurnAccess, updateRemoteTurnAccess, exportUsage, importUsage, close,
   };
 }
 

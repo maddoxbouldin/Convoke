@@ -701,6 +701,86 @@ test('Claude Code imports an entire native project beyond individual selection a
   assert.ok(result.conversations.every(row => row.original.id !== otherId && row.original.cwd === cwd));
 });
 
+test('recovers only verified Claude CLI worker transcripts for the chat that launched them', async t => {
+  const options = fixture(t);
+  const { dataDir, homes } = options;
+  const launch = '2026-09-03T11:59:59.000Z';
+  const finish = '2026-09-03T12:01:02.000Z';
+  const next = '2026-09-03T12:10:00.000Z';
+  const assignment = 'Act as the visual review sub-agent. Return only the chosen camera angle ± five degrees.';
+  const related = 'Act as the implementation worker. Review the existing layout.';
+  function archive(number, input, fields = {}) {
+    const session = uuid(number);
+    const recorded = fields.recorded || session;
+    return write(path.join(homes.claude, 'projects', 'fixture-bucket', session + '.jsonl'), [
+      claudeItem(recorded, number * 10, 'user', input, { timestamp: fields.timestamp || timestamp }),
+      claudeItem(recorded, number * 10 + 1, 'assistant', '', {
+        message: { role: 'assistant', model: 'claude-opus-5-5', content: 'Review complete.' },
+      }),
+      claudeItem(recorded, number * 10 + 2, 'user', 'Unrelated later conversation', { timestamp: next }),
+      claudeItem(recorded, number * 10 + 3, 'assistant', '', { timestamp: next,
+        message: { role: 'assistant', model: 'claude-opus-5-5', content: 'Unrelated later response.' },
+      }),
+    ]);
+  }
+  function events(number, command, status = 'succeeded', output) {
+    const commandId = 'command-' + number;
+    const lastLine = output || JSON.stringify({ duration_api_ms: 200, stop_reason: 'end_turn', session_id: uuid(number) })
+      .slice(0, -1) + ',"usage":{"input_tokens":12…';
+    return [
+      { type: 'command_activity', commandId, command, status: 'running', at: launch },
+      { type: 'command_activity', commandId, command, status, exitCode: status === 'succeeded' ? 0 : 1, lastLine, at: finish },
+    ];
+  }
+  const flags = '--model claude-opus-5-5 --max-turns 1 --effort low --output-format json';
+  const pipe = (prompt, options = flags) => "'"+prompt+"' | claude -p "+options;
+  const firstFile = archive(1, assignment.replace('±', '?'));
+  archive(2, related);
+  archive(3, 'Reply only: OK');
+  archive(4, related);
+  archive(5, related, { recorded: uuid(51) });
+  archive(6, 'An unrelated native prompt.');
+  archive(7, related, { timestamp: '2026-08-27T12:01:00.000Z' });
+  archive(8, related);
+  const run = { id: 'imported-run', status: 'completed', createdAt: launch, finishedAt: finish, agents: [], events: [
+    ...events(1, "@'\n"+assignment+"\n'@ | claude -p "+flags),
+    ...events(2, "claude --print '"+related+"' "+flags, 'succeeded',
+      JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: uuid(2) })),
+    ...events(3, pipe('Reply only: OK')),
+    ...events(4, pipe(related), 'failed'),
+    ...events(5, pipe(related)),
+    ...events(6, pipe(related)),
+    ...events(7, pipe(related)),
+    ...events(8, pipe(related), 'succeeded',
+      JSON.stringify({ duration_api_ms: 200, stop_reason: 'end_turn', result: { session_id: uuid(8) } })),
+    ...events(9, pipe(related)),
+  ] };
+  const saved = suffix => ({ id: suffix, title: suffix, createdAt: timestamp, updatedAt: later,
+    settings: { lead: { provider: 'codex', model: 'default' }, workers: [] }, runs: [], messages: [] });
+  const store = createSessionStore(dataDir);
+  store.save({ version: 1, projects: [], activeConversationId: 'launch-chat',
+    conversations: [{ ...saved('launch-chat'), runs: [run] }, saved('other-chat')] });
+  const workspace = createWorkspace({ store, dataDir, providerImport: createProviderImport(options) });
+  const existingData = fs.readFileSync(path.join(dataDir, 'sessions.json'));
+  const existingNative = fs.readFileSync(firstFile);
+  try {
+    const list = await workspace.listRecoveredClaudeWorkers({ id: 'launch-chat' });
+    assert.equal(list.length, 2);
+    assert(list.every(item => item.model === 'Opus 5.5' && item.modelId === 'claude-opus-5-5' &&
+      item.status === 'completed' && !item.messages && !item.nativeId && !item.file));
+    const first = list.find(item => item.title === 'Visual review sub-agent');
+    const report = await workspace.readRecoveredClaudeWorker({ id: 'launch-chat', workerId: first.id });
+    assert.deepEqual(report.messages.map(message => [message.role, message.text]), [
+      ['user', assignment.replace('±', '?')], ['assistant', 'Review complete.'],
+    ]);
+    assert.deepEqual(await workspace.listRecoveredClaudeWorkers({ id: 'other-chat' }), []);
+    await assert.rejects(workspace.readRecoveredClaudeWorker({ id: 'other-chat', workerId: first.id }), /no longer available/);
+    await assert.rejects(workspace.readRecoveredClaudeWorker({ id: 'launch-chat', workerId: uuid(1) }), /no longer available/);
+    assert.deepEqual(fs.readFileSync(path.join(dataDir, 'sessions.json')), existingData);
+    assert.deepEqual(fs.readFileSync(firstFile), existingNative);
+  } finally { await workspace.close(); }
+});
+
 test('linked session lookup reads only the saved provider ID, even for Convoke-owned transcripts', async t => {
   const options = fixture(t);
   const { dataDir, homes } = options;

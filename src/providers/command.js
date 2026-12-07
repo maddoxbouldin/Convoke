@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const { canceled, endProcess, environment } = require('./process');
 const { readWorkspace } = require('./workspace');
 const { observeFiles } = require('./command-files');
+const { workerLaunchToolName } = require('./worker-launch-tool');
 
 const windows = process.platform === 'win32';
 const shell = windows ? 'PowerShell' : 'sh';
@@ -21,6 +22,39 @@ const commandTool = {
 
 function commandAvailable({ toolsDisabled, accessMode, approveAction }) {
   return !toolsDisabled && (accessMode === 'full' || typeof approveAction === 'function');
+}
+
+function claudeWorkerInvocation(command, reason) {
+  const worker = '\\b(?:sub[- ]?agents?|workers?)\\b';
+  const assignment = new RegExp('\\b(?:(?:act|serve|work) as|you are)\\b[^.!?\\r\\n]{0,120}' + worker, 'i');
+  const outsourcing = new RegExp('\\b(?:launch|start|spawn|dispatch|run|use|assign|ask)\\b[^.!?\\r\\n]{0,120}' + worker, 'i');
+  const delegates = outsourcing.test(reason) || /\bdelegat(?:e|es|ing|ion)\b/i.test(reason);
+  const quoted = word => word.startsWith("'") || word.startsWith('"');
+  const literal = word => quoted(word) ? word.slice(1, -1) : word;
+  const hasAssignment = words => words.some(word => quoted(word) && assignment.test(literal(word)));
+  const invokes = (words, piped) => {
+    const [entry, ...args] = words[0] === '&' ? words.slice(1) : words;
+    if (!entry || !/^claude(?:\.(?:exe|cmd|bat|ps1))?$/i.test(literal(entry).split(/[\\/]/).at(-1))) return false;
+    const flags = args.map(literal);
+    if (['auth', 'login', 'logout', '--help', '--version', '-v'].includes(flags[0])) return false;
+    const endOfOptions = flags.indexOf('--');
+    const print = flags.slice(0, endOfOptions < 0 ? flags.length : endOfOptions).some(flag => flag === '-p' || flag === '--print');
+    return print && (delegates || piped || hasAssignment(args));
+  };
+  // Recognize literal direct and pipeline forms. Keep quoted examples and shell
+  // comments outside the command-name check.
+  const tokens = /'(?:''|[^'])*'|"(?:\\[\s\S]|`[\s\S]|""|[^"\\`])*"|#[^\r\n]*|\|\||&&|[|;\r\n&]|[^\s'"|;&]+/g;
+  let words = [];
+  let piped = false;
+  for (const [word] of command.matchAll(tokens)) {
+    if (word.startsWith('#')) continue;
+    if (/^(?:\|\|?|&&|[;\r\n])$/.test(word)) {
+      if (invokes(words, piped)) return true;
+      piped = word === '|' && (piped || hasAssignment(words));
+      words = [];
+    } else words.push(word);
+  }
+  return invokes(words, piped);
 }
 
 // These exact operations have host implementations. Shell lookup, aliases,
@@ -123,7 +157,7 @@ function execute(command, cwd, signal, summary) {
   });
 }
 
-async function runCommand(input, { cwd, accessMode, approveAction, signal, onEvent, toolsDisabled }) {
+async function runCommand(input, { cwd, accessMode, approveAction, signal, onEvent, toolsDisabled, mcp }) {
   if (toolsDisabled || !['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Commands are unavailable for this run.');
   const command = input?.command;
   const reason = input?.reason;
@@ -133,6 +167,9 @@ async function runCommand(input, { cwd, accessMode, approveAction, signal, onEve
   }
   if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) throw new Error('Provide a short purpose for this command.');
   if (signal?.aborted) throw canceled();
+  if (mcp?.tools?.some(tool => tool.name === workerLaunchToolName) && claudeWorkerInvocation(command, reason)) {
+    throw new Error(`Use ${workerLaunchToolName} with the Claude provider, requested model, and assignment so the worker appears in Convoke's Agents panel.`);
+  }
   const read = inspection(command, cwd);
   const action = { kind: 'command', title: `Run ${shell} command`, command, details: command, cwd, reason, autoEligible: !!read };
   if (read) hostInspections.add(action);
