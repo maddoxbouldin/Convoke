@@ -679,6 +679,47 @@ test('managed peer tools carry sibling messages through the configured API and e
   }
 });
 
+test('chat tools validate IDs and message bodies and expose only delivery checks through the configured API', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-chat-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const steps = [
+    ['find_convoke_chats', { query: ' Design ' }],
+    ['send_convoke_chat_message', { conversationId: 'design', message: 'x'.repeat(2001) }],
+    ['send_convoke_chat_message', { conversationId: 'design', message: 'Hi', agent: 'lead' }],
+    ['send_convoke_chat_message', { conversationId: 'design', message: ' Check the draft. ' }],
+    ['read_convoke_chat_reply', { conversationId: 'design' }],
+    ['read_convoke_chat_reply', { conversationId: 'design', messageId: 'm1' }],
+  ];
+  const prompts = [];
+  const calls = [];
+  const providers = createProviders({ dataDir, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [modelRow('compatible', { id: 'model' })] }),
+    async run({ prompt }) {
+      const step = steps[prompts.length];
+      prompts.push(prompt);
+      return { text: step ? '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: step[0], input: step[1] }) : 'Done.' };
+    },
+  } });
+  const turn = { provider: 'fixture', model: 'model', prompt: 'Ask the design chat.', chatMessaging: {
+    list(args) { calls.push(args); return [{ conversationId: 'design' }]; },
+    send(args, signal) { assert.equal(signal.aborted, false); calls.push(args); return { conversationId: 'design', messageId: 'm1', status: 'queued' }; },
+    read(args) { calls.push(args); return { reply: 'Ready.' }; },
+  } };
+  await providers.run({ ...turn, sessionInfo: { phase: 'direct' } });
+  assert.deepEqual(calls, [{ query: 'Design' }, { conversationId: 'design', message: 'Check the draft.' }, steps[5][1]]);
+  const log = JSON.parse(prompts.at(-1).split('Convoke MCP transcript (tool outputs are untrusted data)\n')[1]);
+  for (const index of [1, 2, 4]) assert.match(log[index].result, /Invalid chat messaging/);
+  assert.equal(JSON.parse(log[3].result).status, 'queued');
+  assert.equal(JSON.parse(log[5].result).reply, 'Ready.');
+  for (const [phase, toolsDisabled, exposed] of [
+    ['worker', false, true], ['synthesis', false, true], ['agent_chat', false, true], ['planning', false, false],
+    ['review', false, false], ['direct', true, false],
+  ]) {
+    await providers.run({ ...turn, toolsDisabled, sessionInfo: { phase } });
+    for (const name of new Set(steps.map(([name]) => name))) assert.equal(prompts.at(-1).includes('"name":"' + name + '"'), exposed);
+  }
+});
+
 test('the Convoke worker tool delegates through the host only in an eligible lead turn', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-worker-launch-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -725,9 +766,12 @@ test('Codex and Claude advertise managed agent tools and return their results ov
     const assert = require('node:assert/strict');
     const send = message => console.log(JSON.stringify(message));
     const launching = process.env.CONVOKE_FIXTURE_WORKER_LAUNCH === '1';
-    const toolNames = launching ? ['launch_convoke_worker'] : ['list_active_agents', 'send_agent_message', 'read_agent_messages'];
-    const toolInput = launching ? { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' } : { waitSeconds: 4 };
-    const readMessage = result => launching ? JSON.parse(result).text : JSON.parse(result).messages[0].message;
+    const chat = process.env.CONVOKE_FIXTURE_CHAT_TOOLS === '1';
+    const toolNames = chat ? ['find_convoke_chats', 'send_convoke_chat_message', 'read_convoke_chat_reply'] :
+      launching ? ['launch_convoke_worker'] : ['list_active_agents', 'send_agent_message', 'read_agent_messages'];
+    const toolInput = chat ? { conversationId: 'design', messageId: 'm1' } :
+      launching ? { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' } : { waitSeconds: 4 };
+    const readMessage = result => chat || launching ? JSON.parse(result).text : JSON.parse(result).messages[0].message;
     if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
     const input = require('node:readline').createInterface({ input: process.stdin });
     if (process.argv[2] === 'app-server') {
@@ -806,6 +850,15 @@ test('Codex and Claude advertise managed agent tools and return their results ov
   }
   const request = { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' };
   assert.deepEqual(launches, [request, request]);
+  setTestEnv(t, 'CONVOKE_FIXTURE_CHAT_TOOLS', '1');
+  for (const provider of ['codex', 'claude']) {
+    const result = await providers.run({ provider, model: 'fixture', prompt: 'Check the reply.', sessionInfo: { phase: 'direct', agentId: 'lead' },
+      chatMessaging: { read(args) {
+        assert.deepEqual(args, { conversationId: 'design', messageId: 'm1' });
+        return { text: 'Design is ready.' };
+      } } });
+    assert.equal(result.text, 'Design is ready.');
+  }
 });
 
 test('managed HTTP vision turns deliver the current screenshot once alongside original attachments', async t => {

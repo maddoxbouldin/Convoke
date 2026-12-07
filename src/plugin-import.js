@@ -209,15 +209,21 @@ function createImportLibrary({ dataDir, readSkillFile, localSkills, registry, se
       skills: entry.skills.map(skill => skill.id), mcpServers: [...entry.mcpServers], path: folder(entry),
     }));
   }
-  function listSkills() {
-    return registry().flatMap(entry => entry.skills.map(skill => {
-      const file = child(folder(entry), skill.relative);
-      const data = readSkillFile(file, skill.name || skill.id);
-      return data && { ...data, id: skill.id, enabled: entry.enabled && data.enabled,
-        ...(entry.kind === 'plugin' && { pluginId: entry.id }) };
-    }).filter(Boolean));
+  function installedSkill(entry, skill) {
+    const file = child(folder(entry), skill.relative);
+    if (path.basename(file) !== 'SKILL.md') throw new Error('Invalid installed skill file.');
+    const data = readSkillFile(file, skill.name || skill.id);
+    return data && { ...data, id: skill.id, enabled: entry.enabled && data.enabled,
+      ...(entry.kind === 'plugin' && { pluginId: entry.id }) };
+  }
+  function listSkills({ enabledOnly = false, read = load => load() } = {}) {
+    return registry().filter(entry => !enabledOnly || entry.enabled).flatMap(entry =>
+      entry.skills.map(skill => read(() => installedSkill(entry, skill))).filter(Boolean));
   }
   function owner(id) { return registry().find(entry => entry.skills.some(skill => skill.id === id)); }
+  function readEnabledSkill(entry, id) {
+    return entry.enabled ? installedSkill(entry, entry.skills.find(skill => skill.id === id)) : null;
+  }
 
   function install(source, kind) {
     checkDirectory(source);
@@ -269,7 +275,7 @@ function createImportLibrary({ dataDir, readSkillFile, localSkills, registry, se
     if (entry.kind === 'plugin') throw new Error('Manage this bundled skill from its plugin.');
     return child(folder(entry), entry.skills[0].relative);
   }
-  return { listPlugins, listSkills, owner, install, setPluginEnabled, remove, editableFile,
+  return { listPlugins, listSkills, owner, readEnabledSkill, install, setPluginEnabled, remove, editableFile,
     removePlugin({ id } = {}) { remove(plugin(id)); return listPlugins(); } };
 }
 

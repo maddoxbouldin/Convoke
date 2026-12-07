@@ -5,11 +5,13 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-function element() {
+function element(tagName) {
+  const listeners = new Map();
   return {
-    className: '', textContent: '', dataset: {}, children: [],
+    tagName, isConnected: true, className: '', textContent: '', dataset: {}, children: [],
     classList: { add() {}, contains() { return false; } },
-    setAttribute() {}, addEventListener() {},
+    setAttribute() {}, addEventListener(type, callback) { listeners.set(type, callback); },
+    expand() { this.open = true; listeners.get('toggle')?.(); },
     append(...children) { this.children.push(...children); },
     get childElementCount() { return this.children.length; },
     get firstElementChild() { return this.children[0]; },
@@ -40,8 +42,13 @@ const formatMarkup = text => Object.assign(element(), { textContent: text });
 test('renders a steer while a live command is still running', () => {
   const result = window.convokeResponseActivity.render({ run, agentId: 'lead', key: 'live', live: true, text: '',
     steers: [steer], formatMarkup });
-  assert.ok(labels(result.activity).includes('Running a command'));
   assert.ok(labels(result.activity).includes(steer.text));
+  const group = result.activity.children.find(child => child.tagName === 'details');
+  assert.equal(group.children.length, 1);
+  group.expand();
+  assert.ok(labels(group).includes('Running a command'));
+  group.expand();
+  assert.equal(group.children.length, 2);
 });
 
 test('reconstructs activity and the steer in a finished turn with an interrupted command', () => {
@@ -51,4 +58,26 @@ test('reconstructs activity and the steer in a finished turn with an interrupted
     steers: [steer], formatMarkup });
   assert.ok(labels(result.body).includes('Interrupted'));
   assert.ok(labels(result.body).includes(steer.text));
+});
+
+test('records cross-chat delivery status and destination in the source turn', () => {
+  const message = { type: 'convoke_chat_message', agentId: 'lead', at: steeredAt, text: 'Private message content' };
+  const events = [
+    { ...message, status: 'sent', conversationId: 'research', conversationTitle: 'Research', messageId: 'sent-message' },
+    { ...message, status: 'queued', conversationId: 'design', conversationTitle: 'Design', messageId: 'queued-message' },
+  ];
+  const finished = { ...run, status: 'completed', finishedAt, events };
+  const targets = [];
+  const makeChatLink = ({ id, messageId }, label) => {
+    targets.push([id, messageId]);
+    return id === 'research' ? Object.assign(element('button'), { textContent: label }) : null;
+  };
+  const result = window.convokeResponseActivity.history({ run: finished, agentId: 'lead', key: 'deliveries', text: 'Done',
+    formatMarkup, makeChatLink });
+  const group = result.body.children.find(child => child.tagName === 'details');
+  group.expand();
+  assert.deepEqual(labels(group), [
+    'Cross-chat messages', 'Sent a message to Research', 'Open chat', 'Queued a message to Design', 'Chat unavailable',
+  ]);
+  assert.deepEqual(targets, [['research', 'sent-message'], ['design', 'queued-message']]);
 });

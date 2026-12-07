@@ -143,6 +143,10 @@
         <div class="popover application-menu-popover" id="view-menu" role="menu" aria-labelledby="view-menu-button" hidden></div>
       </div>
     </nav>
+    <div class="window-dictation-status" id="window-dictation-status" hidden>
+      <svg aria-hidden="true"><use href="#i-microphone"></use></svg><span role="status"></span>
+      <button class="window-computer-stop" id="window-dictation-stop" type="button">Stop</button>
+    </div>
     <div class="window-computer-use" id="window-computer-use" hidden>
       <svg aria-hidden="true"><use href="#i-computer"></use></svg>
       <span class="window-computer-status" id="window-computer-status" role="status"></span>
@@ -365,6 +369,7 @@
   <script src="./pickers.js" defer></script>
   <script src="./slash-commands.js" defer></script>
   <script src="./composer-history.js" defer></script>
+  <script src="./chat-title.js" defer></script>
   <script src="./composer-error.js" defer></script>
   <script src="./follow-up-queue.js" defer></script>
   <script src="./provider-import.js" defer></script>

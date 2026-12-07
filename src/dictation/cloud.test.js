@@ -56,6 +56,7 @@ test('OpenAI dictation sends a canonical WAV and an allowed model to the fixed t
       assert.equal(request.redirect, 'error');
       assert.equal(request.credentials, 'omit');
       assert.equal(request.headers.Authorization, 'Bearer ' + key);
+      assert.equal(request.body.get('response_format'), 'json');
       sentModels.push(request.body.get('model'));
       const audio = request.body.get('file');
       assert.equal(audio.name, 'dictation.wav');
@@ -70,6 +71,31 @@ test('OpenAI dictation sends a canonical WAV and an allowed model to the fixed t
   await assert.rejects(api.transcribe(wav, { model: 'gpt-live-transcribe' }), /supported OpenAI dictation model/);
   assert.deepEqual(await api.transcribe(makeWav(new Int16Array(1600))), { text: '' });
   assert.deepEqual(sentModels, ['gpt-transcribe', 'gpt-4o-mini-transcribe']);
+});
+
+test('OpenAI dictation retries a temporary server error once and keeps protocol failures distinct', async t => {
+  const settings = await options(t);
+  const replies = [
+    new Response('unavailable', { status: 503 }),
+    Response.json({ text: 'Recovered speech' }),
+    Response.json({ text: ' ' }),
+    Response.json({}),
+    new Response('invalid audio', { status: 400 }),
+    new Response('unavailable', { status: 502 }),
+    new Response('unavailable', { status: 502 }),
+  ];
+  let calls = 0;
+  const api = createCloudDictation({ ...settings, async fetch() { return replies[calls++]; } });
+  await api.setKey({ apiKey: key });
+
+  assert.deepEqual(await api.transcribe(wav), { text: 'Recovered speech' });
+  assert.equal(calls, 2);
+  assert.deepEqual(await api.transcribe(wav), { text: '' });
+  await assert.rejects(api.transcribe(wav), /unreadable transcription response/);
+  await assert.rejects(api.transcribe(wav), /HTTP 400/);
+  assert.equal(calls, 5);
+  await assert.rejects(api.transcribe(wav), /HTTP 502/);
+  assert.equal(calls, 7);
 });
 
 test('OpenAI dictation hides server and transport diagnostics and honors cancellation', async t => {

@@ -119,7 +119,10 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .composer-queue-item.is-editing { border-color: var(--border-strong); }
 .composer-queue-preview { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
 .composer-queue-preview svg { width: 15px; height: 15px; flex: 0 0 15px; }
-.composer-queue-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.composer-queue-description { min-width: 0; }
+.composer-queue-text, .composer-queue-author { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-queue-text { color: var(--ink); }
+.composer-queue-author { font-size: 11px; }
 .composer-queue-status { font-size: 11px; white-space: nowrap; }
 .composer-queue-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
 .composer-queue .tool-button { min-height: 26px; }

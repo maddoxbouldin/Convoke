@@ -22,3 +22,21 @@
 }
 @keyframes dictate-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { :is(.dictation-button, .send-button)[aria-busy="true"]::after { animation: none; } }
+
+.window-dictation-status {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  min-width: 0;
+  max-width: min(24vw, 240px);
+  margin-inline-end: 8px;
+  gap: 5px;
+  color: var(--dim);
+  font-size: 11px;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.window-dictation-status[hidden] { display: none; }
+.window-dictation-status svg { width: 14px; height: 14px; flex: none; }
+.window-dictation-status[data-state="recording"] svg { color: var(--red); }
+.window-dictation-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

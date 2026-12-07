@@ -24,6 +24,7 @@ window.convokeAgentTabs = (() => {
   const finished = new Set(['completed', 'failed', 'cancelled', 'waiting_for_input']);
   const transcriptPageSize = window.convokeTranscriptPagination.pageSize;
   const drafts = new Map();
+  const dictationErrors = new Map();
   const tabElements = new Map();
   const conversations = new Map();
   const agentPanes = new Map();
@@ -609,6 +610,12 @@ window.convokeAgentTabs = (() => {
     input.scrollLeft = draft.scrollLeft;
   }
 
+  function saveDraft(record, draft) {
+    drafts.set(record.key, draft);
+    void window.convoke?.saveComposerDraft?.({ conversationId: record.conversationId, agentId: record.id, text: draft.text })
+      .catch(error => console.error('Convoke composer draft:', error));
+  }
+
   function createTranscript() {
     const section = make('section', 'agent-conversation');
     const transcript = make('div', 'agent-conversation-scroll');
@@ -668,8 +675,12 @@ window.convokeAgentTabs = (() => {
     const conversationId = chatKey;
     const key = JSON.stringify([conversationId, id]);
     writeDraft(input, drafts.get(key));
-    const record = { ...pane, id, key, input, description, modelText, speed, send, mic, showError,
+    const record = { ...pane, id, conversationId, key, input, description, modelText, speed, send, mic, showError,
       addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '', optimisticSteers: new Map() };
+    if (dictationErrors.has(key)) {
+      showPaneError(record, dictationErrors.get(key));
+      dictationErrors.delete(key);
+    }
     record.work = window.convokeConversationWork.create();
     record.queue = window.convokeFollowUpQueue.create({
       onResume: () => context.onResumeQueue(id),
@@ -689,12 +700,7 @@ window.convokeAgentTabs = (() => {
       onError: error => showPaneError(record, error),
     });
     input.addEventListener('input', () => {
-      if (!record.queueEdit) {
-        const draft = readDraft(input);
-        drafts.set(key, draft);
-        void window.convoke?.saveComposerDraft?.({ conversationId, agentId: id, text: draft.text })
-          .catch(error => console.error('Convoke composer draft:', error));
-      }
+      if (!record.queueEdit) saveDraft(record, readDraft(input));
       syncComposer(record);
     });
     form.addEventListener('submit', event => {
@@ -781,10 +787,29 @@ window.convokeAgentTabs = (() => {
   function enableDictation(record) {
     if (record.dictation || !window.convokeDictation) return;
     record.dictation = window.convokeDictation.attach({
+      key: () => record.key,
       input: record.input,
       button: record.mic,
-      onState: () => syncComposer(record),
-      onError: error => showPaneError(record, error),
+      onState(next) {
+        if (next === 'requesting') showPaneError(record, null);
+        syncComposer(record);
+      },
+      onError: (error, key) => {
+        const pane = agentPanes.get(record.id);
+        if (pane?.key === key) showPaneError(pane, error);
+        else if (error) dictationErrors.set(key, error);
+        else dictationErrors.delete(key);
+      },
+      onTranscript: (text, key) => {
+        const pane = agentPanes.get(record.id);
+        if (pane?.key === key) {
+          window.convokeDictation.insertTranscript(pane.input, text);
+          return;
+        }
+        const draft = drafts.get(key) ?? { text: '', start: 0, end: 0, scrollTop: 0, scrollLeft: 0 };
+        const { value, selectionStart } = window.convokeDictation.mergeTranscript(draft.text, draft.start, draft.end, text);
+        saveDraft(record, { ...draft, text: value, start: selectionStart, end: selectionStart, direction: 'none' });
+      },
     });
     record.mic.hidden = false;
   }
@@ -1064,7 +1089,7 @@ window.convokeAgentTabs = (() => {
     }
 
     const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
-      text, steers, openSource: context.openSource, formatMarkup: context.formatMarkup,
+      text, steers, openSource: context.openSource, makeChatLink: context.makeChatLink, formatMarkup: context.formatMarkup,
       formatAnswer: text => tab.recovered ? context.formatMarkup(text) : context.formatReplyMarkup(text,
         { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id }) });
     heading.before(...leadingSteers);
@@ -1245,6 +1270,7 @@ window.convokeAgentTabs = (() => {
         rows.push({ at: message.createdAt, model, messageId: message.id, draw: () => window.convokeMessageActions.user({
           message,
           key: JSON.stringify([chatKey, tab.id, message.id]),
+          makeChatLink: context.makeChatLink,
           onEdit: onEdit ? text => onEdit(tab.id, message.id, text) : null,
           onSelectVersion: onSelectVersion ? version => onSelectVersion(tab.id, message.id, version) : null,
         }) });
@@ -1444,6 +1470,8 @@ window.convokeAgentTabs = (() => {
     if (changedChat) {
       for (const record of agentPanes.values()) {
         if (record.queueEdit) cancelQueueEdit(record);
+        // The dictation result may arrive after this textarea and its current selection are gone.
+        if (record.dictation?.busy || drafts.has(record.key)) drafts.set(record.key, readDraft(record.input));
         disposeDictation(record);
         record.section.remove();
       }

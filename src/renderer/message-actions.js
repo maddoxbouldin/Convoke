@@ -253,12 +253,26 @@ window.convokeMessageActions = (() => {
     return group;
   }
 
-  function messageLine(message, { onEdit, onSelectVersion, deliveryStatus } = {}, form = null) {
+  function crossChatSender(participant) {
+    return participant?.id === 'convoke-agent' ? participant.name || 'another Convoke chat' : '';
+  }
+
+  function messageLine(message, { onEdit, onSelectVersion, deliveryStatus, makeChatLink } = {}, form = null) {
     const line = node('div', 'user-message-line user-message-layout');
     const bubble = form ?? node('div', 'user-bubble', message.text);
     if (message.attachments?.length) bubble.prepend(window.convokeAttachments.gallery(message.attachments));
     const content = node('div', 'user-message-content');
-    if (message.participant?.name) content.append(node('span', 'room-message-author', message.participant.name));
+    const sender = crossChatSender(message.participant);
+    if (sender) {
+      const { conversationId, agentId, runId } = message.participant;
+      const caption = 'From ' + sender;
+      const author = makeChatLink?.({ id: conversationId, agentId, runId }, caption, 'Open source chat') ??
+        node('span', '', caption);
+      author.classList.add('room-message-author', 'cross-chat-author');
+      content.append(author);
+    } else if (message.participant?.name) {
+      content.append(node('span', 'room-message-author', message.participant.name));
+    }
     content.append(bubble);
     const controls = node('div', 'user-message-controls');
     const status = node('p', 'message-action-error');
@@ -317,7 +331,7 @@ window.convokeMessageActions = (() => {
     error.hidden = true;
     tools.append(cancel, send);
     form.append(input, error, tools);
-    const line = messageLine(message, { onEdit: () => input.focus({ preventScroll: true }) }, form);
+    const line = messageLine(message, { makeChatLink: actions.makeChatLink, onEdit: () => input.focus({ preventScroll: true }) }, form);
     const editor = { key, line, input, message, article, actions, pending: false };
     editors.set(key, editor);
     article.replaceChildren(line);
@@ -377,17 +391,18 @@ window.convokeMessageActions = (() => {
     });
   }
 
-  function user({ message, key, onEdit, onSelectVersion, deliveryStatus }) {
+  function user({ message, key, onEdit, onSelectVersion, deliveryStatus, makeChatLink }) {
     const article = node('article', 'message user');
-    article.setAttribute('aria-label', 'Your message');
+    const sender = crossChatSender(message.participant);
+    article.setAttribute('aria-label', sender ? 'Message from ' + sender : 'Your message');
     if (message.id) article.dataset.messageId = message.id;
     if (message.runId) article.dataset.runId = message.runId;
     const editor = editors.get(key);
-    const actions = { onEdit, onSelectVersion, deliveryStatus };
+    const actions = { onEdit, onSelectVersion, deliveryStatus, makeChatLink };
     if (editor && onEdit) reuseEditor(article, message, actions, editor);
     else article.append(messageLine(message, { ...actions, onEdit: onEdit ? () => editMessage(article, message, key, actions) : null }));
     return article;
   }
 
-  return { assistant, user, timestamp, confirmFork };
+  return { assistant, user, timestamp, confirmFork, crossChatSender };
 })();

@@ -28,6 +28,7 @@ let openChatContext = null;
 let sending = false;
 let transcribingToSend = false;
 let dictation;
+let activeDictation;
 let leadSlash;
 let leadHistory;
 let projectPending = false;
@@ -58,8 +59,11 @@ const projectChatPageSize = 5;
 const projectChatLimits = new Map();
 const collapsedChatWorkers = new Set();
 const promptDrafts = new Map();
+const promptSelections = new Map();
+const dictationErrors = new Map();
 let leadAttachments;
 const leadAttachmentKey = (id = state.activeConversationId) => JSON.stringify([id ?? null, 'main']);
+const leadDictationKey = () => JSON.stringify([state.activeConversationId ?? null, null]);
 const snapshotSignatures = {};
 const speedMenus = new WeakMap();
 let activeSpeedMenu;
@@ -290,7 +294,6 @@ function showSettings(open) {
   closeMenu();
   activeSpeedMenu?.close();
   closeChatContext();
-  if (open) dictation?.cancel();
   app.classList.toggle('showing-settings', open);
   byId('open-settings').setAttribute('aria-pressed', String(open));
   if (open) {
@@ -343,20 +346,29 @@ function acceptState(snapshot, sequence = null) {
   };
   if (snapshot.activeConversationId !== previous && leadQueueEdit) report(cancelLeadQueueEdit(false));
   state = { ...snapshot, ...fields };
+  if (activeDictation) {
+    const [ownerId] = JSON.parse(activeDictation.key);
+    if (ownerId && !state.conversations.some(chat => chat.id === ownerId)) {
+      window.convokeDictation.cancel(activeDictation.key);
+    }
+  }
   started = true;
   if (draftProject && !state.projects.some(project => project.id === draftProject)) draftProject = null;
   if (state.activeConversationId !== previous) {
     leadFollowUpReason = undefined;
     activeSpeedMenu?.close();
     if (currentMenu === 'model') closeMenu();
-    dictation?.cancel();
     leadHistory?.restore();
     leadSlash?.reset();
     promptDrafts.set(previous ?? null, prompt.value);
-    prompt.value = promptDrafts.get(state.activeConversationId ?? null) ?? '';
-    adjustPrompt();
+    promptSelections.set(previous ?? null, [prompt.selectionStart, prompt.selectionEnd, prompt.selectionDirection]);
+    const id = state.activeConversationId ?? null;
+    prompt.value = promptDrafts.get(id) ?? '';
+    prompt.setSelectionRange(...(promptSelections.get(id) ?? [prompt.value.length, prompt.value.length]));
+    dictation?.refresh();
     closeChatContext();
-    showError('');
+    showError(dictationErrors.get(id) ?? '');
+    dictationErrors.delete(id);
   }
   render();
   return true;
@@ -842,12 +854,18 @@ function renderModelMenu(opening = false) {
   window.convokePickers.render(modelMenu, leadModelMenuOptions(), { opening });
 }
 
+function chatDisplayTitle(chat) {
+  if (optimisticLeadMessage?.title && optimisticLeadMessage.chatId === (chat?.id ?? null) &&
+      window.convokeChatTitle.titleIsUnset(chat)) return optimisticLeadMessage.title;
+  return chat?.title || 'New chat';
+}
+
 function renderBreadcrumbs() {
   const contents = [];
   const project = currentProject();
   const chat = currentConversation();
   if (project) contents.push(element('span', 'crumb-project', project.name), icon('chevron-right'));
-  const title = chat?.title || 'New chat';
+  const title = chatDisplayTitle(chat);
   const current = element('span', 'current-title', title);
   current.title = title;
   contents.push(current);
@@ -1092,7 +1110,7 @@ function makeChatRow(chat, agents = []) {
   const row = element('div', 'sidebar-row');
   row.draggable = true;
   row.dataset.chatId = chat.id;
-  const title = chat.title || 'New chat';
+  const title = chatDisplayTitle(chat);
   const workers = agents.length ? element('div', 'sidebar-agent-chats') : null;
   const button = makeButton(title, 'row-main', null, () => {
     if (workers && state.activeConversationId === chat.id && window.convokeAgentTabs.selectedAgent(chat.id) === 'main' &&
@@ -1562,7 +1580,6 @@ function restoreLeadDraft(edit, focus) {
 async function beginLeadQueueEdit(message) {
   const chat = currentConversation();
   if (!chat || chat.archived || leadQueueEdit || sending || transcribingToSend || leadAttachments?.busy) return;
-  dictation.cancel();
   leadHistory.reset();
   leadSlash.dismiss();
   const edit = leadQueueEdit = {
@@ -1645,8 +1662,8 @@ async function sendMessage(followUpMode = followUpBehavior) {
     adjustPrompt();
     try {
       await dictation.finish();
-    } catch (error) {
-      if (error?.name !== 'AbortError') showError(errorMessage(error));
+    } catch {
+      // Dictation reports errors to the chat that owns the recording.
       return;
     } finally {
       transcribingToSend = false;
@@ -1684,7 +1701,10 @@ async function sendMessage(followUpMode = followUpBehavior) {
       adjustPrompt();
     }
     if (!running) {
-      optimisticLeadMessage = { chatId: draftKey, message: { id: clientMessageId, text, attachments } };
+      const title = window.convokeChatTitle.titleIsUnset(currentConversation()) ?
+        window.convokeChatTitle.firstMessageTitle(text, attachments) : '';
+      optimisticLeadMessage = { chatId: draftKey, title, message: { id: clientMessageId, text, attachments } };
+      if (title) renderChatNavigation(currentConversation(), currentProject());
       paintLeadFollowUps();
     } else if (followUpMode === 'steer') {
       optimisticLeadSteers.set(clientMessageId, {
@@ -1711,7 +1731,11 @@ async function sendMessage(followUpMode = followUpBehavior) {
     showError(errorMessage(error));
   } finally {
     if (clientMessageId) {
-      if (optimisticLeadMessage?.message.id === clientMessageId) optimisticLeadMessage = undefined;
+      if (optimisticLeadMessage?.message.id === clientMessageId) {
+        const { title } = optimisticLeadMessage;
+        optimisticLeadMessage = undefined;
+        if (title) renderChatNavigation(currentConversation(), currentProject());
+      }
       optimisticLeadSteers.delete(clientMessageId);
       if ((state.activeConversationId ?? null) === draftKey) paintLeadFollowUps();
     }
@@ -1804,11 +1828,12 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   if (run?.status === 'running') {
     row.append(window.convokeConversationWork.renderLive({ run, agentId }));
   } else if (run) {
-    const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text, steers }, { openSource: viewExternal, formatMarkup });
+    const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text, steers },
+      { openSource: viewExternal, makeChatLink, formatMarkup });
     if (worked) row.append(worked);
   }
   const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
-    text, steers, openSource: viewExternal, formatMarkup, allAgentChanges: true,
+    text, steers, openSource: viewExternal, makeChatLink, formatMarkup, allAgentChanges: true,
     formatAnswer: run?.status === 'running' ? formatMarkup : text => formatReplyMarkup(text,
       { id: chatId, runId: run?.id, agentId, messageId: message?.id }) });
   heading.before(...leadingSteers);
@@ -1862,6 +1887,7 @@ function modelDivider(previous, next) {
 const transcriptPageSize = window.convokeTranscriptPagination.pageSize;
 let transcriptRows = new Map();
 let transcriptHistory;
+let transcriptInput;
 const historyPager = window.convokeTranscriptPagination.create(transcript, () => Boolean(transcriptHistory?.start), (count, deadline) => {
   const history = transcriptHistory;
   return prependTranscriptRows(history, Math.max(0, history.start - count), deadline);
@@ -1904,14 +1930,21 @@ function renderTranscriptThrough({ messageId, runId }) {
 }
 
 function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
+  const chatId = chat?.id ?? '';
+  const historyError = codexHistoryReads.get(chatId)?.error;
+  const catalog = state.providerRevision ?? state.providers;
+  const pendingSteers = JSON.stringify([...pending]);
+  if (transcriptInput && transcriptInput.chat === chat && transcriptInput.catalog === catalog &&
+      transcriptInput.historyError === historyError && transcriptInput.optimistic === optimistic &&
+      transcriptInput.pendingSteers === pendingSteers) return;
+  transcriptInput = { chat, catalog, historyError, optimistic, pendingSteers };
   const previousHistory = transcriptHistory;
   transcriptHistory = undefined;
   const target = byId('conversation-inner');
-  const chatId = chat?.id ?? '';
   const hasHistoryStatus = target.hasAttribute('data-codex-history-status');
   if (hasPendingCodexHistory(chat)) {
     historyPager.cancel();
-    const error = codexHistoryReads.get(chatId)?.error;
+    const error = historyError;
     const status = error ? 'error' : 'loading';
     if (target.dataset.chatId === chatId && target.dataset.codexHistoryStatus === status) return;
     transcriptRows.clear();
@@ -2009,6 +2042,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
       addRow('user/' + key, message, () => window.convokeMessageActions.user({
         message,
         key: [chatId, 'main', message.id].join('/'),
+        makeChatLink,
         onEdit: text => mutate('editMessage', { id: chatId, messageId: message.id, text }),
         onSelectVersion: version => mutate('selectMessageVersion', { id: chatId, messageId: message.id, version }),
       }), message.id);
@@ -2110,6 +2144,32 @@ async function jumpFromLibrary({ id, agentId, messageId, runId, eventType }) {
   });
 }
 
+function makeChatLink(target, text, title) {
+  const exists = () => Boolean(target.id && state.conversations.some(chat => chat.id === target.id));
+  if (!exists()) return null;
+  const link = makeButton(text, 'chat-reference-link', null, () => {
+    if (exists()) report(jumpFromLibrary({ ...target, agentId: target.agentId === 'lead' ? undefined : target.agentId }));
+    else {
+      link.disabled = true;
+      link.title = 'Chat unavailable';
+    }
+  });
+  link.title = title;
+  return link;
+}
+
+function renderChatNavigation(chat, project) {
+  renderOnce('breadcrumbs', [chat?.id, chatDisplayTitle(chat), chat?.archived, project?.id, project?.name], renderBreadcrumbs);
+  const sidebarChats = state.conversations.filter(item => !item.archived);
+  const agentsByChat = showSidebarAgents ? new Map(sidebarChats.map(item => [item.id, sidebarAgents(item)])) : null;
+  renderOnce('sidebar', [state.projects, sidebarChats.map(item => [item.id, chatDisplayTitle(item), item.projectId,
+    item.updatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]),
+    [...projectExpansion], [...projectChatLimits]], () => {
+    renderSidebar(agentsByChat);
+    syncSidebarSelection(chat?.id, window.convokeAgentTabs.selectedAgent(chat?.id));
+  });
+}
+
 function render() {
   if (bootstrapping) return;
   const chat = currentConversation();
@@ -2133,16 +2193,8 @@ function render() {
     },
     onJump: jumpFromLibrary,
   });
-  renderOnce('breadcrumbs', [chat?.id, chat?.title, chat?.archived, project?.id, project?.name], renderBreadcrumbs);
+  renderChatNavigation(chat, project);
   renderNotifications();
-  const sidebarChats = state.conversations.filter(item => !item.archived);
-  const agentsByChat = showSidebarAgents ? new Map(sidebarChats.map(item => [item.id, sidebarAgents(item)])) : null;
-  renderOnce('sidebar', [state.projects, sidebarChats.map(item => [item.id, item.title, item.projectId,
-    item.updatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]),
-    [...projectExpansion], [...projectChatLimits]], () => {
-    renderSidebar(agentsByChat);
-    syncSidebarSelection(chat?.id, window.convokeAgentTabs.selectedAgent(chat?.id));
-  });
   window.convokeUsage.render(state);
   window.convokeSettings.refresh?.();
   window.convokeProviderConnections.render(state, acceptState);
@@ -2159,7 +2211,8 @@ function render() {
     Boolean(running), chat?.archived, chat?.runs?.at(-1)?.status, followUpBehavior], renderComposer);
   paintLeadFollowUps(chat);
   window.convokeAgentTabs.render({
-    state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider, openSource: viewExternal,
+    state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider,
+    openSource: viewExternal, makeChatLink,
     readCodexWorker: api.readCodexWorker && (workerId => api.readCodexWorker({ id: chat?.id, workerId })),
     onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft) => mutate('sendAgentMessage',
       { id: chat?.id, agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft }),
@@ -2181,7 +2234,6 @@ function render() {
     onMainVisibility: visible => {
       if (visible) return;
       if (leadQueueEdit) report(cancelLeadQueueEdit(false));
-      dictation?.cancel();
       leadSlash?.reset();
     },
     onSelection: syncSidebarSelection,
@@ -2309,13 +2361,13 @@ leadSlash = window.convokeSlashCommands.attach({
   onOpen: () => { closeMenu(); closeChatContext(); },
   onError: error => showError(errorMessage(error)),
 });
+function saveLeadDraft(conversationId, text) {
+  promptDrafts.set(conversationId, text);
+  void api?.saveComposerDraft?.({ conversationId, text }).catch(error => console.error('Convoke composer draft:', error));
+}
+
 prompt.addEventListener('input', () => {
-  if (!leadQueueEdit) {
-    const conversationId = state.activeConversationId ?? null;
-    const text = prompt.value;
-    promptDrafts.set(conversationId, text);
-    void api?.saveComposerDraft?.({ conversationId, text }).catch(error => console.error('Convoke composer draft:', error));
-  }
+  if (!leadQueueEdit) saveLeadDraft(state.activeConversationId ?? null, prompt.value);
   adjustPrompt();
 });
 leadAttachments = window.convokeAttachments.attach({
@@ -2409,10 +2461,67 @@ document.addEventListener('visibilitychange', () => {
 byId('sidebar').querySelector('.sidebar-scroll').addEventListener('scroll', closeChatContext);
 
 dictation = window.convokeDictation.attach({
-  input: prompt, button: byId('dictate'), onState: adjustPrompt,
-  onError: error => showError(errorMessage(error)),
+  key: leadDictationKey, input: prompt, button: byId('dictate'),
+  onState(next) {
+    if (next === 'requesting') showError('');
+    adjustPrompt();
+  },
+  onTranscript(text, key) {
+    const [id] = JSON.parse(key);
+    if (key === leadDictationKey()) {
+      if (!leadQueueEdit) return window.convokeDictation.insertTranscript(prompt, text);
+      const edit = leadQueueEdit;
+      const result = window.convokeDictation.mergeTranscript(edit.draft, ...edit.selection.slice(0, 2), text);
+      edit.draft = result.value;
+      edit.selection = [result.selectionStart, result.selectionStart, 'none'];
+      saveLeadDraft(id, result.value);
+      return;
+    }
+    if (id && !state.conversations.some(chat => chat.id === id)) return;
+    const value = promptDrafts.get(id) ?? '';
+    const [start, end] = promptSelections.get(id) ?? [value.length, value.length];
+    const result = window.convokeDictation.mergeTranscript(value, start, end, text);
+    promptSelections.set(id, [result.selectionStart, result.selectionStart, 'none']);
+    saveLeadDraft(id, result.value);
+  },
+  onError(error, key) {
+    const message = errorMessage(error);
+    if (key === leadDictationKey()) showError(message);
+    else dictationErrors.set(JSON.parse(key)[0], message);
+  },
 });
-window.addEventListener('beforeunload', () => dictation.dispose());
+const dictationStatus = byId('window-dictation-status');
+const dictationStop = byId('window-dictation-stop');
+dictationStop.addEventListener('click', () => {
+  if (!activeDictation) return;
+  if (activeDictation.state === 'requesting') window.convokeDictation.cancel(activeDictation.key);
+  else void window.convokeDictation.finish(activeDictation.key).catch(() => {});
+});
+const stopObservingDictation = window.convokeDictation.subscribe(active => {
+  activeDictation = active;
+  dictationStatus.hidden = !active;
+  if (!active) return;
+  const [id, agentId] = JSON.parse(active.key);
+  const chat = state.conversations.find(item => item.id === id);
+  const agent = agentId && (chat?.agentChats?.find(item => item.id === agentId) ??
+    chat?.settings?.workers?.find(item => item.id === agentId));
+  const name = agent?.label ?? chat?.title ?? 'New chat';
+  const label = active.state === 'transcribing' ? 'Transcribing in ' :
+    active.state === 'requesting' ? 'Starting dictation in ' : 'Dictating in ';
+  const text = label + name;
+  const caption = dictationStatus.querySelector('span');
+  if (caption.textContent !== text) caption.textContent = text;
+  dictationStatus.title = text;
+  dictationStatus.dataset.state = active.state;
+  dictationStop.hidden = active.state === 'transcribing';
+  const stopLabel = (active.state === 'requesting' ? 'Cancel dictation in ' : 'Stop dictation in ') + name;
+  dictationStop.title = stopLabel;
+  dictationStop.setAttribute('aria-label', stopLabel);
+});
+window.addEventListener('beforeunload', () => {
+  stopObservingDictation();
+  dictation.dispose();
+});
 
 const sidebarResize = window.convokeSidebarResize(app, byId('sidebar-resize'));
 setSidebar(sidebarExpanded);

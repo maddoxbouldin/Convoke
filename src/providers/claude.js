@@ -17,6 +17,7 @@ const { commandAvailable, commandTool, runCommand } = require('./command');
 const { questionToolName } = require('../user-question');
 const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
+const { isConversationTool } = require('./conversation-tools');
 const { workerLaunchToolName } = require('./worker-launch-tool');
 
 const transportArgs = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -206,7 +207,7 @@ async function commandMessage(message, options) {
     case 'tools/list': {
       const available = [...(commandAvailable(options) ? [commandTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
-        ...((name === questionToolName || name === workerLaunchToolName || isPeerMessagingTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
+        ...((name === questionToolName || name === workerLaunchToolName || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
           { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
     }

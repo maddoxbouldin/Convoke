@@ -14,6 +14,12 @@
     transcribing: 'Finishing transcription…',
   };
   let standbyGraph;
+  let active;
+  let queued;
+  let microphoneOpening;
+  const views = new Set();
+  const listeners = new Set();
+  let status = null;
 
   function captureSupported() {
     return navigator.mediaDevices?.getUserMedia && window.AudioContext && window.AudioWorkletNode;
@@ -134,26 +140,268 @@
     return previous + ' ' + next;
   }
 
+  function formatTranscript(value, start, end, text) {
+    const before = value[start - 1];
+    const after = value[end];
+    const leadingSpace = before && !/[\s(\[{“‘]/.test(before) ? ' ' : '';
+    const trailingSpace = after && !/[\s.,!?;:…)\]}”’]/.test(after) ? ' ' : '';
+    return leadingSpace + text + trailingSpace;
+  }
+
+  function mergeTranscript(value, start, end, text) {
+    if (!text) return { value, selectionStart: start };
+    const insertion = formatTranscript(value, start, end, text);
+    return { value: value.slice(0, start) + insertion + value.slice(end), selectionStart: start + insertion.length };
+  }
+
   function insertTranscript(input, text) {
     if (!text) return;
     // The textarea keeps its selection after blur. Read it at completion so edits made during capture are preserved.
     const start = input.selectionStart;
     const end = input.selectionEnd;
-    const before = input.value[start - 1];
-    const after = input.value[end];
-    const leadingSpace = before && !/[\s(\[{“‘]/.test(before) ? ' ' : '';
-    const trailingSpace = after && !/[\s.,!?;:…)\]}”’]/.test(after) ? ' ' : '';
-    input.setRangeText(leadingSpace + text + trailingSpace, start, end, 'end');
+    input.setRangeText(formatTranscript(input.value, start, end, text), start, end, 'end');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
-  function attach({ input, button, icon, onState = () => {}, onError = () => {},
+  function sessionFor(key) {
+    if (active && active.key === key) return active;
+    if (queued && queued.key === key) return queued;
+  }
+
+  function refreshViews(key) {
+    for (const view of views) {
+      if (view.getKey() === key) view.refresh();
+    }
+    const session = active ?? queued;
+    if (status?.key === session?.key && status?.state === session?.state) return;
+    status = session ? { key: session.key, state: session.state } : null;
+    for (const listener of listeners) listener(status);
+  }
+
+  function subscribe(listener) {
+    listeners.add(listener);
+    listener(status);
+    return () => listeners.delete(listener);
+  }
+
+  function setState(session, state) {
+    session.state = state;
+    refreshViews(session.key);
+  }
+
+  function disconnectCapture(session) {
+    session.source?.disconnect();
+    session.source = null;
+    session.capture?.disconnect();
+    session.capture?.port.close();
+    session.capture = null;
+    session.flush?.();
+  }
+
+  function releaseAudio(session) {
+    disconnectCapture(session);
+    stopTracks(session.stream);
+    session.stream = null;
+    if (session.context) void session.context.close().catch(() => {});
+    session.context = null;
+  }
+
+  async function finishAudio(session) {
+    disconnectCapture(session);
+    const context = session.context;
+    // Let the silent graph release its capture source before stopping the track.
+    let timeout;
+    try {
+      await Promise.race([context.suspend(), new Promise(resolve => { timeout = setTimeout(resolve, 100); })]);
+    } finally { clearTimeout(timeout); }
+    check(session);
+    if (!standbyGraph && context.state === 'suspended') {
+      standbyGraph = { context, ready: Promise.resolve() };
+      session.context = null;
+    }
+    releaseAudio(session);
+  }
+
+  function end(session, error) {
+    if (active !== session) return session.failure ?? error;
+    active = null;
+    releaseAudio(session);
+    const requestId = session.requestId;
+    if (requestId) void Promise.resolve().then(() => session.cancelAudio({ requestId })).catch(() => {});
+    refreshViews(session.key);
+    if (error && error.name !== 'AbortError') {
+      session.failure = session.text ?
+        new Error('Part of your dictation was saved in your draft. The remaining audio could not be transcribed.', { cause: error }) : error;
+      if (session.text) session.onTranscript(session.text, session.key);
+      session.onError(session.failure, session.key);
+    }
+    return session.failure ?? error;
+  }
+
+  function aborted() {
+    return new DOMException('Dictation was cancelled.', 'AbortError');
+  }
+
+  function check(session) {
+    if (active !== session) throw aborted();
+  }
+
+  function openMicrophone(session) {
+    // A cancelled getUserMedia call can still produce a stream. Let it settle before opening another one.
+    const opening = Promise.resolve(microphoneOpening).catch(() => {}).then(async () => {
+      check(session);
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (error) { throw microphoneError(error); }
+      if (session !== active) stopTracks(stream);
+      check(session);
+      session.stream = stream;
+      return stream;
+    });
+    microphoneOpening = opening;
+    const clearOpening = () => {
+      if (microphoneOpening === opening) microphoneOpening = undefined;
+    };
+    void opening.then(clearOpening, clearOpening);
+    return opening;
+  }
+
+  async function capture(session) {
+    if (!captureSupported()) {
+      throw new Error('Microphone recording is unavailable in this window.');
+    }
+    await paintDictationStatus();
+    check(session);
+    void Promise.resolve().then(session.prepare).catch(error => session.interrupt(error));
+    // Opening the Windows audio engine can block the renderer even from an idle callback.
+    const { context, ready } = standbyGraph ?? createAudioGraph();
+    standbyGraph = undefined;
+    session.context = context;
+    const [stream] = await Promise.all([openMicrophone(session), ready]);
+    check(session);
+    const tracks = stream.getAudioTracks();
+    if (!tracks.some(track => track.readyState === 'live')) throw new Error('The microphone did not become available.');
+    for (const track of tracks) track.addEventListener('ended', () => {
+      if (session === active && !session.finishing) void finish(session).catch(() => {});
+    }, { once: true });
+    const captureNode = new AudioWorkletNode(context, 'convoke-dictation', { channelCount: 1, channelCountMode: 'explicit' });
+    captureNode.onprocessorerror = () => session.interrupt(new Error('The microphone recording was interrupted.'));
+    captureNode.port.onmessage = ({ data }) => {
+      if (data === null) return session.flush?.();
+      if (session !== active || session.samples >= recordingLimit) return;
+      const samples = data.subarray(0, recordingLimit - session.samples);
+      session.samples += samples.length;
+      session.segments.add(samples);
+      if (session.samples >= recordingLimit) void finish(session).catch(() => {});
+    };
+    session.capture = captureNode;
+    session.source = context.createMediaStreamSource(stream);
+    session.source.connect(captureNode).connect(context.destination);
+    await context.resume();
+    check(session);
+    if (!session.finishing) setState(session, 'recording');
+  }
+
+  function queueChunk(session, wav, overlapped) {
+    session.processing = session.processing.then(async () => {
+      check(session);
+      const requestId = session.requestId = crypto.randomUUID();
+      try {
+        const result = await session.transcribe({ wav, requestId });
+        check(session);
+        session.text = joinTranscript(session.text, typeof result?.text === 'string' ? result.text : '', overlapped);
+      } finally { session.requestId = null; }
+    });
+    void session.processing.catch(error => session.interrupt(error));
+  }
+
+  function start(session) {
+    session.segments = createSegments((wav, overlap) => queueChunk(session, wav, overlap));
+    session.interruption = new Promise((_, reject) => { session.interrupt = reject; });
+    active = session;
+    session.interruption.catch(error => end(session, error));
+    session.ready = Promise.race([capture(session), session.interruption]);
+    session.ready.catch(error => end(session, error));
+    refreshViews(session.key);
+    return session.ready;
+  }
+
+  async function collect(session) {
+    await session.ready;
+    check(session);
+    const flushed = new Promise(resolve => {
+      const timer = setTimeout(() => session.flush(), 750);
+      session.flush = () => { clearTimeout(timer); session.flush = null; resolve(); };
+      session.capture.port.postMessage('flush');
+    });
+    await Promise.all([flushed, paintDictationStatus()]);
+    check(session);
+    session.segments.finish();
+    await Promise.all([finishAudio(session), session.processing]);
+    check(session);
+    if (!session.text) throw new Error('No speech was recognized. Try again.');
+    session.onTranscript(session.text, session.key);
+    return session.text;
+  }
+
+  function finish(session) {
+    if (!session) return Promise.resolve('');
+    if (queued === session) return session.ready.then(() => active === session ? finish(session) : '');
+    if (!session.finishing) {
+      session.finishing = Promise.race([collect(session), session.interruption]).then(text => {
+        end(session);
+        return text;
+      }, error => { throw end(session, error); });
+      setState(session, 'transcribing');
+    }
+    return session.finishing;
+  }
+
+  function finishKey(key) {
+    return finish(sessionFor(key));
+  }
+
+  function cancel(key) {
+    const session = sessionFor(key);
+    if (!session) return;
+    if (queued === session) {
+      queued = null;
+      session.skipStart();
+      refreshViews(key);
+    } else {
+      session.interrupt(aborted());
+      end(session);
+    }
+  }
+
+  function request(key, handlers) {
+    const session = { key, ...handlers, state: 'requesting', samples: 0, text: '', processing: Promise.resolve() };
+    if (queued) cancel(queued.key);
+    if (!active) return start(session);
+    // Keep the original draft owner through transcription before letting a different composer open the mic.
+    const pending = Promise.withResolvers();
+    session.ready = pending.promise;
+    session.skipStart = pending.resolve;
+    queued = session;
+    void finish(active).catch(() => {}).then(() => {
+      if (queued !== session) return;
+      queued = null;
+      pending.resolve(start(session));
+    });
+    refreshViews(key);
+    return session.ready;
+  }
+
+  function attach({ key = Symbol('dictation composer'), input, button, icon,
+    onState = () => {}, onError = () => {}, onTranscript = text => insertTranscript(input, text),
     prepare = () => window.convoke.prepareDictation?.(),
     transcribe = payload => window.convoke.transcribeAudio(payload),
     cancelAudio = payload => window.convoke.cancelDictationAudio?.(payload) }) {
-    let current = null;
-    let state = 'idle';
+    const getKey = typeof key === 'function' ? key : () => key;
+    const getState = () => sessionFor(getKey())?.state ?? 'idle';
     let disposed = false;
+    let paintedState;
     const ns = 'http://www.w3.org/2000/svg';
     const svg = icon?.localName === 'svg' ? icon : document.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
@@ -162,8 +410,10 @@
     button.type = 'button';
     button.classList.add('dictation-button');
 
-    function setState(next) {
-      state = next;
+    function refresh() {
+      const next = getState();
+      if (disposed || paintedState === next) return;
+      paintedState = next;
       button.dataset.dictationState = next;
       button.title = labels[next];
       button.setAttribute('aria-label', labels[next]);
@@ -175,193 +425,45 @@
       onState(next);
     }
 
-    function disconnectCapture(session) {
-      session.source?.disconnect();
-      session.source = null;
-      session.capture?.disconnect();
-      session.capture?.port.close();
-      session.capture = null;
-      session.flush?.();
-    }
-
-    function releaseAudio(session) {
-      disconnectCapture(session);
-      stopTracks(session.stream);
-      session.stream = null;
-      if (session.context) void session.context.close().catch(() => {});
-      session.context = null;
-    }
-
-    async function finishAudio(session) {
-      disconnectCapture(session);
-      const context = session.context;
-      // Let the silent graph release its capture source before stopping the track.
-      let timeout;
-      try {
-        await Promise.race([context.suspend(), new Promise(resolve => { timeout = setTimeout(resolve, 100); })]);
-      } finally { clearTimeout(timeout); }
-      check(session);
-      if (!standbyGraph && context.state === 'suspended') {
-        standbyGraph = { context, ready: Promise.resolve() };
-        session.context = null;
-      }
-      releaseAudio(session);
-    }
-
-    function end(session, error) {
-      if (current !== session) return session.failure ?? error;
-      current = null;
-      releaseAudio(session);
-      if (session.requestId) void Promise.resolve(cancelAudio({ requestId: session.requestId })).catch(() => {});
-      setState('idle');
-      if (error && error.name !== 'AbortError') {
-        session.failure = session.text ? new Error(error.message + ' The recognized text was kept in your draft.', { cause: error }) : error;
-        insertTranscript(input, session.text);
-        onError(session.failure);
-      }
-      return session.failure ?? error;
-    }
-
-    function check(session) {
-      if (current !== session) throw new DOMException('Dictation was cancelled.', 'AbortError');
-    }
-
-    async function capture(session) {
-      if (!captureSupported()) {
-        throw new Error('Microphone recording is unavailable in this window.');
-      }
-      await paintDictationStatus();
-      check(session);
-      void Promise.resolve().then(prepare).catch(error => session.interrupt(error));
-      // Opening the Windows audio engine can block the renderer even from an idle callback.
-      const { context, ready } = standbyGraph ?? createAudioGraph();
-      standbyGraph = undefined;
-      session.context = context;
-      const microphone = Promise.resolve().then(() => navigator.mediaDevices.getUserMedia({ audio: true, video: false })).then(stream => {
-        if (session !== current) stopTracks(stream);
-        check(session);
-        session.stream = stream;
-        return stream;
-      }, error => { throw microphoneError(error); });
-      const [stream] = await Promise.all([microphone, ready]);
-      check(session);
-      const tracks = stream.getAudioTracks();
-      if (!tracks.some(track => track.readyState === 'live')) throw new Error('The microphone did not become available.');
-      for (const track of tracks) track.addEventListener('ended', () => {
-        if (session === current && !session.finishing) void finish().catch(() => {});
-      }, { once: true });
-      const captureNode = new AudioWorkletNode(context, 'convoke-dictation', { channelCount: 1, channelCountMode: 'explicit' });
-      captureNode.onprocessorerror = () => session.interrupt(new Error('The microphone recording was interrupted.'));
-      captureNode.port.onmessage = ({ data }) => {
-        if (data === null) return session.flush?.();
-        if (session !== current || session.samples >= recordingLimit) return;
-        const samples = data.subarray(0, recordingLimit - session.samples);
-        session.samples += samples.length;
-        session.segments.add(samples);
-        if (session.samples >= recordingLimit) void finish().catch(() => {});
-      };
-      session.capture = captureNode;
-      session.source = context.createMediaStreamSource(stream);
-      session.source.connect(captureNode).connect(context.destination);
-      await context.resume();
-      check(session);
-      setState('recording');
-    }
-
-    function queueChunk(session, wav, overlapped) {
-      session.processing = session.processing.then(async () => {
-        check(session);
-        const requestId = session.requestId = crypto.randomUUID();
-        try {
-          const result = await transcribe({ wav, requestId });
-          check(session);
-          session.text = joinTranscript(session.text, typeof result?.text === 'string' ? result.text : '', overlapped);
-        } finally { session.requestId = null; }
-      });
-      void session.processing.catch(error => session.interrupt(error));
-    }
-
-    function start() {
-      const session = { samples: 0, text: '', processing: Promise.resolve() };
-      session.segments = createSegments((wav, overlap) => queueChunk(session, wav, overlap));
-      session.interruption = new Promise((_, reject) => { session.interrupt = reject; });
-      current = session;
-      setState('requesting');
-      session.interruption.catch(error => end(session, error));
-      session.ready = Promise.race([capture(session), session.interruption]);
-      session.ready.catch(error => end(session, error));
-      return session.ready;
-    }
-
-    async function collect(session) {
-      await session.ready;
-      check(session);
-      if (state !== 'transcribing') setState('transcribing');
-      const flushed = new Promise(resolve => {
-        const timer = setTimeout(() => session.flush(), 750);
-        session.flush = () => { clearTimeout(timer); session.flush = null; resolve(); };
-        session.capture.port.postMessage('flush');
-      });
-      await Promise.all([flushed, paintDictationStatus()]);
-      check(session);
-      session.segments.finish();
-      await Promise.all([finishAudio(session), session.processing]);
-      check(session);
-      if (!session.text) throw new Error('No speech was recognized. Try again.');
-      insertTranscript(input, session.text);
-      return session.text;
-    }
-
-    function finish() {
-      const session = current;
-      if (!session) return Promise.resolve('');
-      if (!session.finishing) {
-        if (state === 'recording') setState('transcribing');
-        session.finishing = Promise.race([collect(session), session.interruption]).then(text => {
-          end(session);
-          return text;
-        }, error => { throw end(session, error); });
-      }
-      return session.finishing;
-    }
-
-    function cancel() {
-      if (!current) return;
-      const session = current;
-      session.interrupt(new DOMException('Dictation was cancelled.', 'AbortError'));
-      end(session);
-    }
-
     function toggle() {
       if (disposed) return Promise.resolve();
-      if (state === 'requesting') {
-        cancel();
+      const owner = getKey();
+      const session = sessionFor(owner);
+      if (!session) return request(owner, { onTranscript, onError, prepare, transcribe, cancelAudio });
+      if (session.state === 'requesting') {
+        cancel(owner);
         return Promise.resolve();
       }
-      return state === 'idle' ? start() : finish();
+      return finish(session);
     }
 
     const click = () => toggle().catch(() => {});
+    const view = { getKey, refresh };
+    views.add(view);
     button.addEventListener('click', click);
-    window.addEventListener('pagehide', cancel);
-    setState('idle');
+    refresh();
     return {
-      get busy() { return state !== 'idle'; },
-      get recording() { return state === 'recording'; },
-      get state() { return state; },
-      finish, toggle, cancel,
+      get busy() { return getState() !== 'idle'; },
+      get recording() { return getState() === 'recording'; },
+      get state() { return getState(); },
+      finish: () => finishKey(getKey()),
+      cancel: () => cancel(getKey()),
+      toggle, refresh,
       dispose() {
         disposed = true;
-        cancel();
         button.removeEventListener('click', click);
-        window.removeEventListener('pagehide', cancel);
+        views.delete(view);
       },
     };
   }
 
-  if (typeof module === 'object') module.exports = { createSegments, makeWav, joinTranscript, insertTranscript };
+  if (typeof module === 'object') module.exports = { createSegments, makeWav, joinTranscript, mergeTranscript, insertTranscript };
   else {
-    window.convokeDictation = { attach };
-    window.addEventListener('pagehide', closeStandbyGraph);
+    window.convokeDictation = { attach, cancel, finish: finishKey, insertTranscript, mergeTranscript, subscribe };
+    window.addEventListener('pagehide', () => {
+      if (queued) cancel(queued.key);
+      if (active) cancel(active.key);
+      closeStandbyGraph();
+    });
   }
 })();

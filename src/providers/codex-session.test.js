@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { run } = require('./codex');
 const { forkNativeThread } = require('./codex-session');
+const { createMcpService } = require('../mcp');
+const { createPreferences } = require('../preferences');
 
 const id = '01910000-0000-7000-8000-000000000001';
 
@@ -131,6 +133,13 @@ function server() {
         send({ id: 100, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'convoke_tools', arguments: { name: 'run_command', arguments: {} } } });
         send({ id: 101, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'convoke_tools', arguments: { name: 'new_tool', arguments: { value: 7 } } } });
         return;
+      }
+      if (mode === 'skill-start' || mode === 'skill-resume') {
+        const argumentsForSkill = { id: 'draft-review' };
+        const request = mode === 'skill-resume'
+          ? { tool: 'convoke_tools', arguments: { name: 'read_convoke_skill', arguments: argumentsForSkill } }
+          : { tool: 'read_convoke_skill', arguments: argumentsForSkill };
+        return send({ id: 101, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', ...request } });
       }
     } else if (msg.id !== 101 && msg.id !== 102) return;
     emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 60 }, last: { totalTokens: 4 } } });
@@ -276,6 +285,31 @@ test('Codex resumes the linked thread, refreshes tool access, and counts usage f
   assert.equal(requests.find(r => r.id === 101).result.contentItems[0].text, 'Seven');
   assert.ok(!requests.some(r => ['project/create', 'thread/start', 'thread/name/set'].includes(r.method)));
   assert.equal(requests.find(r => r.method === 'turn/start').params.input[0].text, 'Current message');
+});
+
+test('linked Codex chats can load a discovered skill when starting or resuming a thread', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-codex-skills-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const prefs = createPreferences({ dataDir });
+  const skill = { id: 'draft-review', name: 'Draft review', description: 'Review a draft', body: 'Check the source citations.' };
+  prefs.saveSkill(skill);
+  const mcp = await createMcpService({ getServers: () => [], readConvokeSkill: prefs.readConvokeSkill })
+    .forTurn({ approveAction: () => assert.fail('No action approval expected.') });
+  t.after(() => mcp.close());
+  for (const [mode, nativeSession] of [['skill-start', {}], ['skill-resume', { id }]]) {
+    if (nativeSession.id) prefs.saveSkill({ ...skill, description: 'Review an updated draft', body: 'Check all source citations.' });
+    const f = await setup(t, mode, { ...nativeSession, instructions: prefs.promptInstructions('Current message') }, { mcp });
+    assert.equal((await f.invoke()).text, 'Answer');
+    const requests = await f.requests();
+    const call = requests.find(r => r.method === (nativeSession.id ? 'thread/resume' : 'thread/start')).params;
+    assert.match(call.developerInstructions, nativeSession.id ? /Review an updated draft/ : /Review a draft/);
+    assert.doesNotMatch(call.developerInstructions, /Check (?:the|all) source citations/);
+    if (!nativeSession.id) assert.ok(call.dynamicTools.some(tool => tool.name === 'read_convoke_skill'));
+    assert.equal(requests.find(r => r.method === 'turn/start').params.input[0].text, 'Current message');
+    const result = requests.find(r => r.id === 101).result;
+    assert.equal(result.success, true);
+    assert.match(result.contentItems[0].text, nativeSession.id ? /Check all source citations/ : /Check the source citations/);
+  }
 });
 
 test('adopted Codex chats retain their native cwd and expose Convoke tools through a private turn bridge', async t => {

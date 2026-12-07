@@ -1,7 +1,8 @@
 'use strict';
 
 window.convokeResponseActivity = (() => {
-  const activityTypes = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened', 'mcp_tool_activity', 'computer_activity']);
+  const activityTypes = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened',
+    'mcp_tool_activity', 'computer_activity', 'convoke_chat_message']);
   const reasoningTypes = new Set(['reasoning_status', 'reasoning_delta']);
   const commentaryTypes = new Set(['assistant_commentary', 'assistant_commentary_delta']);
   const expanded = new Set();
@@ -65,11 +66,19 @@ window.convokeResponseActivity = (() => {
     arrow.classList.add('response-activity-caret');
     if (glyph) summary.append(icon(glyph));
     summary.append(text, arrow);
-    details.append(summary, body);
+    details.append(summary);
+    let populated = false;
+    function populate() {
+      if (populated) return;
+      populated = true;
+      details.append(typeof body === 'function' ? body() : body);
+    }
+    if (typeof body !== 'function' || details.open) populate();
     details.addEventListener('toggle', () => {
       if (!details.isConnected) return;
       if (details.open) {
         expanded.add(key);
+        populate();
         onOpen?.();
       } else expanded.delete(key);
     });
@@ -543,7 +552,8 @@ window.convokeResponseActivity = (() => {
         rows.push({ key: 'read/' + index, type: 'read', file: { action: 'read', path: event.path, kind: event.kind } });
       } else if (activityTypes.has(event.type) && event.type !== 'workspace_file' &&
           (event.type !== 'browser_opened' || event.url) && (event.type !== 'computer_activity' || event.title)) {
-        const eventId = event.commandId ?? event.searchId ?? event.activityId ?? event.id ?? index;
+        const eventId = event.commandId ?? event.searchId ?? event.activityId ?? event.id ??
+          (event.type === 'convoke_chat_message' ? event.messageId : undefined) ?? index;
         const id = event.type + '/' + JSON.stringify([call, eventId]);
         const row = actions.get(id);
         if (row) row.event = { ...row.event, ...event };
@@ -708,19 +718,31 @@ window.convokeResponseActivity = (() => {
   }
 
   function activityGroup(key, label, glyph, children) {
-    const body = node('div', 'response-activity-branch');
-    body.append(...children);
+    function body() {
+      const branch = node('div', 'response-activity-branch');
+      branch.append(...children());
+      return branch;
+    }
     const { details } = disclosure({ key, label, glyph, body });
     details.classList.add('response-activity-group');
     return details;
   }
 
-  function toolRow(run, rowKey, event, openSource) {
+  function toolRow(run, rowKey, event, { openSource, makeChatLink }) {
     if (event.type === 'web_search_activity') return searchRow(run, rowKey, event, openSource);
     if (event.type === 'browser_opened') {
       return searchRow(run, rowKey, { status: 'succeeded', sources: [{ url: event.url }] }, openSource, 'Opened a website');
     }
     const body = node('div', 'response-activity-body');
+    if (event.type === 'convoke_chat_message') {
+      const destination = event.conversationTitle || 'another chat';
+      const label = (event.status === 'queued' ? 'Queued a message to ' : 'Sent a message to ') + destination;
+      const link = makeChatLink?.({ id: event.conversationId, messageId: event.messageId }, 'Open chat', 'Open ' + destination);
+      body.append(link ?? node('p', '', 'Chat unavailable'));
+      const { details, text } = disclosure({ key: rowKey, label, glyph: 'chat', body });
+      text.title = label;
+      return details;
+    }
     const status = statusOf(event, run);
     if (event.type === 'mcp_tool_activity') {
       if (event.server) body.append(node('p', '', event.server));
@@ -749,9 +771,10 @@ window.convokeResponseActivity = (() => {
     browser_opened: ['Opened websites', 'globe'],
     mcp_tool_activity: ['Used MCP tools', 'plug'],
     computer_activity: ['Used the computer', 'computer'],
+    convoke_chat_message: ['Cross-chat messages', 'chat'],
   };
 
-  function drawActivityRows(box, rows, { run, key, live, formatMarkup, openSource }) {
+  function drawActivityRows(box, rows, { run, key, live, formatMarkup, openSource, makeChatLink }) {
     let offset = 0;
     while (offset < rows.length) {
       const row = rows[offset];
@@ -770,16 +793,16 @@ window.convokeResponseActivity = (() => {
           if (events.length === 1) box.append(commandRow(run, rowKey, row.event));
           else {
             const running = events.some(item => statusOf(item.event, run) === 'running');
-            const commands = events.map(item => commandRow(run, key + '/' + item.key, item.event, true));
+            const commands = () => events.map(item => commandRow(run, key + '/' + item.key, item.event, true));
             box.append(activityGroup(rowKey + '/commands', running ? 'Running commands' : 'Ran commands', 'terminal', commands));
           }
           const files = events.flatMap(item => Array.isArray(item.event.files) ? item.event.files : []);
           box.append(...fileRows(rowKey, files));
         } else if (events.length === 1) {
-          box.append(toolRow(run, rowKey, row.event, openSource));
+          box.append(toolRow(run, rowKey, row.event, { openSource, makeChatLink }));
         } else {
           const [label, glyph] = toolGroups[type];
-          const children = events.map(item => toolRow(run, key + '/' + item.key, item.event, openSource));
+          const children = () => events.map(item => toolRow(run, key + '/' + item.key, item.event, { openSource, makeChatLink }));
           box.append(activityGroup(rowKey + '/tools', label, glyph, children));
         }
       }
@@ -797,7 +820,7 @@ window.convokeResponseActivity = (() => {
   }
 
   function drawRows(box, rows, options) {
-    const { key, live, formatMarkup, reveal } = options;
+    const { key, live, formatMarkup, reveal, makeChatLink } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
     const visible = rows.filter(row => {
@@ -811,9 +834,15 @@ window.convokeResponseActivity = (() => {
     function flushActivity(end) {
       if (start === end) return;
       const batch = visible.slice(start, end);
-      const body = live ? node('div', 'response-activity-branch') : box;
-      drawActivityRows(body, batch, options);
-      if (!live || !body.childElementCount) return;
+      if (!live) {
+        drawActivityRows(box, batch, options);
+        return;
+      }
+      function body() {
+        const branch = node('div', 'response-activity-branch');
+        drawActivityRows(branch, batch, options);
+        return branch;
+      }
       const thinking = currentThinking && batch.includes(currentThinking);
       const { details, text } = disclosure({ key: key + '/activity-after/' + after,
         label: thinking ? 'Thinking' : 'Activity', glyph: thinking ? 'brain' : 'chart', body });
@@ -829,7 +858,7 @@ window.convokeResponseActivity = (() => {
       if (row.type === 'steer' || row.type === 'question' || row.type === 'peer') {
         flushActivity(index);
         if (row.type === 'steer') {
-          const message = window.convokeMessageActions.user({ message: row.message, key: key + '/' + row.key });
+          const message = window.convokeMessageActions.user({ message: row.message, key: key + '/' + row.key, makeChatLink });
           message.classList.add('response-steer-message');
           box.append(message);
         } else if (row.type === 'peer') {
@@ -866,7 +895,8 @@ window.convokeResponseActivity = (() => {
     return text?.trim() ? text : rows.findLast(row => row.type === 'reply')?.text ?? '';
   }
 
-  function render({ run, agentId, key, live, text, steers, openSource, formatMarkup, formatAnswer = formatMarkup, allAgentChanges = false }) {
+  function render({ run, agentId, key, live, text, steers, openSource, makeChatLink, formatMarkup, formatAnswer = formatMarkup,
+    allAgentChanges = false }) {
     const box = node('div', 'response-activities');
     const leadingSteers = [];
     const reveal = window.convokeStreamingText.forTurn(key, live);
@@ -875,7 +905,7 @@ window.convokeResponseActivity = (() => {
       const { rows } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
-        drawRows(box, rows, { run, key, live, formatMarkup, openSource, reveal });
+        drawRows(box, rows, { run, key, live, formatMarkup, openSource, makeChatLink, reveal });
         // Keep the response heading next to the assistant's first visible activity.
         while (box.firstElementChild?.classList.contains('response-steer-message')) {
           leadingSteers.push(box.firstElementChild);
@@ -894,12 +924,12 @@ window.convokeResponseActivity = (() => {
     return { hasWork: archiveRows(rows, finalText(rows, text)).length > 0, elapsed };
   }
 
-  function history({ run, agentId, key, text, steers, openSource, formatMarkup }) {
+  function history({ run, agentId, key, text, steers, openSource, makeChatLink, formatMarkup }) {
     const { rows, elapsed } = timeline(run, agentId, steers);
     const work = archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
-    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, reveal: (_key, markup) => markup });
+    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, makeChatLink, reveal: (_key, markup) => markup });
     return { body, elapsed };
   }
 

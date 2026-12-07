@@ -3,10 +3,12 @@
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
+const { readFileSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createSegments, joinTranscript, makeWav, insertTranscript } = require('../renderer/dictation');
+const { runInNewContext } = require('node:vm');
+const { createSegments, joinTranscript, makeWav, insertTranscript, mergeTranscript } = require('../renderer/dictation');
 const { createTranscriber } = require('./index');
 const { ensureRuntime, listLocalModels, downloadLocalModel, localModelIds } = require('./runtime');
 const { readWav } = require('./wav');
@@ -81,6 +83,215 @@ test('dictation inserts at the current caret or replaces the selection without l
     [' spoken', 4, 4, 'end'],
   ]);
   assert.equal(updates, 5);
+  assert.deepEqual(mergeTranscript('left old right', 5, 8, 'replacement'), {
+    value: 'left replacement right', selectionStart: 16,
+  });
+});
+
+const rendererScript = readFileSync(require.resolve('../renderer/dictation'), 'utf8');
+const composerKey = (conversationId, agentId = null) => JSON.stringify([conversationId, agentId]);
+
+function rendererDictation(t, { onOpen, onAudioGraph } = {}) {
+  const events = [];
+  const captures = [];
+  let opens = 0;
+  let live = 0;
+  class AudioContext {
+    constructor() { onAudioGraph?.(); }
+    audioWorklet = { addModule: async () => {} };
+    async suspend() { this.state = 'suspended'; }
+    async resume() { this.state = 'running'; }
+    async close() { this.state = 'closed'; }
+    createMediaStreamSource() {
+      return { connect: node => node, disconnect() {} };
+    }
+  }
+  class AudioWorkletNode {
+    constructor() { captures.push(this.port); }
+    port = {
+      postMessage: () => this.port.onmessage({ data: null }),
+      close() {},
+    };
+    connect() {}
+    disconnect() {}
+  }
+  async function getUserMedia() {
+    opens++;
+    await onOpen?.(opens);
+    assert.equal(live, 0, 'the previous microphone track should be stopped first');
+    live++;
+    events.push('open');
+    const track = Object.assign(new EventTarget(), { readyState: 'live', stop() {
+      assert.equal(this.readyState, 'live');
+      this.readyState = 'ended';
+      live--;
+      events.push('stop');
+    } });
+    return { getTracks: () => [track], getAudioTracks: () => [track] };
+  }
+  const window = Object.assign(new EventTarget(), {
+    AudioContext, AudioWorkletNode, requestAnimationFrame: setImmediate, cancelAnimationFrame: clearImmediate,
+  });
+  const element = () => Object.assign(new EventTarget(), {
+    classList: { add() {} }, dataset: {}, replaceChildren() {}, setAttribute() {},
+  });
+  runInNewContext(rendererScript, {
+    window, AudioContext, AudioWorkletNode, Event, DOMException, setTimeout, clearTimeout, crypto: { randomUUID },
+    document: { baseURI: 'file:///renderer/index.html', createElementNS: element }, URL,
+    navigator: { mediaDevices: { getUserMedia } },
+  });
+  t.after(() => window.dispatchEvent(new Event('pagehide')));
+  return {
+    ...window.convokeDictation, events,
+    get opens() { return opens; },
+    attach(options) {
+      const button = element();
+      const view = window.convokeDictation.attach({ button, prepare() {}, cancelAudio() {}, ...options });
+      return { button, view };
+    },
+    sample(frames = 1600) { captures.at(-1).onmessage({ data: new Int16Array(frames).fill(1500) }); },
+  };
+}
+
+test('switching a composer key leaves the original capture running and restores its Stop button', async t => {
+  const dictation = rendererDictation(t);
+  const source = composerKey('first');
+  const destination = composerKey('second');
+  let shown = source;
+  const final = [];
+  const { button, view } = dictation.attach({ key: () => shown,
+    transcribe: async () => ({ text: 'recognized' }), onTranscript: (text, key) => final.push([key, text]),
+  });
+  await view.toggle();
+  dictation.sample();
+  assert.equal(button.title, 'Stop recording and transcribe');
+  shown = destination;
+  view.refresh();
+  assert.equal(button.title, 'Start dictation');
+  assert.equal(await view.finish(), '');
+  assert.deepEqual(dictation.events, ['open']);
+  shown = source;
+  view.refresh();
+  assert.equal(button.title, 'Stop recording and transcribe');
+  shown = destination;
+  view.refresh();
+  assert.equal(await dictation.finish(source), 'recognized');
+  assert.deepEqual(final, [[source, 'recognized']]);
+  assert.deepEqual(dictation.events, ['open', 'stop']);
+});
+
+test('handoff saves a detached composer transcript before opening the next microphone', async t => {
+  const dictation = rendererDictation(t);
+  const source = composerKey('first', 'worker');
+  const destination = composerKey('second');
+  const recognition = Promise.withResolvers();
+  const recognizing = Promise.withResolvers();
+  const status = [];
+  const unsubscribe = dictation.subscribe(value => status.push(value ? [value.key, value.state] : null));
+  const first = dictation.attach({ key: source,
+    transcribe() { recognizing.resolve(); return recognition.promise; },
+    onTranscript: (text, key) => dictation.events.push([key, text]),
+  }).view;
+  await first.toggle();
+  dictation.sample();
+  first.dispose();
+  const reopened = dictation.attach({ key: source }).view;
+  assert.equal(reopened.recording, true);
+  reopened.dispose();
+
+  const next = dictation.attach({ key: destination }).view;
+  const starting = next.toggle();
+  await recognizing.promise;
+  assert.equal(next.state, 'requesting');
+  assert.equal(dictation.opens, 1);
+  assert.deepEqual(status, [null, [source, 'requesting'], [source, 'recording'], [source, 'transcribing']]);
+
+  recognition.resolve({ text: 'first draft' });
+  await starting;
+  assert.equal(next.recording, true);
+  assert.deepEqual(dictation.events, ['open', 'stop', [source, 'first draft'], 'open']);
+  assert.deepEqual(status.slice(-2), [[destination, 'requesting'], [destination, 'recording']]);
+  unsubscribe();
+  next.cancel();
+  assert.deepEqual(status.at(-1), [destination, 'recording']);
+});
+
+test('superseded or cancelled queued dictation starts do not open a microphone', async t => {
+  const dictation = rendererDictation(t);
+  const recognition = Promise.withResolvers();
+  const first = dictation.attach({ key: composerKey('first'), transcribe: () => recognition.promise, onTranscript() {} }).view;
+  const second = dictation.attach({ key: composerKey('second') }).view;
+  const third = dictation.attach({ key: composerKey('third') }).view;
+  await first.toggle();
+  dictation.sample();
+  const secondStart = second.toggle();
+  const thirdStart = third.toggle();
+  await secondStart;
+  assert.equal(second.state, 'idle');
+  assert.equal(third.state, 'requesting');
+  await third.toggle();
+  await thirdStart;
+  recognition.resolve({ text: 'first draft' });
+  assert.equal(await first.finish(), 'first draft');
+  assert.deepEqual(dictation.events, ['open', 'stop']);
+});
+
+test('a failed handoff keeps partial speech in the old draft and reports the error there', async t => {
+  const dictation = rendererDictation(t);
+  const source = composerKey('first');
+  const failure = new Error('Transcription unavailable');
+  let chunks = 0;
+  const errors = [];
+  const first = dictation.attach({ key: source,
+    async transcribe() {
+      if (++chunks === 1) return { text: 'recognized first phrase' };
+      throw failure;
+    },
+    onTranscript: (text, key) => dictation.events.push([key, text]),
+    onError: (error, key) => errors.push([key, error]),
+  }).view;
+  const second = dictation.attach({ key: composerKey('second') }).view;
+  await first.toggle();
+  dictation.sample(7 * 16000);
+  dictation.sample();
+  await second.toggle();
+  assert.deepEqual(dictation.events, ['open', 'stop', [source, 'recognized first phrase'], 'open']);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0][0], source);
+  assert.equal(errors[0][1].cause, failure);
+  assert.match(errors[0][1].message, /^Part of your dictation was saved in your draft\./);
+  assert.equal(second.recording, true);
+});
+
+test('cancelling during microphone permission waits for the late track to close before reopening', async t => {
+  const requested = Promise.withResolvers();
+  const permission = Promise.withResolvers();
+  const nextGraph = Promise.withResolvers();
+  let graphs = 0;
+  const dictation = rendererDictation(t, {
+    onOpen: count => {
+      if (count === 1) {
+        requested.resolve();
+        return permission.promise;
+      }
+    },
+    onAudioGraph: () => { if (++graphs === 2) nextGraph.resolve(); },
+  });
+  const first = dictation.attach({ key: composerKey('first') }).view;
+  const second = dictation.attach({ key: composerKey('second') }).view;
+  const firstStart = first.toggle();
+  await requested.promise;
+  first.cancel();
+  await assert.rejects(firstStart, { name: 'AbortError' });
+
+  const secondStart = second.toggle();
+  await nextGraph.promise;
+  await new Promise(setImmediate);
+  assert.equal(dictation.opens, 1);
+  permission.resolve();
+  await secondStart;
+  assert.deepEqual(dictation.events, ['open', 'stop', 'open']);
+  assert.equal(second.recording, true);
 });
 
 const audibleWav = () => makeWav(new Int16Array(1600).fill(1000));

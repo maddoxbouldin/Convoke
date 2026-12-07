@@ -73,6 +73,12 @@ test('plugin lifecycle preserves source and detached servers across restarts', t
   assert.deepEqual(helper.envVars, ['TOOL_KEY']);
   assert.equal(http.bearerTokenEnv, 'RESEARCH_TOKEN');
   assert.deepEqual(helper.args, [path.join(plugin.path, 'scripts', 'helper.js')]);
+  assert.deepEqual(prefs.listConvokeExtensions().entries[0], {
+    type: 'plugin', id: 'research', name: 'research', description: 'Local tools', enabledMcpServers: [],
+  });
+  assert.ok(prefs.listConvokeExtensions().entries.some(entry => entry.id === 'deep' && entry.pluginId === plugin.id));
+  assert.doesNotMatch(prefs.promptInstructions('Analyze a document'), /Analyze a source|Use notes.md|tools\.invalid|RESEARCH_TOKEN|helper\.js/);
+  assert.match(prefs.readConvokeSkill('deep'), /Analyze a source/);
   assert.match(prefs.promptInstructions('Use $deep'), /Analyze a source/);
   prefs = createPreferences({ dataDir });
   assert.deepEqual(prefs.listPlugins(), [plugin]);
@@ -80,9 +86,11 @@ test('plugin lifecycle preserves source and detached servers across restarts', t
   assert.throws(() => prefs.removeSkill({ id: 'notes' }), /bundled/);
   const update = values => prefs.update({ section: 'mcpServers', values });
   update([{ ...helper, enabled: true }, http]);
+  assert.deepEqual(prefs.listConvokeExtensions().entries[0].enabledMcpServers, [helper.id]);
   prefs.setPluginEnabled({ id: plugin.id, enabled: false });
   assert.equal(prefs.get().mcpServers[0].enabled, false);
   assert.equal(prefs.promptInstructions('Use $deep'), '');
+  assert.throws(() => prefs.readConvokeSkill('deep'), /disabled/);
   assert.throws(() => update([{ ...helper, enabled: true }]), /owning plugin/);
   prefs.setPluginEnabled({ id: plugin.id, enabled: true });
   assert.equal(prefs.get().mcpServers[0].enabled, false);
@@ -155,6 +163,8 @@ test('preferences, Markdown instructions, and enabled skills persist across app 
   assert.deepEqual(second.get(), first.get());
   assert.equal(second.getAgentInstructions().text, '# Instructions\nCheck assumptions.');
   assert.doesNotMatch(second.promptInstructions('No skill requested.'), /Read each changed test/);
+  assert.match(second.promptInstructions('No skill requested.'), /Enabled Convoke skills and plugins[\s\S]+Review a diff/);
+  assert.doesNotMatch(second.promptInstructions('No skill requested.'), /Other Skill|other-skill/);
   assert.match(second.promptInstructions('Use $review-changes and $other-skill.'), /Read each changed test/);
   assert.doesNotMatch(second.promptInstructions('Use $other-skill.'), /Other instructions/);
   const calls = [];
@@ -170,6 +180,59 @@ test('preferences, Markdown instructions, and enabled skills persist across app 
   fs.writeFileSync(extra, 'Keep');
   second.removeSkill({ id: skill.id });
   assert.ok(fs.existsSync(extra));
+});
+
+test('catalog discovery is bounded and keeps working past an invalid skill file', t => {
+  const dataDir = sandbox(t);
+  const errors = [];
+  const prefs = createPreferences({ dataDir, reportError: error => errors.push(error) });
+  for (let index = 0; index < 25; index++) {
+    prefs.saveSkill({ name: `Skill ${index}`, description: 'Summary\n' + '📝'.repeat(185), body: 'Body contents' });
+  }
+  fixture(dataDir, 'skills/broken/SKILL.md', 'X'.repeat(22001));
+  const prompt = prefs.promptInstructions('Work on the draft.');
+  const first = prefs.listConvokeExtensions();
+  assert.ok(first.entries.length > 0 && first.nextOffset < 25);
+  assert.ok(Buffer.byteLength(JSON.stringify(first.entries)) <= 8000);
+  assert.match(prompt, new RegExp(`call list_convoke_extensions with offset ${first.nextOffset}`));
+  assert.doesNotMatch(prompt, /Body contents|broken|Summary\n/);
+  const discovered = first.entries.map(entry => entry.id);
+  let offset = first.nextOffset;
+  while (offset !== undefined) {
+    const page = prefs.listConvokeExtensions(offset);
+    discovered.push(...page.entries.map(entry => entry.id));
+    offset = page.nextOffset;
+  }
+  assert.equal(new Set(discovered).size, 25);
+  assert.ok(errors.some(error => /Markdown must be text/.test(error.message)));
+  assert.throws(() => prefs.readConvokeSkill('broken'), /unavailable/);
+  assert.throws(() => prefs.readConvokeSkill('../preferences.json'), /exact skill ID/);
+});
+
+test('lead and sub-agent calls see the current catalog, including linked turns and direct worker chats', async t => {
+  const prefs = createPreferences({ dataDir: sandbox(t) });
+  prefs.saveSkill({ name: 'Review draft', description: 'Check draft wording', body: 'Review comment template.' });
+  const calls = [];
+  const selection = { provider: 'codex', model: 'fixture' };
+  const worker = { ...selection, id: 'reviewer', label: 'Reviewer', instructions: 'Review the greeting.' };
+  const orchestrator = createOrchestrator({ getInstructions: prefs.promptInstructions, providers: {
+    list: async () => [{ id: 'codex', models: [{ id: 'fixture' }] }],
+    run: async options => { calls.push(options); return { text: 'Ready' }; },
+  } });
+  const run = options => orchestrator.run({ lead: selection, text: 'Review my draft.', ...options });
+  await run({ workers: [worker], nativeSession: { history: [] } });
+  await run({ directWorker: worker });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['worker', 'synthesis', 'agent_chat']);
+  for (const call of calls) {
+    const context = call.nativeSession?.instructions || call.prompt;
+    assert.match(context, /Check draft wording/);
+    assert.doesNotMatch(context, /Review comment template/);
+  }
+  assert.equal(calls[1].prompt, 'Review my draft.');
+  prefs.saveSkill({ name: 'Review draft', id: 'review-draft', description: 'Check draft wording', body: 'Review comment template.', enabled: false });
+  await run({ nativeSession: { id: 'fixture-native', history: [] } });
+  assert.equal(calls.at(-1).nativeSession.id, 'fixture-native');
+  assert.doesNotMatch(calls.at(-1).nativeSession.instructions, /Review draft|Check draft wording|Review comment template/);
 });
 
 test('palette edits validate contrast before writing and support atomic changes to both colors', t => {

@@ -95,6 +95,47 @@ test('an aborted call keeps partial output and records a cancelled terminal even
   assert.deepEqual(list.at(-1).usage, failure.usage);
 });
 
+test('provider events continue while an archive batch is writing and finish in source order', async t => {
+  let allowWrite;
+  let enterWrite;
+  let finish;
+  let deliver;
+  const blocked = new Promise(resolve => { allowWrite = resolve; });
+  const entered = new Promise(resolve => { enterWrite = resolve; });
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const log = await open(...args);
+    const write = log.writeFile.bind(log);
+    log.writeFile = async (content, ...options) => {
+      if (content.includes('"text":"first"')) {
+        enterWrite();
+        await blocked;
+      }
+      return write(content, ...options);
+    };
+    return log;
+  });
+  const { archive, records, input } = setup(t, ({ onEvent }) => new Promise(resolve => {
+    deliver = onEvent;
+    finish = () => resolve({ text: 'answer' });
+    onEvent({ type: 'text_delta', text: 'first' });
+  }));
+  const call = input('claude', 'batch');
+  const forwarded = [];
+  const pending = archive.run({ ...call, onEvent: event => forwarded.push(event.text) });
+  try {
+    await entered;
+    deliver({ type: 'text_delta', text: 'second' });
+    finish();
+    assert.deepEqual(forwarded, ['first', 'second']);
+    assert.deepEqual(records(call).map(record => record.type), ['session_started']);
+  } finally {
+    allowWrite();
+    await pending;
+  }
+  assert.deepEqual(records(call).slice(1).map(record => record.event?.text ?? record.text), ['first', 'second', 'answer']);
+});
+
 test('an adapter returning after abort retains the cancellation in its archive', async t => {
   const controller = new AbortController();
   let finish;

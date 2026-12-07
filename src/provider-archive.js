@@ -1,6 +1,8 @@
-const fs = require('node:fs');
 const files = require('node:fs/promises');
 const path = require('node:path');
+
+const eventFlushDelay = 20;
+const eventBatchLimit = 64 * 1024;
 
 function logIdentifier(value) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) {
@@ -34,13 +36,37 @@ function archiveProviders({ providers, sessionRoot }) {
       }), 'utf8');
       let acceptingEvents = true;
       let finish;
+      let pendingLines = [];
+      let pendingLength = 0;
+      let flushTimer;
+      let writing;
+      let writeError;
+
+      function flushEvents() {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+        if (!pendingLines.length || writing || writeError) return;
+        const output = pendingLines.join('');
+        pendingLines = [];
+        pendingLength = 0;
+        writing = log.writeFile(output, 'utf8').catch(error => { writeError = error; }).finally(() => {
+          writing = undefined;
+          if (acceptingEvents) flushEvents();
+        });
+      }
+
       try {
         const result = await providers.run({
           ...options,
           onEvent(event) {
             // Late tool events can arrive as the file is being finalized.
             if (!acceptingEvents) return;
-            fs.writeFileSync(log.fd, record('provider_event', { event }), 'utf8');
+            if (writeError) throw writeError;
+            const line = record('provider_event', { event });
+            pendingLines.push(line);
+            pendingLength += line.length;
+            if (pendingLength >= eventBatchLimit) flushEvents();
+            else if (!writing) flushTimer ??= setTimeout(flushEvents, eventFlushDelay);
             onEvent?.(event);
           },
         });
@@ -54,7 +80,11 @@ function archiveProviders({ providers, sessionRoot }) {
         throw error;
       } finally {
         acceptingEvents = false;
-        await log.writeFile(record('session_finished', finish), 'utf8');
+        clearTimeout(flushTimer);
+        await writing;
+        if (writeError) throw writeError;
+        pendingLines.push(record('session_finished', finish));
+        await log.writeFile(pendingLines.join(''), 'utf8');
       }
     } finally {
       try {

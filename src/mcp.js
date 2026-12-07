@@ -30,6 +30,22 @@ const installPluginTool = {
     properties: { path: { type: 'string', description: 'Absolute path to the plugin folder.' } },
   },
 };
+const listExtensionsTool = {
+  type: 'function', name: 'list_convoke_extensions',
+  description: 'List enabled Convoke skills and plugins. Results contain metadata and may include nextOffset for the next page.',
+  inputSchema: {
+    type: 'object', additionalProperties: false,
+    properties: { offset: { type: 'integer', minimum: 0, description: 'An optional nextOffset from a preceding page.' } },
+  },
+};
+const readSkillTool = {
+  type: 'function', name: 'read_convoke_skill',
+  description: 'Load the full instructions of one enabled Convoke skill using its exact catalog ID.',
+  inputSchema: {
+    type: 'object', additionalProperties: false, required: ['id'],
+    properties: { id: { type: 'string', minLength: 1, maxLength: 64, description: 'The skill ID from the enabled Convoke catalog.' } },
+  },
+};
 const maxOutput = 60000;
 const invalidLabel = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 
@@ -207,11 +223,11 @@ function textResult(result) {
   return text;
 }
 
-function createMcpService({ getServers, addServer, importPlugin }) {
+function createMcpService({ getServers, addServer, importPlugin, listConvokeExtensions, readConvokeSkill }) {
   async function forTurn({ approveAction, toolsDisabled, signal, cwd, onEvent }) {
     if (toolsDisabled || typeof approveAction !== 'function') return null;
     const configs = normalizeMcpServers(await getServers()).filter(server => server.enabled);
-    if (!configs.length && !addServer && !importPlugin) return null;
+    if (!configs.length && !addServer && !importPlugin && !listConvokeExtensions && !readConvokeSkill) return null;
     const sessions = new Map();
     const servers = configs.map(({ id, name }) => ({ id, name }));
     const serverProperty = addServer ? { type: 'string', description: 'An enabled server ID from the list or add_mcp_server.' }
@@ -219,6 +235,8 @@ function createMcpService({ getServers, addServer, importPlugin }) {
     const tools = [
       ...(addServer ? [addTool] : []),
       ...(importPlugin ? [installPluginTool] : []),
+      ...(listConvokeExtensions ? [listExtensionsTool] : []),
+      ...(readConvokeSkill ? [readSkillTool] : []),
     ];
     if (configs.length || addServer) tools.push(
       { type: 'function', name: listName, description: 'List tool names, descriptions and input schemas on a configured MCP server. ' + JSON.stringify(servers),
@@ -230,6 +248,19 @@ function createMcpService({ getServers, addServer, importPlugin }) {
     async function execute(method, input, callSignal) {
       const active = AbortSignal.any([signal, callSignal].filter(Boolean));
       active.throwIfAborted();
+      if (method === listExtensionsTool.name && listConvokeExtensions) {
+        if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => key !== 'offset') ||
+            (Object.hasOwn(input, 'offset') && (!Number.isSafeInteger(input.offset) || input.offset < 0))) {
+          throw new Error('Provide an empty object or a nextOffset from the Convoke catalog.');
+        }
+        return JSON.stringify(listConvokeExtensions(input.offset));
+      }
+      if (method === readSkillTool.name && readConvokeSkill) {
+        if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.hasOwn(input, 'id') || Object.keys(input).length !== 1) {
+          throw new Error('Provide only the exact ID of an enabled Convoke skill.');
+        }
+        return readConvokeSkill(input.id);
+      }
       if (method === addTool.name && addServer) {
         const server = proposedServer(input);
         const details = 'Save and enable this server for all Convoke chats.\n' + JSON.stringify(server, null, 2);

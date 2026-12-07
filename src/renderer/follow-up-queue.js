@@ -63,17 +63,22 @@
     });
 
     function updateRow(row) {
-      const { message, label, status, steer, remove, more, menu, pending } = row;
+      const { message, label, author, status, steer, remove, more, menu, pending } = row;
       const attachmentCount = message.attachments?.length || 0;
       const text = message.text || (attachmentCount > 1 ? `${attachmentCount} attachments` : 'Attachment');
       if (label.textContent !== text) label.textContent = label.title = text;
+      const sender = window.convokeMessageActions.crossChatSender(message.participant);
+      const attribution = sender ? 'From ' + sender : '';
+      if (author.textContent !== attribution) author.textContent = author.title = attribution;
+      author.hidden = !sender;
+      steer.hidden = Boolean(sender);
       const editing = message.id === editingId || message.editing === true;
       const blocked = Boolean(message.sending || editing || pending);
       const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…' : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
       row.item.classList.toggle('is-editing', editing);
-      const steerRestriction = (blocked || !onSteer) ? 'Steering is unavailable for this message'
+      const steerRestriction = (blocked || !onSteer || sender) ? 'Steering is unavailable for this message'
         : paused ? 'Continue previous work to steer'
         : !canSteer ? 'Steering requires an active turn' : '';
       steer.title = steerRestriction || 'Send as soon as the model can accept this message';
@@ -87,15 +92,18 @@
     function createRow(message) {
       const item = element('li', 'composer-queue-item');
       const label = element('span', 'composer-queue-text');
+      const author = element('span', 'composer-queue-author');
       const status = element('span', 'composer-queue-status');
       const preview = element('div', 'composer-queue-preview');
+      const description = element('div', 'composer-queue-description');
       const actions = element('div', 'composer-queue-actions');
       const steer = element('button', 'tool-button composer-queue-steer', 'Steer');
       const remove = iconButton('Delete queued message', 'trash');
       const more = iconButton('More queued message actions', 'ellipsis');
       const menu = element('div', 'popover composer-queue-popover');
       const edit = element('button', 'menu-choice');
-      preview.append(icon('chat'), label);
+      description.append(author, label);
+      preview.append(icon('chat'), description);
       status.setAttribute('role', 'status');
       steer.type = edit.type = 'button';
       menu.setAttribute('popover', 'auto');
@@ -112,7 +120,7 @@
       });
       actions.append(steer, remove, more, menu);
       item.append(preview, status, actions);
-      const row = { message, item, label, status, steer, remove, more, menu, pending: null };
+      const row = { message, item, label, author, status, steer, remove, more, menu, pending: null };
 
       function action(button, kind, run, trigger = button) {
         button.addEventListener('click', async () => {
@@ -166,7 +174,7 @@
       });
       box.hidden = !messages.length;
       if (removedFocus || (focused === resume && (!paused || box.hidden))) {
-        const nextAction = list.querySelector('button[aria-disabled="false"]');
+        const nextAction = list.querySelector('button[aria-disabled="false"]:not([hidden])');
         if (nextAction) nextAction.focus();
         else focusComposer();
       }

@@ -33,7 +33,8 @@ function compactHistory(rows, budget) {
     const share = Math.floor(remaining / (count - i));
     const files = (row.attachments || []).map(item => item.name).filter(Boolean);
     const text = [row.text, files.length ? 'Attachments: ' + files.join(', ') : ''].filter(Boolean).join('\n');
-    const extract = { role: row.role, excerpt: excerpt(text, Math.max(12, share - 60)) };
+    const extract = { role: row.role, excerpt: excerpt(text, Math.max(12, share - 60)),
+      ...(row.fromConvokeAgent && { fromConvokeAgent: true }) };
     while (bytes(JSON.stringify(extract)) + 1 > share && extract.excerpt.length > 12) {
       extract.excerpt = excerpt(extract.excerpt, Math.max(12, Math.floor(extract.excerpt.length * .7)));
     }
@@ -57,6 +58,7 @@ const singleLine = text => text.replace(/\s+/g, ' ').trim();
 
 function handoffRow(row, budget, latestExchange) {
   const entry = { role: row.role, text: '', ...(latestExchange && { latestExchange: true }),
+    ...(row.fromConvokeAgent && { fromConvokeAgent: true }),
     ...(row.computerUse && { computerUse: true }) };
   for (const key of ['provider', 'speaker']) {
     if (typeof row[key] === 'string' && row[key].trim()) entry[key] = limitText(singleLine(row[key]), 100);
@@ -118,7 +120,8 @@ function compactProviderHandoff(rows, { previousProvider = '', request = '' } = 
   for (const row of [latest.user, latest.assistant]) {
     if (!row) continue;
     const text = singleLine(row.text.replace(/!?\[([^\]\r\n]*)\]\\?\((?:\\?<[^>\r\n]*>|[^)\r\n]*)\)/g, '$1'));
-    if (text) visible.push((row.role === 'user' ? 'User: ' : 'Assistant: ') + limitText(text, 1050));
+    const speaker = row.fromConvokeAgent ? 'Convoke agent' : row.role === 'user' ? 'User' : 'Assistant';
+    if (text) visible.push(speaker + ': ' + limitText(text, 1050));
   }
   const handoff = visible.length ? [provider ? 'Convoke handoff from ' + provider : 'Convoke handoff', 'Most recent exchange:', ...visible,
     'For a repeat that leaves the task unspecified, use this exchange as the reference.'].join('\n') : '';

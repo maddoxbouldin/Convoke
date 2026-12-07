@@ -68,6 +68,128 @@ function gate() {
   return { promise, release };
 }
 
+test('cross-chat messages use the target chat context and its existing queue', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const busy = gate();
+  const source = gate();
+  let available;
+  let inbound;
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  const { workspace, until } = await open(dataDir, undefined, undefined, catalog, {
+    store,
+    orchestrator: { async run(call) {
+      call.onEvent({ type: 'agent_upsert', agent });
+      if (call.text === 'Start local work') {
+        await busy.promise;
+        return { text: 'Local work is done.' };
+      }
+      if (call.text === 'Coordinate with the other chat') {
+        available = call.chatMessaging;
+        await source.promise;
+        return { text: 'Coordination complete.' };
+      }
+      inbound = call;
+      return { text: 'The build is ready.' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const target = workspace.createConversation().activeConversationId;
+    workspace.renameConversation({ id: target, title: 'Roadmap review' });
+    const sender = workspace.createConversation().activeConversationId;
+    workspace.renameConversation({ id: sender, title: 'Release notes' });
+    workspace.sendMessage({ id: target, text: 'Start local work', lead });
+    workspace.sendMessage({ id: sender, text: 'Coordinate with the other chat', lead });
+
+    const { chats } = available.list({ query: 'review roadmap' });
+    assert.deepEqual(chats.map(chat => [chat.id, chat.status]), [[target, 'running']]);
+    assert.deepEqual(available.list({ query: 'local work' }).chats, [], 'Discovery never searches message contents');
+    await assert.rejects(available.send({ agent, conversationId: sender, message: 'Send to self' }), /private, active chat/);
+    const receipt = await available.send({ agent, conversationId: target, message: 'Is the build ready?' });
+    assert.equal(receipt.status, 'queued');
+    assert.equal(workspace.getState().activeConversationId, sender);
+    assert.equal(workspace.steerQueuedMessage({ id: target, messageId: receipt.messageId }).followUpResult.mode, 'queue');
+    assert.deepEqual(available.read(receipt), { status: 'queued' });
+    const persisted = store.load().conversations.find(chat => chat.id === target).queuedMessages[0];
+    assert.equal(persisted.participant.conversationId, sender);
+    assert.equal(persisted.participant.agentId, 'lead');
+    assert.equal(persisted.text, 'Is the build ready?');
+
+    busy.release();
+    await until(state => state.conversations.find(chat => chat.id === target).messages.some(message => message.text === 'The build is ready.'));
+    assert.equal(inbound.lead.provider, lead.provider);
+    assert.deepEqual(inbound.chatMessage, { senderLabel: 'Lead agent · Release notes' });
+    assert.equal(inbound.chatMessaging, undefined, 'Agent replies cannot kick off another automatic chat relay');
+    assert.deepEqual(inbound.history.map(message => message.text), ['Start local work', 'Local work is done.']);
+    const targetMessages = workspace.getState().conversations.find(chat => chat.id === target).messages;
+    const delivered = targetMessages.find(message => message.id === receipt.messageId);
+    assert.deepEqual(delivered.participant, persisted.participant);
+    assert.deepEqual(available.read(receipt), { status: 'completed', text: 'The build is ready.' });
+    assert.deepEqual(available.read({ conversationId: target, messageId: targetMessages[0].id }), { status: 'unavailable' });
+    const outgoing = workspace.getState().conversations.find(chat => chat.id === sender).runs[0].events
+      .find(event => event.type === 'convoke_chat_message');
+    assert.equal(outgoing.messageId, receipt.messageId);
+    assert.equal(outgoing.conversationTitle, 'Roadmap review');
+  } finally {
+    busy.release();
+    source.release();
+    await workspace.close();
+  }
+});
+
+test('cross-chat sends honor approvals and read only the reply tied to the originating chat', async t => {
+  const dataDir = tempDir(t);
+  const source = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  let active;
+  let sharedId;
+  const { workspace, until } = await open(dataDir, undefined, undefined, catalog, {
+    isShared: chat => chat.id === sharedId,
+    orchestrator: { async run(call) {
+      call.onEvent({ type: 'agent_upsert', agent });
+      if (call.chatMessage) return { text: 'Received privately.' };
+      active = call.chatMessaging;
+      await source.promise;
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    const target = workspace.createConversation().activeConversationId;
+    workspace.renameConversation({ id: target, title: 'Private target' });
+    workspace.updateSettings({ id: target, lead });
+    sharedId = workspace.createConversation().activeConversationId;
+    const archived = workspace.createConversation().activeConversationId;
+    workspace.archiveConversation({ id: archived, archived: true });
+    const sender = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id: sender, text: 'Send my update.', lead });
+    assert.deepEqual(active.list().chats.map(chat => chat.id), [target]);
+    await assert.rejects(active.send({ agent, conversationId: sharedId, message: 'Private data' }), /private, active chat/);
+    await assert.rejects(active.send({ agent, conversationId: archived, message: 'Archived target' }), /private, active chat/);
+
+    async function decide(decision) {
+      const pending = active.send({ agent, conversationId: target, message: 'Approved content' });
+      await until(state => state.pendingApprovals.length > 0);
+      const [approval] = workspace.getState().pendingApprovals;
+      assert.equal(approval.conversationId, sender);
+      assert.match(approval.details, /Private target[\s\S]*Approved content/);
+      assert.deepEqual(workspace.getState().conversations.find(chat => chat.id === target).messages, []);
+      workspace.resolveActionApproval({ conversationId: sender, id: approval.id, decision });
+      return pending;
+    }
+    assert.deepEqual(await decide('deny'), { status: 'denied' });
+    const delivered = await decide('allow');
+    assert.equal(delivered.status, 'sent');
+    await until(state => state.conversations.find(chat => chat.id === target).runs.at(-1)?.status === 'completed');
+    assert.deepEqual(active.read(delivered), { status: 'completed', text: 'Received privately.' });
+    sharedId = target;
+    assert.deepEqual(active.read(delivered), { status: 'unavailable' });
+  } finally {
+    source.release();
+    await workspace.close();
+  }
+});
+
 test('a failed settings save keeps the previous lead model', async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);
@@ -203,6 +325,62 @@ test('completed replies persist the final answer and retain separate progress in
     ['progress', 'Waiting for approval.'],
     ['answer', 'The connection works.'],
   ]);
+});
+
+test('a finished turn flushes asynchronously and shutdown waits for its durable checkpoint', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const original = store.saveCheckpoint;
+  const entered = gate();
+  const release = gate();
+  store.saveCheckpoint = async state => {
+    entered.release();
+    await release.promise;
+    return original(state);
+  };
+  const { workspace } = await open(dataDir, async () => ({ text: 'Reply' }), undefined, catalog, { store });
+  const { activeConversationId: id } = workspace.sendMessage({ id: null, lead, text: 'Prompt', autoDelegate: false });
+  let shutdown;
+  try {
+    await entered.promise;
+    assert.equal(workspace.getState().conversations.find(chat => chat.id === id).runs[0].status, 'completed');
+    assert.equal(store.load().conversations[0].runs[0].status, 'running');
+    assert.equal(workspace.canChangeConversationStorage(), false);
+    let closed = false;
+    shutdown = workspace.close().then(() => { closed = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed, false);
+  } finally {
+    release.release();
+    await (shutdown ?? workspace.close());
+  }
+  assert.equal(store.load().conversations[0].messages.at(-1).text, 'Reply');
+});
+
+test('linked history synchronization can return a narrow durable update to the desktop', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const id = 'linked-chat';
+  const nativeId = '6b1c4ed3-7706-4d62-a375-1f54da745d20';
+  store.save({ ...store.load(), activeConversationId: id, conversations: [{ id, title: 'Linked',
+    messages: [], runs: [], nativeSessions: { codex: { id: nativeId, adopted: true } } }] });
+  const updates = [];
+  const workspace = createWorkspace({ store, dataDir, publishConversationUpdates: update => updates.push(update),
+    providerImport: { async linked() {
+      return { messages: [{ role: 'user', text: 'Prompt from Codex', createdAt: '2026-12-03T21:02:00.000Z', itemId: 'external' }] };
+    } } });
+  const sync = () => workspace.syncNativeConversation({ id, providerId: 'codex' }, { compact: true });
+  try {
+    const changed = await sync();
+    assert.equal(changed, updates[0]);
+    assert.deepEqual(changed.conversations.map(chat => chat.id), [id]);
+    assert.equal(changed.projects, undefined);
+    assert.equal(store.load().conversations[0].messages[0].text, 'Prompt from Codex');
+    assert.deepEqual(await sync(), { baseRevision: changed.revision, revision: changed.revision, conversations: [] });
+    assert.equal(updates.length, 1);
+  } finally {
+    await workspace.close();
+  }
 });
 
 test('Codex sync saves and publishes the other chats while a large transcript is still loading', { timeout: 10000 }, async t => {

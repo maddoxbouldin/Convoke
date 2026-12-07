@@ -104,6 +104,68 @@ test('stopping a worker tool call cancels its tracked agent without stopping the
   assert.equal(snapshots().findLast(agent => agent.role === 'lead').status, 'completed');
 });
 
+test('lead and worker chat sends bind the actual agent and review context and cannot restart after sending', async () => {
+  const senders = [];
+  const steers = new Map();
+  const message = { conversationId: 'design', message: 'Please check the draft.' };
+  const chatMessaging = {
+    async send({ agent, conversationId, message: body, signal, review }) {
+      assert.deepEqual({ conversationId, message: body }, message);
+      assert.equal(signal.aborted, false);
+      assert.equal(typeof agent.model, 'string');
+      senders.push(agent.id);
+      const verdict = await review({ id: 'approve-' + agent.id, title: 'Send message' }, 'Review this message.', signal);
+      assert.equal(verdict.decision, 'allow');
+      assert.equal(await steers.get(agent.id)({ text: 'Use the new title.' }), false);
+      return { conversationId, messageId: 'm1', status: 'queued' };
+    },
+  };
+  const { run, snapshots } = setup(async input => {
+    switch (input.sessionInfo.phase) {
+      case 'planning':
+        assert.equal(input.chatMessaging, undefined);
+        return { text: '{"workers":[]}' };
+      case 'review':
+        assert.equal(input.chatMessaging, undefined);
+        assert.doesNotMatch(input.prompt, /send_convoke_chat_message/);
+        return { text: '{"decision":"allow","reason":"User requested coordination."}' };
+      default:
+        assert.match(input.prompt, /find_convoke_chats/);
+        const receipt = await input.chatMessaging.send({ ...message, agent: 'spoofed' });
+        assert.equal(receipt.status, 'queued');
+        return { text: 'Contacted the design chat.' };
+    }
+  });
+  await run({ automaticPlanning: true, workers: [worker], chatMessaging,
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  assert.deepEqual(senders, ['editor', 'lead']);
+  const reviews = snapshots().filter(agent => agent.role === 'reviewer' && agent.status === 'completed');
+  assert.deepEqual(reviews.map(agent => agent.requestingAgentId), senders);
+});
+
+test('relayed turns identify the sender and preserve chat instructions on fresh and linked sessions', async () => {
+  const inputs = [];
+  const orchestrator = createOrchestrator({
+    getInstructions(request) { assert.equal(request, ''); return 'Follow the local style guide.'; },
+    providers: { list: async () => catalog, run(input) { inputs.push(input); return { text: 'The draft is ready.' }; } },
+  });
+  for (const nativeSession of [undefined, { id: 'fixture', history: [] }]) {
+    await orchestrator.run({ lead, text: 'Is the draft ready?', nativeSession, chatMessaging: {}, chatMessage: { senderLabel: 'Design lead' } });
+    const input = inputs.at(-1);
+    assert.equal(input.chatMessaging, undefined);
+    const directions = input.nativeSession?.instructions || input.prompt;
+    assert.match(directions, /Design lead/);
+    assert.match(directions, /coordination context/);
+    assert.match(directions, /Follow the local style guide/);
+    assert.doesNotMatch(directions, /Current user request|find_convoke_chats/);
+    if (nativeSession) assert.equal(input.prompt, 'Is the draft ready?');
+    else assert.match(input.prompt, /Relayed chat message\nIs the draft ready\?/);
+  }
+  const { run, calls } = setup(() => ({ text: 'Done.' }));
+  await run({ collaboration: true, chatMessaging: {} });
+  assert.equal(calls[0].chatMessaging, undefined);
+});
+
 test('direct turns use the selected model once and stream the lead response', async () => {
   const { calls, events, snapshots, run } = setup(({ onEvent }) => {
     onEvent({ type: 'text_delta', sectionId: 'answer', text: 'The draft reads well.' });

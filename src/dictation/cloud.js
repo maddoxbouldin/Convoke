@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { readWav } = require('./wav');
 
 const endpoint = 'https://api.openai.com/v1/audio/transcriptions';
+const transientStatuses = new Set([408, 500, 502, 503, 504]);
 const maxKeyLength = 1024;
 const defaultOpenAiModel = 'gpt-transcribe';
 const openAiPricingUrl = 'https://developers.openai.com/api/docs/pricing';
@@ -94,18 +95,22 @@ function createCloudDictation({ dataDir, encrypt, decrypt, fetch = globalThis.fe
     signal?.throwIfAborted();
     const body = new FormData();
     body.set('model', model);
+    body.set('response_format', 'json');
     body.set('file', new Blob([audio.bytes], { type: 'audio/wav' }), 'dictation.wav');
     const timeout = AbortSignal.timeout(15000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let response;
-    let result;
     try {
-      response = await fetch(endpoint, {
-        method: 'POST', body, headers: { Authorization: 'Bearer ' + key },
-        redirect: 'error', credentials: 'omit', signal: requestSignal,
-      });
-      if (response.ok) result = await response.json();
-      else await response.body?.cancel().catch(() => {});
+      for (let attempt = 0; attempt < 2; attempt++) {
+        requestSignal.throwIfAborted();
+        response = await fetch(endpoint, {
+          method: 'POST', body, headers: { Authorization: 'Bearer ' + key },
+          redirect: 'error', credentials: 'omit', signal: requestSignal,
+        });
+        if (response.ok) break;
+        await response.body?.cancel().catch(() => {});
+        if (!transientStatuses.has(response.status)) break;
+      }
     } catch {
       signal?.throwIfAborted();
       if (timeout.aborted) throw new Error('OpenAI dictation timed out. Try again.');
@@ -117,8 +122,12 @@ function createCloudDictation({ dataDir, encrypt, decrypt, fetch = globalThis.fe
     }
     if (response.status === 404) throw new Error('OpenAI could not find the selected dictation model. Check model access or choose another model in Settings.');
     if (response.status === 429) throw new Error('OpenAI dictation reached an API rate or billing limit.');
-    if (!response.ok || typeof result?.text !== 'string' || result.text.length > 131072) {
-      throw new Error('OpenAI dictation did not return a valid transcript.');
+    if (!response.ok) throw new Error('OpenAI could not transcribe this audio (HTTP ' + response.status + '). Try again.');
+    const result = await response.json().catch(() => null);
+    signal?.throwIfAborted();
+    if (timeout.aborted) throw new Error('OpenAI dictation timed out. Try again.');
+    if (typeof result?.text !== 'string' || result.text.length > 131072) {
+      throw new Error('OpenAI returned an unreadable transcription response. Try again.');
     }
     return { text: result.text.trim().replace(/\s+/g, ' ') };
   }

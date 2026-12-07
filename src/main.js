@@ -419,7 +419,7 @@ function registerIpc() {
     if (payload?.continueHere && workbench.hasNativeTerminal(payload.id, payload.providerId)) {
       throw new Error('Close the provider session in Terminals before continuing here.');
     }
-    return workspace.syncNativeConversation(payload);
+    return workspace.syncNativeConversation(payload, { compact: true });
   };
   actions.providerOptions = () => [...connections.catalog(), ...detectedConnections].map(option => {
     const detected = workspace.getState().providers.find(provider => provider.id === option.kind || provider.kind === option.kind);
@@ -706,6 +706,8 @@ async function initializeWorkspace() {
   if (shutdown) return;
   const mcp = createMcpService({
     getServers: () => preferences.get().mcpServers,
+    listConvokeExtensions: preferences.listConvokeExtensions,
+    readConvokeSkill: preferences.readConvokeSkill,
     addServer(server) {
       const values = appendMcpServer(preferences.get().mcpServers, server);
       const updated = preferences.update({ section: 'mcpServers', values });

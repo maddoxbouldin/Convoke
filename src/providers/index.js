@@ -10,6 +10,7 @@ const codex = require('./codex');
 const { runWithMcpText } = require('./mcp-text');
 const { withDesktopTools } = require('./desktop-tools');
 const { withPeerMessagingTools } = require('./peer-tools');
+const { withConversationTools } = require('./conversation-tools');
 const { withWorkerLaunchTool } = require('./worker-launch-tool');
 const { withWebSearch } = require('./web-search');
 const { withUserQuestionTool } = require('../user-question');
@@ -150,7 +151,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
   }
 
   async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
-    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, launchWorker, sessionInfo, attachments = [],
+    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, sessionInfo, attachments = [],
     registerNativeSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession }) {
     if (reasoningMode === 'default') reasoningMode = '';
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
@@ -203,9 +204,10 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const computerEnabled = computerControl && !toolsDisabled && desktopDispatch && approveAction &&
         sessionInfo?.desktopAllowed === true && interactivePhases.has(sessionInfo.phase);
       const peers = !toolsDisabled && ['worker', 'agent_chat'].includes(sessionInfo?.phase) && peerMessaging;
+      const chats = !toolsDisabled && (interactivePhases.has(sessionInfo?.phase) || sessionInfo?.phase === 'worker') && chatMessaging;
       const workerLaunch = !toolsDisabled && sessionInfo?.agentId === 'lead' && ['direct', 'synthesis'].includes(sessionInfo.phase) && launchWorker;
       const ollama = catalog.local && provider === 'ollama' && !toolsDisabled &&
-        (requestQuestion || peers || workerLaunch || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
+        (requestQuestion || peers || chats || workerLaunch || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
         ? await localModels?.modelCapabilities?.(provider, selected.id, runSignal) : undefined;
       let supportsDesktopImages = imageTransport && (selected.supportsImageInput ?? knownImageModel(catalog.kind || provider, selected.resolvedModel || selected.id));
       if (computerEnabled && catalog.local && selected.supportsImageInput == null) {
@@ -219,7 +221,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       });
       const questions = toolsDisabled ? desktop : withUserQuestionTool(desktop, requestQuestion, runSignal);
       const workers = withWorkerLaunchTool(questions, workerLaunch, runSignal);
-      const managed = withPeerMessagingTools(workers, peers, runSignal);
+      const managed = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
       if (!Object.hasOwn(adapters, provider)) {
         const service = catalog.local ? localModels : connections;
         if (!service) throw new Error('Unsupported provider.');
@@ -257,7 +259,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
               } else receive(event);
             } });
         };
-        const input = stagedHistory ? [link.instructions, 'Current user request\n' + prompt].filter(Boolean).join('\n\n') : prompt;
+        const input = stagedHistory ? [link.instructions, (sessionInfo?.chatMessage ? 'Relayed chat message' : 'Current user request') + '\n' + prompt].filter(Boolean).join('\n\n') : prompt;
         const result = managed && !directTools
           ? await runWithMcpText({ prompt: input, signal: runSignal, onEvent, mcp: managed, run: invoke,
             supportsDesktopImages, native: Boolean(nativeToolHistory), takePendingSteers: collectSteers, preventSteerRestart })

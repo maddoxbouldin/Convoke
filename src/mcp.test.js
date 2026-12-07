@@ -10,6 +10,7 @@ const { once } = require('node:events');
 const { normalizeMcpServers, appendMcpServer, createMcpService, testMcpServer } = require('./mcp');
 const { createActionApprovals } = require('./action-approvals');
 const { createPreferences } = require('./preferences');
+const { createProviders } = require('./providers');
 const { runWithMcpText } = require('./providers/mcp-text');
 const { withWebSearch } = require('./providers/web-search');
 
@@ -26,6 +27,58 @@ test('invalid configuration and credentials in HTTP URLs are rejected', () => {
   assert.throws(() => normalizeMcpServers([fixture, fixture]), /distinct/);
   assert.throws(() => normalizeMcpServers([{ ...fixture, transport: 'http', url: 'https://u:p@host/' }]), /credentials/);
   assert.throws(() => normalizeMcpServers([{ ...fixture, transport: 'http', url: 'http://remote.test', bearerTokenEnv: 'TOKEN' }]), /HTTPS/);
+});
+
+test('skill tools read only enabled IDs and deliver full instructions through hosted and linked text calls', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-skill-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const preferences = createPreferences({ dataDir });
+  const skill = { id: 'review-draft', name: 'Review Draft', description: 'Check wording', body: 'Review structure.\n\nUse the draft rubric.' };
+  preferences.saveSkill(skill);
+  const mcp = createMcpService({ getServers: () => [], listConvokeExtensions: preferences.listConvokeExtensions, readConvokeSkill: preferences.readConvokeSkill });
+  const approveAction = () => assert.fail('Reading an enabled skill should not request action approval.');
+  assert.equal(await mcp.forTurn({ toolsDisabled: true, approveAction }), null);
+  const toolTurn = await mcp.forTurn({ approveAction });
+  t.after(() => toolTurn.close());
+  const available = JSON.parse(await toolTurn.execute('list_convoke_extensions', {}));
+  assert.equal(available.entries[0].description, skill.description);
+  assert.equal(available.entries[0].body, undefined);
+  await assert.rejects(toolTurn.execute('list_convoke_extensions', { offset: -1 }), /nextOffset/);
+  await assert.rejects(toolTurn.execute('read_convoke_skill', { id: skill.id, path: 'another/file' }), /exact ID/);
+  await assert.rejects(toolTurn.execute('read_convoke_skill', { id: '../preferences.json' }), /exact skill ID/);
+  const aborted = AbortSignal.abort();
+  await assert.rejects(toolTurn.execute('read_convoke_skill', { id: skill.id }, aborted), { name: 'AbortError' });
+
+  const prompt = 'Review the draft.';
+  const instructions = preferences.promptInstructions(prompt);
+  const read = '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: 'read_convoke_skill', input: { id: skill.id } });
+  for (const [kind, nativeSession] of [['openai', undefined], ['gemini-cli', {}], ['gemini-cli', { id: 'native-fixture' }]]) {
+    const calls = [];
+    const providers = createProviders({ dataDir, mcp, connections: {
+      get: async () => ({ kind, nativeSessions: kind === 'gemini-cli', authenticated: true, models: [{ id: 'fixture' }] }),
+      async run(options) {
+        calls.push(options);
+        if (options.nativeSession) options.onEvent({ type: 'native_session', sessionId: 'native-fixture' });
+        return { text: calls.length === 1 ? read : 'Draft reviewed.' };
+      },
+    } });
+    const response = await providers.run({ provider: 'fixture', model: 'fixture', approveAction,
+      prompt: nativeSession ? prompt : instructions + '\n\n' + prompt,
+      ...(nativeSession && { nativeSession: { ...nativeSession, instructions } }) });
+    assert.equal(response.text, 'Draft reviewed.');
+    const start = calls[0].nativeSession?.instructions || calls[0].prompt;
+    assert.match(start, /Check wording/);
+    assert.match(start, /read_convoke_skill/);
+    assert.doesNotMatch(start, /Use the draft rubric/);
+    assert.match(calls[1].prompt, /Review structure\.\\n\\nUse the draft rubric\./);
+    if (nativeSession) {
+      assert.equal(calls[0].prompt, prompt);
+      assert.equal(calls[1].nativeSession.id, 'native-fixture');
+    }
+  }
+  preferences.saveSkill({ ...skill, enabled: false });
+  assert.deepEqual(JSON.parse(await toolTurn.execute('list_convoke_extensions', {})).entries, []);
+  await assert.rejects(toolTurn.execute('read_convoke_skill', { id: skill.id }), /disabled/);
 });
 
 test('adding an MCP server prompts in Ask and Auto and preserves concurrent settings changes', async t => {

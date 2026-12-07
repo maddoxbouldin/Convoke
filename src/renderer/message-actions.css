@@ -55,3 +55,7 @@
   .message :is(.message-timestamp, .user-message-edit, .message-action-button) { transition: none; }
 }
 .room-message-author { margin: 0 4px 5px; color: var(--muted); font-size: 11px; }
+.chat-reference-link { width: fit-content; padding: 0; border: 0; background: transparent; color: inherit; text-align: start; text-decoration: underline; text-underline-offset: 2px; }
+.chat-reference-link:hover { color: var(--ink); }
+.chat-reference-link:disabled { color: var(--muted); text-decoration: none; }
+.cross-chat-author { max-width: min(100%, 560px); overflow-wrap: anywhere; }
