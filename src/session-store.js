@@ -4,16 +4,85 @@ const path = require('node:path');
 const FILE_VERSION = 1;
 const CHECKPOINT_CHUNK_LENGTH = 512 * 1024;
 
-function* checkpointChunks(json) {
-  let start = 0;
-  while (start < json.length) {
-    let end = Math.min(start + CHECKPOINT_CHUNK_LENGTH, json.length);
-    // Each chunk is encoded as UTF-8 independently, so keep surrogate pairs together.
-    const last = json.charCodeAt(end - 1);
-    if (end < json.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
-    yield json.slice(start, end);
-    start = end;
+// Workspace updates mutate objects and arrays in place. Copy the containers in
+// one turn, sharing immutable strings (including command output and attachments).
+function checkpointSnapshot(state) {
+  const split = new WeakSet();
+  let length = 0;
+  function copy(value, key) {
+    if (typeof value?.toJSON === 'function') value = value.toJSON(String(key));
+    if (value === null || typeof value !== 'object') {
+      length += typeof value === 'string' ? value.length + 2 : 8;
+      return typeof value === 'function' ? undefined : value;
+    }
+    if (value instanceof Number || value instanceof Boolean || value instanceof String) return copy(value.valueOf(), key);
+    const start = length;
+    let record;
+    if (Array.isArray(value)) {
+      record = value.map((entry, index) => copy(entry, index));
+      length += record.length;
+    } else {
+      record = { ...value };
+      for (const field of Object.keys(record)) {
+        length += field.length + 4;
+        const entry = record[field];
+        if (entry != null && (typeof entry === 'object' || typeof entry === 'function')) record[field] = copy(entry, field);
+        else length += typeof entry === 'string' ? entry.length + 2 : 8;
+      }
+    }
+    // Most subtrees fit in a single native stringify call.
+    if (length - start >= CHECKPOINT_CHUNK_LENGTH) split.add(record);
+    return record;
   }
+  return { state: copy(state, ''), split };
+}
+
+function* jsonParts(value, split) {
+  if (typeof value === 'string' && value.length > CHECKPOINT_CHUNK_LENGTH) {
+    yield '"';
+    for (let start = 0; start < value.length;) {
+      let end = Math.min(start + CHECKPOINT_CHUNK_LENGTH, value.length);
+      const last = value.charCodeAt(end - 1);
+      if (end < value.length && last >= 0xd800 && last <= 0xdbff) end--;
+      yield JSON.stringify(value.slice(start, end)).slice(1, -1);
+      start = end;
+    }
+    yield '"';
+  } else if (!split.has(value)) {
+    yield JSON.stringify(value) ?? 'null';
+  } else if (Array.isArray(value)) {
+    yield '[';
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) yield ',';
+      yield* jsonParts(value[i], split);
+    }
+    yield ']';
+  } else {
+    yield '{';
+    let separator = '';
+    for (const key of Object.keys(value)) {
+      const entry = value[key];
+      if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue;
+      yield separator;
+      yield* jsonParts(key, split);
+      yield ':';
+      yield* jsonParts(entry, split);
+      separator = ',';
+    }
+    yield '}';
+  }
+}
+
+function* checkpointChunks({ state, split }) {
+  let chunk = '';
+  for (const part of jsonParts(state, split)) {
+    chunk += part;
+    if (chunk.length >= CHECKPOINT_CHUNK_LENGTH) {
+      yield chunk;
+      chunk = '';
+    }
+  }
+  if (chunk) yield chunk;
 }
 
 function parseSessionState(contents, stateFile) {
@@ -78,9 +147,8 @@ function createSessionStore(dataDir) {
         checkpointAbort = new AbortController();
         const { signal } = checkpointAbort;
         try {
-          // Preserve the snapshot across writes and avoid a synchronous UTF-8 conversion of the entire library.
-          const json = JSON.stringify(state);
-          await fs.promises.writeFile(checkpointFile, checkpointChunks(json), { encoding: 'utf8', flush: true, signal });
+          const snapshot = checkpointSnapshot(state);
+          await fs.promises.writeFile(checkpointFile, checkpointChunks(snapshot), { encoding: 'utf8', flush: true, signal });
         } catch (error) {
           if (!signal.aborted || error.name !== 'AbortError') throw error;
         }

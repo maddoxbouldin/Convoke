@@ -5,6 +5,7 @@
   const toolLabels = new Map([
     ['command_activity', 'Running a command…'],
     ['web_search_activity', 'Searching the web…'],
+    ['image_generation_activity', 'Generating an image…'],
     ['mcp_tool_activity', 'Using an MCP tool…'],
     ['computer_activity', 'Using the computer…'],
   ]);
@@ -46,7 +47,10 @@
     let modelActivity = '';
     let completedStep = false;
     let reasoningSection;
+    let reconnectingWorkspace = false;
     for (const event of next) {
+      if (event.type === 'status' && event.code === 'codex_workspace_routing_retry') reconnectingWorkspace = true;
+      if (event.type === 'status' && event.code === 'codex_workspace_connected') reconnectingWorkspace = false;
       let toolLabel = toolLabels.get(event.type);
       if (toolLabel) {
         const id = event.commandId ?? event.searchId ?? event.activityId ?? event.id ?? event.type;
@@ -79,6 +83,7 @@
     }
     if (tools.size) return [...tools.values()].at(-1);
     if (modelActivity) return modelActivity;
+    if (reconnectingWorkspace) return 'Reconnecting to your ChatGPT workspace…';
     if (call?.phase === 'synthesis') return 'Combining sub-agent reports…';
     if (!call) return 'Starting this turn…';
     return completedStep ? 'Preparing the next part…' : 'Preparing a reply…';

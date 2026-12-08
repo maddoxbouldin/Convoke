@@ -1,7 +1,12 @@
 'use strict';
 
+const { setTimeout: delay } = require('node:timers/promises');
+const path = require('node:path');
+const { realpath } = require('node:fs/promises');
 const { communicate } = require('./process');
+const { nativeIdPattern } = require('../native-conversations');
 const { imageUrl } = require('../attachments');
+const { hasReference } = require('../renderer/markdown');
 const { screenshotResult } = require('./screenshot-result');
 const { createReasoningFeed } = require('./reasoning');
 const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory } = require('./codex-session');
@@ -15,33 +20,33 @@ const { detectUsageLimit } = require('../usage-limit');
 // Use a private stdio server, never the shared daemon or its thread list.
 const args = ['app-server', '--stdio', '-c', 'web_search="disabled"', '-c', 'notify=[]'];
 for (const feature of ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
-  'shell_tool', 'unified_exec', 'computer_use', 'memories', 'image_generation', 'code_mode']) {
+  'shell_tool', 'unified_exec', 'computer_use', 'memories', 'code_mode']) {
   args.push('-c', `features.${feature}=false`);
 }
 const loginMessage = 'Sign in with your ChatGPT account using codex login.';
 const routingTimeout = 'workspace routing discovery timed out';
 const activeNativeSessions = new Set();
 
-async function readAccount(call, signal) {
-  const read = () => call('account/read', { refreshToken: false });
-  signal?.throwIfAborted();
-  try {
-    return await read();
-  } catch (error) {
-    if (error.message !== routingTimeout) throw error;
+class WorkspaceRoutingTimeout extends Error {
+  constructor(cause) {
+    super('Codex timed out connecting to your ChatGPT workspace.', { cause });
   }
-  // A workspace lookup is read-only and happens before a thread or turn is started.
+}
+
+async function readAccount(call, signal, retryRead) {
   signal?.throwIfAborted();
   try {
-    return await read();
+    return await call('account/read', { refreshToken: false });
   } catch (error) {
-    if (error.message !== routingTimeout) throw error;
-    throw new Error('Codex timed out connecting to your ChatGPT workspace. Try again in a moment.', { cause: error });
+    if (error.message === routingTimeout && retryRead) return readAccount(call, signal, false);
+    if (error.message !== routingTimeout && error.code !== 'ETIMEDOUT') throw error;
+    throw new WorkspaceRoutingTimeout(error);
   }
 }
 
 async function connect(command, options, work) {
-  return communicate(command, args, options, async ({ ask, send }) => {
+  const launchArgs = [...args, '-c', `features.image_generation=${options.imageGeneration === true}`];
+  const open = retryRead => communicate(command, launchArgs, options, async ({ ask, send }) => {
     let seq = 0;
     const call = (method, params) => {
       const id = ++seq;
@@ -50,10 +55,21 @@ async function connect(command, options, work) {
     const initialized = await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
       capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
-    const { account } = await readAccount(call, options.signal);
+    const { account } = options.metadataOnly ? {} : await readAccount(call, options.signal, retryRead);
     options.signal?.throwIfAborted();
     return work(call, account, initialized?.codexHome);
   });
+  try {
+    return await open(true);
+  } catch (error) {
+    // This error is raised only by account/read before work can touch a thread.
+    // Recover a foreground send with one fresh private server after closing the first.
+    if (!(error instanceof WorkspaceRoutingTimeout) || !options.onRoutingRetry) throw error;
+    options.signal?.throwIfAborted();
+    options.onRoutingRetry();
+    await delay(750, undefined, { signal: options.signal });
+    return open(false);
+  }
 }
 
 async function discover(command, options) {
@@ -113,6 +129,40 @@ async function forkNative(command, options) {
     forkNativeThread(call, options, codexHome));
 }
 
+async function restoreNativeTitles(command, { cwd, home, sessions, signal }) {
+  const candidates = new Map();
+  for (const { nativeId, title } of sessions) {
+    if (typeof nativeId !== 'string' || !nativeIdPattern.test(nativeId) || typeof title !== 'string') continue;
+    const name = title.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 250);
+    if (name) candidates.set(nativeId.toLowerCase(), name);
+  }
+  if (!candidates.size) return { updated: 0, unavailable: 0 };
+  return connect(command, { cwd, signal, metadataOnly: true }, async (call, _account, codexHome) => {
+    if (!path.isAbsolute(codexHome || '') || path.relative(await realpath(home), await realpath(codexHome))) {
+      return { updated: 0, unavailable: candidates.size };
+    }
+    let updated = 0;
+    let unavailable = 0;
+    for (const [threadId, name] of candidates) {
+      signal?.throwIfAborted();
+      try {
+        const { thread } = await call('thread/read', { threadId });
+        if (thread?.id?.toLowerCase() !== threadId || thread.ephemeral !== false || thread.status?.type === 'active') {
+          unavailable++;
+          continue;
+        }
+        if (thread.name) continue;
+        await call('thread/name/set', { threadId, name });
+        updated++;
+      } catch {
+        signal?.throwIfAborted();
+        unavailable++;
+      }
+    }
+    return { updated, unavailable };
+  });
+}
+
 function normalizedUsage(raw) {
   const usage = {};
   if (!raw) return usage;
@@ -124,8 +174,17 @@ function normalizedUsage(raw) {
   return usage;
 }
 
+function generatedImageReference(item, home, threadId) {
+  if (item?.type !== 'imageGeneration' || item.status !== 'completed' || !nativeIdPattern.test(threadId || '') ||
+      typeof home !== 'string' || !path.isAbsolute(home) || typeof item.savedPath !== 'string' || !path.isAbsolute(item.savedPath)) return null;
+  const filename = path.relative(path.join(home, 'generated_images', threadId), item.savedPath);
+  if (!/^[a-z0-9_-]{1,240}\.(?:png|gif)$/i.test(filename)) return null;
+  return `generated_images/${threadId}/${filename}`;
+}
+
 async function run(command, options) {
   const { cwd, privateCwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled, nativeSession } = options;
+  const imageGeneration = !toolsDisabled && options.imageGeneration !== false;
   const hostCommandAvailable = commandAvailable(options);
   const dynamicTools = toolsDisabled ? [] : [...workspace.tools];
   if (hostCommandAvailable) dynamicTools.push(commandTool);
@@ -134,11 +193,13 @@ async function run(command, options) {
   const reasoning = createReasoningFeed(onEvent);
   const receiveWorkerEvent = createCodexWorkerFeed(onEvent);
   const messages = new Map();
+  const generatedImages = new Set();
   const pendingCommands = new Map();
   let usage = {};
   let claimedSession;
   let priorUsage;
   let threadId;
+  let imageHome;
   let activeTurnId;
   let hostBridge;
   let queuedMessages;
@@ -157,6 +218,15 @@ async function run(command, options) {
   function message(id) {
     if (!messages.has(id)) messages.set(id, { type: 'agentMessage', text: '', phase: null });
     return messages.get(id);
+  }
+  function recordGeneratedImage(item) {
+    if (!imageGeneration || item?.type !== 'imageGeneration' || typeof item.id !== 'string' ||
+        !['completed', 'failed'].includes(item.status)) return;
+    const reference = generatedImageReference(item, imageHome, threadId);
+    if (reference && generatedImages.has(reference)) return;
+    if (reference) generatedImages.add(reference);
+    onEvent({ type: 'image_generation_activity', id: item.id, status: item.status,
+      ...(reference && { reference }) });
   }
   function executeHostTool(name, input, toolSignal) {
     if (name === commandTool.name) return runCommand(input, { ...options, signal: toolSignal });
@@ -229,6 +299,12 @@ async function run(command, options) {
     if (!toolsDisabled && !turnFinished) receiveWorkerEvent(msg.method, p, threadId);
     if (!threadId || p.threadId !== threadId) return;
     reasoning.codex(msg.method, p);
+    if (activeTurnId && p.turnId === activeTurnId && imageGeneration) {
+      if (msg.method === 'item/started' && p.item?.type === 'imageGeneration' && typeof p.item.id === 'string') {
+        onEvent({ type: 'image_generation_activity', id: p.item.id, status: 'running' });
+      }
+      if (msg.method === 'item/completed') recordGeneratedImage(p.item);
+    }
     if (msg.method === 'item/started' && p.item?.type === 'agentMessage') {
       message(p.item.id).phase = p.item.phase;
     }
@@ -281,8 +357,12 @@ async function run(command, options) {
         return executeHostTool(name, input, toolSignal);
       } });
     }
-    return await connect(command, { cwd: privateCwd, signal, onMessage, envOverrides: hostBridge?.envOverrides }, async (call, account, codexHome) => {
+    return await connect(command, { cwd: privateCwd, signal, onMessage, imageGeneration, envOverrides: hostBridge?.envOverrides,
+      onRoutingRetry: () => onEvent({ type: 'status', code: 'codex_workspace_routing_retry',
+        text: 'Reconnecting to your ChatGPT workspace…' }),
+    }, async (call, account, codexHome) => {
       if (account?.type !== 'chatgpt') throw new Error(loginMessage);
+      imageHome = codexHome;
       // Config layers merge individual MCP server keys. Override each effective
       // entry before starting a thread so external user MCP tools cannot run.
       const { config } = await call('config/read', { cwd: privateCwd, includeLayers: false });
@@ -294,7 +374,9 @@ async function run(command, options) {
         : '';
       const common = {
         cwd: privateCwd, model: model === 'default' ? null : model, modelProvider: 'openai',
-        approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: servers, web_search: 'disabled' },
+        approvalPolicy: 'never', sandbox: 'read-only', config: {
+          mcp_servers: servers, web_search: 'disabled', features: { image_generation: imageGeneration },
+        },
         developerInstructions: toolsDisabled ? 'Respond using only the information provided in this request.' :
           (hostBridge ? `You are continuing a linked Codex conversation in Convoke. Use the ${hostBridge.name} MCP server for this turn’s Convoke tools. ` +
             `Its workspace tools operate in ${JSON.stringify(cwd)}, even when the native Codex thread has a different working folder. ` :
@@ -313,7 +395,7 @@ async function run(command, options) {
           selectedCapabilityRoots: [], dynamicTools });
       if (!nativeSession && started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
       threadId = started.thread.id;
-      onEvent({ type: 'status', text: `Connected to ${started.model || 'Codex'}.` });
+      onEvent({ type: 'status', code: 'codex_workspace_connected', text: `Connected to ${started.model || 'Codex'}.` });
       queuedMessages = [];
       options.preventSteerRestart?.();
       const startedTurn = await call('turn/start', { threadId, environments: [], summary: 'auto',
@@ -352,18 +434,24 @@ async function run(command, options) {
         throw error;
       }
       for (const item of turn.items ?? []) {
+        if (expectedTurnId && turn.id === expectedTurnId) recordGeneratedImage(item);
         if (item.type !== 'agentMessage') continue;
         const streamed = message(item.id);
         streamed.phase = item.phase ?? streamed.phase;
         streamed.text = item.text ?? streamed.text;
       }
-      const text = finalAnswer({ ...turn, items: [...messages.values()] })?.text;
+      const answer = finalAnswer({ ...turn, items: [...messages.values()] })?.text;
+      const links = [...generatedImages].filter(reference => !hasReference(answer, reference))
+        .map(reference => `![Generated image](${reference})`);
+      const text = [answer, ...links].filter(Boolean).join('\n\n');
       if (!text?.trim()) throw new Error('Codex finished without an answer.');
       return { text, usage };
     });
   } catch (error) {
     const writerConflict = claimedSession && /\balready has an active writer\b/i.test(error.message);
-    const failure = writerConflict
+    const failure = error instanceof WorkspaceRoutingTimeout
+      ? new Error(error.message + ' The message was not sent.', { cause: error })
+      : writerConflict
       ? new Error('This Codex chat has an active writer (another app or Codex session). ' +
         'A client can keep the chat open in the background while it is idle. Close the chat in Codex, the IDE extension, or the CLI that opened it. ' +
         'If the message persists, quit that client and retry in Convoke.', { cause: error })
@@ -379,4 +467,4 @@ async function run(command, options) {
   }
 }
 
-module.exports = { discover, run, forkNative, normalizedUsage, accountUsage };
+module.exports = { discover, run, forkNative, restoreNativeTitles, normalizedUsage, accountUsage };

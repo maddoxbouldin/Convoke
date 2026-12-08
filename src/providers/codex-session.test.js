@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { run } = require('./codex');
+const { run, restoreNativeTitles } = require('./codex');
 const { forkNativeThread } = require('./codex-session');
 const { createMcpService } = require('../mcp');
 const { createPreferences } = require('../preferences');
@@ -13,9 +13,13 @@ const { createPreferences } = require('../preferences');
 const id = '01910000-0000-7000-8000-000000000001';
 
 function server() {
-  const { appendFileSync } = require('node:fs');
-  const originalCwd = require('node:path').join(process.cwd(), 'existing-project');
+  const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const originalCwd = join(process.cwd(), 'existing-project');
   const { id, mode, sdkClient, sdkTransport } = require('./mode.json');
+  writeFileSync('launch-args.json', JSON.stringify(process.argv.slice(2)));
+  const needsFreshServer = mode === 'routing-fresh' && !existsSync('routing-attempted');
+  if (needsFreshServer) writeFileSync('routing-attempted', '');
   let bridge;
   let accountReads = 0;
   const send = object => console.log(JSON.stringify(object));
@@ -31,7 +35,7 @@ function server() {
     if (msg.method === 'initialized') return;
     if (msg.method === 'account/read') {
       accountReads++;
-      if (mode === 'routing-timeout' || (mode === 'routing-retry' && accountReads === 1)) {
+      if (mode === 'routing-timeout' || needsFreshServer || (mode === 'routing-retry' && accountReads === 1)) {
         return error('workspace routing discovery timed out');
       }
       return reply({ account: { type: 'chatgpt' } });
@@ -42,7 +46,15 @@ function server() {
     if (msg.method === 'project/create') return mode === 'no-project' ? error('Unknown method') : reply({ project: { id: 'project' } });
     if (msg.method === 'thread/start') return reply({ thread: { ...thread, ephemeral: msg.params.ephemeral }, ...permissions });
     if (msg.method === 'thread/name/set') return reply({});
-    if (msg.method === 'thread/read') return reply({ thread: { ...thread, cwd: originalCwd } });
+    if (msg.method === 'thread/read') {
+      if (mode === 'restored-titles') {
+        const threadId = msg.params.threadId;
+        if (threadId.endsWith('3')) return error('Thread not indexed');
+        return reply({ thread: { ...thread, id: threadId, name: threadId.endsWith('2') ? 'Current title' : null,
+          status: { type: threadId.endsWith('4') ? 'active' : 'notLoaded' } } });
+      }
+      return reply({ thread: { ...thread, cwd: originalCwd } });
+    }
     if (msg.method === 'thread/turns/list') return reply({ data: [{ status: mode === 'busy' ? 'inProgress' : 'completed' }] });
     if (msg.method === 'thread/resume') {
       if (mode === 'writer-resume') return error(`thread ${id} already has an active writer`);
@@ -53,6 +65,7 @@ function server() {
     }
     if (msg.method === 'turn/start') {
       if (mode === 'turn-error') return error('Cannot start turn');
+      if (mode === 'turn-routing-timeout') return error('workspace routing discovery timed out');
       if (mode === 'writer-start') return error(`thread-store conflict: thread ${id} already has an active writer`);
       // These notifications may arrive alongside the turn/start receipt.
       if (mode === 'resume') emit('item/agentMessage/delta', { itemId: 'old', turnId: 'old-turn', delta: 'Do not replay' });
@@ -84,6 +97,16 @@ function server() {
           { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Main answer.' }] } });
       }
       reply({ turn: { id: 'turn' } });
+      if (mode === 'generated-image') {
+        const saved = { id: 'ig-output', type: 'imageGeneration', status: 'completed', result: 'inline-bytes',
+          savedPath: join(process.cwd(), 'generated_images', id, 'ig-output.png') };
+        emit('item/started', { item: { ...saved, status: 'in_progress' } });
+        emit('item/completed', { item: saved });
+        emit('item/completed', { turnId: 'old-turn', item: { ...saved, savedPath: join(process.cwd(), 'generated_images', id, 'previous.png') } });
+        const outside = { ...saved, savedPath: join(process.cwd(), 'other-private.png') };
+        return emit('turn/completed', { turn: { id: 'turn', status: 'completed', items: [saved, outside,
+          { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Created the image.' }] } });
+      }
       if (mode === 'segmented-reply' || mode === 'unphased-reply' || mode === 'snapshot-reply') {
         const items = [
           { id: 'progress', type: 'agentMessage', phase: 'commentary', text: 'Checking the connection.' },
@@ -163,9 +186,24 @@ async function setup(t, mode, nativeSession, overrides = {}) {
       execute: async (name, args) => { assert.equal(name, 'new_tool'); assert.deepEqual(args, { value: 7 }); return 'Seven'; } },
     ...overrides,
   };
-  return { cwd, events, invoke: () => run({ file: process.execPath, prefix: [fixture] }, options),
+  const command = { file: process.execPath, prefix: [fixture] };
+  return { cwd, events, command, invoke: () => run(command, options),
     requests: async () => (await fs.readFile(path.join(cwd, 'requests.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('Codex restores blank titles using local metadata calls without changing existing titles', async t => {
+  const { command, cwd, requests } = await setup(t, 'restored-titles');
+  const sessions = [1, 2, 3, 4].map(suffix => ({ nativeId: id.slice(0, -1) + suffix, title: ' Imported\nTitle ' }));
+  assert.deepEqual(await restoreNativeTitles(command, { cwd, home: cwd, sessions }), { updated: 1, unavailable: 2 });
+  assert.deepEqual((await requests()).map(row => row.method), [
+    'initialize', 'initialized', 'thread/read', 'thread/name/set', 'thread/read', 'thread/read', 'thread/read',
+  ]);
+  assert.deepEqual((await requests()).find(row => row.method === 'thread/name/set').params,
+    { threadId: id, name: 'Imported Title' });
+  await fs.unlink(path.join(cwd, 'requests.jsonl'));
+  assert.deepEqual(await restoreNativeTitles(command, { cwd, home: path.dirname(cwd), sessions }), { updated: 0, unavailable: 4 });
+  assert.deepEqual((await requests()).map(row => row.method), ['initialize', 'initialized']);
+});
 
 test('Codex creates, groups, and names new durable sessions with the exact user input', async t => {
   const f = await setup(t, 'start', { group: true, title: 'A chat', instructions: 'Convoke context.', messageId: 'message-id' });
@@ -189,6 +227,30 @@ test('Codex creates, groups, and names new durable sessions with the exact user 
   assert.equal(get('turn/start').input[0].text, 'Current message');
 });
 
+test('Codex enables native image generation for chat and returns only that turn’s saved artifact', async t => {
+  const f = await setup(t, 'generated-image');
+  const reference = 'generated_images/' + id + '/ig-output.png';
+  assert.equal((await f.invoke()).text, 'Created the image.\n\n![Generated image](' + reference + ')');
+  assert.deepEqual(f.events.filter(event => event.type === 'image_generation_activity' && event.reference),
+    [{ type: 'image_generation_activity', id: 'ig-output', status: 'completed', reference }]);
+  assert.ok(f.events.some(event => event.type === 'image_generation_activity' && event.status === 'running'));
+  assert.ok((await fs.readFile(path.join(f.cwd, 'launch-args.json'), 'utf8')).includes('features.image_generation=true'));
+  const { params } = (await f.requests()).find(row => row.method === 'thread/start');
+  assert.equal(params.config.features.image_generation, true);
+  assert.equal(params.sandbox, 'read-only');
+  assert.equal(params.approvalPolicy, 'never');
+});
+
+test('Codex image generation stays disabled for restricted and internal calls', async t => {
+  for (const overrides of [{ toolsDisabled: true }, { imageGeneration: false }]) {
+    const f = await setup(t, 'generated-image', undefined, overrides);
+    assert.equal((await f.invoke()).text, 'Created the image.');
+    assert.ok(f.events.every(event => event.type !== 'image_generation_activity'));
+    assert.ok((await fs.readFile(path.join(f.cwd, 'launch-args.json'), 'utf8')).includes('features.image_generation=false'));
+    assert.equal((await f.requests()).find(row => row.method === 'thread/start').params.config.features.image_generation, false);
+  }
+});
+
 test('Codex retries workspace routing once before starting a single turn', async t => {
   const f = await setup(t, 'routing-retry', { id });
   assert.equal((await f.invoke()).text, 'Answer');
@@ -200,6 +262,35 @@ test('Codex retries workspace routing once before starting a single turn', async
   const turns = requests.filter(r => r.method === 'turn/start');
   assert.equal(turns.length, 1);
   assert.equal(turns[0].params.input[0].text, 'Current message');
+});
+
+test('Codex starts a fresh private server when workspace routing stays stuck before the turn', async t => {
+  const f = await setup(t, 'routing-fresh', { id });
+  assert.equal((await f.invoke()).text, 'Answer');
+  const requests = await f.requests();
+  assert.equal(requests.filter(r => r.method === 'initialize').length, 2);
+  assert.equal(requests.filter(r => r.method === 'account/read').length, 3);
+  assert.equal(requests.filter(r => r.method === 'thread/resume').length, 1);
+  assert.equal(requests.filter(r => r.method === 'turn/start').length, 1);
+  assert.ok(f.events.some(event => event.type === 'status' && /Reconnecting/.test(event.text)));
+});
+
+test('Codex does not start a new server for a routing timeout after submitting a turn', async t => {
+  const f = await setup(t, 'turn-routing-timeout', { id });
+  await assert.rejects(f.invoke, /workspace routing discovery timed out/);
+  const requests = await f.requests();
+  assert.equal(requests.filter(r => r.method === 'initialize').length, 1);
+  assert.equal(requests.filter(r => r.method === 'turn/start').length, 1);
+});
+
+test('Stopping a Codex turn during workspace reconnection prevents a fresh send', async t => {
+  const controller = new AbortController();
+  const f = await setup(t, 'routing-fresh', { id }, { signal: controller.signal,
+    onEvent: event => { if (/Reconnecting/.test(event.text)) controller.abort(); } });
+  await assert.rejects(f.invoke, { name: 'AbortError' });
+  const requests = await f.requests();
+  assert.equal(requests.filter(r => r.method === 'initialize').length, 1);
+  assert.ok(!requests.some(r => /^(thread|turn)\//.test(r.method)));
 });
 
 test('Codex completes with a single final answer and keeps earlier streamed sections distinct', async t => {
@@ -240,9 +331,10 @@ test('Codex reports real worker identities and results without mixing them with 
 
 test('Codex reports a repeated workspace routing timeout before touching the thread', async t => {
   const f = await setup(t, 'routing-timeout', { id });
-  await assert.rejects(f.invoke, /Codex timed out connecting to your ChatGPT workspace/);
+  await assert.rejects(f.invoke, /Codex timed out connecting to your ChatGPT workspace\. The message was not sent\./);
   const requests = await f.requests();
-  assert.equal(requests.filter(r => r.method === 'account/read').length, 2);
+  assert.equal(requests.filter(r => r.method === 'initialize').length, 2);
+  assert.equal(requests.filter(r => r.method === 'account/read').length, 3);
   assert.ok(!requests.some(r => /^(thread|turn)\//.test(r.method)));
 });
 

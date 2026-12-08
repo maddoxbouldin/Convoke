@@ -1109,6 +1109,95 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return searchLinkedPaths(providerId, home, file => file.match(pattern)?.[1].toLowerCase() === nativeId);
   }
 
+  async function transferFiles({ provider, home: reportedHome, ids = [], all = false }) {
+    validate(provider);
+    const requested = new Set(ids.filter(id => nativeIdPattern.test(id)).map(id => id.toLowerCase()));
+    const home = await providerHome(provider, reportedHome);
+    if (!home) return { files: [], missing: [...requested] };
+    const { byId, state } = await linkedDirectory(provider, home);
+    const [names, nativeTitles, sideChats, workerRows] = provider === 'codex' ? await Promise.all([
+      codexIndex(home), readCodexTitles(home, [...new Set([...byId.keys(), ...state.keys()])]), codexAttachments(home), codexSpawnRows(home),
+    ]) : [new Map(), new Map(), new Map(), []];
+    const children = new Map();
+    const parents = new Map();
+    for (const [id, parent, kind] of [
+      ...[...sideChats].map(([id, row]) => [id, row.parentId, 'side']),
+      ...workerRows.map(row => [row.id.toLowerCase(), row.parent_thread_id.toLowerCase(), 'worker']),
+    ]) {
+      parents.set(id, { parentId: parent, relationship: kind });
+      if (!children.has(parent)) children.set(parent, new Set());
+      children.get(parent).add(id);
+    }
+    const pending = new Set(all ? [...requested, ...byId.keys(), ...state.keys()] : requested);
+    const files = [];
+    const found = new Set();
+    async function transferEntry(handle, sourcePath, nativeId) {
+      const stat = await handle.stat({ bigint: true });
+      return { provider, nativeId, relativePath: path.relative(home, sourcePath).split(path.sep).join('/'), sourcePath,
+        sourceHome: home, stamp: Object.fromEntries(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].map(field => [field, String(stat[field])])) };
+    }
+    for (const nativeId of pending) {
+      if (!nativeIdPattern.test(nativeId)) continue;
+      const paths = new Set(byId.get(nativeId));
+      const canonical = state?.get(nativeId)?.file;
+      if (canonical) {
+        paths.add(canonical);
+        if (!compressedHistory(canonical)) paths.add(canonical + '.zst');
+      }
+      for (const sourcePath of paths) {
+        const opened = await openHistory(sourcePath, home).catch(error => {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        });
+        if (!opened) continue;
+        try {
+          const file = await transferEntry(opened.handle, sourcePath, nativeId);
+          let relationship = parents.get(nativeId);
+          if (provider === 'codex') {
+            const compressed = compressedHistory(sourcePath);
+            let meta;
+            for await (const record of records(opened.handle, { end: compressed ? opened.stat.size : Math.min(opened.stat.size, headSize),
+              limit: compressed ? headSize : Infinity, compressed, matcher: /"type"\s*:\s*"session_meta"/ })) {
+              if (record.type !== 'session_meta') continue;
+              meta = record.payload;
+              break;
+            }
+            if (typeof meta?.id !== 'string' || meta.id.toLowerCase() !== nativeId) continue;
+            const base = meta.history_base?.thread_id;
+            if (meta.history_mode === 'paginated' && nativeIdPattern.test(base || '')) pending.add(base.toLowerCase());
+            const workerParent = meta.source?.subagent?.thread_spawn?.parent_thread_id;
+            const parent = meta.parent_thread_id || workerParent || (meta.attached_thread === true && meta.forked_from_id);
+            if (!relationship && nativeIdPattern.test(parent || '') && parent.toLowerCase() !== nativeId) {
+              relationship = { parentId: parent.toLowerCase(), relationship: meta.attached_thread === true ? 'side' : 'worker' };
+            }
+          }
+          const indexed = names.get(nativeId);
+          const title = compact(indexed?.thread_name, 120) || nativeTitles.get(nativeId);
+          const updatedAt = date(indexed?.updated_at);
+          files.push({ ...file, ...(title && { title }), ...(updatedAt && { updatedAt }), ...relationship });
+          found.add(nativeId);
+          for (const child of children.get(nativeId) ?? []) pending.add(child);
+          if (provider === 'claude') {
+            const directory = path.join(path.dirname(sourcePath), nativeId, 'subagents');
+            for (const entry of await directoryEntries(directory)) {
+              if (!entry.isFile() || !/^agent-[a-z0-9_-]+\.(?:jsonl|meta\.json)$/i.test(entry.name)) continue;
+              const filename = path.join(directory, entry.name);
+              const child = await openHistory(filename, home).catch(error => {
+                if (error.code === 'ENOENT') return null;
+                throw error;
+              });
+              if (child) {
+                try { files.push(await transferEntry(child.handle, filename, nativeId)); }
+                finally { await child.handle.close(); }
+              }
+            }
+          }
+        } finally { await opened.handle.close(); }
+      }
+    }
+    return { files, missing: [...pending].filter(id => !found.has(id) && (!all || requested.has(id))) };
+  }
+
   async function linkedCodex(home, nativeId, after, directoryCache) {
     const { byId, state } = await linkedDirectory('codex', home, directoryCache);
     const current = state.get(nativeId);
@@ -1387,7 +1476,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return { ...row, messages, ...(result?.cwd && { cwd: result.cwd }) };
   }
 
-  return { list, read, original, linked, closeBackground: backgroundCodex.close, claudeWorkerSessions, codexWorkers, codexConversationTitles, codexAttachedImports,
+  return { list, read, original, linked, transferFiles, closeBackground: backgroundCodex.close, claudeWorkerSessions, codexWorkers, codexConversationTitles, codexAttachedImports,
     codexSideConversations, codexSideConversation };
 }
 

@@ -5,27 +5,53 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Convoke · Phone Access</title>
   <link rel="stylesheet" href="/remote/styles.css">
+  <link rel="stylesheet" href="/remote/response-activity.css">
+  <link rel="stylesheet" href="/remote/checklist.css">
   <script src="/remote/markdown.js" defer></script>
+  <script src="/remote/streaming-text.js" defer></script>
+  <script src="/remote/response-activity.js" defer></script>
+  <script src="/remote/conversation-work.js" defer></script>
+  <script src="/remote/checklist.js" defer></script>
+  <script src="/remote/dictation.js" defer></script>
   <script src="/remote/app.js" defer></script>
 </head>
 <body>
   <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="m15 5 4 4M5 19l4.5-1L20 7.5a1.5 1.5 0 0 0 0-2l-1.5-1.5a1.5 1.5 0 0 0-2 0L6 14.5 5 19Z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4h6v3M6.5 7l1 13h9l1-13M10 10v7m4-7v7"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m10 7 5 5-5 5"/></symbol>
+    <symbol id="i-fork" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><path d="M6 8v8m0-2c0-3 3-4 6-4s6-1 6-2"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-computer" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="12" rx="2"/><path d="M12 16.5v3m-4 0h8"/></symbol>
+    <symbol id="i-file-plus" viewBox="0 0 24 24"><path d="M7 3.5h6l5 5V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V5a1.5 1.5 0 0 1 1-1.5ZM13 4v5h5m-6 3v6m-3-3h6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5a13 13 0 0 1 0 17 13 13 0 0 1 0-17Z"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3.5v4m6-4v4M7 7.5h10V11a5 5 0 0 1-10 0V7.5Zm5 8.5v4.5"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h16M8.5 16v-4m4 4V8m4 8v-7"/></symbol>
+    <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 6.5a3 3 0 0 0-5.9-.7 3.6 3.6 0 0 0-2 6.3 3.6 3.6 0 0 0 2.1 6.1A3 3 0 0 0 12 17.5m0-11a3 3 0 0 1 5.9-.7 3.6 3.6 0 0 1 2 6.3 3.6 3.6 0 0 1-2.1 6.1 3 3 0 0 1-5.8-.7m0-11v11M6.1 5.8a3 3 0 0 0 2.4 3.1m9.4-3.1a3 3 0 0 1-2.4 3.1M4.1 12.1a3 3 0 0 1 3.5 1.2m12.3-1.2a3 3 0 0 0-3.5 1.2M6.2 18.2a3 3 0 0 1 1.6-2.8m10 2.8a3 3 0 0 0-1.6-2.8"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 8a7.5 7.5 0 1 0 .3 7M19 4v4.5h-4.5"/></symbol>
     <symbol id="i-mark" viewBox="0 0 24 24"><path d="M18.5 6.2 13.5 3.3a3 3 0 0 0-3 0L5 6.5A3 3 0 0 0 3.5 9v6A3 3 0 0 0 5 17.6l5.5 3.2a3 3 0 0 0 3 0l5.5-3.2a3 3 0 0 0 1.5-2.6v-3.1"/><path d="M8 9.4 12 7l4 2.4v4.8l-4 2.4-4-2.4V9.4Zm8 0 4.5-2.6M12 16.6V12m0 0-4-2.6m4 2.6 4-2.6"/></symbol>
     <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="10" height="10" rx="2"/><path d="M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5.5 4.5h13a2 2 0 0 1 2 2v8.3a2 2 0 0 1-2 2H10l-4.5 3v-3a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2Z"/></symbol>
+    <symbol id="i-new-chat" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7a2 2 0 0 1 2-2H10l2 2h6.5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/></symbol>
     <symbol id="i-follow-up-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Z"/></symbol>
+    <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Zm-3-9 2 2 4-4"/></symbol>
+    <symbol id="i-shield-alert" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Zm0-13v4m0 3h.01"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="3.5" width="10" height="17" rx="2"/><path d="M11 17.5h2"/></symbol>
     <symbol id="i-agents" viewBox="0 0 24 24"><path d="M15.5 20v-2a3.5 3.5 0 0 0-3.5-3.5H6A3.5 3.5 0 0 0 2.5 18v2m19 0v-2a3.5 3.5 0 0 0-2.5-3.3M16.5 4.2a3.5 3.5 0 0 1 0 6.6"/><circle cx="9" cy="7.5" r="3.5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h8l4 4v13H6Zm8 0v4h4M9 12h6m-6 4h6"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-microphone" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></symbol>
     <symbol id="i-queue-edit" viewBox="0 0 24 24"><path d="m14 6 4 4M5 19l4-.8 10.5-10.5a2.8 2.8 0 0 0-4-4L5 14.2 5 19Z"/></symbol>
     <symbol id="i-queue-remove" viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3m2 0-1 13H8L7 7m3 3v7m4-7v7"/></symbol>
   </svg>
@@ -45,9 +71,8 @@
         </button>
         <h1 id="chat-title" tabindex="-1">Phone access</h1>
         <div class="workspace-actions" id="workspace-actions">
-          <button class="icon-button agents-toggle" id="open-agents" type="button" aria-label="Open Agents" aria-haspopup="dialog" aria-controls="agents-dialog" aria-expanded="false" hidden>
-            <svg aria-hidden="true"><use href="#i-agents"></use></svg>
-            <span class="agents-count" id="agents-count" aria-hidden="true" hidden></span>
+          <button class="icon-button" id="open-chat-actions" type="button" aria-label="Chat options" aria-haspopup="dialog" aria-controls="chat-actions-dialog" aria-expanded="false" hidden>
+            <svg aria-hidden="true"><use href="#i-more"></use></svg>
           </button>
           <button class="icon-button security-toggle" id="open-security" type="button" aria-label="Phone connection and permissions" aria-haspopup="dialog" aria-controls="security-dialog" aria-expanded="false" hidden>
             <svg aria-hidden="true"><use href="#i-shield"></use></svg>
@@ -55,6 +80,10 @@
         </div>
       </div>
     </header>
+
+    <main class="screen workspace-chats" id="workspace-chats" aria-labelledby="chat-title" hidden>
+      <nav id="workspace-chats-nav" aria-label="Workspace chats"></nav>
+    </main>
 
     <main class="screen" id="workspace" hidden>
       <section class="conversation" id="conversation" aria-label="Conversation" tabindex="0">
@@ -77,10 +106,26 @@
           </section>
         </div>
         <form class="composer" id="composer" autocomplete="off">
+          <div class="dictation-status" id="dictation-status" hidden>
+            <div class="dictation-line">
+              <svg class="dictation-wave" id="dictation-wave" viewBox="0 0 72 14" aria-hidden="true" hidden><path stroke-linecap="round"/></svg>
+              <span id="dictation-message" role="status"></span>
+            </div>
+            <div class="dictation-actions" id="dictation-actions" hidden>
+              <button class="outline-button" id="retry-dictation" type="button">Transcribe</button>
+              <button class="outline-button" id="discard-dictation" type="button">Discard recording</button>
+            </div>
+          </div>
           <label class="screen-reader-only" for="message">Message</label>
           <textarea id="message" rows="2" placeholder="Message the lead agent…" enterkeyhint="enter" maxlength="20000"></textarea>
           <div class="composer-toolbar">
             <div class="composer-tools" id="composer-tools">
+              <label class="composer-project" id="composer-project" hidden>
+                <span class="screen-reader-only">Project</span>
+                <svg aria-hidden="true"><use href="#i-folder"></use></svg>
+                <select id="new-chat-project"><option value="">No project</option></select>
+                <svg aria-hidden="true"><use href="#i-follow-up-chevron"></use></svg>
+              </label>
               <label class="follow-up-mode" id="follow-up-mode" hidden>
                 <span class="screen-reader-only">Follow-up delivery</span>
                 <select id="follow-up-select">
@@ -96,6 +141,9 @@
                 <span class="model-label" id="model-label"></span>
                 <span class="reasoning-label" id="reasoning-label" hidden></span>
                 <svg class="model-details-arrow" aria-hidden="true"><use href="#i-follow-up-chevron"></use></svg>
+              </button>
+              <button class="icon-button composer-dictate" id="phone-dictate" type="button" aria-label="Start dictation" title="Start dictation" disabled>
+                <svg aria-hidden="true"><use href="#i-microphone"></use></svg>
               </button>
               <button class="send-button" id="send" type="submit" aria-label="Send message" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>
                 <svg aria-hidden="true"><use href="#i-send"></use></svg>
@@ -127,31 +175,91 @@
           <svg aria-hidden="true"><use href="#i-close"></use></svg>
         </button>
       </header>
-      <nav class="drawer-nav" aria-labelledby="drawer-title">
+      <nav class="drawer-nav" id="drawer-nav" aria-labelledby="drawer-title">
         <h2 id="drawer-title">Chats</h2>
-        <ul id="chat-list" class="chat-list"></ul>
+        <div id="chat-navigation">
+          <button class="outline-button new-chat" id="new-chat" type="button" hidden>
+            <svg aria-hidden="true"><use href="#i-new-chat"></use></svg>
+            <span>New chat</span>
+          </button>
+          <p class="workspace-chat-status" id="workspace-chat-status" role="status" hidden></p>
+          <ul id="chat-list" class="chat-list"></ul>
+        </div>
       </nav>
     </div>
   </dialog>
 
-  <dialog class="agents-dialog" id="agents-dialog" aria-labelledby="agents-title">
+  <dialog class="chat-actions-dialog" id="chat-actions-dialog" aria-label="Chat options">
+    <button class="chat-action" id="open-rename-chat" type="button" aria-haspopup="dialog">
+      <svg aria-hidden="true"><use href="#i-queue-edit"></use></svg>Rename
+    </button>
+    <button class="chat-action" id="open-agents" type="button" aria-haspopup="dialog" aria-controls="agents-dialog">
+      <svg aria-hidden="true"><use href="#i-agents"></use></svg>Sub-agents
+      <span class="agents-count" id="agents-count" aria-hidden="true" hidden></span>
+    </button>
+    <button class="chat-action" id="open-chat-files" type="button" aria-haspopup="dialog">
+      <svg aria-hidden="true"><use href="#i-folder"></use></svg>Files
+    </button>
+    <button class="chat-action" id="open-chat-permissions" type="button" aria-haspopup="dialog">
+      <svg aria-hidden="true"><use href="#i-shield"></use></svg>Computer access
+    </button>
+  </dialog>
+
+  <dialog class="chat-detail-dialog" id="rename-chat-dialog" aria-labelledby="rename-chat-heading">
+    <form id="rename-chat-form">
+      <h2 id="rename-chat-heading">Rename chat</h2>
+      <label class="screen-reader-only" for="rename-chat-title">Chat name</label>
+      <input id="rename-chat-title" maxlength="120" autocomplete="off" required>
+      <p id="rename-chat-status" role="status" hidden></p>
+      <div class="chat-detail-actions">
+        <button class="outline-button" id="cancel-rename-chat" type="button">Cancel</button>
+        <button class="outline-button phone-primary-button" id="save-rename-chat" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="chat-detail-dialog chat-files-dialog" id="chat-files-dialog" aria-labelledby="chat-files-heading">
     <header class="agents-header">
-      <button class="icon-button" id="agents-back" type="button" aria-label="Back to Agents" hidden>
+      <h2 id="chat-files-heading">Files</h2>
+      <button class="icon-button" id="close-chat-files" type="button" aria-label="Close files" autofocus>
+        <svg aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="chat-files-content">
+      <ul id="chat-files-list" class="chat-files-list"></ul>
+      <p id="chat-files-empty" class="chat-files-empty">No files shared in this chat.</p>
+    </div>
+  </dialog>
+
+  <dialog class="agents-dialog" id="agents-dialog" aria-labelledby="agents-title">
+    <button class="agent-grip" id="agents-grip" type="button" aria-label="Back to sub-agents" hidden></button>
+    <header class="agents-header">
+      <button class="icon-button" id="agents-back" type="button" aria-label="Back to sub-agents" hidden>
         <svg aria-hidden="true"><use href="#i-back"></use></svg>
       </button>
-      <h2 id="agents-title" tabindex="-1">Agents</h2>
-      <button class="icon-button" id="close-agents" type="button" aria-label="Close Agents" autofocus>
+      <h2 id="agents-title" tabindex="-1">Sub-agents</h2>
+      <button class="icon-button" id="close-agents" type="button" aria-label="Close sub-agents" autofocus>
         <svg aria-hidden="true"><use href="#i-close"></use></svg>
       </button>
     </header>
     <div class="agents-content" id="agents-content">
-      <ul id="agents-list" class="agents-list"></ul>
+      <div id="agents-list" class="agents-list"></div>
       <section class="agent-detail" id="agent-detail" aria-label="Agent details" hidden>
         <p class="agent-detail-status" id="agent-detail-status" role="status"></p>
         <div id="agent-assignment" hidden></div>
-        <div id="agent-report" hidden></div>
+        <ol id="agent-messages" class="agent-messages" aria-label="Sub-agent messages" hidden></ol>
       </section>
     </div>
+    <form class="agent-composer" id="agent-composer" hidden>
+      <p class="agent-composer-status" id="agent-composer-status" role="status" hidden></p>
+      <div>
+        <label class="screen-reader-only" for="agent-message">Message sub-agent</label>
+        <textarea id="agent-message" rows="2" maxlength="20000" placeholder="Message this sub-agent…"></textarea>
+        <button class="send-button" id="send-agent-message" type="submit" aria-label="Send sub-agent message" disabled>
+          <svg aria-hidden="true"><use href="#i-send"></use></svg>
+        </button>
+      </div>
+    </form>
   </dialog>
 
   <dialog class="models-dialog" id="models-dialog" aria-labelledby="models-title">
@@ -181,17 +289,17 @@
 
   <dialog class="security-dialog" id="security-dialog" aria-labelledby="security-title">
     <header class="security-header">
-      <span class="security-mark" aria-hidden="true"><svg><use href="#i-shield"></use></svg></span>
+      <span class="security-mark" id="security-mark" aria-hidden="true"><svg><use href="#i-shield"></use></svg></span>
       <h2 id="security-title">Phone access</h2>
-      <button class="icon-button" id="close-security" type="button" aria-label="Close phone access" autofocus>
+      <button class="icon-button" id="close-security" type="button" aria-label="Close" autofocus>
         <svg aria-hidden="true"><use href="#i-close"></use></svg>
       </button>
     </header>
+    <section class="phone-permissions" id="phone-permissions" aria-label="Computer access for this chat" hidden></section>
+    <p class="phone-permission-status" id="phone-permission-status" role="status" hidden></p>
     <dl class="security-details">
       <div><dt>Connection</dt><dd id="security-mode"></dd></div>
     </dl>
-    <section class="phone-permissions" id="phone-permissions" aria-label="Chat permissions"></section>
-    <p class="phone-permission-status" id="phone-permission-status" role="status" hidden></p>
     <button class="outline-button disconnect-button" id="disconnect-browser" type="button">Disconnect this browser</button>
   </dialog>
 </body>

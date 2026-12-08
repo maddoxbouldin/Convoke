@@ -64,6 +64,7 @@ const dictationErrors = new Map();
 let leadAttachments;
 const leadAttachmentKey = (id = state.activeConversationId) => JSON.stringify([id ?? null, 'main']);
 const leadDictationKey = () => JSON.stringify([state.activeConversationId ?? null, null]);
+const leadComposerDictationKey = () => leadQueueEdit?.dictationKey ?? leadDictationKey();
 const snapshotSignatures = {};
 const speedMenus = new WeakMap();
 let activeSpeedMenu;
@@ -189,7 +190,7 @@ function modelLabel(specification) {
   const selection = resolveSavedModel(specification);
   if (!selection) return providerName(specification.provider);
   const selected = modelOptions(selection.provider).find(model => model.id === selection.model);
-  return selected?.label || selection.model;
+  return window.convokePickers.displayModelLabel(selection.provider, selection.model, selected?.label);
 }
 
 function providerReady(configuration) {
@@ -200,8 +201,9 @@ function resolvedLead(settings = currentSettings()) {
   const saved = resolveSavedModel(settings.lead);
   if (saved) return saved;
   const preferred = settings.lead?.provider;
-  if (preferred && state.providerDiscoveryPending && (provider(preferred)?.status ?? 'checking') === 'checking') return null;
   const ready = id => providerReady(provider(id)) && modelOptions(id).length > 0;
+  if (preferred === 'codex' && settings.lead.model && !ready(preferred)) return settings.lead;
+  if (preferred && state.providerDiscoveryPending && (provider(preferred)?.status ?? 'checking') === 'checking') return null;
   const chosen = [preferred, 'claude', 'codex', ...state.providers.map(item => item.id)].find(ready);
   if (!chosen) return null;
   const models = modelOptions(chosen);
@@ -282,10 +284,12 @@ function updateComposerAction(button, { stopTurn, label, busy, disabled }) {
     button.classList.toggle('stop-button', stopTurn);
     button.querySelector('use').setAttribute('href', stopTurn ? '#i-stop' : '#i-arrow-up');
   }
-  button.title = stopTurn ? 'Stop current turn' : label;
-  button.setAttribute('aria-label', button.title);
-  button.setAttribute('aria-busy', String(busy));
-  button.disabled = disabled;
+  const title = stopTurn ? 'Stop current turn' : label;
+  if (button.title !== title) button.title = title;
+  if (button.getAttribute('aria-label') !== title) button.setAttribute('aria-label', title);
+  const busyState = String(busy);
+  if (button.getAttribute('aria-busy') !== busyState) button.setAttribute('aria-busy', busyState);
+  if (button.disabled !== disabled) button.disabled = disabled;
 }
 
 window.convokeAppShortcuts = { matches: matchesShortcut, composerShortcut };
@@ -331,7 +335,17 @@ function acceptProviderState(snapshot) {
   else window.convokeUsage.render(state);
 }
 
-function acceptState(snapshot, sequence = null) {
+let streamPaintFrame;
+
+function scheduleStreamPaint() {
+  if (streamPaintFrame !== undefined) return;
+  streamPaintFrame = requestAnimationFrame(() => {
+    streamPaintFrame = undefined;
+    render();
+  });
+}
+
+function acceptState(snapshot, sequence = null, deferRender = false) {
   if (!snapshot || !Array.isArray(snapshot.conversations) || !Array.isArray(snapshot.projects)) return false;
   if (Number.isFinite(snapshot.revision) && Number.isFinite(state.revision) && snapshot.revision <= state.revision) {
     acceptProviderState(snapshot);
@@ -370,7 +384,8 @@ function acceptState(snapshot, sequence = null) {
     showError(dictationErrors.get(id) ?? '');
     dictationErrors.delete(id);
   }
-  render();
+  if (deferRender && state.activeConversationId === previous) scheduleStreamPaint();
+  else render();
   return true;
 }
 
@@ -429,10 +444,11 @@ function acceptConversationUpdates(update) {
     return;
   }
   updateSequence++;
+  const streamOnly = Boolean(update.streamUpdates?.length && !update.conversations.length && !reads.size);
   acceptState({ ...state, conversations: added.concat(conversations), revision: update.revision,
     activeConversationId: Object.hasOwn(update, 'activeConversationId') ? update.activeConversationId : state.activeConversationId,
     pendingApprovals: update.pendingApprovals ?? state.pendingApprovals,
-    hasActiveAccessTurns: update.hasActiveAccessTurns ?? state.hasActiveAccessTurns });
+    hasActiveAccessTurns: update.hasActiveAccessTurns ?? state.hasActiveAccessTurns }, null, streamOnly);
 }
 
 async function mutate(name, payload) {
@@ -468,7 +484,7 @@ function adjustPrompt() {
     : awaitingReply ? 'Reply to the question…'
     : running ? followUpBehavior === 'queue' ? 'Queue a follow-up…' : 'Steer the lead agent…' : 'Message the lead agent…';
   const sendBusy = transcribingToSend || sending || edit?.pending === 'saving';
-  const pendingLabel = transcribingToSend ? 'Transcribing and sending…' : sending ? 'Sending…' : '';
+  const pendingLabel = transcribingToSend ? (edit ? 'Transcribing edit…' : 'Transcribing and sending…') : sending ? 'Sending…' : '';
   const sendLabel = pendingLabel || (edit ? (sendBusy ? 'Saving queued message…' : 'Save queued message') : composerSendLabel(running));
   const attachments = edit ? edit.hasAttachments : leadAttachments?.ids().length;
   const hasDraft = Boolean(prompt.value.trim() || attachments || dictation?.busy);
@@ -476,7 +492,7 @@ function adjustPrompt() {
   updateComposerAction(byId('send'), { stopTurn, label: sendLabel, busy: sendBusy,
     disabled: !started || historyPending || (!stopTurn && (archived || !hasDraft || Boolean(edit?.pending) || leadAttachments?.busy ||
       sendBusy || dictation?.state === 'requesting')) });
-  byId('dictate').disabled = Boolean(edit) || archived || historyPending || !started || sending || dictation?.state === 'transcribing';
+  byId('dictate').disabled = Boolean(edit?.pending) || archived || historyPending || !started || sending || dictation?.state === 'transcribing';
 }
 
 function setSidebar(expanded, focusButton = false) {
@@ -642,7 +658,7 @@ function slashModelCommands(agentId) {
       return modelOptions(item.id).map(model => {
         const selected = current?.provider === item.id && current.model === model.id;
         return {
-          id: item.id + '/' + model.id, label: model.label || model.id, icon: group.icon,
+          id: item.id + '/' + model.id, label: window.convokePickers.displayModelLabel(item.id, model.id, model.label), icon: group.icon,
           detail: group.local ? providerName(item.id) : model.label && model.label !== model.id ? model.id : '',
           keywords: [model.id, model.resolvedModel].filter(Boolean).join(' '), current: selected,
           run: () => setSelection({ provider: item.id, model: model.id, serviceTier: selected ? current.serviceTier || '' : '', reasoningMode: selected ? current.reasoningMode || '' : '' }),
@@ -1029,20 +1045,7 @@ function openAgentContext(id, label, trigger, event, chat = currentConversation(
 }
 
 function sidebarStatus(chat) {
-  if (state.pendingApprovals?.some(approval => approval.conversationId === chat.id)) return 'waiting_for_input';
-  const latest = [chat, ...(chat.agentChats ?? [])].map(lane => lane.runs?.at(-1)).filter(Boolean);
-  if (latest.some(run => run.status === 'waiting_for_input')) return 'waiting_for_input';
-  if (latest.some(run => run.status === 'running' || run.status === 'planning')) return 'running';
-  const last = latest.reduce((current, run) => !current ||
-    (run.finishedAt ?? run.createdAt) >= (current.finishedAt ?? current.createdAt) ? run : current, null);
-  if (chat.markedUnread && last?.status !== 'failed') return 'unread';
-  const lastMessage = chat.messages?.at(-1);
-  if (chat.unreadCompletion && lastMessage?.role === 'assistant' && lastMessage.nativeSource &&
-      (!last || lastMessage.createdAt > (last.finishedAt ?? last.createdAt))) return 'completed';
-  if (last?.status === 'failed') return 'failed';
-  if (last?.status !== 'completed') return '';
-  const unread = chat.unreadCompletion ?? (!chat.readAt || (last.finishedAt ?? last.createdAt) > chat.readAt);
-  return unread ? 'completed' : '';
+  return chatSidebarStatus(chat, state.pendingApprovals);
 }
 
 function sidebarAgents(chat) {
@@ -1575,10 +1578,12 @@ function paintLeadFollowUps(chat = currentConversation()) {
 function restoreLeadDraft(edit, focus) {
   if (leadQueueEdit !== edit) return;
   leadQueueEdit = undefined;
+  window.convokeDictation.cancel(edit.dictationKey);
   prompt.value = edit.draft;
   prompt.setSelectionRange(...edit.selection);
   leadHistory.reset();
   leadSlash.dismiss();
+  dictation?.refresh();
   adjustPrompt();
   refreshLeadQueue();
   if (focus) prompt.focus();
@@ -1591,8 +1596,10 @@ async function beginLeadQueueEdit(message) {
   leadSlash.dismiss();
   const edit = leadQueueEdit = {
     id: chat.id, messageId: message.id, hasAttachments: Boolean(message.attachments?.length),
+    dictationKey: JSON.stringify([chat.id, null, 'queue', message.id]),
     draft: prompt.value, selection: [prompt.selectionStart, prompt.selectionEnd, prompt.selectionDirection], pending: 'starting',
   };
+  dictation?.refresh();
   adjustPrompt();
   refreshLeadQueue();
   try {
@@ -1622,8 +1629,20 @@ async function cancelLeadQueueEdit(focus = true) {
 }
 
 async function saveLeadQueueEdit(edit) {
+  if (edit.pending || transcribingToSend || dictation?.state === 'requesting') return;
+  if (dictation?.busy) {
+    transcribingToSend = true;
+    adjustPrompt();
+    try { await dictation.finish(); }
+    catch { return; } // Dictation reports errors in the editor.
+    finally {
+      transcribingToSend = false;
+      adjustPrompt();
+    }
+    if (leadQueueEdit !== edit) return;
+  }
   const text = prompt.value.trim();
-  if (edit.pending || (!text && !edit.hasAttachments)) return;
+  if (!text && !edit.hasAttachments) return;
   edit.pending = 'saving';
   adjustPrompt();
   showError('');
@@ -1684,8 +1703,13 @@ async function sendMessage(followUpMode = followUpBehavior) {
   if (!text && !attachmentIds.length) return;
   const settings = currentSettings();
   const lead = resolvedLead(settings);
-  if (!activeRun() && (!lead || !providerReady(provider(lead.provider)))) {
-    showError(lead ? providerName(lead.provider) + ' is unavailable. Check the provider status or choose another lead.' : 'Connect a provider, then choose a lead model.');
+  const leadProvider = provider(lead?.provider);
+  const missingCodexCatalog = lead?.provider === 'codex' && !leadProvider?.models?.length;
+  if (!activeRun() && (!lead || !providerReady(leadProvider) || missingCodexCatalog)) {
+    const codexProblem = lead?.provider === 'codex' && (leadProvider?.status === 'checking' ? 'Convoke is still checking Codex models.'
+      : leadProvider?.message || 'Could not load the Codex model list. Refresh providers and try again.');
+    showError(codexProblem || (lead ? providerName(lead.provider) + ' is unavailable. Check the provider status or choose another lead.'
+      : 'Connect a provider, then choose a lead model.'));
     openMenu('model');
     return;
   }
@@ -1895,6 +1919,27 @@ const transcriptPageSize = window.convokeTranscriptPagination.pageSize;
 let transcriptRows = new Map();
 let transcriptHistory;
 let transcriptInput;
+let liveTranscriptRow;
+let liveTranscriptBelowView = false;
+const liveTranscriptVisibility = new IntersectionObserver(entries => {
+  const entry = entries.find(item => item.target === liveTranscriptRow);
+  if (!entry?.rootBounds) return;
+  const below = !entry.isIntersecting && entry.boundingClientRect.top > entry.rootBounds.bottom;
+  if (liveTranscriptBelowView && !below) {
+    transcriptInput = undefined;
+    scheduleStreamPaint();
+  }
+  liveTranscriptBelowView = below;
+}, { root: transcript, rootMargin: '0px 0px 160px 0px' });
+
+function observeLiveTranscript(row) {
+  if (row === liveTranscriptRow) return;
+  liveTranscriptVisibility.disconnect();
+  liveTranscriptRow = row;
+  liveTranscriptBelowView = false;
+  if (row) liveTranscriptVisibility.observe(row);
+}
+
 const historyPager = window.convokeTranscriptPagination.create(transcript, () => Boolean(transcriptHistory?.start), (count, deadline) => {
   const history = transcriptHistory;
   return prependTranscriptRows(history, Math.max(0, history.start - count), deadline);
@@ -1902,10 +1947,9 @@ const historyPager = window.convokeTranscriptPagination.create(transcript, () =>
 const transcriptWork = window.convokeConversationWork.create();
 
 function assistantRowData(message, run, needsInput, lead, liveStatus, steers) {
-  return [message, needsInput, steers, run?.id, run?.model, run?.status, run?.error, run?.createdAt, run?.finishedAt, run?.usage, run?.contextCompaction,
+  return [message, needsInput, run?.id, run?.model, run?.status, run?.error, run?.createdAt, run?.finishedAt, run?.usage, run?.contextCompaction,
     lead?.id, lead?.provider, lead?.model, lead?.reasoningMode, lead?.serviceTier, lead?.status, lead?.usage,
-    liveStatus, checklistFor(run, lead?.id),
-    window.convokeResponseActivity.signature(run, lead?.id)];
+    liveStatus, checklistFor(run, lead?.id), ...steers];
 }
 
 function prependTranscriptRows(history, until, deadline = Infinity) {
@@ -1951,6 +1995,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   const hasHistoryStatus = target.hasAttribute('data-codex-history-status');
   if (hasPendingCodexHistory(chat)) {
     historyPager.cancel();
+    observeLiveTranscript(undefined);
     const error = historyError;
     const status = error ? 'error' : 'loading';
     if (target.dataset.chatId === chatId && target.dataset.codexHistoryStatus === status) return;
@@ -1977,6 +2022,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   const messages = chat?.messages ?? [];
   if (!messages.length && !optimistic) {
     historyPager.cancel();
+    observeLiveTranscript(undefined);
     if (sameChat && target.classList.contains('empty')) return;
     transcriptRows.clear();
     target.dataset.chatId = chatId;
@@ -1989,17 +2035,30 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   const definitions = [];
   const rows = new Map();
   const modelAppearances = new Map();
+  let liveKey;
   let changed = !sameChat;
   function addRow(key, data, draw, messageId, runId, inputs) {
     definitions.push({ key, messageId, runId, create(previous) {
+      if (key === liveKey && liveTranscriptBelowView && previous?.node === liveTranscriptRow) return previous;
       if (inputs && previous?.inputs?.length === inputs.length &&
           inputs.every((value, index) => value === previous.inputs[index])) return previous;
-      const signature = JSON.stringify(typeof data === 'function' ? data() : data);
-      if (previous?.signature === signature) {
+      if (data === null) return { inputs, node: draw() };
+      let pendingData = data;
+      let signature;
+      function readSignature() {
+        if (signature === undefined) {
+          signature = JSON.stringify(typeof pendingData === 'function' ? pendingData() : pendingData);
+          pendingData = undefined;
+        }
+        return signature;
+      }
+      // First-time rows loaded while scrolling have nothing to compare against.
+      // Pay for a content comparison only if a later snapshot replaces their inputs.
+      if (previous?.readSignature && previous.readSignature() === readSignature()) {
         previous.inputs = inputs;
         return previous;
       }
-      return { inputs, signature, node: draw() };
+      return { inputs, readSignature, node: draw() };
     } });
   }
   function describeModel(selection) {
@@ -2021,13 +2080,23 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
     const canContinueUsageLimitedTurn = Boolean(run?.usageLimit && run.id === lastRunId && !run.inherited && !chat?.archived);
     const inputs = [message, run, needsInput, canContinueUsageLimitedTurn, appearance.icon, appearance.name,
       appearance.model, appearance.reasoning, ...steers];
-    let liveStatus;
-    addRow(key, () => {
-      liveStatus = window.convokeResponseStatus.label(run, lead?.id);
-      return [assistantRowData(message, run, needsInput, lead, liveStatus, steers), appearance.icon, message?.participant?.name || appearance.name,
-        appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn];
-    },
-      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn),
+    if (run?.status === 'running') {
+      liveKey = key;
+      // Stream patches retain the unchanged event objects. Comparing the visible
+      // inputs avoids stringifying command output and reasoning on every update.
+      const liveStatus = window.convokeResponseStatus.label(run, lead?.id);
+      const fields = assistantRowData(message?.id ? message : message?.text, run, needsInput, lead, liveStatus, steers);
+      addRow(key, null,
+        () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn),
+        message?.id, run.id, [appearance.icon, appearance.name, appearance.model, appearance.reasoning,
+          ...fields, ...window.convokeResponseActivity.signature(run, lead?.id)]);
+      return;
+    }
+    addRow(key, () =>
+      [assistantRowData(message, run, needsInput, lead, '', steers), appearance.icon, message?.participant?.name || appearance.name,
+        appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn,
+        window.convokeResponseActivity.signature(run, lead?.id)],
+      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, '', steers, canContinueUsageLimitedTurn),
       message?.id, run?.id, inputs);
   }
 
@@ -2058,6 +2127,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
       addRow('user/' + key, message, () => window.convokeMessageActions.user({
         message,
         key: [chatId, 'main', message.id].join('/'),
+        dictationKey: JSON.stringify([chatId, null, 'message', message.id]),
         makeChatLink,
         onEdit: text => mutate('editMessage', { id: chatId, messageId: message.id, text }),
         onSelectVersion: version => mutate('selectMessageVersion', { id: chatId, messageId: message.id, version }),
@@ -2096,7 +2166,8 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   transcriptHistory = { target, definitions, start };
   if (!changed && rows.size === previousRows.size) return;
 
-  const bottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
+  const scrollTop = transcript.scrollTop;
+  const bottom = transcript.scrollHeight - scrollTop - transcript.clientHeight < 96;
   target.dataset.chatId = chatId;
   target.classList.remove('empty');
   const wanted = new Set([...rows.values()].map(row => row.node));
@@ -2108,8 +2179,9 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
     if (node === cursor) cursor = cursor.nextElementSibling;
     else target.insertBefore(node, cursor);
   }
-  if (bottom || !sameChat) transcript.scrollTop = transcript.scrollHeight;
-  historyPager.sync();
+  if (bottom || !sameChat) historyPager.jumpToBottom();
+  else historyPager.sync(scrollTop);
+  observeLiveTranscript(rows.get(liveKey)?.node);
 }
 
 function statusTag(status, serviceTier) {
@@ -2187,6 +2259,10 @@ function renderChatNavigation(chat, project) {
 }
 
 function render() {
+  if (streamPaintFrame !== undefined) {
+    cancelAnimationFrame(streamPaintFrame);
+    streamPaintFrame = undefined;
+  }
   if (bootstrapping) return;
   const chat = currentConversation();
   const historyPending = hasPendingCodexHistory(chat);
@@ -2354,7 +2430,7 @@ const leadQueue = window.convokeFollowUpQueue.create({
 byId('composer').before(leadQueue.box);
 const leadQueueEditBar = element('div', 'composer-queue-edit');
 leadQueueEditBar.hidden = true;
-const leadQueueEditCancel = makeButton('Cancel', 'tool-button', null, () => report(cancelLeadQueueEdit()));
+const leadQueueEditCancel = makeButton('Cancel edit', 'tool-button', null, () => report(cancelLeadQueueEdit()));
 leadQueueEditBar.append(element('span', '', 'Editing queued message'), leadQueueEditCancel);
 prompt.before(leadQueueEditBar);
 
@@ -2477,13 +2553,17 @@ document.addEventListener('visibilitychange', () => {
 byId('sidebar').querySelector('.sidebar-scroll').addEventListener('scroll', closeChatContext);
 
 dictation = window.convokeDictation.attach({
-  key: leadDictationKey, input: prompt, button: byId('dictate'),
+  key: leadComposerDictationKey, input: prompt, button: byId('dictate'),
   onState(next) {
     if (next === 'requesting') showError('');
     adjustPrompt();
   },
   onTranscript(text, key) {
-    const [id] = JSON.parse(key);
+    const [id, , editType] = JSON.parse(key);
+    if (editType) {
+      if (key === leadQueueEdit?.dictationKey) window.convokeDictation.insertTranscript(prompt, text);
+      return;
+    }
     if (key === leadDictationKey()) {
       if (!leadQueueEdit) return window.convokeDictation.insertTranscript(prompt, text);
       const edit = leadQueueEdit;
@@ -2502,8 +2582,9 @@ dictation = window.convokeDictation.attach({
   },
   onError(error, key) {
     const message = errorMessage(error);
-    if (key === leadDictationKey()) showError(message);
-    else dictationErrors.set(JSON.parse(key)[0], message);
+    const [id, , editType] = JSON.parse(key);
+    if (key === leadComposerDictationKey()) showError(message);
+    else if (!editType) dictationErrors.set(id, message);
   },
 });
 const dictationStatus = byId('window-dictation-status');
@@ -2552,6 +2633,9 @@ const startupPreferences = window.convokeSettings.setup({
 
 if (api) {
   api.onProviderState?.(acceptProviderState);
+  api.onPhoneChatOpened?.(({ id }) => {
+    if (state.activeConversationId === id) window.convokeSettings.close();
+  });
   api.onState(snapshot => {
     if (Number.isSafeInteger(snapshot?.baseRevision)) {
       acceptConversationUpdates(snapshot);

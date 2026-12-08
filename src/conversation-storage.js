@@ -196,9 +196,10 @@ function createConversationStorage(dataDir) {
     return { sources, unavailable };
   }
 
-  async function previousConversationData() {
+  async function previousConversationData({ includeProjects = false } = {}) {
     const { sources, unavailable } = await readPrevious();
-    return { conversations: sources.flatMap(source => source.conversations), unavailable };
+    return { conversations: sources.flatMap(source => source.conversations), unavailable,
+      ...(includeProjects && { projects: sources.flatMap(source => source.projects) }) };
   }
 
   function timestamp(chat) {

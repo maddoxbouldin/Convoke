@@ -9,6 +9,7 @@ window.convokeWorkspace = (() => {
     { before: 24, phrases: ['What are we building, night owl?', 'What’s keeping you curious tonight?', 'A late-night idea?'] }
   ];
   const headings = new Map();
+  const workspaceFilesByEvents = new WeakMap();
   let lastHeading = '';
   let selectedTurn = '';
   let previousChatId;
@@ -17,7 +18,9 @@ window.convokeWorkspace = (() => {
   let panelSignature = '';
   let dialogSignature = '';
   let lastComposer = null;
+  let composerEmpty;
   let composerMotion = null;
+  let composerSize;
 
   const get = id => document.getElementById(id);
 
@@ -71,6 +74,43 @@ window.convokeWorkspace = (() => {
     list_directory: 'Directory listing'
   };
 
+  function workspaceFile(event) {
+    const status = event.type === 'status' ? String(event.text ?? '').match(/^Reading workspace · (.+)$/) : null;
+    const tool = String(event.tool || status?.[1] || '').toLowerCase();
+    if (!toolNames[tool] && !/^file_|^workspace_/.test(event.type ?? '')) return;
+    const path = event.path ?? event.filePath ?? event.input?.file_path ?? event.arguments?.path;
+    const hasPath = typeof path === 'string' && path.trim() !== '';
+    const key = hasPath ? path : tool;
+    if (!key) return;
+    const icon = tool === 'list_directory' || tool === 'glob' ? 'folder' : 'file';
+    const name = hasPath ? path.split(/[\\/]/).filter(Boolean).at(-1) || path : toolNames[tool];
+    if (name) return { key, icon, name, title: hasPath ? path : name };
+  }
+
+  function filesForRun(events) {
+    if (!events?.length) return [];
+    const cached = workspaceFilesByEvents.get(events);
+    if (cached) return cached;
+
+    const tail = window.convokeStreamUpdates?.eventTailFor?.(events);
+    const previous = tail?.previous && workspaceFilesByEvents.get(tail.previous);
+    const from = previous ? tail.from : 0;
+    // A stream patch can replace the last event. Drop its entry if it was the first occurrence of that file.
+    let files = previous?.at(-1)?.index >= from ? previous.slice(0, -1) : previous ?? [];
+    let keys;
+    for (let index = from; index < events.length; index++) {
+      const file = workspaceFile(events[index]);
+      if (!file) continue;
+      keys ??= new Set(files.map(entry => entry.key));
+      if (keys.has(file.key)) continue;
+      keys.add(file.key);
+      if (files === previous) files = files.slice();
+      files.push({ ...file, index });
+    }
+    workspaceFilesByEvents.set(events, files);
+    return files;
+  }
+
   function workspaceEntries(conversation, project) {
     const entries = new Map();
     if (project?.folder) {
@@ -78,19 +118,12 @@ window.convokeWorkspace = (() => {
       entries.set('folder:' + path, { icon: 'folder', name: path.split(/[\\/]/).filter(Boolean).at(-1) || path, title: path });
     }
 
-    const turns = [...(conversation?.runs ?? []), ...(conversation?.agentChats ?? []).flatMap(thread => thread.runs ?? [])];
-    const events = turns.flatMap(run => run.events ?? []);
-    for (const event of events) {
-      const status = event.type === 'status' ? String(event.text ?? '').match(/^Reading workspace · (.+)$/) : null;
-      const tool = String(event.tool || status?.[1] || '').toLowerCase();
-      if (!toolNames[tool] && !/^file_|^workspace_/.test(event.type ?? '')) continue;
-      const path = event.path ?? event.filePath ?? event.input?.file_path ?? event.arguments?.path;
-      const hasPath = typeof path === 'string' && path.trim() !== '';
-      const key = hasPath ? path : tool;
-      if (!key || entries.has(key)) continue;
-      const icon = tool === 'list_directory' || tool === 'glob' ? 'folder' : 'file';
-      const label = hasPath ? path.split(/[\\/]/).filter(Boolean).at(-1) || path : toolNames[tool];
-      if (label) entries.set(key, { icon, name: label, title: hasPath ? path : label });
+    for (const lane of [conversation, ...(conversation?.agentChats ?? [])]) {
+      for (const run of lane?.runs ?? []) {
+        for (const file of filesForRun(run.events)) {
+          if (!entries.has(file.key)) entries.set(file.key, file);
+        }
+      }
     }
     return [...entries.values()];
   }
@@ -200,20 +233,34 @@ window.convokeWorkspace = (() => {
     return controls;
   }
 
+  function measureComposer(composer) {
+    const parent = composer.offsetParent;
+    if (!parent) return null;
+    const top = composer.offsetTop + parent.getBoundingClientRect().top;
+    return { top, viewport: window.innerHeight };
+  }
+
   function animateComposer() {
     const composer = get('composer');
-    if (!composer?.offsetParent) {
-      lastComposer = null;
-      composerMotion?.cancel();
-      return;
-    }
+    if (!composer) return;
     const empty = get('app').classList.contains('empty-chat');
+    if (!composerSize) {
+      composerSize = new ResizeObserver(() => {
+        const currentEmpty = get('app').classList.contains('empty-chat');
+        if (currentEmpty !== composerEmpty) return;
+        lastComposer = measureComposer(composer);
+      });
+      composerSize.observe(composer);
+      composerSize.observe(get('conversation-scroll'));
+    }
+    if (composerEmpty === empty) return;
+    composerEmpty = empty;
     const previous = lastComposer;
-    if (previous && previous.empty !== empty) composerMotion?.cancel();
-    const top = composer.offsetTop + composer.offsetParent.getBoundingClientRect().top;
-    lastComposer = { empty, top, viewport: window.innerHeight };
-    if (!previous || previous.empty === empty || previous.viewport !== window.innerHeight || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const distance = previous.top - top;
+    composerMotion?.cancel();
+    lastComposer = measureComposer(composer);
+    if (!lastComposer) return;
+    if (!previous || previous.viewport !== window.innerHeight || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const distance = previous.top - lastComposer.top;
     if (Math.abs(distance) < 8) return;
     composerMotion = composer.closest('.composer-area').animate(
       [{ transform: 'translateY(' + distance + 'px)', opacity: 0.88 }, { transform: 'translateY(0)', opacity: 1 }],
@@ -260,7 +307,7 @@ window.convokeWorkspace = (() => {
     const agents = [...agentsById.values()].map(({ agent }) => agent);
     const files = workspaceEntries(context.conversation, context.project);
     const signature = JSON.stringify([
-      files, chatId, agents.map(agent => [agent.id, agent.label, agent.provider, agent.status, agent.role,
+      files.map(file => [file.icon, file.name, file.title]), chatId, agents.map(agent => [agent.id, agent.label, agent.provider, agent.status, agent.role,
         agent.worktree?.branch, agent.worktree?.path])
     ]);
     if (signature !== panelSignature) {

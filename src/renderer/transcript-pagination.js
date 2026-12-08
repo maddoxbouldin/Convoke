@@ -20,7 +20,13 @@ window.convokeTranscriptPagination = (() => {
     let frame;
     let lastScroll = scroller.scrollTop;
     let scrollCorrection = 0;
-    function sync() { lastScroll = scroller.scrollTop; }
+    function sync(top = scroller.scrollTop) { lastScroll = top; }
+
+    function jumpToBottom() {
+      // A programmatic scroll to the latest message should not request earlier pages.
+      lastScroll = 0;
+      scroller.scrollTop = Number.MAX_SAFE_INTEGER;
+    }
     function cancel() {
       if (frame !== undefined) cancelAnimationFrame(frame);
       frame = undefined;
@@ -69,7 +75,7 @@ window.convokeTranscriptPagination = (() => {
     scroller.addEventListener('keydown', event => {
       if (event.target === scroller && ['ArrowUp', 'PageUp', 'Home'].includes(event.key) && scroller.scrollTop <= 1) load();
     });
-    return { sync, cancel, insert };
+    return { sync, cancel, insert, jumpToBottom };
   }
 
   return { create, pageSize };

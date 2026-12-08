@@ -8,6 +8,14 @@ const { isIP } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
 const { createConversationStorage } = require('./conversation-storage');
+const { createProviderImport } = require('./provider-import');
+const { exportConversationTransfer, importConversationTransfer } = require('./conversation-transfer');
+const { collectNativeTransferFiles, nativeTransferDestination, nativeTransferFileId, rebaseNativeTransferLinks,
+  restoreCodexTransferTitles } = require('./conversation-transfer-native');
+const { mediaDirectory, collectTransferMedia, restoreTransferMedia } = require('./conversation-transfer-media');
+const { digest } = require('./native-conversations');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const { createComposerDrafts } = require('./composer-drafts');
 const { createWorkspace } = require('./workspace');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
@@ -49,6 +57,7 @@ if (process.platform === 'darwin') {
 }
 
 const sourceRoot = path.resolve(__dirname, '..');
+const exec = promisify(execFile);
 const executableDir = path.dirname(process.execPath);
 const portableMarker = path.join(executableDir, '.convoke-portable');
 const isPortable = fs.existsSync(portableMarker);
@@ -93,7 +102,7 @@ let localModels;
 let shutdown;
 let liveRoom;
 let remoteControl;
-let remoteQr;
+const remoteQrs = new Map();
 let qrEncoder;
 let warmingQr = false;
 let quotaPoll;
@@ -114,13 +123,17 @@ const credentialStorage = {
 };
 const cloudDictation = createCloudDictation({ dataDir, ...credentialStorage,
   fetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }) });
-const dictation = createTranscriber({ getModel: () => preferences?.get().personalization.dictationModel,
+const dictationOptions = {
   getTrimSilence: () => preferences?.get().personalization.trimDictationSilence === true,
   runCloudRecognition: (wav, options) => cloudDictation.transcribe(wav, {
     ...options, model: preferences?.get().personalization.openAiDictationModel,
-  }) });
+  }),
+};
+const dictation = createTranscriber({ ...dictationOptions, getModel: () => preferences?.get().personalization.dictationModel });
+const phoneDictation = createTranscriber({ ...dictationOptions, getModel: () => 'openai' });
 protocol.registerSchemesAsPrivileged([{ scheme: replyMediaScheme, privileges: { standard: true, secure: true, stream: true } }]);
 const attachmentStore = createAttachmentStore(dataDir);
+const providerImport = createProviderImport({ dataDir });
 const replyMedia = createReplyMedia({
   directory: query => workspace.replyMediaDirectory(query), openAttachment: attachmentStore.openPreview,
 });
@@ -130,7 +143,9 @@ const speechOutput = createSpeechOutput();
 const siteIcons = new Map();
 
 function emit(channel, value) {
-  if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:' + channel, value);
+  if (!window || window.isDestroyed()) return;
+  const contents = window.webContents;
+  if (!contents.isDestroyed() && !contents.isCrashed()) contents.send('convoke:' + channel, value);
 }
 
 function prepareQrEncoder() {
@@ -158,18 +173,24 @@ function phoneAppearance() {
   return { mode, background: backgroundColor, foreground: foregroundColor, blend: palette.blendScale(backgroundColor, foregroundColor) };
 }
 
-async function remoteControlSnapshot(id, snapshot = remoteControl.state({ id })) {
+async function remoteControlSnapshot(snapshot, readCurrent) {
   if (!snapshot.url || !snapshot.enabled) {
-    if (id) prepareQrEncoder();
+    if (snapshot.id || snapshot.scope === 'workspace') prepareQrEncoder();
     return snapshot;
   }
-  if (remoteQr?.url !== snapshot.url) {
+  let qrImage = remoteQrs.get(snapshot.url);
+  if (!qrImage) {
     qrEncoder ??= require('qrcode');
-    remoteQr = { url: snapshot.url, image: qrEncoder.toDataURL(snapshot.url, { width: 320, margin: 4 }) };
+    qrImage = qrEncoder.toDataURL(snapshot.url, { width: 320, margin: 4 });
+    remoteQrs.set(snapshot.url, qrImage);
+    if (remoteQrs.size > 6) remoteQrs.delete(remoteQrs.keys().next().value);
   }
-  const qr = await remoteQr.image;
+  const qr = await qrImage.catch(error => {
+    if (remoteQrs.get(snapshot.url) === qrImage) remoteQrs.delete(snapshot.url);
+    throw error;
+  });
   if (remoteControl.isCurrent(snapshot)) return { ...snapshot, qr };
-  const current = remoteControl.state({ id });
+  const current = readCurrent();
   return current.enabled && current.url === snapshot.url ? { ...current, qr } : current;
 }
 
@@ -229,16 +250,15 @@ function warmDictationWhenIdle() {
 function startBackgroundServices() {
   if (backgroundServicesStarted || shutdown) return;
   backgroundServicesStarted = true;
-  // Wait for the restored workspace to paint, then separate the CLI checks,
-  // provider history scans, and optional dictation preflight.
+  // Give model discovery the first opportunity to use the provider CLIs.
   deferStartupTask(() => {
-    void workspace.refreshProviders({ returnState: false }).catch(error => console.error('Could not check providers', error));
+    void workspace.refreshProviders({ returnState: false })
+      .catch(error => console.error('Could not check providers', error))
+      .finally(() => {
+        nextQuotaPollAt = performance.now();
+        scheduleQuotaPoll();
+      });
   }, 250);
-  deferStartupTask(() => {
-    void workspace.refreshUsage({ refresh: false, returnState: false }).catch(error => console.error('Could not refresh provider limits', error));
-    nextQuotaPollAt = performance.now() + quotaPollInterval;
-    scheduleQuotaPoll();
-  }, 3000);
   deferStartupTask(() => workspace.watchNativeSessions(), 6000);
   deferStartupTask(warmDictationWhenIdle, 12000);
 }
@@ -306,6 +326,7 @@ function registerIpc() {
   ];
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
   actions.selectConversation = payload => workspace.selectConversation(payload, { compact: true });
+  actions.editMessage = payload => workspace.editMessage(payload, { saveAsync: true });
   actions.resolveActionApproval = payload => workspace.resolveActionApproval(payload, { returnState: false });
   for (const [suffix, method] of Object.entries({ State: 'state', Addresses: 'addresses', Host: 'host', Join: 'join',
     Leave: 'leave', Send: 'send', Contribute: 'contribute', RequestWorker: 'requestWorker' })) {
@@ -316,12 +337,19 @@ function registerIpc() {
     pendingInvite = '';
     return invite;
   };
-  actions.remoteControlState = ({ id } = {}) => remoteControlSnapshot(id);
+  actions.remoteControlState = ({ id } = {}) => {
+    const read = () => remoteControl.state({ id });
+    return remoteControlSnapshot(read(), read);
+  };
   actions.getComputerControlState = () => computerControl?.state() ?? null;
   actions.stopComputerControl = () => computerControl?.stop();
   actions.remoteControlSetEnabled = async payload => {
-    return remoteControlSnapshot(payload.id, await remoteControl.setEnabled(payload));
+    return remoteControlSnapshot(await remoteControl.setEnabled(payload), () => remoteControl.state({ id: payload.id }));
   };
+  const workspacePhoneState = () => remoteControl.workspaceState();
+  actions.remoteControlWorkspaceState = () => remoteControlSnapshot(workspacePhoneState(), workspacePhoneState);
+  actions.remoteControlSetWorkspaceEnabled = async payload =>
+    remoteControlSnapshot(await remoteControl.setWorkspaceEnabled(payload), workspacePhoneState);
   actions.beginAttachment = payload => attachmentStore.begin(payload);
   actions.appendAttachment = payload => attachmentStore.append(payload);
   actions.finishAttachment = payload => attachmentStore.finish(payload);
@@ -342,7 +370,7 @@ function registerIpc() {
       let attachments;
       try {
         attachments = await attachmentStore.persist(attachmentIds);
-        const { followUpResult } = workspace[method]({ ...payload, attachments });
+        const { followUpResult } = await workspace[method]({ ...payload, attachments }, null, null, { saveAsync: true });
         attachmentStore.sent(attachmentIds);
         if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, true).catch(reportDraftError);
         return { followUpResult };
@@ -407,7 +435,15 @@ function registerIpc() {
     return plugins;
   };
   actions.testMcpServer = payload => testMcpServer(payload, { cwd: path.join(dataDir, 'provider-workspace') });
-  actions.startProviderSetup = ({ kind } = {}) => providerSetup(kind, { dataDir, openExternal: url => shell.openExternal(url) });
+  actions.startProviderSetup = async ({ kind } = {}) => {
+    const result = await providerSetup(kind, { dataDir, openExternal: url => shell.openExternal(url) });
+    if (!result.verify || shutdown) return result;
+    // The renderer can leave Add provider while the terminal is signing in.
+    await workspace.refreshProviders({ returnState: false, afterCurrent: true });
+    const provider = workspace.getProviderState().providers.find(item => item.id === kind || item.kind === kind);
+    if (provider?.authenticated && provider.models?.length) void workspace.refreshUsage({ returnState: false });
+    return { ...result, provider };
+  };
   actions.openOriginalConversation = payload => workspace.openOriginalConversation(payload, source => openOriginal(source, {
     openExternal: url => shell.openExternal(url),
     async openFile(file) {
@@ -466,8 +502,8 @@ function registerIpc() {
     if (payload.archived) remoteControl.revoke(payload.id);
     return state;
   };
-  async function previousConversationData() {
-    try { return await conversationStorage.previousConversationData(); }
+  async function previousConversationData(options) {
+    try { return await conversationStorage.previousConversationData(options); }
     catch (error) {
       console.error('Could not check previous conversation storage:', error);
       return { conversations: [], unavailable: [true] };
@@ -508,11 +544,12 @@ function registerIpc() {
   };
   let choosingConversationStorage = false;
   let migratingConversationStorage = false;
+  let transferringConversations = false;
   const storageResult = ({ unavailable, ...result }) => ({ ...result, unavailable: unavailable.length });
   actions.getConversationStorage = async () => storageResult(await conversationStorage.status(workspace.getState().conversations));
   actions.listConversationMigration = async () => storageResult(await conversationStorage.migrationCandidates(workspace.getState().conversations));
   actions.chooseConversationStorageDirectory = async () => {
-    if (choosingConversationStorage || migratingConversationStorage) throw new Error('A conversation storage change is already in progress.');
+    if (choosingConversationStorage || migratingConversationStorage || transferringConversations) throw new Error('A conversation storage change is already in progress.');
     choosingConversationStorage = true;
     try {
       const { canceled, filePaths } = await dialog.showOpenDialog(window, {
@@ -532,7 +569,7 @@ function registerIpc() {
     } finally { choosingConversationStorage = false; }
   };
   actions.migrateConversations = async ({ entries } = {}) => {
-    if (choosingConversationStorage || migratingConversationStorage) throw new Error('A conversation storage change is already in progress.');
+    if (choosingConversationStorage || migratingConversationStorage || transferringConversations) throw new Error('A conversation storage change is already in progress.');
     migratingConversationStorage = true;
     try {
       const items = await conversationStorage.readSelected(entries, workspace.getState().conversations);
@@ -573,7 +610,17 @@ function registerIpc() {
     if (typeof text !== 'string' || text.length > 8_000_000) throw new Error('This message cannot be copied.');
     clipboard.writeText(text);
   };
-  actions.openLocalLink = ({ reference } = {}) => openLocalLink(reference, shell);
+  actions.openLocalLink = async ({ reference, ...turn } = {}) => {
+    if (turn.id) {
+      const file = await replyMedia.openPhoneFile({ ...turn, reference }).catch(() => null);
+      if (file) {
+        await file.handle.close();
+        shell.showItemInFolder(file.file);
+        return;
+      }
+    }
+    return openLocalLink(reference, shell);
+  };
   actions.openExternal = async ({ url }) => {
     const link = new URL(url);
     if (!['https:', 'http:'].includes(link.protocol) || link.username || link.password) {
@@ -611,6 +658,112 @@ function registerIpc() {
     const { conversations, ...metadata } = workspace.exportAllConversations({ localOnly: payload?.localOnly === true });
     await writeJsonArchive(answer.filePath, { metadata, collectionKey: 'conversations', items: conversations });
     return { saved: true, conversations: conversations.length };
+  };
+
+  function startConversationTransfer() {
+    if (choosingConversationStorage || migratingConversationStorage || transferringConversations) {
+      throw new Error('A conversation storage change is already in progress.');
+    }
+    transferringConversations = true;
+  }
+
+  async function canMoveCodexOriginals() {
+    if (shutdown || !workspace.canChangeConversationStorage()) return false;
+    const options = { windowsHide: true, timeout: 5000, maxBuffer: 2 * 1024 * 1024 };
+    const onWindows = process.platform === 'win32';
+    const executable = onWindows ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tasklist.exe') : '/bin/ps';
+    try {
+      const { stdout } = await exec(executable, onWindows ? ['/FO', 'CSV', '/NH'] : ['-axo', 'comm='], options);
+      const active = onWindows ? /^"(?:codex|chatgpt)\.exe",/im
+        : /(?:^|\/)(?:codex|chatgpt)(?:[\t ]*| Helper(?: \([^)]*\))?)$/im;
+      return !active.test(stdout) && !shutdown && workspace.canChangeConversationStorage();
+    } catch { return false; }
+  }
+
+  actions.conversationArchiveStatus = () => workspace.conversationArchiveStatus();
+  actions.exportConversationArchive = async ({ moveOriginals, stopActive } = {}) => {
+    startConversationTransfer();
+    try {
+      const name = 'Convoke Conversations.zip';
+      const defaultPath = process.platform === 'win32' && fs.existsSync('D:\\') ? path.join('D:\\', name) : name;
+      const answer = await dialog.showSaveDialog(window, {
+        title: 'Export conversation ZIP', defaultPath, filters: [{ name: 'ZIP archive', extensions: ['zip'] }],
+      });
+      if (answer.canceled || !answer.filePath) return { cancelled: true };
+      if (path.extname(answer.filePath).toLowerCase() !== '.zip') throw new Error('Choose a ZIP filename.');
+      await workspace.stopConversationArchiveRuns({ stopActive: stopActive === true });
+      const snapshot = workspace.exportAllConversations();
+      const previous = await previousConversationData({ includeProjects: true });
+      const chatIds = new Set(snapshot.conversations.map(chat => chat.id));
+      const projectIds = new Set(snapshot.projects.map(project => project.id));
+      for (const chat of previous.conversations) {
+        if (!chatIds.has(chat.id)) { snapshot.conversations.push(chat); chatIds.add(chat.id); }
+      }
+      for (const project of previous.projects ?? []) {
+        if (!projectIds.has(project.id)) { snapshot.projects.push(project); projectIds.add(project.id); }
+      }
+      const result = await exportConversationTransfer(answer.filePath, {
+        snapshot, attachmentDirectory: path.join(dataDir, 'Attachments'),
+        collectNative: conversations => collectNativeTransferFiles(conversations, { providerImport, dataDir }),
+        collectMedia: conversations => collectTransferMedia(conversations, { openFile: replyMedia.openPhoneFile }),
+        moveOriginals: moveOriginals === true, mayMove: canMoveCodexOriginals,
+      });
+      if (previous.unavailable.length) result.warnings.push('Some previous Convoke storage folders could not be read.');
+      return result;
+    } finally { transferringConversations = false; }
+  };
+
+  async function addNativeOnlyCodexChats(sessions) {
+    const wanted = new Set(sessions.filter(item => item.provider === 'codex').map(item => digest('codex:' + item.nativeId.toLowerCase())));
+    if (!wanted.size) return 0;
+    const { conversations } = await workspace.listProviderConversations({ providerId: 'codex' });
+    const ids = conversations.filter(chat => wanted.has(chat.id) && !chat.imported).map(chat => chat.id);
+    let count = 0;
+    for (let start = 0; start < ids.length; start += 100) {
+      const result = await workspace.importProviderConversations({ providerId: 'codex', ids: ids.slice(start, start + 100), linkNative: true });
+      count += result.imported;
+    }
+    return count;
+  }
+
+  actions.importConversationArchive = async () => {
+    startConversationTransfer();
+    function requireIdle() {
+      if (shutdown || !workspace.canChangeConversationStorage()) throw new Error('Finish active chats and leave shared chats before importing a ZIP.');
+    }
+    try {
+      const answer = await dialog.showOpenDialog(window, {
+        title: 'Import conversation ZIP', properties: ['openFile'], filters: [{ name: 'ZIP archive', extensions: ['zip'] }],
+      });
+      if (answer.canceled || !answer.filePaths[0]) return { cancelled: true };
+      requireIdle();
+      return await importConversationTransfer(answer.filePaths[0], {
+        attachmentDirectory: path.join(dataDir, 'Attachments'),
+        mediaDirectory: path.join(dataDir, mediaDirectory), restoreMedia: restoreTransferMedia,
+        nativeDestination(item) {
+          if (nativeTransferFileId(item.provider, item.relativePath) !== item.nativeId.toLowerCase()) throw new Error('Invalid native session filename in ZIP.');
+          return nativeTransferDestination(item.provider, item.relativePath, { dataDir, createDirectories: true });
+        },
+        async rebaseLinks(conversations, restored, projects) {
+          await rebaseNativeTransferLinks(conversations, restored, { dataDir });
+          let missingProjects = 0;
+          for (const project of projects) {
+            if (!project.folder) continue;
+            if (typeof project.folder === 'string' && path.isAbsolute(project.folder) &&
+              (await fs.promises.stat(project.folder).catch(() => null))?.isDirectory()) continue;
+            delete project.folder;
+            missingProjects++;
+          }
+          return { missingProjects };
+        },
+        installConversations(items) {
+          requireIdle();
+          return workspace.migrateConversationStorage(items, { skipNativeDuplicates: true });
+        },
+        importUnlistedCodex: addNativeOnlyCodexChats,
+        restoreCodexTitles: files => restoreCodexTransferTitles(files, { dataDir, signal: AbortSignal.timeout(20_000) }),
+      });
+    } finally { transferringConversations = false; }
   };
   actions.exportUsage = async () => {
     const answer = await dialog.showSaveDialog(window, { title: 'Export all usage', defaultPath: 'Convoke Usage.json',
@@ -658,10 +811,10 @@ function createWindow() {
     },
   });
   const owner = window;
+  let rendererLoaded = false;
+  let rendererRecoveryAttempted = false;
   const publishWindowState = () => {
-    if (!owner.isDestroyed() && !owner.webContents.isDestroyed()) {
-      owner.webContents.send('convoke:window-state', { maximized: owner.isMaximized() });
-    }
+    if (window === owner && !owner.isDestroyed()) emit('window-state', { maximized: owner.isMaximized() });
   };
   owner.on('maximize', publishWindowState);
   owner.on('unmaximize', publishWindowState);
@@ -689,16 +842,28 @@ function createWindow() {
   window.webContents.on('did-start-navigation', event => {
     if (event.isMainFrame && !event.isSameDocument) workbench?.browserViewport({ bounds: null });
   });
-  window.webContents.on('render-process-gone', () => {
+  owner.webContents.on('render-process-gone', (_event, { reason, exitCode }) => {
+    if (shutdown || owner.isDestroyed() || reason === 'clean-exit') return;
     dictation.cancelAll();
     workbench?.browserViewport({ bounds: null });
+    const recover = rendererLoaded && !rendererRecoveryAttempted &&
+      ['abnormal-exit', 'killed', 'crashed', 'oom', 'memory-eviction'].includes(reason);
+    const diagnostic = JSON.stringify({ at: new Date().toISOString(), reason, exitCode, recover }) + '\n';
+    void fs.promises.appendFile(path.join(dataDir, 'renderer-recovery.log'), diagnostic, { mode: 0o600 }).catch(() => {});
+    if (!recover) return;
+    // Keep the main process and active conversations alive while restoring the interface once.
+    rendererRecoveryAttempted = true;
+    setImmediate(() => {
+      if (shutdown || window !== owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return;
+      void owner.loadURL(rendererUrl).catch(error => console.error('Convoke renderer recovery failed:', error.code ?? error.name));
+    });
   });
   window.once('ready-to-show', () => window?.show());
   window.once('closed', () => {
     window = undefined;
     app.quit();
   });
-  return window.loadURL(rendererUrl);
+  return owner.loadURL(rendererUrl).then(() => { rendererLoaded = true; });
 }
 
 async function initializeWorkspace() {
@@ -722,7 +887,7 @@ async function initializeWorkspace() {
   });
   connections = createConnections({ dataDir, ...credentialStorage });
   localModels = createLocalModels({ catalogFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }), onProgress: detail => {
-    if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:local-progress', detail);
+    emit('local-progress', detail);
   } });
   if (['win32', 'darwin'].includes(process.platform)) {
     const input = createPcInput({ screen, desktopCapturer, systemPreferences });
@@ -763,7 +928,7 @@ async function initializeWorkspace() {
     liveRoom?.refreshSoon();
   };
   workspace = createWorkspace({
-    store, savedState, dataDir, providers, sessionRoot,
+    store, savedState, dataDir, providers, sessionRoot, providerImport,
     getGitPreferences: () => preferences.get().git,
     getNativePreferences: () => preferences.get().personalization,
     isShared: chat => liveRoom?.isShared(chat) === true,
@@ -790,18 +955,31 @@ async function initializeWorkspace() {
       return response === 1;
     },
   });
-  remoteControl = createRemoteControl({ workspace, getAppearance: phoneAppearance, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'), onChange: state => {
-    if (state.status !== 'ready') remoteQr = undefined;
-    emit('remote-control-state', state);
-  } });
+  remoteControl = createRemoteControl({
+    openPhoneFile: replyMedia.openPhoneFile,
+    openPhoneImage: id => attachmentStore.openPreview(id, true),
+    async transcribePhoneAudio(wav, { signal }) {
+      if (!(await cloudDictation.status()).configured) {
+        throw Object.assign(new Error('OpenAI dictation is not configured.'), { code: 'PHONE_DICTATION_NO_KEY' });
+      }
+      return phoneDictation.transcribe(wav, { signal });
+    },
+    workspace, getAppearance: phoneAppearance, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'),
+    openConversation(id) {
+      workspace.selectConversation({ id }, { compact: true });
+      emit('phone-chat-opened', { id });
+    },
+    onChange: state => {
+      if (state.status !== 'ready') remoteQrs.clear();
+      emit('remote-control-state', state);
+    },
+  });
   workbench = createWorkbench({
     dataDir,
     resolveCwd: conversationId => workspace.workbenchDirectory({ id: conversationId }),
     getGitPreferences: () => preferences.get().git,
     getParentWindow: () => window,
-    onChange: detail => {
-      if (window && !window.webContents.isDestroyed()) window.webContents.send('convoke:workbench-change', detail);
-    },
+    onChange: detail => emit('workbench-change', detail),
   });
 }
 

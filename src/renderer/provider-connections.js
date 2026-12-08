@@ -217,14 +217,19 @@
     signingIn.add(option.kind);
     control.disabled = true;
     setStatus(option.setupLabel === 'Log in'
-      ? (option.kind === 'gemini-cli' ? 'Choose Sign in with Google in Gemini CLI. You can check the connection once signed in.' : 'Finish signing in with the provider. You can check the connection here at any time.')
+      ? (option.kind === 'gemini-cli' ? 'Choose Sign in with Google in Gemini CLI. You can check the connection once signed in.' : 'Complete sign-in in the browser or terminal. Convoke will check the connection when the sign-in command finishes.')
       : 'Opening official setup…');
     try {
       const result = await window.convoke.startProviderSetup({ kind: option.kind });
-      if (selected?.kind !== option.kind || !dialog.open) return;
-      const currentForm = details.querySelector('form');
-      if (result.verify && !busy && currentForm) await connect(option, currentForm);
-      else if (!busy && result.message) setStatus(result.message);
+      if (selected?.kind !== option.kind || !dialog.open || busy) return;
+      if (result.verify) {
+        const provider = result.provider;
+        const ready = window.convokePickers.providerReady(provider) && window.convokePickers.modelOptions(provider).length > 0;
+        const failure = provider?.authenticated === false
+          ? 'The sign-in command finished, but Convoke could not confirm the saved login.'
+          : 'The sign-in command finished, but Convoke could not load models. Check the connection to try again.';
+        setStatus(ready ? (provider.label || option.label) + ' connected.' : failure, !ready);
+      } else if (result.message) setStatus(result.message, result.failed === true);
     } catch (error) {
       if (dialog.open && selected?.kind === option.kind && !busy) setStatus(errorText(error), true);
     } finally {

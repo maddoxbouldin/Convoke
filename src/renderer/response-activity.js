@@ -3,6 +3,12 @@
 window.convokeResponseActivity = (() => {
   const activityTypes = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened',
     'mcp_tool_activity', 'computer_activity', 'convoke_chat_message']);
+  const chatDeliveryLabels = new Map([
+    ['queued', 'Queued a message to '],
+    ['steering', 'Requested a steer in '],
+    ['steered', 'Steered '],
+    ['not_delivered', 'Could not steer '],
+  ]);
   const reasoningTypes = new Set(['reasoning_status', 'reasoning_delta']);
   const commentaryTypes = new Set(['assistant_commentary', 'assistant_commentary_delta']);
   const expanded = new Set();
@@ -736,7 +742,7 @@ window.convokeResponseActivity = (() => {
     const body = node('div', 'response-activity-body');
     if (event.type === 'convoke_chat_message') {
       const destination = event.conversationTitle || 'another chat';
-      const label = (event.status === 'queued' ? 'Queued a message to ' : 'Sent a message to ') + destination;
+      const label = (chatDeliveryLabels.get(event.status) ?? 'Sent a message to ') + destination;
       const link = makeChatLink?.({ id: event.conversationId, messageId: event.messageId }, 'Open chat', 'Open ' + destination);
       body.append(link ?? node('p', '', 'Chat unavailable'));
       const { details, text } = disclosure({ key: rowKey, label, glyph: 'chat', body });
@@ -820,7 +826,7 @@ window.convokeResponseActivity = (() => {
   }
 
   function drawRows(box, rows, options) {
-    const { key, live, formatMarkup, reveal, makeChatLink } = options;
+    const { key, live, formatMarkup, reveal, makeChatLink, makeSteerMessage = window.convokeMessageActions?.user } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
     const visible = rows.filter(row => {
@@ -858,9 +864,11 @@ window.convokeResponseActivity = (() => {
       if (row.type === 'steer' || row.type === 'question' || row.type === 'peer') {
         flushActivity(index);
         if (row.type === 'steer') {
-          const message = window.convokeMessageActions.user({ message: row.message, key: key + '/' + row.key, makeChatLink });
-          message.classList.add('response-steer-message');
-          box.append(message);
+          const message = makeSteerMessage?.({ message: row.message, key: key + '/' + row.key, makeChatLink });
+          if (message) {
+            message.classList.add('response-steer-message');
+            box.append(message);
+          }
         } else if (row.type === 'peer') {
           box.append(peerMessage(row.event));
         } else {
@@ -895,7 +903,7 @@ window.convokeResponseActivity = (() => {
     return text?.trim() ? text : rows.findLast(row => row.type === 'reply')?.text ?? '';
   }
 
-  function render({ run, agentId, key, live, text, steers, openSource, makeChatLink, formatMarkup, formatAnswer = formatMarkup,
+  function render({ run, agentId, key, live, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup,
     allAgentChanges = false }) {
     const box = node('div', 'response-activities');
     const leadingSteers = [];
@@ -905,7 +913,7 @@ window.convokeResponseActivity = (() => {
       const { rows } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
-        drawRows(box, rows, { run, key, live, formatMarkup, openSource, makeChatLink, reveal });
+        drawRows(box, rows, { run, key, live, formatMarkup, openSource, makeChatLink, makeSteerMessage, reveal });
         // Keep the response heading next to the assistant's first visible activity.
         while (box.firstElementChild?.classList.contains('response-steer-message')) {
           leadingSteers.push(box.firstElementChild);
@@ -924,12 +932,12 @@ window.convokeResponseActivity = (() => {
     return { hasWork: archiveRows(rows, finalText(rows, text)).length > 0, elapsed };
   }
 
-  function history({ run, agentId, key, text, steers, openSource, makeChatLink, formatMarkup }) {
+  function history({ run, agentId, key, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup }) {
     const { rows, elapsed } = timeline(run, agentId, steers);
     const work = archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
-    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, makeChatLink, reveal: (_key, markup) => markup });
+    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });
     return { body, elapsed };
   }
 

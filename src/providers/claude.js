@@ -19,6 +19,7 @@ const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
 const { isConversationTool } = require('./conversation-tools');
 const { workerLaunchToolName } = require('./worker-launch-tool');
+const { formatSteerDirections } = require('../steer-directions');
 
 const transportArgs = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
   '--include-partial-messages', '--restricted', '--safe-mode',
@@ -312,7 +313,9 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   let nextResultTimer;
   let finished = false;
   const turnUsage = {};
-  function sendSteer(send, { id, text }) {
+  function sendSteer(send, { id, text, fromConvokeAgent }) {
+    // The stream can promote this input to a separate provider turn at the end of a reply.
+    if (fromConvokeAgent) return 'deferred';
     if (finished || signal?.aborted || receipt) return false;
     lastSteerId = id;
     return new Promise((resolve, reject) => {
@@ -498,7 +501,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     // connection setup into the same native user message before the CLI starts it.
     const directions = sessionId && runOptions.takePendingSteers ? await runOptions.takePendingSteers() : [];
     signal?.throwIfAborted();
-    if (directions.length) sentPrompt += '\n\nAdditional user instructions, in order\n' + JSON.stringify(directions);
+    sentPrompt += formatSteerDirections(directions);
     send({ type: 'user', parent_tool_use_id: null, session_id: sessionId || '',
       ...(runOptions.nativeSession?.messageId && { uuid: runOptions.nativeSession.messageId }),
       message: { role: 'user', content: anthropicContent(sentPrompt, runOptions.media) } });

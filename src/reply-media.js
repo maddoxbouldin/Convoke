@@ -6,7 +6,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { fileURLToPath } = require('node:url');
 const { scopedPath } = require('./providers/workspace');
-const { hasReference } = require('./renderer/markdown');
+const { hasReference, portableFileExtensions } = require('./renderer/markdown');
 
 const scheme = 'convoke-media';
 const attachmentId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -23,15 +23,31 @@ const formats = {
 };
 formats['.jpeg'] = formats['.jpg'];
 formats['.m4v'] = formats['.mp4'];
-
-function localPath(reference) {
+function localPath(reference, anyPlatform = false) {
   if (typeof reference !== 'string' || !reference || reference.length > 4096 || /[\x00-\x1f]/.test(reference)) return null;
   try {
-    const file = /^file:\/\//i.test(reference) ? fileURLToPath(reference) : decodeURIComponent(reference);
+    if (/^file:\/\/(?!\/|localhost\/)/i.test(reference)) return null;
+    const uri = /^file:\/\//i.test(reference);
+    const winUri = /^file:\/\/(?:localhost)?\/[a-z]:[\\/]/i.test(reference);
+    const decoded = uri ? fileURLToPath(reference, anyPlatform ? { windows: winUri } : undefined) : decodeURIComponent(reference);
+    const windows = anyPlatform || process.platform === 'win32';
+    const file = windows ? decoded.replace(/^\/(?=[a-z]:[\\/])/i, '') : decoded;
+    if (/^[\\/]{2}/.test(file)) return null;
     // Absolute drive-letter paths are scoped just like relative workspace paths.
-    const rest = process.platform === 'win32' ? file.replace(/^[a-z]:[\\/]/i, '') : file;
+    const rest = windows ? file.replace(/^[a-z]:[\\/]/i, '') : file;
     return !/[:\x00-\x1f]/.test(rest) ? file : null;
   } catch { return null; }
+}
+
+function phoneReference(reference) {
+  const requested = localPath(reference, true);
+  if (!requested || requested.split(/[\\/]/).some(part => part.startsWith('.') && part !== '.')) return null;
+  const name = requested.split(/[\\/]/).filter(Boolean).at(-1) ?? '';
+  const ext = path.extname(name).toLowerCase();
+  const format = formats[ext];
+  const kind = format ? format[0].split('/')[0] : portableFileExtensions.has(ext) ? 'file'
+    : !ext || /[\\/]$/.test(requested) ? 'folder' : null;
+  return kind && { name, kind };
 }
 
 function byteRange(header, size) {
@@ -46,18 +62,31 @@ function byteRange(header, size) {
 
 function createReplyMedia({ directory, openAttachment }) {
   const links = new Map();
-  async function open(root, requested, format) {
+  async function location(reference, turn) {
+    const requested = localPath(reference);
+    const result = await directory({ ...turn, reference, absolutePath: Boolean(requested && path.isAbsolute(requested)),
+      ...(!requested && { archivedOnly: true }) });
+    return typeof result === 'string' ? requested && { root: result, requested } : result;
+  }
+
+  async function open(root, requested, format, forPhone = false) {
     const file = await scopedPath(root, requested);
+    if (forPhone) {
+      const relative = path.relative(await fs.realpath(root), file);
+      if (!phoneReference(relative) || path.extname(file).toLowerCase() !== path.extname(requested).toLowerCase()) return null;
+    }
     // Check the file type before opening so device nodes and named pipes can't block a preview.
     const checked = await fs.stat(file);
-    if (!checked.isFile() || !checked.size || !Number.isSafeInteger(checked.size)) return null;
+    if (!checked.isFile() || !Number.isSafeInteger(checked.size) || (forPhone && checked.nlink !== 1)) return null;
     const handle = await fs.open(file, 'r');
     try {
       const stat = await handle.stat();
       const current = await scopedPath(root, requested);
-      const sameFile = current === file && stat.isFile() && checked.ino === stat.ino && checked.dev === stat.dev;
-      const header = Buffer.alloc(16);
+      const sameFile = current === file && stat.isFile() && Number.isSafeInteger(stat.size) &&
+        checked.ino === stat.ino && checked.dev === stat.dev && (!forPhone || stat.nlink === 1);
+      if (sameFile && !format) return { file, handle, size: stat.size };
       if (sameFile && stat.size > 0) {
+        const header = Buffer.alloc(16);
         const { bytesRead } = await handle.read(header, 0, header.length, 0);
         if (format[1](header.subarray(0, bytesRead))) return { file, handle, size: stat.size };
       }
@@ -69,21 +98,33 @@ function createReplyMedia({ directory, openAttachment }) {
     }
   }
 
+  async function openPhoneFile({ reference, ...turn }) {
+    const info = phoneReference(reference);
+    if (!info || info.kind === 'folder') return null;
+    const destination = await location(reference, turn);
+    if (!destination) return null;
+    const format = formats[path.extname(info.name).toLowerCase()];
+    const media = await open(destination.root, destination.requested, format, true);
+    return media && { ...media, mime: format?.[0] ?? 'application/octet-stream' };
+  }
+
   async function resolve({ reference, ...turn } = {}) {
-    const requested = localPath(reference);
-    if (!requested) return null;
-    const format = formats[path.extname(requested).toLowerCase()];
+    const original = localPath(reference, true);
+    if (!original) return null;
+    const name = original.split(/[\\/]/).at(-1);
+    const format = formats[path.extname(name).toLowerCase()];
     if (!format) return null;
     try {
-      const root = await directory({ ...turn, reference, absolutePath: path.isAbsolute(requested) });
-      if (!root) return null;
+      const destination = await location(reference, turn);
+      if (!destination) return null;
+      const { root, requested } = destination;
       const media = await open(root, requested, format);
       if (!media) return null;
       await media.handle.close();
       const token = randomUUID();
       links.set(token, { root, requested, format });
       if (links.size > 1024) links.delete(links.keys().next().value);
-      return { url: `${scheme}://file/${token}`, mime: format[0], name: path.basename(media.file) };
+      return { url: `${scheme}://file/${token}`, mime: format[0], name };
     } catch { return null; }
   }
 
@@ -133,7 +174,7 @@ function createReplyMedia({ directory, openAttachment }) {
     finally { await media?.handle.close().catch(() => {}); }
   }
 
-  return { resolve, resolveAttachment, serve };
+  return { resolve, resolveAttachment, serve, openPhoneFile };
 }
 
-module.exports = { createReplyMedia, containsReplyMediaReference: hasReference, scheme };
+module.exports = { createReplyMedia, containsReplyMediaReference: hasReference, scheme, phoneReference, byteRange };

@@ -7,18 +7,24 @@ const { isIPv4 } = require('node:net');
 const path = require('node:path');
 const { liveRoomAddresses } = require('./live-room');
 const { HOST_PATTERN, ROOM_PATH, waitForRoute } = require('./live-room-internet');
-const { startQuickTunnel } = require('./quick-tunnel');
+const { startQuickTunnel, QuickTunnelError } = require('./quick-tunnel');
 const { label: responseStatus } = require('./renderer/response-status');
+const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
 const { providerIdPattern } = require('./providers/session-paths');
+const { createPhoneArtifacts } = require('./phone-artifacts');
+const { phoneTurn } = require('./phone-activity');
 
 const REMOTE_PATH = '/remote/';
 const API_PATH = REMOTE_PATH + 'api/chats';
 const TEXT_LIMIT = 20_000;
 const BODY_LIMIT = TEXT_LIMIT * 6 + 32;
+const WAV_LIMIT = 16000 * 2 * 300 + 65536;
 const TRANSCRIPT_LIMIT = 512_000;
 const PENDING_TEXT_LIMIT = 16_000;
 const PENDING_UPDATE_LIMIT = 4_000;
 const MESSAGE_LIMIT = 250;
+const ARCHIVED_TURN_LIMIT = 24;
+const ARCHIVED_ACTIVITY_LIMIT = 160_000;
 const AGENT_LIMIT = 100;
 const AGENT_TEXT_LIMIT = 16_000;
 const MODEL_PROVIDER_LIMIT = 32;
@@ -30,6 +36,8 @@ const UNAVAILABLE_PROVIDERS = new Set(['unavailable', 'error', 'missing', 'not_i
 const RATE_WINDOW = 60_000;
 const READ_RATE = 300;
 const SEND_RATE = 12;
+const OPEN_RATE = 60;
+const CREATE_RETRY_LIMIT = 512;
 const EARLY_ROUTE_RETRY_DELAYS = [200, 400, 700];
 const CHAT_ID = /^[a-z0-9_-]{1,160}$/i;
 const STATUS = new Set(['running', 'completed', 'waiting_for_input', 'failed', 'cancelled']);
@@ -37,16 +45,27 @@ const BUSY_AGENT = new Set(['queued', 'planning', 'running']);
 const STATIC = new Map([
   [REMOTE_PATH, ['index.html', 'text/html; charset=utf-8']],
   [REMOTE_PATH + 'app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'dictation.js', ['dictation.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'dictation-worklet.js', ['../renderer/dictation-worklet.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'markdown.js', ['../renderer/markdown.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'response-activity.js', ['../renderer/response-activity.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'response-activity.css', ['../renderer/response-activity.css', 'text/css; charset=utf-8']],
+  [REMOTE_PATH + 'streaming-text.js', ['../renderer/streaming-text.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'conversation-work.js', ['../renderer/conversation-work.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'checklist.js', ['../renderer/checklist.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'checklist.css', ['../renderer/checklist.css', 'text/css; charset=utf-8']],
   [REMOTE_PATH + 'styles.css', ['styles.css', 'text/css; charset=utf-8']]
 ]);
+for (const provider of ['anthropic', 'codex', 'gemini', 'openai', 'ollama', 'lmstudio']) {
+  STATIC.set(REMOTE_PATH + 'brand/' + provider + '.png', ['../renderer/brand/' + provider + '.png', 'image/png']);
+}
 const HEADERS = {
   'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
+  'Permissions-Policy': 'camera=(), microphone=(self), geolocation=()'
 };
 
 function phoneAddresses() {
@@ -82,7 +101,7 @@ function allowRequest(queue, max) {
   return true;
 }
 
-function readBody(req) {
+function readRequestBytes(req, limit) {
   return new Promise((resolve, reject) => {
     let length = 0;
     const chunks = [];
@@ -96,12 +115,12 @@ function readBody(req) {
     };
     const read = chunk => {
       length += chunk.length;
-      if (length > BODY_LIMIT) {
-        complete(Object.assign(new Error('The message is too large.'), { status: 413 }));
+      if (length > limit) {
+        complete(Object.assign(new Error('The request is too large.'), { status: 413 }));
         req.resume();
       } else chunks.push(chunk);
     };
-    const finish = () => complete(null, Buffer.concat(chunks, length).toString('utf8'));
+    const finish = () => complete(null, Buffer.concat(chunks, length));
     const close = () => complete(new Error('The request ended early.'));
     req.on('data', read);
     req.once('end', finish);
@@ -110,8 +129,17 @@ function readBody(req) {
   });
 }
 
+async function readBody(req) {
+  return (await readRequestBytes(req, BODY_LIMIT)).toString('utf8');
+}
+
 function field(value, limit) {
   return typeof value === 'string' ? value.slice(0, limit) : '';
+}
+
+function publicProjects(snapshot) {
+  return (snapshot.projects ?? []).filter(project => typeof project?.id === 'string' && CHAT_ID.test(project.id))
+    .map(project => ({ id: project.id, name: field(project.name, 240) || 'Project' }));
 }
 
 function publicQueue(chat) {
@@ -139,16 +167,21 @@ function time(value) {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2})$/.test(value) && value.length <= 32 ? value : '';
 }
 
-function transcript(messages) {
+function transcript(messages, projectArtifacts) {
   const result = [];
   let remaining = TRANSCRIPT_LIMIT;
   for (let i = (messages?.length ?? 0) - 1; i >= 0 && result.length < MESSAGE_LIMIT && remaining > 0; i--) {
     const message = messages[i];
-    if (!['user', 'assistant'].includes(message?.role) || typeof message.text !== 'string' || !message.text.length) continue;
+    if (!['user', 'assistant'].includes(message?.role) || typeof message.text !== 'string') continue;
     if (result.length && message.text.length > remaining) break;
     const text = message.text.slice(0, remaining);
+    const artifacts = projectArtifacts?.(message, i, text);
+    if (!text && !artifacts?.length) continue;
     remaining -= text.length;
-    result.push({ id: field(message.id, 160) || String(i), role: message.role, text, createdAt: time(message.createdAt) });
+    result.push({ id: field(message.id, 160) || String(i), role: message.role, text, createdAt: time(message.createdAt),
+      ...(CHAT_ID.test(message.runId ?? '') && { runId: message.runId }),
+      ...(message.role === 'user' && message.followUpMode === 'steer' && { followUpMode: 'steer' }),
+      ...(artifacts?.length && { artifacts }) });
   }
   return result.reverse();
 }
@@ -216,6 +249,29 @@ function publicModel(selection, providers) {
   };
 }
 
+function publicTurn(run, providers, agentId = 'lead', live = run?.status === 'running') {
+  const agent = run?.agents?.find(item => item.id === agentId);
+  const selection = agentId === 'lead' ? run?.model ?? agent : agent ?? run?.model;
+  return phoneTurn(run, agentId, { live, modelDisplay: publicModel(selection, providers) });
+}
+
+function archivedTurns(runs, assistantRuns, providers, agentId) {
+  let remaining = ARCHIVED_ACTIVITY_LIMIT;
+  let count = 0;
+  const turns = Object.create(null);
+  for (let index = (runs?.length ?? 0) - 1; index >= 0 && count < ARCHIVED_TURN_LIMIT; index--) {
+    const run = runs[index];
+    if (run.status === 'running' || !assistantRuns.has(run.id)) continue;
+    const projected = publicTurn(run, providers, agentId, false);
+    if (!projected) continue;
+    remaining -= JSON.stringify(projected).length;
+    if (remaining < 0) break;
+    turns[run.id] = projected;
+    count++;
+  }
+  return turns;
+}
+
 function phoneSelectableModel(model) {
   return typeof model?.id === 'string' && model.id.trim() === model.id && model.id.length > 0 && model.id.length <= 300 &&
     model.installed !== false && ![model.id, model.label].some(value => typeof value === 'string' && MODEL_ALIAS.test(value.trim())) &&
@@ -260,12 +316,30 @@ function phoneModelCatalog(providers, lead) {
   return { providers: catalog, ...(selection && { selection }) };
 }
 
-function publicAgents(chat, providers, selectedId) {
+function phoneModelChoice(value, catalog) {
+  const { provider, model, reasoningMode } = value ?? {};
+  if (typeof provider !== 'string' || !providerIdPattern.test(provider) || typeof model !== 'string' || !model ||
+      model.length > 300 || Object.keys(value).some(key => !['provider', 'model', 'reasoningMode'].includes(key)) ||
+      (reasoningMode !== undefined && (typeof reasoningMode !== 'string' || (reasoningMode && !REASONING_ID.test(reasoningMode))))) {
+    return null;
+  }
+  const option = catalog.providers.find(item => item.id === provider)?.models.find(item => item.id === model);
+  if (!option || (reasoningMode && !option.modes.some(mode => mode.id === reasoningMode))) return null;
+  return { provider, model, reasoningMode };
+}
+
+function workspaceDraftModels(snapshot) {
+  const lead = snapshot.conversations?.find(chat => chat.id === snapshot.activeConversationId)?.settings?.lead;
+  return phoneModelCatalog(snapshot.providers, lead);
+}
+
+function publicAgents(chat, providers, selectedId, canMessage, activeWorkers, readHistory) {
   const byId = new Map();
   function add(agent, run, lane) {
     if (!agent || typeof agent.id !== 'string' || !CHAT_ID.test(agent.id) || agent.id === 'lead' ||
         !agent.label || !agent.provider) return;
-    const status = STATUS.has(agent.status) || BUSY_AGENT.has(agent.status) ? agent.status : 'ready';
+    const status = activeWorkers?.has(agent.id) && lane ? 'running'
+      : STATUS.has(agent.status) || BUSY_AGENT.has(agent.status) ? agent.status : 'ready';
     const at = time(run?.finishedAt || run?.createdAt);
     const busy = BUSY_AGENT.has(status);
     const previous = byId.get(agent.id);
@@ -292,8 +366,15 @@ function publicAgents(chat, providers, selectedId) {
   const { agent, run, lane, status } = selected;
   const assignment = run?.events?.findLast(event => event.type === 'agent_assignment' && event.agentId === agent.id && event.senderAgentId === 'lead');
   const message = lane && run?.id && lane.messages?.findLast(item => item.role === 'assistant' && item.runId === run.id);
+  const historyLane = lane ?? chat.agentChats?.find(item => item.id === selectedId);
+  const history = historyLane && readHistory(historyLane, agent.id);
+  const canSend = canMessage?.(selectedId);
+  const turn = (BUSY_AGENT.has(status) || !message) && publicTurn(run, providers, agent.id, BUSY_AGENT.has(status));
   return { agents, agent: {
     id: agent.id,
+    ...(history ?? (canSend && { messages: [] })),
+    ...(turn && { turn }),
+    ...(canSend && { canSend: true }),
     assignment: field(assignment?.text || agent.instructions, PENDING_UPDATE_LIMIT),
     text: field(message?.text || agent.text, AGENT_TEXT_LIMIT),
     ...(status === 'running' && run && {
@@ -331,14 +412,14 @@ function stopServer(server) {
   });
 }
 
-function createRemoteControl({
-  workspace, tunnelCacheDir, onChange, networkAddresses = phoneAddresses,
+function createPhoneSession({
+  scope, workspace, tunnelCacheDir, onChange, openConversation, openPhoneFile, openPhoneImage, transcribePhoneAudio, networkAddresses = phoneAddresses,
   startTunnel = startQuickTunnel, verifyTunnel = waitForRoute, getAppearance = () => undefined
 }) {
   const enabled = new Set();
-  const phoneApprovalChats = new Set();
+  let workspaceEnabled = false;
+  const phoneApprovalChats = new Map();
   const turns = new Map();
-  const transcriptVersions = new WeakMap();
   let session;
   let mode = 'lan';
   let address = '';
@@ -354,27 +435,31 @@ function createRemoteControl({
     );
   }
 
+  function shares(id) {
+    return workspaceEnabled || enabled.has(id);
+  }
+
   function allowed(id) {
-    return enabled.has(id) && visibleConversations().some(chat => chat.id === id);
+    return shares(id) && visibleConversations().some(chat => chat.id === id);
   }
 
   function state({ id = null } = {}) {
     const visible = new Set(visibleConversations().map(chat => chat.id));
-    const permitted = enabled.has(id) && visible.has(id);
-    const enabledCount = [...enabled].filter(item => visible.has(item)).length;
+    const permitted = workspaceEnabled || (enabled.has(id) && visible.has(id));
+    const enabledCount = workspaceEnabled ? visible.size : [...enabled].filter(item => visible.has(item)).length;
     const addresses = networkAddresses();
     let url = '';
-    if (enabledCount && session?.origin && status === 'ready') {
+    if ((workspaceEnabled || enabledCount) && session?.origin && status === 'ready') {
       const fragment = new URLSearchParams({ key: session.secret.toString() });
-      if (permitted) fragment.set('chat', id);
+      if (permitted && scope === 'chat') fragment.set('chat', id);
       url = session.origin.origin + REMOTE_PATH + '#' + fragment;
     }
-    return { id, enabled: permitted, phoneApprovals: permitted && phoneApprovalChats.has(id), enabledCount,
+    return { scope, id, enabled: permitted, phoneApprovals: permitted && phoneApprovalChats.has(id), enabledCount,
       mode, status, stage: stage(), url, error, address, addresses, revision };
   }
 
   function isCurrent(snapshot) {
-    return snapshot.revision === revision && snapshot.status === status && (!snapshot.enabled || allowed(snapshot.id));
+    return snapshot.revision === revision && snapshot.status === status && (!snapshot.enabled || workspaceEnabled || allowed(snapshot.id));
   }
 
   function stage() {
@@ -383,7 +468,7 @@ function createRemoteControl({
 
   function notify() {
     revision++;
-    onChange?.({ revision, status, stage: stage() });
+    onChange?.({ scope, revision, status, stage: stage() });
   }
 
   function detach() {
@@ -412,12 +497,22 @@ function createRemoteControl({
     notify();
   }
 
-  function revoke(id) {
-    if (!enabled.delete(id)) return cleanup;
+  function revokePhoneApproval(id) {
+    const grant = phoneApprovalChats.get(id);
+    if (!grant) return;
     phoneApprovalChats.delete(id);
+    grant.abort();
+  }
+
+  function revoke(id) {
+    session?.artifacts.revoke(id);
+    if (session) session.transcriptVersions = new WeakMap();
+    const shared = enabled.delete(id);
+    if (!shared && !turns.has(id)) return cleanup;
+    revokePhoneApproval(id);
     turns.get(id)?.controller.abort();
     turns.delete(id);
-    if (!enabled.size) {
+    if (!workspaceEnabled && !enabled.size) {
       detach();
       status = 'off';
       error = '';
@@ -426,28 +521,39 @@ function createRemoteControl({
     return cleanup;
   }
 
-  function summary(chat) {
+  function summary(chat, pendingApprovals) {
     const latest = chat.runs?.at(-1)?.status;
+    const sidebarStatus = chatSidebarStatus(chat, pendingApprovals) || (turns.get(chat.id)?.running ? 'running' : '');
     return {
       id: chat.id, title: field(chat.title, 240) || 'Conversation', updatedAt: time(chat.updatedAt),
       status: turns.get(chat.id)?.running || chat.runs?.some(run => run.status === 'running')
-        ? 'running' : (STATUS.has(latest) ? latest : 'idle')
+        ? 'running' : (STATUS.has(latest) ? latest : 'idle'),
+      ...(sidebarStatus && { sidebarStatus })
     };
   }
 
-  function readTranscript({ messages, updatedAt }, knownVersion) {
+  function readTranscript({ id, messages, updatedAt, runs }, knownVersion, providers, agentId = 'lead') {
+    const { artifacts, transcriptVersions } = session;
     const last = messages?.at(-1);
+    const lastRun = runs?.at(-1);
     const cached = messages && transcriptVersions.get(messages);
     // Workspace turns append messages. Editing a message creates a new conversation and transcript.
-    if (cached && cached.version === knownVersion && cached.length === messages.length &&
-        cached.last === last && cached.lastText === last?.text && cached.updatedAt === updatedAt) {
-      return { historyVersion: cached.version };
+    if (cached && cached.version === knownVersion && cached.agentId === agentId && cached.length === messages.length &&
+        cached.last === last && cached.lastText === last?.text && cached.updatedAt === updatedAt &&
+        cached.runStatus === lastRun?.status && cached.runFinishedAt === lastRun?.finishedAt) {
+      return { assistantRuns: cached.assistantRuns, transcript: { historyVersion: cached.version } };
     }
 
-    const projected = transcript(messages);
-    const historyVersion = createHash('sha256').update(JSON.stringify(projected)).digest('base64url');
-    if (messages) transcriptVersions.set(messages, { version: historyVersion, length: messages.length, last, lastText: last?.text, updatedAt });
-    return { historyVersion, ...(knownVersion !== historyVersion && { messages: projected }) };
+    const projectArtifacts = agentId === 'lead' ? (message, index, text) => artifacts.project(id, message, index, text) : undefined;
+    const projected = transcript(messages, projectArtifacts);
+    const assistantRuns = new Set(projected.filter(message => message.role === 'assistant' && message.runId).map(message => message.runId));
+    const turns = archivedTurns(runs, assistantRuns, providers, agentId);
+    const historyVersion = createHash('sha256').update(JSON.stringify([projected, turns])).digest('base64url');
+    if (messages) transcriptVersions.set(messages, { version: historyVersion, agentId, assistantRuns, length: messages.length,
+      last, lastText: last?.text, updatedAt, runStatus: lastRun?.status, runFinishedAt: lastRun?.finishedAt });
+    return { assistantRuns, transcript: { historyVersion, ...(knownVersion !== historyVersion && {
+      messages: projected, ...(Object.keys(turns).length && { turns })
+    }) } };
   }
 
   function phoneAccess(current, id) {
@@ -457,11 +563,13 @@ function createRemoteControl({
       turns.set(id, turn);
     }
     const signal = turn.controller.signal;
-    return { turn, signal, active: () => session === current && !signal.aborted && allowed(id),
-      allowDesktopActions: () => phoneApprovalChats.has(id) };
+    const grant = phoneApprovalChats.get(id);
+    const active = () => session === current && !signal.aborted && allowed(id);
+    return { turn, signal, active, desktopSignal: grant?.signal,
+      allowDesktopActions: () => Boolean(grant && !grant.signal.aborted && phoneApprovalChats.get(id) === grant && active()) };
   }
 
-  async function send(req, res, current, id) {
+  async function readMessage(req, res, fields) {
     const contentType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (contentType !== 'application/json' || req.headers['content-encoding']) {
       req.resume();
@@ -473,13 +581,34 @@ function createRemoteControl({
     } catch (error) {
       return reject(res, error.status || 400, error.status ? error.message : 'Enter a valid message.', { Connection: 'close' });
     }
-    if (!body || Object.keys(body).some(key => key !== 'text' && key !== 'followUpMode' && key !== 'questionRunId') ||
-        typeof body.text !== 'string' || !body.text.trim() || body.text.length > TEXT_LIMIT) {
+    if (!body || Object.keys(body).some(key => !fields.includes(key)) || typeof body.text !== 'string' ||
+        !body.text.trim() || body.text.length > TEXT_LIMIT) {
       return reject(res, 400, 'Enter a message between 1 and 20,000 characters.');
     }
+    body.text = body.text.trim();
+    return body;
+  }
+
+  function trackTurn(turn, result) {
+    if (!result.finished) return;
+    turn.running = true;
+    const finished = () => { turn.running = false; };
+    void result.finished.then(finished, finished);
+  }
+
+  function rejectTurn(res, error) {
+    if (error.code === 'REMOTE_PROVIDER_UNAVAILABLE') {
+      return reject(res, 503, 'The chat’s model is unavailable. Check the provider on your desktop.');
+    }
+    reject(res, 409, 'Convoke could not start this turn. Check the conversation on the desktop.');
+  }
+
+  async function send(req, res, current, id) {
+    const body = await readMessage(req, res, ['text', 'followUpMode', 'questionRunId']);
+    if (!body) return;
     const followUpMode = body.followUpMode === undefined ? 'queue' : body.followUpMode;
     if (followUpMode !== 'queue' && followUpMode !== 'steer') return reject(res, 400, 'Choose Queue or Steer.');
-    const chat = session === current && enabled.has(id) && visibleConversations().find(chat => chat.id === id);
+    const chat = session === current && shares(id) && visibleConversations().find(chat => chat.id === id);
     if (!chat) return reject(res, 404, 'This conversation is unavailable.');
     if (body.questionRunId !== undefined && (!CHAT_ID.test(body.questionRunId) || publicQuestion(chat)?.runId !== body.questionRunId)) {
       return reject(res, 409, 'This question no longer needs an answer.');
@@ -488,19 +617,88 @@ function createRemoteControl({
 
     const { turn, ...access } = phoneAccess(current, id);
     try {
-      const result = workspace.sendRemoteText({ id, text: body.text.trim(), followUpMode,
+      const result = workspace.sendRemoteText({ id, text: body.text, followUpMode,
         ...(body.questionRunId && { questionRunId: body.questionRunId }), ...access });
+      trackTurn(turn, result);
+      respond(res, 202, followUpResponse(result));
+    } catch (error) {
+      rejectTurn(res, error);
+    }
+  }
+
+  async function sendAgent(req, res, current, id, agentId) {
+    const body = await readMessage(req, res, ['text']);
+    if (!body) return;
+    if (session !== current || !allowed(id)) return reject(res, 404, 'This conversation is unavailable.');
+    if (agentId === 'lead' || !workspace.canSendRemoteAgentText?.({ id, agentId })) {
+      return reject(res, 409, 'This agent cannot receive a message right now.');
+    }
+    const { turn, ...access } = phoneAccess(current, id);
+    const activeWorkers = turn.activeWorkers ??= new Set();
+    if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before sending again.', { 'Retry-After': '60' });
+    try {
+      const result = workspace.sendRemoteAgentText({ id, agentId, text: body.text, ...access });
       if (result.finished) {
-        turn.running = true;
-        const finished = () => { turn.running = false; };
-        void result.finished.then(finished, finished);
+        activeWorkers.add(agentId);
+        const done = () => activeWorkers.delete(agentId);
+        void result.finished.then(done, done);
       }
       respond(res, 202, followUpResponse(result));
     } catch (error) {
-      if (error.code === 'REMOTE_PROVIDER_UNAVAILABLE') {
-        return reject(res, 503, 'The chat’s model is unavailable. Check the provider on your desktop.');
+      rejectTurn(res, error);
+    }
+  }
+
+  async function createChat(req, res, current) {
+    const body = await readMessage(req, res, ['text', 'projectId', 'clientMessageId', 'selection']);
+    if (!body) return;
+    if (session !== current || !workspaceEnabled) return reject(res, 401, 'This link is no longer active.');
+    const { text, projectId, clientMessageId } = body;
+    if (projectId !== null && (typeof projectId !== 'string' || !CHAT_ID.test(projectId))) {
+      return reject(res, 400, 'Choose an available project or No project.');
+    }
+    if (clientMessageId !== undefined && (typeof clientMessageId !== 'string' || !CHAT_ID.test(clientMessageId))) {
+      return reject(res, 400, 'Use a valid message ID.');
+    }
+    const requested = body.selection;
+    const fingerprint = clientMessageId && createHash('sha256').update(JSON.stringify([projectId, text, requested])).digest('hex');
+    const previous = current.createdChats.get(clientMessageId);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) return reject(res, 409, 'This message ID was already used for another request.');
+      const chat = visibleConversations().find(chat => chat.id === previous.id);
+      if (!chat) return reject(res, 409, 'The conversation created for this message is no longer available.');
+      return respond(res, 201, { chat: summary(chat) });
+    }
+    const snapshot = workspace.getState();
+    if (projectId !== null && !publicProjects(snapshot).some(project => project.id === projectId)) {
+      return reject(res, 400, 'Choose an available project or No project.');
+    }
+    const selection = requested !== undefined && phoneModelChoice(requested, workspaceDraftModels(snapshot));
+    if (requested !== undefined && !selection) return reject(res, 400, 'This model or reasoning mode is unavailable.');
+    if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before sending again.', { 'Retry-After': '60' });
+
+    let createdId;
+    try {
+      const result = workspace.createRemoteChat({ projectId, text, ...(selection && { selection }), accessFor(id) {
+        createdId = id;
+        const { turn, ...access } = phoneAccess(current, id);
+        return access;
+      } });
+      trackTurn(turns.get(result.id), result);
+      if (clientMessageId) {
+        if (current.createdChats.size >= CREATE_RETRY_LIMIT) current.createdChats.delete(current.createdChats.keys().next().value);
+        current.createdChats.set(clientMessageId, { id: result.id, fingerprint });
       }
-      reject(res, 409, 'Convoke could not start this turn. Check the conversation on the desktop.');
+      await openConversation(result.id);
+      const chat = visibleConversations().find(chat => chat.id === result.id);
+      if (!chat) return reject(res, 409, 'The conversation created for this message is no longer available.');
+      respond(res, 201, { chat: summary(chat) });
+    } catch (error) {
+      if (createdId && !allowed(createdId)) {
+        turns.get(createdId)?.controller.abort();
+        turns.delete(createdId);
+      }
+      rejectTurn(res, error);
     }
   }
 
@@ -574,7 +772,7 @@ function createRemoteControl({
     try { body = JSON.parse(await readBody(req)); }
     catch (error) { return reject(res, error.status || 400, 'Invalid permission request.', { Connection: 'close' }); }
     if (session !== current || !allowed(id) || !phoneApprovalChats.has(id)) {
-      return reject(res, 403, 'Enable phone approvals for this chat on the desktop.');
+      return reject(res, 403, 'Turn on “Allow desktop actions” for this chat on the desktop.');
     }
     if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60' });
     try {
@@ -608,25 +806,72 @@ function createRemoteControl({
     const chat = session === current && allowed(id) && visibleConversations(snapshot).find(chat => chat.id === id);
     if (!chat) return reject(res, 404, 'This conversation is unavailable.');
     if (chat.runs?.some(run => run.status === 'running')) return reject(res, 409, 'Wait for the current turn to finish.');
-    const provider = typeof body?.provider === 'string' && providerIdPattern.test(body.provider) && body.provider;
-    const model = typeof body?.model === 'string' && body.model.length <= 300 && body.model;
-    const reasoningMode = body?.reasoningMode;
-    if (!provider || !model || Object.keys(body).some(key => !['provider', 'model', 'reasoningMode'].includes(key)) ||
-        (reasoningMode !== undefined && (typeof reasoningMode !== 'string' || (reasoningMode && !REASONING_ID.test(reasoningMode))))) {
-      return reject(res, 400, 'Choose a model and supported reasoning mode.');
-    }
-    const { providers } = phoneModelCatalog(snapshot.providers, chat.settings?.lead);
-    const options = providers.find(item => item.id === provider)?.models.find(item => item.id === model);
-    if (!options || (reasoningMode && !options.modes.some(mode => mode.id === reasoningMode))) {
-      return reject(res, 400, 'This model or reasoning mode is unavailable.');
-    }
+    const selection = phoneModelChoice(body, phoneModelCatalog(snapshot.providers, chat.settings?.lead));
+    if (!selection) return reject(res, 400, 'This model or reasoning mode is unavailable.');
     if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60' });
     try {
-      const lead = workspace.setRemoteLeadModel({ id, selection: { provider, model, reasoningMode },
+      const lead = workspace.setRemoteLeadModel({ id, selection,
         signal: current.controller.signal, active: () => session === current && allowed(id) });
       return respond(res, 200, { model: publicModel(lead, snapshot.providers) });
     } catch {
       return reject(res, 409, 'The model could not be changed. Check the conversation on the desktop.');
+    }
+  }
+
+  async function renamePhoneChat(req, res, current, id) {
+    if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json' || req.headers['content-encoding']) {
+      req.resume();
+      return reject(res, 415, 'Send the chat name as JSON.');
+    }
+    let body;
+    try { body = JSON.parse(await readBody(req)); }
+    catch (error) { return reject(res, error.status || 400, 'Enter a valid chat name.'); }
+    const title = body?.title;
+    if (typeof title !== 'string' || !title.trim() || title.trim().length > 120 || Object.keys(body).length !== 1) {
+      return reject(res, 400, 'Enter a chat name between 1 and 120 characters.');
+    }
+    if (session !== current || !allowed(id)) return reject(res, 404, 'This conversation is unavailable.');
+    if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before renaming again.', { 'Retry-After': '60' });
+    workspace.renameConversation({ id, title });
+    return respond(res, 200, { title: title.trim() });
+  }
+
+  async function dictateFromPhone(req, res, current, id) {
+    const type = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+    if (type !== 'audio/wav' || req.headers['content-encoding']) {
+      req.resume();
+      return reject(res, 415, 'Send a WAV recording.');
+    }
+    if (Number(req.headers['content-length']) > WAV_LIMIT) {
+      req.resume();
+      return reject(res, 413, 'Record up to five minutes at a time.');
+    }
+    if (current.dictating || !allowRequest(current.writes, SEND_RATE)) {
+      req.resume();
+      return reject(res, 429, 'Wait for the current dictation to finish.', { 'Retry-After': '60' });
+    }
+    const access = id ? phoneAccess(current, id) : null;
+    const disconnected = new AbortController();
+    const cancel = () => disconnected.abort();
+    const signal = AbortSignal.any([current.controller.signal, disconnected.signal, ...(access ? [access.signal] : [])]);
+    res.once('close', cancel);
+    current.dictating = true;
+    try {
+      const wav = await readRequestBytes(req, WAV_LIMIT);
+      if (signal.aborted || session !== current || (access && !access.active())) return;
+      const result = await transcribePhoneAudio(wav, { signal });
+      if (!signal.aborted && (!access || access.active())) respond(res, 200, { text: field(result?.text, TEXT_LIMIT).trim() });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 413) return reject(res, 413, 'Record up to five minutes at a time.');
+      if (error.code === 'PHONE_DICTATION_NO_KEY') {
+        return reject(res, 503, 'Add an OpenAI dictation key in Settings on your computer.');
+      }
+      return reject(res, 502, 'Could not transcribe the recording. Check your OpenAI dictation settings on your computer.');
+    } finally {
+      res.off('close', cancel);
+      current.dictating = false;
+      if (signal.aborted && !res.destroyed && !res.headersSent) reject(res, 401, 'This link is no longer active.');
     }
   }
 
@@ -652,6 +897,18 @@ function createRemoteControl({
     if (route !== API_PATH && !route.startsWith(API_PATH + '/')) {
       return reject(res, 404, 'Page unavailable.');
     }
+    const assetRoute = /^\/remote\/api\/chats\/([a-z0-9_-]{1,160})\/artifacts\/([A-Za-z0-9_-]{1,160})$/i.exec(route);
+    if (assetRoute && (req.method === 'GET' || req.method === 'HEAD')) {
+      const [, id, token] = assetRoute;
+      const grant = current.artifacts.authenticate(id, token);
+      if (grant && shares(id)) {
+        if (!allowRequest(current.assetReads, 600)) return reject(res, 429, 'Try opening the file again in a moment.');
+        const chat = visibleConversations().find(chat => chat.id === id);
+        if (chat && await current.artifacts.serve(req, res, chat, grant, phoneAccess(current, id), HEADERS,
+          index => visibleConversations().find(item => item.id === id)?.messages?.[index])) return;
+      }
+      return reject(res, 404, 'This file is unavailable.');
+    }
     if (!accepts(req, current.secret)) {
       return reject(res, 401, 'This link is no longer active.', { 'WWW-Authenticate': 'Bearer', Connection: 'close' });
     }
@@ -659,18 +916,32 @@ function createRemoteControl({
       return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60', Connection: 'close' });
     }
     if (route === API_PATH && req.method === 'GET') {
-      const chats = visibleConversations().filter(chat => enabled.has(chat.id)).map(summary);
+      const snapshot = workspace.getState();
+      const chats = visibleConversations(snapshot).filter(chat => shares(chat.id)).map(chat => summary(chat, snapshot.pendingApprovals));
       chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      return respond(res, 200, { chats, mode: current.mode, appearance: getAppearance() });
+      return respond(res, 200, { chats, mode: current.mode,
+        ...(workspaceEnabled && { scope, projects: publicProjects(snapshot) }), appearance: getAppearance() });
+    }
+    if (route === API_PATH && req.method === 'POST' && workspaceEnabled && workspace.createRemoteChat && openConversation) {
+      return createChat(req, res, current);
+    }
+    if (route === API_PATH + '/models' && req.method === 'GET' && workspaceEnabled && workspace.createRemoteChat) {
+      return respond(res, 200, workspaceDraftModels(workspace.getState()));
+    }
+    if (route === API_PATH + '/dictation' && req.method === 'POST' && workspaceEnabled && transcribePhoneAudio) {
+      return dictateFromPhone(req, res, current);
     }
     const segments = route.slice(API_PATH.length + 1).split('/');
     const [id, resource] = segments;
     const snapshot = workspace.getState();
-    const chat = CHAT_ID.test(id) && enabled.has(id) && visibleConversations(snapshot).find(chat => chat.id === id);
+    const chat = CHAT_ID.test(id) && shares(id) && visibleConversations(snapshot).find(chat => chat.id === id);
     if (!chat) return reject(res, 404, 'This conversation is unavailable.', { Connection: 'close' });
     if (segments.length === 1 && req.method === 'GET') {
       const run = chat.runs?.findLast(run => run.status === 'running');
-      const state = summary(chat);
+      const state = summary(chat, snapshot.pendingApprovals);
+      const { transcript, assistantRuns } = readTranscript(chat, req.headers['x-convoke-history'], snapshot.providers);
+      const latest = run ?? chat.runs?.at(-1);
+      const turn = latest && (run || !assistantRuns.has(latest.id)) && publicTurn(latest, snapshot.providers);
       const pendingText = publicReply(run);
       const pendingUpdate = publicUpdate(run);
       const activity = publicActivity(run, state.status);
@@ -678,11 +949,14 @@ function createRemoteControl({
       const question = publicQuestion(chat);
       const controls = run && workspace.remoteLeadControls?.({ id, active: () => true, allowDesktopActions: () => phoneApprovalChats.has(id) });
       return respond(res, 200, { chat: {
-        ...state, ...readTranscript(chat, req.headers['x-convoke-history']),
+        ...state, ...transcript,
+        ...(turn && { turn }),
         ...(queue.length && { queue, ...(chat.queuePaused && { queuePaused: true }) }),
         ...(controls?.canSteer && { canSteer: true }),
         ...(controls?.canStop && CHAT_ID.test(controls.stopRunId) && { canStop: true, stopRunId: controls.stopRunId }),
-        ...publicAgents(chat, snapshot.providers, req.headers['x-convoke-agent']),
+        ...publicAgents(chat, snapshot.providers, req.headers['x-convoke-agent'], agentId =>
+          workspace.canSendRemoteAgentText?.({ id, agentId }), turns.get(id)?.activeWorkers, (lane, agentId) =>
+          readTranscript(lane, req.headers['x-convoke-agent-history'], snapshot.providers, agentId).transcript),
         model: publicModel(run?.model ?? chat.settings?.lead, snapshot.providers),
         ...(workspace.setRemoteLeadModel && { canChangeModel: true }),
         ...((workspace.remoteTurnAccess || phoneApprovalChats.has(id)) && { permissions: phonePermissions(id, snapshot) }),
@@ -692,11 +966,28 @@ function createRemoteControl({
         ...(pendingText && { pendingText })
       } });
     }
+    if (segments.length === 2 && resource === 'open' && req.method === 'POST' && workspaceEnabled && openConversation) {
+      if (Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding']) {
+        req.resume();
+        return reject(res, 400, 'Opening a conversation does not accept a request body.', { Connection: 'close' });
+      }
+      if (!allowRequest(current.opens, OPEN_RATE)) return reject(res, 429, 'Wait a moment before opening another chat.', { 'Retry-After': '60' });
+      await openConversation(id);
+      return respond(res, 200, { accepted: true });
+    }
     if (segments.length === 2 && resource === 'model' && workspace.setRemoteLeadModel) {
       if (req.method === 'GET') return respond(res, 200, phoneModelCatalog(snapshot.providers, chat.settings?.lead));
       if (req.method === 'POST') return changePhoneModel(req, res, current, id);
     }
     if (segments.length === 2 && resource === 'messages' && req.method === 'POST') return send(req, res, current, id);
+    if (segments.length === 2 && resource === 'rename' && req.method === 'POST' && workspace.renameConversation) {
+      return renamePhoneChat(req, res, current, id);
+    }
+    if (segments.length === 2 && resource === 'dictation' && req.method === 'POST' && transcribePhoneAudio) {
+      return dictateFromPhone(req, res, current, id);
+    }
+    if (segments.length === 4 && resource === 'agents' && CHAT_ID.test(segments[2]) && segments[3] === 'messages' &&
+        workspace.sendRemoteAgentText && req.method === 'POST') return sendAgent(req, res, current, id, segments[2]);
     if (segments.length === 2 && resource === 'stop' && req.method === 'POST') return followUpAction(req, res, current, id);
     if (segments.length === 4 && resource === 'queue' && CHAT_ID.test(segments[2]) && req.method === 'POST') {
       const [, , messageId, action] = segments;
@@ -717,7 +1008,8 @@ function createRemoteControl({
     error = '';
     const current = {
       mode, controller: new AbortController(), secret: Buffer.from(randomBytes(32).toString('base64url')),
-      readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: []
+      readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: [], opens: [], createdChats: new Map(),
+      artifacts: createPhoneArtifacts({ openPhoneFile, openPhoneImage }), assetReads: [], transcriptVersions: new WeakMap()
     };
     const { signal } = current.controller;
     session = current;
@@ -751,7 +1043,7 @@ function createRemoteControl({
           current.stage = 'starting-relay';
           notify();
           const tunnel = await startTunnel(local, {
-            cacheDir: tunnelCacheDir, signal,
+            cacheDir: tunnelCacheDir, signal, retryProvisioning: true,
             onExit: () => fail(current, 'The Internet phone connection ended. Start phone access again.')
           });
           if (signal.aborted) {
@@ -771,10 +1063,14 @@ function createRemoteControl({
         } else current.origin = new URL(local);
         status = 'ready';
         notify();
-      } catch {
-        if (!signal.aborted) fail(current, nextMode === 'lan'
+      } catch (cause) {
+        if (signal.aborted) return;
+        const message = nextMode === 'lan'
           ? 'Convoke could not listen on the selected local network. Check the connection and try again.'
-          : 'Convoke could not start the HTTPS phone link. Check the connection and try again.');
+          : cause instanceof QuickTunnelError ? `${cause.message} Try again later or use LAN.`
+            : current.stage === 'checking-route' ? 'Convoke could not reach the new HTTPS phone link. Try again or use LAN.'
+              : 'Convoke could not start the HTTPS phone link. Check the connection and try again.';
+        fail(current, message);
       }
     })();
     notify();
@@ -783,15 +1079,24 @@ function createRemoteControl({
 
   async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals } = {}) {
     if (closing) throw new Error('Convoke is closing.');
-    if (typeof id !== 'string' || !CHAT_ID.test(id) || typeof requested !== 'boolean') {
-      throw new Error('Choose a saved conversation.');
-    }
-    if (phoneApprovals !== undefined && typeof phoneApprovals !== 'boolean') throw new Error('Choose whether to allow phone approvals.');
+    if (typeof requested !== 'boolean') throw new Error('Choose whether to enable phone access.');
+    if (scope === 'chat' && (typeof id !== 'string' || !CHAT_ID.test(id))) throw new Error('Choose a saved conversation.');
+    if (scope === 'workspace' && (id !== undefined || phoneApprovals !== undefined)) throw new Error('Choose workspace phone access.');
+    if (phoneApprovals !== undefined && typeof phoneApprovals !== 'boolean') throw new Error('Choose whether to allow desktop actions.');
     if (!requested) {
-      await revoke(id);
+      if (scope === 'workspace') {
+        if (workspaceEnabled) {
+          workspaceEnabled = false;
+          status = 'off';
+          error = '';
+          detach();
+          notify();
+        }
+        await cleanup;
+      } else await revoke(id);
       return state({ id });
     }
-    if (!visibleConversations().some(chat => chat.id === id)) throw new Error('Choose an active saved conversation.');
+    if (scope === 'chat' && !visibleConversations().some(chat => chat.id === id)) throw new Error('Choose an active saved conversation.');
     if (nextMode !== 'lan' && nextMode !== 'internet') throw new Error('Choose LAN or Internet phone access.');
     if (nextMode === 'lan') {
       const addresses = networkAddresses();
@@ -801,12 +1106,13 @@ function createRemoteControl({
       }
     } else nextAddress = '';
 
-    const added = !enabled.has(id);
+    const added = !shares(id);
     const permissionChanged = typeof phoneApprovals === 'boolean' && phoneApprovalChats.has(id) !== phoneApprovals;
-    enabled.add(id);
+    if (scope === 'workspace') workspaceEnabled = true;
+    else enabled.add(id);
     if (permissionChanged) {
-      if (phoneApprovals) phoneApprovalChats.add(id);
-      else phoneApprovalChats.delete(id);
+      if (phoneApprovals) phoneApprovalChats.set(id, new AbortController());
+      else revokePhoneApproval(id);
     }
     if (!session || mode !== nextMode || address !== nextAddress) {
       await start(nextMode, nextAddress);
@@ -819,14 +1125,30 @@ function createRemoteControl({
 
   async function close() {
     closing = true;
+    workspaceEnabled = false;
     enabled.clear();
-    phoneApprovalChats.clear();
+    for (const id of phoneApprovalChats.keys()) revokePhoneApproval(id);
     status = 'off';
     error = '';
     await detach();
   }
 
   return { state, isCurrent, setEnabled, revoke, close };
+}
+
+function createRemoteControl(options) {
+  // Each invitation type owns its listener, bearer key and turn cancellation signals.
+  const chat = createPhoneSession({ ...options, scope: 'chat' });
+  const workspace = createPhoneSession({ ...options, scope: 'workspace' });
+  return {
+    state: chat.state,
+    setEnabled: chat.setEnabled,
+    workspaceState: () => workspace.state(),
+    setWorkspaceEnabled: workspace.setEnabled,
+    isCurrent: snapshot => (snapshot.scope === 'workspace' ? workspace : chat).isCurrent(snapshot),
+    revoke: id => Promise.all([chat.revoke(id), workspace.revoke(id)]),
+    close: () => Promise.all([chat.close(), workspace.close()])
+  };
 }
 
 module.exports = { createRemoteControl };

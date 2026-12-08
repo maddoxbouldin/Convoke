@@ -72,9 +72,11 @@
       if (author.textContent !== attribution) author.textContent = author.title = attribution;
       author.hidden = !sender;
       steer.hidden = Boolean(sender);
+      more.hidden = Boolean(sender);
       const editing = message.id === editingId || message.editing === true;
       const blocked = Boolean(message.sending || editing || pending);
-      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…' : '';
+      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…'
+        : sender ? (message.sending ? 'Steering…' : 'Not delivered') : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
       row.item.classList.toggle('is-editing', editing);
@@ -84,9 +86,11 @@
       steer.title = steerRestriction || 'Send as soon as the model can accept this message';
       steer.setAttribute('aria-description', steer.title);
       steer.setAttribute('aria-disabled', String(Boolean(steerRestriction)));
+      remove.title = sender ? 'Dismiss undelivered message' : 'Delete queued message';
+      remove.setAttribute('aria-label', remove.title);
       remove.setAttribute('aria-disabled', String(blocked));
-      more.setAttribute('aria-disabled', String(blocked || !onEdit));
-      if (blocked && menu.matches(':popover-open')) menu.hidePopover();
+      more.setAttribute('aria-disabled', String(blocked || !onEdit || Boolean(sender)));
+      if ((blocked || sender) && menu.matches(':popover-open')) menu.hidePopover();
     }
 
     function createRow(message) {
@@ -143,7 +147,7 @@
 
     function render(messages = [], queuePaused, fallback, options = {}) {
       ({ canSteer = false, editingId } = options);
-      paused = queuePaused;
+      paused = queuePaused && messages.some(message => !window.convokeMessageActions.crossChatSender(message.participant)) ? queuePaused : undefined;
       const focused = document.activeElement;
       const detail = messages.length ? paused || fallback || '' : '';
       const noticeText = paused && detail ? `Queue paused${typeof paused === 'string' ? `. ${paused}` : ''}` : detail;
@@ -198,7 +202,8 @@
     }
     for (const entry of lane?.queuedMessages ?? []) {
       queued.add(entry.id);
-      if (!lane.queuePaused && (entry.sending || entry.steerDeferred) && !seen.has(entry.id)) pending.set(entry.id, entry);
+      const sender = window.convokeMessageActions.crossChatSender(entry.participant);
+      if (!lane.queuePaused && (entry.sending || !sender && entry.steerDeferred) && !seen.has(entry.id)) pending.set(entry.id, entry);
     }
     for (const entry of optimistic) {
       if (seen.has(entry.id) || queued.has(entry.id) && !entry.fromQueue) continue;

@@ -308,6 +308,8 @@ window.convokeMessageActions = (() => {
 
   function closeEditor(editor, restore) {
     editors.delete(editor.key);
+    editor.dictation?.cancel();
+    editor.dictation?.dispose();
     if (!editor.article.isConnected) return;
     const line = messageLine(editor.message, { ...editor.actions,
       onEdit: () => editMessage(editor.article, editor.message, editor.key, editor.actions) });
@@ -322,7 +324,7 @@ window.convokeMessageActions = (() => {
     input.value = message.text ?? '';
     input.setAttribute('aria-label', 'Edit message');
     const tools = node('div', 'user-inline-editor-actions');
-    const cancel = node('button', 'outline-button', 'Cancel');
+    const cancel = node('button', 'outline-button', 'Cancel edit');
     cancel.type = 'button';
     const send = node('button', 'primary-button', 'Confirm');
     send.type = 'submit';
@@ -340,11 +342,26 @@ window.convokeMessageActions = (() => {
 
     const sync = () => {
       const text = input.value.trim();
-      send.disabled = editor.pending || (!text && !editor.message.attachments?.length);
+      send.disabled = editor.pending || editor.dictation?.state === 'requesting' || (!text && !editor.message.attachments?.length && !editor.dictation?.busy);
       cancel.disabled = editor.pending;
       send.textContent = editor.pending ? 'Sending…' : 'Confirm';
       input.readOnly = editor.pending;
+      if (mic) mic.disabled = editor.pending || editor.dictation?.state === 'transcribing';
     };
+    const mic = actions.dictationKey && window.convokeDictation ? node('button', 'dictation-button') : null;
+    if (mic) {
+      tools.prepend(mic);
+      editor.dictation = window.convokeDictation.attach({ key: actions.dictationKey, input, button: mic,
+        onState(state) {
+          if (state === 'requesting') error.hidden = true;
+          sync();
+        },
+        onError(failure) {
+          error.textContent = errorText(failure);
+          error.hidden = false;
+        },
+      });
+    }
     cancel.addEventListener('click', () => closeEditor(editor, true));
     input.addEventListener('input', sync);
     input.addEventListener('keydown', event => {
@@ -359,11 +376,16 @@ window.convokeMessageActions = (() => {
       event.preventDefault();
       event.stopPropagation();
       if (send.disabled) return;
-      const text = input.value.trim();
       editor.pending = true;
       error.hidden = true;
       sync();
       try {
+        if (editor.dictation?.busy) {
+          try { await editor.dictation.finish(); }
+          catch { return; } // Dictation reports errors in the editor.
+        }
+        const text = input.value.trim();
+        if (!text && !editor.message.attachments?.length) return;
         const result = await editor.actions.onEdit(text);
         if (result !== false) closeEditor(editor, false);
       } catch (failure) {
@@ -391,14 +413,14 @@ window.convokeMessageActions = (() => {
     });
   }
 
-  function user({ message, key, onEdit, onSelectVersion, deliveryStatus, makeChatLink }) {
+  function user({ message, key, onEdit, onSelectVersion, deliveryStatus, makeChatLink, dictationKey }) {
     const article = node('article', 'message user');
     const sender = crossChatSender(message.participant);
     article.setAttribute('aria-label', sender ? 'Message from ' + sender : 'Your message');
     if (message.id) article.dataset.messageId = message.id;
     if (message.runId) article.dataset.runId = message.runId;
     const editor = editors.get(key);
-    const actions = { onEdit, onSelectVersion, deliveryStatus, makeChatLink };
+    const actions = { onEdit, onSelectVersion, deliveryStatus, makeChatLink, dictationKey };
     if (editor && onEdit) reuseEditor(article, message, actions, editor);
     else article.append(messageLine(message, { ...actions, onEdit: onEdit ? () => editMessage(article, message, key, actions) : null }));
     return article;

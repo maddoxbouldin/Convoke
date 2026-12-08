@@ -137,7 +137,11 @@
     }
   });
 
-  document.addEventListener('selectionchange', schedule);
+  document.addEventListener('selectionchange', event => {
+    // The composer's caret changes bubble from the textarea. Only a document
+    // selection can contain message text these actions apply to.
+    if (event.target === document) schedule();
+  });
   document.addEventListener('pointerdown', event => {
     if (event.target === action) return;
     selecting = event.button === 0 && Boolean(event.target.closest?.(transcriptSelector));

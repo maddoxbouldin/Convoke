@@ -124,6 +124,7 @@ async function start(kind, { dataDir, openExternal }) {
   // The inner console owns the TTY. The outer process waits for its actual exit.
   // Only the fixed script is encoded. Executable paths and arguments stay data.
   const run = [
+    "$ErrorActionPreference = 'Stop'",
     '$program = $env:CONVOKE_LOGIN_EXE',
     '$arguments = @(ConvertFrom-Json -InputObject $env:CONVOKE_LOGIN_ARGS)',
     'Remove-Item Env:CONVOKE_LOGIN_EXE, Env:CONVOKE_LOGIN_ARGS',
@@ -146,7 +147,7 @@ async function start(kind, { dataDir, openExternal }) {
       const timer = setTimeout(() => void endProcess(child).catch(() => {}), 10 * 60_000);
       child.once('close', () => clearTimeout(timer));
     });
-    if (result !== 0) return { message: 'Sign-in window closed. Check the connection if you finished signing in.' };
+    if (result !== 0) return { failed: true, message: 'The sign-in command did not finish successfully. Try signing in again.' };
     return { verify: true };
   } finally {
     terminals.delete(child);

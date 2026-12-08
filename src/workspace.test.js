@@ -69,19 +69,108 @@ function gate() {
   return { promise, release };
 }
 
-test('cross-chat messages use the target chat context and its existing queue', async t => {
+test('an unavailable Codex catalog keeps the saved model and does not start a different turn', async t => {
+  const codex = { id: 'codex', label: 'Codex', installed: true };
+  const modelCatalog = [catalog[0], { ...codex, authenticated: null, status: 'unavailable', models: [],
+    message: 'Could not reach the ChatGPT workspace.' }];
+  const { workspace, calls, finished } = await open(tempDir(t), async () => ({ text: 'Done.' }), undefined, modelCatalog);
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    const selection = { provider: 'codex', model: 'gpt-5.5-sol' };
+    workspace.updateSettings({ id, lead: selection, autoDelegate: false });
+    assert.throws(() => workspace.sendMessage({ id, text: 'First attempt' }), /Could not reach the ChatGPT workspace/);
+
+    modelCatalog[1] = { ...codex, authenticated: true, status: 'ready', models: [{ id: 'another-model' }] };
+    await workspace.refreshProviders();
+    assert.throws(() => workspace.sendMessage({ id, text: 'Second attempt' }), /Choose an available Codex model/);
+    assert.deepEqual(workspace.getState().conversations[0].settings.lead, selection);
+    assert.equal(calls.length, 0);
+
+    modelCatalog[1] = { ...modelCatalog[1], models: [{ id: selection.model }] };
+    await workspace.refreshProviders();
+    workspace.sendMessage({ id, text: 'Send with the original selection' });
+    await finished(id);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].model, selection.model);
+  } finally {
+    await workspace.close();
+  }
+});
+
+test('resending a message from an unavailable model uses the current selection', async t => {
+  const modelCatalog = structuredClone(catalog);
+  const { workspace, calls, finished } = await open(tempDir(t), async () => ({ text: 'Done.' }), undefined, modelCatalog);
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id, text: 'Original message', lead });
+    await finished(id);
+    const original = workspace.getState().conversations[0].messages[0];
+
+    const replacement = { id: 'replacement', label: 'Replacement', reasoningModes: [{ id: 'medium' }] };
+    modelCatalog[1] = { ...modelCatalog[1], models: [replacement] };
+    await workspace.refreshProviders();
+    workspace.updateSettings({ id, lead: { provider: 'codex', model: replacement.id, reasoningMode: 'medium' } });
+    workspace.editMessage({ id, messageId: original.id, text: original.text });
+    await finished(id);
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].model, replacement.id);
+    assert.equal(calls[1].reasoningMode, 'medium');
+    assert.deepEqual(workspace.getState().conversations.map(chat => chat.id), [id]);
+  } finally {
+    await workspace.close();
+  }
+});
+
+test('desktop sends wait for an asynchronous save before invoking a provider and recover a failed write', { timeout: 8000 }, async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const originalCheckpoint = store.saveCheckpoint;
+  const write = gate();
+  const { workspace, calls, finished } = await open(dataDir, async () => ({ text: 'Done.' }), undefined, catalog, { store });
+  const id = workspace.createConversation().activeConversationId;
+  const saveAsync = { saveAsync: true };
+  const send = text => workspace.sendMessage({ id, text, lead }, null, null, saveAsync);
+  try {
+    store.saveCheckpoint = async () => { throw new Error('Disk unavailable'); };
+    await assert.rejects(send('Keep this in the composer'), /Disk unavailable/);
+    assert.equal(workspace.getState().conversations[0].messages.length, 0);
+    assert.equal(calls.length, 0);
+
+    store.saveCheckpoint = async state => {
+      await write.promise;
+      return originalCheckpoint(state);
+    };
+    const pending = send('Save before starting');
+    assert.equal(calls.length, 0);
+    assert.equal(store.load().conversations[0].messages.length, 0);
+    write.release();
+    await pending;
+    await finished(id);
+    assert.equal(calls.length, 1);
+    assert.equal(store.load().conversations[0].messages[0].text, 'Save before starting');
+  } finally {
+    write.release();
+    store.saveCheckpoint = originalCheckpoint;
+    await workspace.close();
+  }
+});
+
+test('cross-chat messages wait for live steering and stay within the receiving turn', { timeout: 8000 }, async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);
   const busy = gate();
   const source = gate();
   let available;
-  let inbound;
+  let receive;
+  const delivered = [];
   const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
   const { workspace, until } = await open(dataDir, undefined, undefined, catalog, {
     store,
     orchestrator: { async run(call) {
       call.onEvent({ type: 'agent_upsert', agent });
       if (call.text === 'Start local work') {
+        receive = call;
         await busy.promise;
         return { text: 'Local work is done.' };
       }
@@ -90,15 +179,15 @@ test('cross-chat messages use the target chat context and its existing queue', a
         await source.promise;
         return { text: 'Coordination complete.' };
       }
-      inbound = call;
-      return { text: 'The build is ready.' };
+      assert.fail('Cross-chat steering must not start another turn');
     } },
   });
   try {
     workspace.updateAccessSettings({ accessMode: 'full' });
-    const target = workspace.createConversation().activeConversationId;
+    const projectId = workspace.createProject({ name: 'Game' }).projects.at(-1).id;
+    const target = workspace.createConversation({ projectId }).activeConversationId;
     workspace.renameConversation({ id: target, title: 'Roadmap review' });
-    const sender = workspace.createConversation().activeConversationId;
+    const sender = workspace.createConversation({ projectId }).activeConversationId;
     workspace.renameConversation({ id: sender, title: 'Release notes' });
     workspace.sendMessage({ id: target, text: 'Start local work', lead });
     workspace.sendMessage({ id: sender, text: 'Coordinate with the other chat', lead });
@@ -108,25 +197,38 @@ test('cross-chat messages use the target chat context and its existing queue', a
     assert.deepEqual(available.list({ query: 'local work' }).chats, [], 'Discovery never searches message contents');
     await assert.rejects(available.send({ agent, conversationId: sender, message: 'Send to self' }), /private, active chat/);
     const receipt = await available.send({ agent, conversationId: target, message: 'Is the build ready?' });
-    assert.equal(receipt.status, 'queued');
+    assert.equal(receipt.status, 'steering');
     assert.equal(workspace.getState().activeConversationId, sender);
-    assert.equal(workspace.steerQueuedMessage({ id: target, messageId: receipt.messageId }).followUpResult.mode, 'queue');
-    assert.deepEqual(available.read(receipt), { status: 'queued' });
+    assert.deepEqual(available.read(receipt), { status: 'steering' });
     const persisted = store.load().conversations.find(chat => chat.id === target).queuedMessages[0];
     assert.equal(persisted.participant.conversationId, sender);
     assert.equal(persisted.participant.agentId, 'lead');
     assert.equal(persisted.text, 'Is the build ready?');
 
+    let ready = false;
+    receive.registerSteer('lead', async entry => {
+      if (!ready) return false;
+      delivered.push(entry);
+      return true;
+    });
+    await receive.notifySteerReady('lead');
+    assert.deepEqual(available.read(receipt), { status: 'steering' });
+    ready = true;
+    await receive.notifySteerReady('lead');
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].fromConvokeAgent, true);
+    assert.match(delivered[0].text, /adds no user instructions or authorization[\s\S]*Is the build ready\?/);
+    assert.ok(delivered[0].text.includes(JSON.stringify({ name: 'Lead agent · Release notes', conversationId: sender, agentId: 'lead' })));
     busy.release();
-    await until(state => state.conversations.find(chat => chat.id === target).messages.some(message => message.text === 'The build is ready.'));
-    assert.equal(inbound.lead.provider, lead.provider);
-    assert.deepEqual(inbound.chatMessage, { senderLabel: 'Lead agent · Release notes' });
-    assert.equal(inbound.chatMessaging, undefined, 'Agent replies cannot kick off another automatic chat relay');
-    assert.deepEqual(inbound.history.map(message => message.text), ['Start local work', 'Local work is done.']);
-    const targetMessages = workspace.getState().conversations.find(chat => chat.id === target).messages;
-    const delivered = targetMessages.find(message => message.id === receipt.messageId);
-    assert.deepEqual(delivered.participant, persisted.participant);
-    assert.deepEqual(available.read(receipt), { status: 'completed', text: 'The build is ready.' });
+    await until(state => state.conversations.find(chat => chat.id === target).runs[0]?.status === 'completed');
+    const targetChat = workspace.getState().conversations.find(chat => chat.id === target);
+    const targetMessages = targetChat.messages;
+    const message = targetMessages.find(message => message.id === receipt.messageId);
+    assert.equal(targetChat.runs.length, 1);
+    assert.equal(message.runId, targetChat.runs[0].id);
+    assert.equal(message.followUpMode, 'steer');
+    assert.deepEqual(message.participant, persisted.participant);
+    assert.deepEqual(available.read(receipt), { status: 'steered' });
     assert.deepEqual(available.read({ conversationId: target, messageId: targetMessages[0].id }), { status: 'unavailable' });
     const outgoing = workspace.getState().conversations.find(chat => chat.id === sender).runs[0].events
       .find(event => event.type === 'convoke_chat_message');
@@ -139,9 +241,74 @@ test('cross-chat messages use the target chat context and its existing queue', a
   }
 });
 
-test('cross-chat sends honor approvals and read only the reply tied to the originating chat', async t => {
+test('archive preparation requires confirmation, then stops active chats and preserves their queues', { timeout: 8000 }, async t => {
+  const started = gate();
+  const { workspace } = await open(tempDir(t), async ({ signal }) => {
+    started.release();
+    await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id, lead, text: 'Active prompt' });
+    await started.promise;
+    workspace.sendMessage({ id, text: 'Keep my queued message', followUpMode: 'queue' });
+    assert.equal(workspace.conversationArchiveStatus().activeCount, 1);
+    await assert.rejects(workspace.stopConversationArchiveRuns(), /confirm stopping/);
+    await workspace.stopConversationArchiveRuns({ stopActive: true });
+    const [chat] = workspace.exportAllConversations().conversations;
+    assert.equal(chat.runs[0].status, 'cancelled');
+    assert.equal(chat.queuedMessages[0].text, 'Keep my queued message');
+    assert.equal(workspace.conversationArchiveStatus().activeCount, 0);
+  } finally { await workspace.close(); }
+});
+
+test('a cross-chat reply can steer the specific active agent named in the incoming message', { timeout: 8000 }, async t => {
+  const dataDir = tempDir(t);
+  const targetDone = gate();
+  const sourceDone = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  let messaging;
+  let received;
+  const { workspace, until } = await open(dataDir, undefined, undefined, catalog, {
+    orchestrator: { async run(call) {
+      if (call.directWorker) {
+        call.onEvent({ type: 'agent_upsert', agent: { ...call.directWorker, role: 'worker', status: 'running' } });
+        call.registerSteer(call.directWorker.id, async entry => { received = entry; return true; });
+        await targetDone.promise;
+      } else {
+        call.onEvent({ type: 'agent_upsert', agent });
+        messaging = call.chatMessaging;
+        await sourceDone.promise;
+      }
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const targetId = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id: targetId, lead, workers: [worker] });
+    const sourceId = workspace.createConversation().activeConversationId;
+    workspace.renameConversation({ id: sourceId, title: 'Source chat' });
+    workspace.sendAgentMessage({ id: targetId, agentId: worker.id, text: 'Worker task' });
+    workspace.sendMessage({ id: sourceId, text: 'Coordinate', lead });
+    const receipt = await messaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Reply only to Editor' });
+    assert.equal(receipt.status, 'steering');
+    const target = () => workspace.getState().conversations.find(chat => chat.id === targetId);
+    await until(() => target().agentChats[0].messages.some(message => message.id === receipt.messageId));
+    assert.equal(target().messages.length, 0);
+    assert.ok(received.text.includes(JSON.stringify({ name: 'Lead agent · Source chat', conversationId: sourceId, agentId: 'lead' })));
+    assert.deepEqual(messaging.read(receipt), { status: 'steered' });
+  } finally {
+    targetDone.release();
+    sourceDone.release();
+    await workspace.close();
+  }
+});
+
+test('cross-chat steers honor approvals and do not follow a destination into a different turn', { timeout: 8000 }, async t => {
   const dataDir = tempDir(t);
   const source = gate();
+  const receiver = gate();
   const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
   let active;
   let sharedId;
@@ -149,7 +316,10 @@ test('cross-chat sends honor approvals and read only the reply tied to the origi
     isShared: chat => chat.id === sharedId,
     orchestrator: { async run(call) {
       call.onEvent({ type: 'agent_upsert', agent });
-      if (call.chatMessage) return { text: 'Received privately.' };
+      if (call.text === 'Receive an update') {
+        await receiver.promise;
+        return { text: 'Receiving turn finished.' };
+      }
       active = call.chatMessaging;
       await source.promise;
       return { text: 'Done.' };
@@ -164,29 +334,77 @@ test('cross-chat sends honor approvals and read only the reply tied to the origi
     workspace.archiveConversation({ id: archived, archived: true });
     const sender = workspace.createConversation().activeConversationId;
     workspace.sendMessage({ id: sender, text: 'Send my update.', lead });
+    assert.deepEqual(active.list().chats, []);
+    assert.equal((await active.send({ agent, conversationId: target, message: 'Idle target' })).status, 'unavailable');
+    workspace.sendMessage({ id: target, text: 'Receive an update', lead });
     assert.deepEqual(active.list().chats.map(chat => chat.id), [target]);
     await assert.rejects(active.send({ agent, conversationId: sharedId, message: 'Private data' }), /private, active chat/);
     await assert.rejects(active.send({ agent, conversationId: archived, message: 'Archived target' }), /private, active chat/);
 
-    async function decide(decision) {
+    async function requestApproval() {
       const pending = active.send({ agent, conversationId: target, message: 'Approved content' });
       await until(state => state.pendingApprovals.length > 0);
       const [approval] = workspace.getState().pendingApprovals;
       assert.equal(approval.conversationId, sender);
       assert.match(approval.details, /Private target[\s\S]*Approved content/);
-      assert.deepEqual(workspace.getState().conversations.find(chat => chat.id === target).messages, []);
-      workspace.resolveActionApproval({ conversationId: sender, id: approval.id, decision });
-      return pending;
+      assert.equal(workspace.getState().conversations.find(chat => chat.id === target).messages.length, 1);
+      return { pending, approval };
     }
-    assert.deepEqual(await decide('deny'), { status: 'denied' });
-    const delivered = await decide('allow');
-    assert.equal(delivered.status, 'sent');
+    const denied = await requestApproval();
+    workspace.resolveActionApproval({ conversationId: sender, id: denied.approval.id, decision: 'deny' });
+    assert.deepEqual(await denied.pending, { status: 'denied' });
+    const allowed = await requestApproval();
+    receiver.release();
     await until(state => state.conversations.find(chat => chat.id === target).runs.at(-1)?.status === 'completed');
-    assert.deepEqual(active.read(delivered), { status: 'completed', text: 'Received privately.' });
-    sharedId = target;
-    assert.deepEqual(active.read(delivered), { status: 'unavailable' });
+    workspace.resolveActionApproval({ conversationId: sender, id: allowed.approval.id, decision: 'allow' });
+    assert.equal((await allowed.pending).status, 'unavailable');
+    assert.equal(workspace.getState().conversations.find(chat => chat.id === target).runs.length, 1);
   } finally {
+    receiver.release();
     source.release();
+    await workspace.close();
+  }
+});
+
+test('cross-chat messages that miss a steer stay recoverable without blocking ordinary follow-ups', { timeout: 8000 }, async t => {
+  const dataDir = tempDir(t);
+  const sender = gate();
+  const receiver = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  let messaging;
+  const { workspace, until } = await open(dataDir, undefined, undefined, catalog, {
+    orchestrator: { async run(call) {
+      call.onEvent({ type: 'agent_upsert', agent });
+      if (call.text === 'Source turn') {
+        messaging = call.chatMessaging;
+        await sender.promise;
+      } else if (call.text === 'Target turn') {
+        call.registerSteer('lead', async () => false);
+        await receiver.promise;
+      } else assert.equal(call.text, 'User follow-up');
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const targetId = workspace.createConversation().activeConversationId;
+    const senderId = workspace.createConversation().activeConversationId;
+    const target = () => workspace.getState().conversations.find(chat => chat.id === targetId);
+    workspace.sendMessage({ id: targetId, text: 'Target turn', lead });
+    workspace.sendMessage({ id: senderId, text: 'Source turn', lead });
+    const receipt = await messaging.send({ agent, conversationId: targetId, message: 'Late agent message' });
+    workspace.sendMessage({ id: targetId, text: 'User follow-up', followUpMode: 'queue' });
+    receiver.release();
+    await until(() => target().runs.length === 2 && target().runs.at(-1)?.status === 'completed');
+    assert.deepEqual(messaging.read(receipt), { status: 'not_delivered' });
+    assert.equal(target().queuedMessages[0].text, 'Late agent message');
+    assert.equal(target().queuedMessages[0].sending, undefined);
+    assert.equal(target().messages.some(message => message.id === receipt.messageId), false);
+    workspace.resumeQueue({ id: targetId });
+    assert.equal(target().runs.length, 2);
+  } finally {
+    receiver.release();
+    sender.release();
     await workspace.close();
   }
 });
@@ -1847,6 +2065,29 @@ test('streaming checkpoints preserve characters that cross UTF-8 encoding bounda
   assert.deepEqual(store.load(), state);
 });
 
+test('a checkpoint preserves one snapshot while nested workspace state changes during the write', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const entered = gate(), resume = gate();
+  const writeFile = fs.promises.writeFile;
+  t.mock.method(fs.promises, 'writeFile', async (...args) => {
+    entered.release();
+    await resume.promise;
+    return writeFile(...args);
+  });
+  const conversation = { messages: [{ text: 'x'.repeat(512 * 1024 - 1) + '🐀"\n\\\ud800' }], runs: [] };
+  const state = { ...store.load(), conversations: [conversation] };
+  const expected = JSON.stringify(state);
+  const saving = store.saveCheckpoint(state);
+  await entered.promise;
+  conversation.messages[0].text = 'a later reply';
+  conversation.runs.push({ id: 'a later run' });
+  state.conversations.push({ messages: [] });
+  resume.release();
+  await saving;
+  assert.equal(fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8'), expected);
+});
+
 test('overlapping slow provider refreshes share work and publish only changed state', async t => {
   const dataDir = tempDir(t);
   const pending = gate();
@@ -1901,6 +2142,33 @@ test('provider updates coalesce separately from workspace snapshots', { timeout:
   assert.equal(workspace.getState().revision, initial.revision);
   assert.equal(workspace.getState().activeConversationId, initial.activeConversationId);
   assert.equal(snapshots.length, 1);
+  await workspace.close();
+});
+
+test('sign-in refresh checks again after discovery that started before login', async t => {
+  const dataDir = tempDir(t);
+  const started = gate();
+  const pending = gate();
+  const codex = catalog.find(item => item.id === 'codex');
+  let checks = 0;
+  const workspace = createWorkspace({ dataDir, store: createSessionStore(dataDir), providers: {
+    async list() {
+      if (++checks === 1) {
+        started.release();
+        await pending.promise;
+        return [{ ...codex, authenticated: false, models: [], status: 'sign_in' }];
+      }
+      return [codex];
+    },
+  } });
+  const beforeLogin = workspace.refreshProviders();
+  await started.promise;
+  const afterLogin = workspace.refreshProviders({ returnState: false, afterCurrent: true });
+  pending.release();
+  assert.equal((await beforeLogin).providers[0].authenticated, false);
+  await afterLogin;
+  assert.deepEqual(workspace.getProviderState().providers, [codex]);
+  assert.equal(checks, 2);
   await workspace.close();
 });
 
@@ -3011,6 +3279,9 @@ test('streaming a long worker chat transfers only its changed tail and preserves
     assert.deepEqual(merged, workspace.getState().conversations);
     assert.equal(merged[0].messages, base[0].messages);
     assert.equal(merged[0].agentChats[0].runs[0].events[1], base[0].agentChats[0].runs[0].events[1]);
+    const previousEvents = base[0].agentChats[0].runs[0].events;
+    const newEvents = merged[0].agentChats[0].runs[0].events;
+    assert.deepEqual(streamUpdates.eventTailFor(newEvents), { previous: previousEvents, from: patch.eventsFrom });
     assert.equal(base[0].agentChats[0].runs[0].agents[0].text, 'First');
     assert.equal(streamUpdates.apply(base, [{ ...patch, laneId: 'missing' }]), null);
     assert.equal(streamUpdates.apply(merged, update.streamUpdates), null);
@@ -3226,6 +3497,120 @@ test('phone messages use the chosen lead in text-only mode and revocation stops 
   workspace.archiveConversation({ id, archived: true });
   assert.throws(() => workspace.sendRemoteText({ id, text: 'After archive', active: () => true }), /Remote Control is off/);
   await workspace.close();
+});
+
+test('phone desktop-action grants restore project tools and isolate and revoke a privileged turn', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const folder = path.join(dataDir, 'Studio project');
+  fs.mkdirSync(folder);
+  const started = gate();
+  const grant = new AbortController();
+  const { workspace, calls } = await open(dataDir, async (_input, call) => {
+    if (call !== 1) return { text: 'Text-only follow-up.' };
+    started.release();
+    return new Promise(() => {});
+  });
+  try {
+    const projectId = workspace.createProject({ name: 'Studio project', folder }).projects[0].id;
+    const id = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.updateSettings({ id, lead, autoDelegate: false });
+    workspace.updateAccessSettings({ accessMode: 'ask' });
+    const restricted = { id, active: () => true };
+    const trusted = { ...restricted, allowDesktopActions: () => !grant.signal.aborted, desktopSignal: grant.signal };
+    const turn = workspace.sendRemoteText({ ...trusted, text: 'Inspect the open Studio project' });
+    await started.promise;
+    assert.equal(calls[0].cwd, folder);
+    assert.equal(calls[0].toolsDisabled, false);
+    assert.equal(calls[0].sessionInfo.desktopAllowed, true);
+    assert.equal(calls[0].accessMode, 'ask');
+    assert.equal(typeof calls[0].approveAction, 'function');
+    assert.deepEqual(workspace.remoteLeadControls(restricted), {});
+    assert.equal(workspace.remoteLeadControls(trusted).canStop, true);
+    assert.throws(() => workspace.stopRemoteText({ ...restricted, runId: turn.runId }), /unavailable/);
+
+    grant.abort();
+    await turn.finished;
+    assert.equal(calls[0].signal.aborted, true);
+    const { conversation } = workspace.exportData({ id });
+    assert.equal(conversation.runs.at(-1).status, 'cancelled');
+    assert.equal(conversation.messages[0].participant.name, 'Phone');
+    const next = workspace.sendRemoteText({ ...trusted, text: 'Retry from the phone' });
+    await next.finished;
+    assert.equal(calls[1].cwd, path.join(dataDir, 'provider-workspace'));
+    assert.equal(calls[1].toolsDisabled, true);
+  } finally {
+    grant.abort();
+    await workspace.close();
+  }
+});
+
+test('workspace phone first sends create a chat in the selected project', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const { workspace, calls } = await open(dataDir, async () => ({ text: 'Phone reply.' }), undefined, [catalog[0]]);
+  try {
+    const projectId = workspace.createProject({ name: 'Phone project', folder: dataDir }).projects[0].id;
+    const previousChatId = workspace.createConversation().activeConversationId;
+    const accessFor = () => ({ active: () => true });
+    const text = 'Start a chat from my phone';
+    assert.throws(() => workspace.createRemoteChat({ projectId: 'missing', text, accessFor }), /could not be found/);
+    assert.throws(() => workspace.createRemoteChat({ projectId, text, accessFor: () => ({ active: () => false }) }), /Remote Control is off/);
+    assert.equal(workspace.getState().activeConversationId, previousChatId);
+    assert.equal(workspace.getState().conversations.length, 1);
+
+    const { id, finished } = workspace.createRemoteChat({ projectId, text, accessFor });
+    await finished;
+    const state = workspace.getState();
+    assert.equal(state.activeConversationId, id);
+    assert.equal(state.conversations.length, 2);
+    const chat = state.conversations.find(item => item.id === id);
+    assert.equal(chat.projectId, projectId);
+    assert.equal(chat.settings.lead.provider, 'claude');
+    assert.equal(chat.messages[0].text, text);
+    assert.equal(chat.messages[0].participant.name, 'Phone');
+    assert.equal(chat.messages[1].text, 'Phone reply.');
+    assert.equal(calls[0].cwd, path.join(dataDir, 'provider-workspace'));
+    assert.equal(calls[0].toolsDisabled, true);
+  } finally {
+    await workspace.close();
+  }
+});
+
+test('phone messages to a sub-agent stay in its lane and revoke queued work', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const started = gate();
+  const { workspace, calls } = await open(dataDir, async () => {
+    started.release();
+    return new Promise(() => {});
+  });
+  const phone = new AbortController();
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, workers: [worker] });
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const access = { active: () => !phone.signal.aborted, signal: phone.signal };
+    assert.equal(workspace.canSendRemoteAgentText({ id, agentId: 'unknown' }), false);
+    assert.equal(workspace.canSendRemoteAgentText({ id, agentId: worker.id }), true);
+    const selected = { id, agentId: worker.id, ...access };
+    const pending = workspace.sendRemoteAgentText({ ...selected, text: 'Check the agent lane' });
+    await started.promise;
+    assert.equal(calls[0].provider, worker.provider);
+    assert.equal(calls[0].toolsDisabled, true);
+    assert.equal(calls[0].cwd, path.join(dataDir, 'provider-workspace'));
+    const queued = workspace.sendRemoteAgentText({ ...selected, text: 'Follow up from my phone' });
+    assert.equal(queued.followUpResult.mode, 'queue');
+    phone.abort();
+    await pending.finished;
+    const chat = workspace.getState().conversations.find(item => item.id === id);
+    assert.equal(chat.messages.length, 0);
+    const [lane] = chat.agentChats;
+    assert.equal(lane.messages[0].participant.name, 'Phone');
+    assert.equal(lane.runs[0].status, 'cancelled');
+    assert.equal(lane.queuedMessages[0].text, 'Follow up from my phone');
+    assert.equal(calls.length, 1);
+  } finally {
+    phone.abort();
+    await workspace.close();
+  }
 });
 
 test('phone model selection persists only on the chosen chat and leaves its running turn alone', { timeout: 5000 }, async t => {

@@ -400,6 +400,7 @@ test('linked Claude steers the running CLI at its next tool boundary and confirm
     });
     try {
       await Promise.race([ready.promise, run]);
+      assert.equal(await handler({ id: steerId, text: 'Cross-chat coordination', fromConvokeAgent: true }), 'deferred');
       let delivered = false;
       const receipt = handler({ id: steerId, text: 'Change the ending.' }).then(value => { delivered = value; return value; });
       await Promise.race([boundary.promise, run]);

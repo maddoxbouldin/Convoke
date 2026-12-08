@@ -3,15 +3,12 @@
 const marker = '[[CONVOKE_MCP]]';
 const { screenshotResult } = require('./screenshot-result');
 const { nativeToolResult } = require('../native-conversations');
+const { formatSteerDirections } = require('../steer-directions');
 
 function addUsage(total, usage) {
   for (const [name, count] of Object.entries(usage || {})) {
     if (Number.isFinite(count) && count >= 0) total[name] = (total[name] || 0) + count;
   }
-}
-
-function userInstructions(values) {
-  return values.length ? '\n\nAdditional user instructions, in order\n' + JSON.stringify(values) : '';
 }
 
 // Text-only provider connections retain their own authentication, model
@@ -52,9 +49,9 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
     let result;
     try {
       if (native) {
-        const input = messages.length ? nativeToolResult + '\n' + JSON.stringify(messages.at(-1)) + imageNote + userInstructions(additions) : prompt;
+        const input = messages.length ? nativeToolResult + '\n' + JSON.stringify(messages.at(-1)) + imageNote + formatSteerDirections(additions) : prompt;
         result = await run(input, receive, nextImage, instructions);
-      } else result = await run([instructions, prompt + userInstructions(directions) + transcript + imageNote].join('\n\n'), receive, nextImage);
+      } else result = await run([instructions, prompt + formatSteerDirections(directions) + transcript + imageNote].join('\n\n'), receive, nextImage);
     }
     catch (error) { addUsage(usage, error.usage); error.usage = usage; throw error; }
     nextImage = undefined;

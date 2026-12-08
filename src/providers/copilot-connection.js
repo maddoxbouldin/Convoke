@@ -142,7 +142,9 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
     let releaseSteer;
     let finished = false;
     const pending = new Map();
-    function sendSteer({ id, text }) {
+    function sendSteer({ id, text, fromConvokeAgent }) {
+      // Immediate sends can become a follow-up when the active request finishes.
+      if (fromConvokeAgent) return 'deferred';
       if (finished || signal?.aborted) return false;
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });

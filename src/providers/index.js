@@ -18,6 +18,7 @@ const claude = require('./claude');
 const { realpath } = require('./workspace');
 const { knownImageModel } = require('./capabilities');
 const { commandAvailable } = require('./command');
+const { steerDirection, formatSteerDirections } = require('../steer-directions');
 
 const adapters = { codex, claude };
 const pdfKinds = new Set(['openai', 'anthropic', 'gemini', 'vertex']);
@@ -228,7 +229,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         const directions = [];
         const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(async entry => {
           const delivered = await handler(entry);
-          if (delivered) directions.push(entry.text);
+          if (delivered === true) directions.push(steerDirection(entry));
           return delivered;
         }));
         const link = !toolsDisabled && !catalog.local && catalog.nativeSessions === true && nativeSession
@@ -243,7 +244,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         const stagedHistory = link && catalog.kind === 'aider-cli';
         const nativeToolHistory = link && catalog.kind === 'gemini-cli';
         const invoke = (text, receive, image, instructions) => {
-          const input = !link && directions.length ? text + '\n\nAdditional user instructions, in order\n' + JSON.stringify(directions) : text;
+          const input = link ? text : text + formatSteerDirections(directions);
           return service.run({ provider, model: selected.id, reasoningMode, prompt: input,
             registerNativeSteer: rememberSteer, media: image ? [...(media || []), image] : media, signal: runSignal,
             preventSteerRestart, ...(directTools && { mcp: managed, takePendingSteers }),
@@ -275,6 +276,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       if (!command) throw new Error(`Install the ${labels[provider]} CLI and refresh.`);
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
+        ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false }),
         registerNativeSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
         onEvent: event => onEvent(event.type === 'native_session' ? { ...event, inputHash: event.inputHash || digest(prompt.trim()) } : event) });
     } finally {

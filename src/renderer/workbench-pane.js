@@ -1397,8 +1397,8 @@ window.convokeWorkbench = (() => {
     approvals.type = 'checkbox';
     approvals.setAttribute('role', 'switch');
     const approvalsLabel = node('label', 'workbench-remote-toggle');
-    approvalsLabel.append(node('span', '', 'Allow phone approvals'), approvals);
-    const approvalsNote = node('p', 'workbench-remote-detail', 'The phone link can steer or stop desktop turns and manage permissions for this chat.');
+    approvalsLabel.append(node('span', '', 'Allow desktop actions'), approvals);
+    const approvalsNote = node('p', 'workbench-remote-detail', 'Anyone with the link can start turns that use this chat’s project files and tools under its current permissions. They can also steer or stop turns, approve actions, and change turn permissions.');
     approvalsNote.id = 'workbench-remote-approvals-note';
     approvals.setAttribute('aria-describedby', approvalsNote.id);
     approvals.addEventListener('change', () => void updateRemoteControl(true, approvals.checked));
@@ -1451,6 +1451,7 @@ window.convokeWorkbench = (() => {
   }
 
   function remoteControlChanged(change) {
+    if (change?.scope === 'workspace') return;
     const view = remoteView;
     if (change?.revision <= Math.max(view.change?.revision ?? -1, view.state?.revision ?? -1)) return;
     view.change = change;

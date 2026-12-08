@@ -65,6 +65,7 @@ test('records cross-chat delivery status and destination in the source turn', ()
   const events = [
     { ...message, status: 'sent', conversationId: 'research', conversationTitle: 'Research', messageId: 'sent-message' },
     { ...message, status: 'queued', conversationId: 'design', conversationTitle: 'Design', messageId: 'queued-message' },
+    { ...message, status: 'steering', conversationId: 'implementation', conversationTitle: 'Implementation', messageId: 'steer-request' },
   ];
   const finished = { ...run, status: 'completed', finishedAt, events };
   const targets = [];
@@ -78,6 +79,7 @@ test('records cross-chat delivery status and destination in the source turn', ()
   group.expand();
   assert.deepEqual(labels(group), [
     'Cross-chat messages', 'Sent a message to Research', 'Open chat', 'Queued a message to Design', 'Chat unavailable',
+    'Requested a steer in Implementation', 'Chat unavailable',
   ]);
-  assert.deepEqual(targets, [['research', 'sent-message'], ['design', 'queued-message']]);
+  assert.deepEqual(targets, [['research', 'sent-message'], ['design', 'queued-message'], ['implementation', 'steer-request']]);
 });

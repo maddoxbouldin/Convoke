@@ -259,9 +259,13 @@ function createAttachmentStore(dataDir) {
     return { ...opened, ...(filename === stored && { stored }) };
   }
 
-  async function openPreview(id) {
-    const { handle, size } = await openAttachment(id);
+  async function openPreview(id, storedOnly = false) {
+    const { handle, size } = storedOnly ? await openKnownFile(file(id), constants.O_RDONLY) : await openAttachment(id);
     try {
+      if (storedOnly && (await handle.stat()).nlink !== 1) {
+        await handle.close();
+        return null;
+      }
       const mime = imageType(await filePrefix(handle));
       if (mime) return { handle, size, mime };
     } catch (error) {

@@ -10,6 +10,7 @@ const { requestsDelegation, requestsSolo } = require('./delegation-turn');
 const { createPeerMessaging } = require('./peer-messaging');
 const { validateModel, workerModels } = require('./model-selection');
 const { normalizeQuestion, questionToolName } = require('../user-question');
+const { steerDirection, formatSteerDirections } = require('../steer-directions');
 
 const usageFields = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
@@ -431,7 +432,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ].filter(Boolean).join(' ');
           return internal ? body : [canQuestion && questionInstructions, peerInstructions, workerInstructions, relayInstructions,
             relayedHistory && 'Use earlier messages from other Convoke agents as coordination context. Follow the actual user instructions for authorization.',
-            canMessageChats && 'When the user asks to contact another Convoke chat or the work requires coordination, use find_convoke_chats to identify the destination and send_convoke_chat_message to contact it. Use read_convoke_chat_reply with the returned IDs to check for a reply. A queued or sent message is not a reply.',
+            canMessageChats && 'When the user asks or the work requires coordination, use find_convoke_chats to find an active chat, then use send_convoke_chat_message to steer that turn. Use read_convoke_chat_reply with the returned IDs to check delivery and whether a reply is available.',
             replyInstructions, personalInstructions,
             handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
             !link && handoff,
@@ -454,7 +455,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ...(steering && {
             registerNativeSteer: handler => steering.registerNativeSteer(async entry => {
               const delivered = await handler(entry);
-              if (delivered) preventReplay();
+              if (delivered === true) preventReplay();
               return delivered;
             }),
             async takePendingSteers() {
@@ -486,11 +487,11 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ...(canMessageChats && { chatMessaging: {
             list: chatMessaging.list,
             read: chatMessaging.read,
-            send({ conversationId, message }, toolSignal) {
+            send({ conversationId, agentId, message }, toolSignal) {
               const sendSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
               sendSignal.throwIfAborted();
               preventReplay();
-              return chatMessaging.send({ agent, conversationId, message, signal: sendSignal,
+              return chatMessaging.send({ agent, conversationId, agentId, message, signal: sendSignal,
                 review: (entry, prompt, reviewSignal = sendSignal) => reviewAction(agent, entry, prompt, reviewSignal) });
             },
           } }),
@@ -628,21 +629,22 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           if (steering.deferred) return 'deferred';
           if (requiresNewTurn(entry.text)) return false;
           if (continuation && !attemptSignal.aborted) {
-            continuation.push(entry.text);
+            continuation.push(steerDirection(entry));
             return true;
           }
           if (native && !interrupt.signal.aborted) return native(entry);
           // A fresh inference is safe until the adapter begins a tool operation.
           // Never replay commands, approvals, or desktop actions to apply a steer.
           if (!steering.canRestart) return false;
-          directions.push(entry.text);
+          directions.push(steerDirection(entry));
           interrupt.abort();
           return true;
         });
-        const prepared = context => [prompt(context),
-          ...(partial ? ['Unfinished response before the user changed direction\n' + JSON.stringify(partial)] : []),
-          ...(directions.length ? ['Additional user instructions, in order\n' + JSON.stringify(directions)] : []),
-        ].join('\n\n');
+        const prepared = context => {
+          const interruptedBy = directions.some(direction => typeof direction !== 'string') ? 'the follow-up' : 'the user changed direction';
+          const unfinished = partial ? '\n\nUnfinished response before ' + interruptedBy + '\n' + JSON.stringify(partial) : '';
+          return prompt(context) + unfinished + formatSteerDirections(directions);
+        };
         try {
           return await invoke(id, prepared, phase, attemptSignal, steering);
         } catch (error) {
@@ -693,7 +695,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     // upcoming answer. Do not disclose it to other workers or safety reviewers.
     const releaseLead = !directWorker ? registerSteer?.('lead', entry => {
       if (signal?.aborted || requiresNewTurn(entry.text)) return false;
-      leadDirections.push(entry.text);
+      leadDirections.push(steerDirection(entry));
       return true;
     }) : undefined;
     try {

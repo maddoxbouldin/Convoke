@@ -24,6 +24,7 @@ window.convokeAgentTabs = (() => {
   }));
   const working = new Set(['planning', 'queued', 'running']);
   const finished = new Set(['completed', 'failed', 'cancelled', 'waiting_for_input']);
+  const emptyHistory = [];
   const transcriptPageSize = window.convokeTranscriptPagination.pageSize;
   const drafts = new Map();
   const dictationErrors = new Map();
@@ -691,7 +692,7 @@ window.convokeAgentTabs = (() => {
     editBanner.hidden = true;
     const editNotice = make('span', '', 'Editing queued message');
     editNotice.setAttribute('role', 'status');
-    const cancelEdit = make('button', 'tool-button', 'Cancel');
+    const cancelEdit = make('button', 'tool-button', 'Cancel edit');
     cancelEdit.type = 'button';
     cancelEdit.setAttribute('aria-label', 'Cancel queued message edit');
     editBanner.append(editNotice, cancelEdit);
@@ -723,7 +724,7 @@ window.convokeAgentTabs = (() => {
     const conversationId = chatKey;
     const key = JSON.stringify([conversationId, id]);
     writeDraft(input, drafts.get(key));
-    const record = { ...pane, id, conversationId, key, input, description, modelText, speed, send, mic, showError,
+    const record = { ...pane, id, conversationId, key, form, input, description, modelText, speed, send, mic, showError,
       addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '', optimisticSteers: new Map() };
     if (dictationErrors.has(key)) {
       showPaneError(record, dictationErrors.get(key));
@@ -808,8 +809,9 @@ window.convokeAgentTabs = (() => {
     const awaitingReply = tab?.lane?.runs?.at(-1)?.status === 'waiting_for_input';
     const queue = busy && context.getFollowUpMode() === 'queue';
     const label = tab?.label || 'sub-agent';
-    const hasDraft = Boolean(record.input.value.trim() || record.attachments.ids().length || record.dictation?.busy);
+    const hasDraft = Boolean(record.input.value.trim() || (edit ? edit.hasAttachments : record.attachments.ids().length) || record.dictation?.busy);
     const archived = context.conversation?.archived === true;
+    record.form.classList.toggle('composer-queue-editing', Boolean(edit));
     record.editBanner.hidden = !edit;
     record.cancelEdit.disabled = Boolean(edit?.saving);
     record.input.readOnly = Boolean(edit?.claiming || edit?.saving);
@@ -821,9 +823,9 @@ window.convokeAgentTabs = (() => {
     record.attachmentDraft.hidden = Boolean(edit);
     record.addAttachment.hidden = Boolean(edit);
     const sendDisabled = edit
-      ? archived || edit.claiming || edit.saving || (!record.input.value.trim() && !edit.hasAttachments) || !context.onEditQueue
+      ? archived || edit.claiming || edit.saving || !hasDraft || record.dictation?.state === 'requesting' || !context.onEditQueue
       : archived || !hasDraft || record.attachments.busy || record.pending || record.dictation?.state === 'requesting' || !context.onSend;
-    record.mic.disabled = Boolean(edit) || archived || record.pending || record.dictation?.state === 'transcribing';
+    record.mic.disabled = Boolean(edit?.claiming || edit?.saving) || archived || record.pending || record.dictation?.state === 'transcribing';
     const pendingLabel = record.dictation?.busy ? 'Transcribing and sending…' : 'Sending…';
     const readyLabel = edit ? (edit.saving ? 'Saving queued message…' : 'Save queued message') : context.composerSendLabel(busy);
     const stopTurn = Boolean(run && !archived && !edit && !hasDraft && !record.pending && !record.attachments.busy);
@@ -835,7 +837,7 @@ window.convokeAgentTabs = (() => {
   function enableDictation(record) {
     if (record.dictation || !window.convokeDictation) return;
     record.dictation = window.convokeDictation.attach({
-      key: () => record.key,
+      key: () => record.queueEdit?.dictationKey ?? record.key,
       input: record.input,
       button: record.mic,
       onState(next) {
@@ -844,14 +846,23 @@ window.convokeAgentTabs = (() => {
       },
       onError: (error, key) => {
         const pane = agentPanes.get(record.id);
-        if (pane?.key === key) showPaneError(pane, error);
-        else if (error) dictationErrors.set(key, error);
+        if (pane?.queueEdit?.dictationKey === key || pane?.key === key) showPaneError(pane, error);
+        else if (error && key === record.key) dictationErrors.set(key, error);
         else dictationErrors.delete(key);
       },
       onTranscript: (text, key) => {
         const pane = agentPanes.get(record.id);
+        if (key !== record.key) {
+          if (pane?.queueEdit?.dictationKey === key) window.convokeDictation.insertTranscript(pane.input, text);
+          return;
+        }
         if (pane?.key === key) {
-          window.convokeDictation.insertTranscript(pane.input, text);
+          const edit = pane.queueEdit;
+          if (!edit) return window.convokeDictation.insertTranscript(pane.input, text);
+          const { draft } = edit;
+          const { value, selectionStart } = window.convokeDictation.mergeTranscript(draft.text, draft.start, draft.end, text);
+          edit.draft = { ...draft, text: value, start: selectionStart, end: selectionStart, direction: 'none' };
+          saveDraft(record, edit.draft);
           return;
         }
         const draft = drafts.get(key) ?? { text: '', start: 0, end: 0, scrollTop: 0, scrollLeft: 0 };
@@ -877,7 +888,7 @@ window.convokeAgentTabs = (() => {
     const tab = tabs.get(record.id);
     const lane = tab?.lane;
     if (!lane?.queuedMessages?.length) record.followUpReason = undefined;
-    const { pending } = steering ?? window.convokeFollowUpQueue.timelineSteers(lane, record.optimisticSteers.values());
+    const { pending } = steering ?? agentSteering(record, lane);
     record.queue.render(lane?.queuedMessages?.filter(entry => !pending.has(entry.id)), lane?.queuePaused, record.followUpReason, {
       canSteer: Boolean(context.onSteerQueue && busyAgent(tab) && !lane?.queuePaused && !context.conversation?.archived),
       editingId: record.queueClaim?.id,
@@ -888,9 +899,9 @@ window.convokeAgentTabs = (() => {
     const { onBeginQueueEdit, onCancelQueueEdit, onEditQueue, conversation } = context;
     if (!onBeginQueueEdit || !onCancelQueueEdit || !onEditQueue || conversation?.archived || record.pending) return;
     if (record.queueClaim) throw new Error('Finish or cancel the current queued message edit first.');
-    if (record.dictation?.busy) throw new Error('Finish dictating before editing a queued message.');
     const edit = {
       id: entry.id, hasAttachments: Boolean(entry.attachments?.length), draft: readDraft(record.input),
+      dictationKey: JSON.stringify([conversation.id, record.id, 'queue', entry.id]),
       release: () => onCancelQueueEdit(record.id, entry.id), claiming: true, saving: false,
     };
     record.queueEdit = edit;
@@ -899,6 +910,7 @@ window.convokeAgentTabs = (() => {
     record.input.setSelectionRange(record.input.value.length, record.input.value.length);
     record.slash.reset();
     showPaneError(record, null);
+    record.dictation?.refresh();
     syncComposer(record);
     refreshQueue(record);
     record.input.focus({ preventScroll: true });
@@ -925,8 +937,10 @@ window.convokeAgentTabs = (() => {
   function restoreQueueDraft(record, focus) {
     const edit = record.queueEdit;
     record.queueEdit = null;
+    window.convokeDictation.cancel(edit.dictationKey);
     drafts.set(record.key, edit.draft);
     writeDraft(record.input, edit.draft);
+    record.dictation?.refresh();
     if (focus) {
       showPaneError(record, null);
       syncComposer(record);
@@ -956,12 +970,18 @@ window.convokeAgentTabs = (() => {
   async function saveQueueEdit(record) {
     const edit = record.queueEdit;
     const { onEditQueue, conversation } = context;
-    const text = record.input.value.trim();
-    if (!edit || edit.claiming || edit.saving || conversation?.archived || (!text && !edit.hasAttachments) || !onEditQueue) return;
+    if (!edit || edit.claiming || edit.saving || conversation?.archived || !onEditQueue || record.dictation?.state === 'requesting') return;
     edit.saving = true;
     showPaneError(record, null);
     syncComposer(record);
     try {
+      if (record.dictation?.busy) {
+        try { await record.dictation.finish(); }
+        catch { return; } // Dictation reports errors in the editor.
+        if (record.queueEdit !== edit) return;
+      }
+      const text = record.input.value.trim();
+      if (!text && !edit.hasAttachments) return;
       await onEditQueue(record.id, edit.id, text);
       record.queueClaim = null;
       if (record.queueEdit === edit) restoreQueueDraft(record, true);
@@ -1040,7 +1060,7 @@ window.convokeAgentTabs = (() => {
           if (record.messages.classList.contains('empty')) record.messages.replaceChildren();
           record.messages.classList.remove('empty');
           record.messages.append(pendingUserMessage(tab, record.optimisticSend));
-          record.signature = '';
+          record.transcriptInputs = undefined;
         } else paintAgentPane(record, tab);
         record.transcript.scrollTop = record.transcript.scrollHeight;
       }
@@ -1244,12 +1264,13 @@ window.convokeAgentTabs = (() => {
 
   function replaceTranscriptRows(record, rows) {
     const { historyPager, messages, pages, transcript } = record;
-    const shouldFollow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 85;
+    const scrollTop = transcript.scrollTop;
+    const shouldFollow = transcript.scrollHeight - scrollTop - transcript.clientHeight < 85;
     pages.start = Math.max(0, rows.length - transcriptPageSize - pages.olderLoaded);
     pages.rows = rows;
     messages.replaceChildren(...rows.slice(pages.start).map(row => row.draw()));
-    if (shouldFollow) transcript.scrollTop = transcript.scrollHeight;
-    historyPager.sync();
+    if (shouldFollow) historyPager.jumpToBottom();
+    else historyPager.sync(scrollTop);
   }
 
   function renderThrough({ agentId, messageId, runId, eventType }) {
@@ -1264,11 +1285,67 @@ window.convokeAgentTabs = (() => {
     }
   }
 
+  function sameValue(before, after) {
+    return before === after || (before != null && after != null && typeof before === 'object' && typeof after === 'object' &&
+      JSON.stringify(before) === JSON.stringify(after));
+  }
+
+  function sameItems(before, after, same = sameValue) {
+    return before === after || before.length === after.length && before.every((item, index) => same(item, after[index]));
+  }
+
+  function agentSteering(record, lane) {
+    const messages = lane?.messages;
+    const queue = lane?.queuedMessages;
+    const paused = lane?.queuePaused;
+    const optimistic = [...record.optimisticSteers.values()];
+    const previous = record.steering;
+    if (previous && previous.messages === messages && previous.queue === queue && previous.paused === paused &&
+        sameItems(previous.optimistic, optimistic)) return previous.value;
+    const value = window.convokeFollowUpQueue.timelineSteers(lane, optimistic);
+    record.steering = { messages, queue, paused, optimistic, value };
+    return value;
+  }
+
+  function sameRun(before, after) {
+    if (before === after) return true;
+    const tail = window.convokeStreamUpdates?.eventTailFor?.(after.events);
+    if (tail?.previous && tail.previous === before.events &&
+        !sameItems(before.events.slice(tail.from), after.events.slice(tail.from))) return false;
+    return sameValue(before, after);
+  }
+
+  function sameReport(before, after, agentId) {
+    const { agent, run } = after;
+    if (before.run === run && before.agent === agent) return true;
+    const agentFields = agent => [agent.status, agent.text, agent.label, agent.provider, agent.model, agent.reasoningMode,
+      agent.usage, agent.instructions, agent.error];
+    const runFields = run => [run.id, run.status, run.error, run.createdAt, run.finishedAt];
+    if (before.agent !== agent && !sameItems(agentFields(before.agent), agentFields(agent))) return false;
+    if (!sameItems(runFields(before.run), runFields(run))) return false;
+    if (before.run.events !== run.events) {
+      const tail = window.convokeStreamUpdates?.eventTailFor?.(run.events);
+      const from = tail?.previous && tail.previous === before.run.events ? tail.from : 0;
+      const agentEvents = events => (from ? events.slice(from) : events ?? emptyHistory).filter(event => event.agentId === agentId);
+      if (!sameItems(agentEvents(before.run.events), agentEvents(run.events))) return false;
+    }
+    if (before.agent === agent && agent.role !== 'lead' && before.run.approvals === run.approvals &&
+        before.run.contextCompaction?.status === run.contextCompaction?.status) return true;
+    const status = ({ run, agent }) => window.convokeResponseStatus.label(run, agentId, agent.status);
+    return status(before) === status(after);
+  }
+
+  function sameTranscript(before, after, agentId) {
+    return before && sameItems(before.appearance, after.appearance) && sameValue(before.unacknowledgedSend, after.unacknowledgedSend) &&
+      sameItems(before.pendingEntries, after.pendingEntries) && sameItems(before.messages, after.messages) &&
+      sameItems(before.runs, after.runs, sameRun) && sameItems(before.reports, after.reports, (a, b) => sameReport(a, b, agentId));
+  }
+
   function paintAgentPane(record, tab) {
-    const { lane, reports = [] } = tab;
-    const messages = lane?.messages ?? [];
-    const runs = lane?.runs ?? [];
-    const steering = window.convokeFollowUpQueue.timelineSteers(lane, record.optimisticSteers.values());
+    const { lane, reports = emptyHistory } = tab;
+    const messages = lane?.messages ?? emptyHistory;
+    const runs = lane?.runs ?? emptyHistory;
+    const steering = agentSteering(record, lane);
     const { pending } = steering;
     const optimisticSend = record.optimisticSend;
     const unacknowledgedSend = optimisticSend && !messages.some(message => message.id === optimisticSend.id) &&
@@ -1294,13 +1371,12 @@ window.convokeAgentTabs = (() => {
     syncComposer(record);
     refreshQueue(record, steering);
     record.slash.refresh();
-    const signature = JSON.stringify([context.conversation?.archived, tab.label, tab.provider, messages, runs, [...steering.byRun], [...pending.values()],
-      unacknowledgedSend,
-      reports.map(({ agent, run }) => [agent.status, agent.text, agent.label, agent.provider, agent.model, agent.reasoningMode, agent.usage, agent.instructions, agent.error,
-        run.id, run.status, run.error, run.createdAt, run.finishedAt, window.convokeResponseStatus.label(run, tab.id, agent.status),
-        run.events?.filter(event => event.agentId === tab.id)])]);
-    if (signature === record.signature) return;
-    record.signature = signature;
+    const appearance = [context.conversation?.archived, tab.label, tab.provider];
+    const pendingEntries = [...pending.values()];
+    const previous = record.transcriptInputs;
+    const inputs = { appearance, messages, runs, pendingEntries, unacknowledgedSend, reports };
+    record.transcriptInputs = inputs;
+    if (sameTranscript(previous, inputs, tab.id)) return;
 
     const byRun = new Map(runs.map(run => [run.id, run]));
     const anchors = new Set([...reports.map(report => report.run.id),
@@ -1318,6 +1394,7 @@ window.convokeAgentTabs = (() => {
         rows.push({ at: message.createdAt, model, messageId: message.id, draw: () => window.convokeMessageActions.user({
           message,
           key: JSON.stringify([chatKey, tab.id, message.id]),
+          dictationKey: JSON.stringify([chatKey, tab.id, 'message', message.id]),
           makeChatLink: context.makeChatLink,
           onEdit: onEdit ? text => onEdit(tab.id, message.id, text) : null,
           onSelectVersion: onSelectVersion ? version => onSelectVersion(tab.id, message.id, version) : null,
@@ -1400,9 +1477,9 @@ window.convokeAgentTabs = (() => {
     }
     const history = { messages, loading: Boolean(record.nativeRequest || working.has(tab.status)),
       error: !working.has(tab.status) && !messages.length && record.nativeError };
-    const signature = JSON.stringify(history);
-    if (record.nativeHistorySignature === signature) return record.nativeHistory;
-    record.nativeHistorySignature = signature;
+    const previous = record.nativeHistory;
+    if (previous && previous.loading === history.loading && previous.error === history.error &&
+        sameItems(previous.messages, messages)) return previous;
     return record.nativeHistory = history;
   }
 

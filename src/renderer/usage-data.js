@@ -6,6 +6,8 @@
     ['cachedInputTokens', 'Cached input'], ['cacheCreationInputTokens', 'Cache creation'],
     ['reasoningTokens', 'Reasoning tokens'], ['reportedCostUsd', 'Reported cost'],
   ];
+  const callsByEvents = new WeakMap();
+  const isFinishedCall = event => event?.type === 'provider_call_finished';
 
   function* liveRuns(conversations) {
     for (const chat of conversations ?? []) {
@@ -32,6 +34,26 @@
     }
   }
 
+  function finishedCalls(events) {
+    if (!events?.length) return [];
+    const stream = typeof window === 'object' && window.convokeStreamUpdates;
+    if (!stream) return events.filter(isFinishedCall);
+    const cached = callsByEvents.get(events);
+    if (cached) return cached;
+    const tail = stream.eventTailFor?.(events);
+    const previous = tail?.previous && callsByEvents.get(tail.previous);
+    let calls;
+    if (previous) {
+      const retained = isFinishedCall(tail.previous[tail.from]) ? previous.slice(0, -1) : previous;
+      const added = events.slice(tail.from).filter(isFinishedCall);
+      calls = added.length ? retained.concat(added) : retained;
+    } else {
+      calls = events.filter(isFinishedCall);
+    }
+    callsByEvents.set(events, calls);
+    return calls;
+  }
+
   function totalsFor(snapshot, provider = 'all') {
     const totals = {};
     function add(usage) {
@@ -40,7 +62,7 @@
       }
     }
     for (const run of usageRuns(snapshot)) {
-      const calls = (run.events ?? []).filter(event => event.type === 'provider_call_finished');
+      const calls = finishedCalls(run.events);
       if (!calls.length && provider === 'all' && metrics.some(([key]) => Number.isFinite(run.usage?.[key]))) {
         add(run.usage);
         continue;

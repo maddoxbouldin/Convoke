@@ -129,6 +129,21 @@
 .settings-view .outline-button:disabled:hover { background: var(--surface); }
 .settings-group > .settings-status { margin-top: 8px; }
 
+.settings-remote-retry { margin-top: 8px; }
+.settings-remote-pairing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 20px;
+  margin-top: 12px;
+  padding-top: 15px;
+  border-top: 1px solid var(--border);
+}
+.settings-remote-qr { display: block; flex: none; width: 156px; height: 156px; border-radius: 8px; background: #fff; }
+.settings-remote-pairing-details { display: grid; flex: 1 1 220px; min-width: 0; gap: 6px; }
+.settings-remote-pairing-details h4 { margin: 0; font-size: 14px; }
+.settings-remote-link .settings-input { flex: 1 1 160px; width: auto; font-family: var(--mono); font-size: 11px; }
+
 .settings-local-dictation-models:not(:empty) { border-block: 1px solid var(--border); }
 .settings-local-dictation-models > .settings-row:last-child { padding-bottom: 8px; }
 .settings-dictation-choice { display: flex; flex: 1 1 155px; align-items: center; min-width: 0; gap: 10px; cursor: pointer; }

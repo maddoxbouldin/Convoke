@@ -1,11 +1,21 @@
 'use strict';
 
 (() => {
+  const tails = new WeakMap();
+
   function eventTail(previous, from, events) {
     // A stream batch can append new events or extend the previous final event.
     if (!Array.isArray(previous) || !Array.isArray(events) || !events.length ||
         !Number.isSafeInteger(from) || from < 0 || from > previous.length || from < previous.length - 1) return null;
-    return previous.slice(0, from).concat(events);
+    const next = previous.slice(0, from).concat(events);
+    tails.set(next, { previous: new WeakRef(previous), from });
+    return next;
+  }
+
+  function eventTailFor(events) {
+    const tail = tails.get(events);
+    const previous = tail?.previous.deref();
+    if (previous) return { previous, from: tail.from };
   }
 
   function apply(conversations, updates) {
@@ -60,6 +70,6 @@
     return next;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { apply };
-  else window.convokeStreamUpdates = { apply };
+  if (typeof module === 'object' && module.exports) module.exports = { apply, eventTailFor };
+  else window.convokeStreamUpdates = { apply, eventTailFor };
 })();

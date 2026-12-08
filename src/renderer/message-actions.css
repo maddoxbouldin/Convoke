@@ -45,6 +45,10 @@
 .user-inline-editor:focus-within { border-color: #a9a096; }
 .user-inline-editor-actions { display: flex; justify-content: flex-end; gap: 5px; }
 .user-inline-editor-actions button { min-height: 27px; padding: 0 9px; }
+.user-inline-editor-actions .dictation-button { height: 27px; padding: 0; }
+.composer-queue:has(~ .composer-queue-editing),
+:is(.conversation-scroll, .agent-conversation-scroll):has(> :is(.conversation-inner, .agent-conversation-messages) .user-inline-editor)
+  > :is(.composer-area, .agent-composer-area) .composer-queue { display: none; }
 .fork-confirm-dialog { width: min(360px, calc(100% - 32px)); }
 .fork-confirm-dialog .dialog-form h2 { margin-top: 0; }
 .fork-confirm-description { margin-top: 6px; color: var(--dim); font-size: 13px; }

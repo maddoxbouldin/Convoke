@@ -63,7 +63,7 @@
   function create() {
     const turnViews = new Map();
 
-    function renderTurn(key, record, { openSource, makeChatLink, formatMarkup }) {
+    function renderTurn(key, record, { openSource, makeChatLink, makeSteerMessage, formatMarkup }) {
       const { run, agentId, text, steers, report } = record;
       if (!run) return null;
       const activity = window.convokeResponseActivity;
@@ -74,7 +74,7 @@
       const exactElapsed = endedAt >= startedAt ? endedAt - startedAt : null;
       let info = unchanged ? previous.info : undefined;
       if (exactElapsed === null) info ??= activity.historyInfo(record);
-      const entry = { revision, agentId, text, info, openSource, makeChatLink, formatMarkup };
+      const entry = { revision, agentId, text, info, openSource, makeChatLink, makeSteerMessage, formatMarkup };
       turnViews.delete(key);
       turnViews.set(key, entry);
       if (turnViews.size > 800) turnViews.delete(turnViews.keys().next().value);
@@ -83,7 +83,7 @@
 
       const previousBox = previous?.box?.deref();
       if (previousBox && unchanged && previous.openSource === openSource && previous.makeChatLink === makeChatLink &&
-          previous.formatMarkup === formatMarkup) {
+          previous.formatMarkup === formatMarkup && previous.makeSteerMessage === makeSteerMessage) {
         entry.box = previous.box;
         return previousBox;
       }
@@ -100,7 +100,7 @@
       function populate() {
         if (populated) return;
         populated = true;
-        const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, makeChatLink, formatMarkup });
+        const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, makeChatLink, makeSteerMessage, formatMarkup });
         if (work) body.append(...work.childNodes);
         else body.append(element('p', 'response-work-empty', 'No activity details were recorded.'));
       }

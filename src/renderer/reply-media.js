@@ -2,13 +2,29 @@
 
 const replyImageGroups = new WeakMap();
 
+function attachReplyFileContext(button, turn) {
+  if (!button) return;
+  for (const key of ['id', 'runId', 'agentId', 'messageId']) {
+    if (turn[key]) button.dataset['replyFile' + key[0].toUpperCase() + key.slice(1)] = turn[key];
+  }
+}
+
 window.convokeReplyMedia = {
   format(source, openExternal, turn) {
     if (!(turn?.runId || turn?.messageId) || !window.convoke?.replyMedia) return markdown.render(source, openExternal);
     const images = [];
     const markup = markdown.render(source, openExternal, 0, (reference, label, localLink) => {
       const local = !/^[a-z][a-z0-9+.-]*:/i.test(reference) || /^(?:[a-z]:[\\/]|file:\/\/)/i.test(reference);
-      if (!local || !/\.(?:png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(reference)) return null;
+      if (!local) return null;
+      const name = reference.split(/[\\/]/).at(-1);
+      const extension = /\.[a-z0-9]+$/i.exec(name)?.[0].toLowerCase();
+      const previewable = /\.(?:png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(reference);
+      if (!previewable) {
+        const file = localLink ?? (markdown.portableFileExtensions.has(extension) ? markdown.localLink(reference, label || name) : null);
+        attachReplyFileContext(file, turn);
+        return file;
+      }
+      attachReplyFileContext(localLink, turn);
 
       const video = /\.(?:mp4|m4v|webm|mov)$/i.test(reference);
       const frame = document.createElement('span');

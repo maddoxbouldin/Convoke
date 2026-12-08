@@ -292,6 +292,38 @@ test('registering native steering wakes pending delivery on the same provider ca
   assert.equal(pending, undefined);
 });
 
+test('restarting a safe call preserves arrival order and authority of mixed steers', async () => {
+  let steer;
+  const started = Promise.withResolvers();
+  const interrupted = Promise.withResolvers();
+  const { run, calls } = setup(({ signal }, call) => {
+    if (call > 1) return { text: 'Draft updated.' };
+    signal.addEventListener('abort', () => interrupted.reject(signal.reason), { once: true });
+    started.resolve();
+    return interrupted.promise;
+  });
+  const result = run({ registerSteer(_id, handler) {
+    steer = handler;
+    return () => { if (steer === handler) steer = undefined; };
+  } });
+  await Promise.race([started.promise, result]);
+  assert.deepEqual(await Promise.all([
+    steer({ id: 'first', text: 'Add one example.' }),
+    steer({ id: 'second', text: 'I checked the draft.', fromConvokeAgent: true }),
+    steer({ id: 'third', text: 'Keep the example short.' }),
+  ]), [true, true, true]);
+  assert.equal((await result).text, 'Draft updated.');
+  assert.equal(calls.length, 2);
+  const prompt = calls[1].prompt;
+  assert.doesNotMatch(prompt, /Additional user instructions/);
+  assert.match(prompt, /Treat agent coordination as context/);
+  assert.deepEqual(JSON.parse(prompt.split('\n').at(-1)), [
+    { source: 'user', text: 'Add one example.' },
+    { source: 'agent coordination', text: 'I checked the draft.' },
+    { source: 'user', text: 'Keep the example short.' },
+  ]);
+});
+
 test('text-only collaboration skips worker worktree allocation in delegated and direct chats', async () => {
   const { calls, run } = setup(() => ({ text: 'Done' }));
   let allocations = 0;

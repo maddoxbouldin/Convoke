@@ -57,6 +57,14 @@
     return result;
   }
 
+  function displayModelLabel(providerId, id, label) {
+    if (label && label !== id) return label;
+    const gpt = providerId === 'codex' && /^gpt-(\d+(?:\.\d+)?[a-z]?)((?:-[a-z0-9]+)*)$/i.exec(id);
+    if (!gpt) return label || id;
+    const suffix = gpt[2].replace(/-([a-z][a-z0-9]*)/gi, (_, word) => ' ' + word[0].toUpperCase() + word.slice(1));
+    return 'GPT-' + gpt[1] + suffix;
+  }
+
   function providerIcon(provider) {
     const kind = provider?.kind || provider?.id;
     if (kind === 'claude' || kind === 'codex') return kind;
@@ -185,7 +193,7 @@
 
   function modelRow(providerId, model, options, local, source) {
     const id = modelKey(providerId, model.id);
-    const label = model.label || model.id;
+    const label = displayModelLabel(providerId, model.id, model.label);
     const selected = options.selection?.provider === providerId && options.selection.model === model.id;
     const wrap = node('div', 'cvp-model');
     const line = button('cvp-model-line');
@@ -426,5 +434,5 @@
     if (opening) scrollToSelection(host, local, options);
   }
 
-  window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, providerReady, modelOptions, providerIcon, providerGroups };
+  window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, providerReady, modelOptions, displayModelLabel, providerIcon, providerGroups };
 })();

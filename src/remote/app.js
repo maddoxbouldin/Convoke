@@ -4,11 +4,16 @@ const ui = Object.fromEntries([
   "open-chats", "close-chats", "chat-drawer", "chat-title", "connection", "workspace",
   "conversation", "messages", "conversation-empty", "empty-title", "empty-description",
   "composer-area", "composer-context", "composer-status", "composer", "message", "send", "shield",
-  "shield-title", "shield-description", "retry", "chat-list", "open-security", "close-security",
-  "security-dialog", "security-mode", "disconnect-browser", "model-details", "model-label", "reasoning-label",
+  "phone-dictate", "dictation-status", "dictation-message", "dictation-wave", "dictation-actions", "retry-dictation", "discard-dictation",
+  "shield-title", "shield-description", "retry", "chat-list", "chat-navigation", "drawer-nav", "workspace-chats", "workspace-chats-nav",
+  "workspace-chat-status", "new-chat", "composer-project", "new-chat-project", "open-security", "close-security",
+  "security-dialog", "security-mode", "security-mark", "security-title", "disconnect-browser", "model-details", "model-label", "reasoning-label",
   "models-dialog", "close-models", "model-providers", "model-options", "models-status",
-  "open-agents", "close-agents", "agents-count", "agents-dialog", "agents-title", "agents-back",
-  "agents-content", "agents-list", "agent-detail", "agent-detail-status", "agent-assignment", "agent-report",
+  "open-chat-actions", "chat-actions-dialog", "open-rename-chat", "rename-chat-dialog", "rename-chat-form", "rename-chat-title", "rename-chat-status",
+  "cancel-rename-chat", "save-rename-chat", "open-chat-permissions", "open-chat-files", "chat-files-dialog", "close-chat-files", "chat-files-list", "chat-files-empty",
+  "open-agents", "close-agents", "agents-count", "agents-dialog", "agents-title", "agents-back", "agents-grip",
+  "agents-content", "agents-list", "agent-detail", "agent-detail-status", "agent-assignment",
+  "agent-messages", "agent-composer", "agent-composer-status", "agent-message", "send-agent-message",
   "workspace-actions", "composer-tools", "follow-up-mode", "follow-up-select", "follow-up-queue", "follow-up-list", "follow-up-heading", "phone-question",
   "queued-message-dialog", "queued-message-form", "queued-message-title", "queued-message-edit", "queued-message-confirm",
   "queued-message-error", "queued-message-cancel", "queued-message-apply"
@@ -26,7 +31,11 @@ const activeStorage = "convoke-phone-chat";
 const root = document.documentElement;
 const permissionsPanel = document.getElementById("phone-permissions");
 const permissionStatus = document.getElementById("phone-permission-status");
-const accessModes = { ask: "Ask for approval", auto: "Approve for me", full: "Full access" };
+const accessModes = {
+  ask: { label: "Ask for approval", icon: "shield", detail: "Allow built-in reads and screenshots. Ask before running shell commands, controlling the desktop, or installing integrations." },
+  auto: { label: "Approve for me", icon: "shield-check", detail: "Allow routine actions. Ask about actions that need your judgment." },
+  full: { label: "Full access", icon: "shield-alert", detail: "Run tools and install MCP servers or plugins without Convoke approval prompts." }
+};
 let phonePermissionSignature = "";
 let pendingPermission;
 const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
@@ -37,6 +46,9 @@ const notices = new Map();
 const sending = new Map();
 const steering = new Map();
 const stopping = new Map();
+const workerDrafts = new Map();
+const workerSending = new Map();
+const workerNotices = new Map();
 
 let token = "";
 let activeId = "";
@@ -44,6 +56,12 @@ let chats = [];
 let chat = null;
 let connection = "loading";
 let transport = "";
+let workspaceScope = false;
+let openingChat = "";
+let projects = [];
+let newChatDraft = null;
+let composingNewChat = false;
+let renderedProjects = "";
 let appearance = null;
 let revision = 0;
 let selectionRevision = 0;
@@ -59,6 +77,10 @@ let renderedMessages = [];
 let selectedAgentId = "";
 let renderedAgents = "";
 let renderedAgentDetail = "";
+let renderedAgentHistory = "";
+let renderedAgentMessages = [];
+let renameOperation;
+let renderedChatFiles = "";
 let modelPicker = null;
 let viewportFrame = 0;
 let renderedQueue = "";
@@ -80,6 +102,24 @@ function saveSession(key, value) {
 
 function closeDrawer() {
   if (ui.chatDrawer.open) ui.chatDrawer.close();
+}
+
+function showChatListStatus(text) {
+  ui.workspaceChatStatus.textContent = text;
+  ui.workspaceChatStatus.hidden = !text;
+}
+
+function renderNavigation() {
+  const ready = connection === "ready";
+  const showList = ready && workspaceScope && !activeId && !composingNewChat;
+  const listHost = showList ? ui.workspaceChatsNav : ui.drawerNav;
+  if (ui.chatNavigation.parentElement !== listHost) listHost.append(ui.chatNavigation);
+  ui.workspaceChats.hidden = !showList;
+  ui.workspace.hidden = !ready || showList;
+  ui.openChats.hidden = showList;
+  ui.openChats.disabled = !ready || Boolean(newChatDraft?.sending);
+  ui.newChat.hidden = !workspaceScope;
+  ui.newChat.disabled = !ready || Boolean(newChatDraft?.sending) || Boolean(openingChat);
 }
 
 function renderAppearance() {
@@ -150,35 +190,69 @@ function updateSecurity() {
 
 function renderPhonePermissions() {
   const access = chat?.permissions;
+  const desktopActions = access?.granted === true;
+  const mode = desktopActions && Object.hasOwn(accessModes, access?.accessMode) ? accessModes[access.accessMode] : null;
   const approvalPending = Boolean(access?.approvals?.length);
-  ui.openSecurity.toggleAttribute("data-pending", approvalPending);
-  ui.openSecurity.setAttribute("aria-label", approvalPending ? "Phone connection and permissions, approval needed" : "Phone connection and permissions");
+  const title = chat ? "Computer access" : "Phone access";
+  const icon = approvalPending ? "shield-alert" : mode?.icon || (chat ? "shield" : "phone");
+  const alert = approvalPending || (desktopActions && access.accessMode === "full");
+  const toolsLabel = desktopActions ? "Workspace and tools" : "Text only";
+  const label = approvalPending ? `${title}, approval needed` : [title, chat && toolsLabel, mode?.label].filter(Boolean).join(" · ");
+  for (const control of [ui.openSecurity, ui.securityMark]) {
+    control.classList.toggle("security-alert", alert);
+    control.querySelector("use").setAttribute("href", `#i-${icon}`);
+  }
+  ui.openChatPermissions.classList.toggle("security-alert", alert);
+  ui.openChatPermissions.querySelector("use").setAttribute("href", `#i-${icon}`);
+  ui.openSecurity.setAttribute("aria-label", label);
+  ui.openSecurity.title = label;
   if (!ui.securityDialog.open) return;
+  ui.securityTitle.textContent = title;
+  permissionsPanel.hidden = !chat;
   const waiting = pendingPermission === activeId;
-  const signature = JSON.stringify([activeId, access, waiting]);
+  const signature = JSON.stringify([activeId, access, waiting, workspaceScope]);
   if (signature === phonePermissionSignature) return;
   phonePermissionSignature = signature;
-  const heading = document.createElement("h3");
-  heading.textContent = "Desktop permissions";
+  const tools = document.createElement("strong");
+  tools.textContent = toolsLabel;
   const note = document.createElement("p");
-  note.textContent = access?.granted ? (access.runId ? "Applies to the current desktop turn." : "Desktop permissions are available during a desktop turn.") :
-    "Enable phone approvals for this chat on your desktop to make decisions here.";
-  const contents = [heading, note];
-  const action = (label, operation) => {
+  note.className = "phone-permissions-note";
+  note.textContent = desktopActions
+    ? "Phone turns can use this chat’s project files and tools under its current permissions."
+    : workspaceScope
+      ? "For project tools, enable Allow desktop actions in this chat’s Remote Control panel on your computer, then open the chat’s phone link."
+      : "For project tools, enable Allow desktop actions in this chat’s Remote Control panel on your computer.";
+  const contents = [tools, note];
+  const action = (label, className, key, operation) => {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "outline-button";
+    button.className = className;
     button.textContent = label;
-    button.disabled = waiting;
+    button.dataset.permissionControl = key;
+    button.setAttribute("aria-disabled", String(waiting));
     button.addEventListener("click", operation);
     return button;
   };
-  if (access?.runId) {
+  if (desktopActions && access.runId) {
     const options = document.createElement("div");
     options.className = "phone-access-options";
-    for (const [accessMode, label] of Object.entries(accessModes)) {
-      const button = action(label, () => void changePhonePermission("permissions", { runId: access.runId, accessMode }));
+    options.setAttribute("role", "group");
+    options.setAttribute("aria-label", "Computer access for the current turn");
+    for (const [accessMode, option] of Object.entries(accessModes)) {
+      const button = action("", "phone-access-option", accessMode,
+        () => void changePhonePermission("permissions", { runId: access.runId, accessMode }));
+      button.dataset.mode = accessMode;
       button.setAttribute("aria-pressed", String(accessMode === access.accessMode));
+      const copy = document.createElement("span");
+      copy.className = "phone-access-option-text";
+      const name = document.createElement("strong");
+      name.textContent = option.label;
+      const detail = document.createElement("span");
+      detail.textContent = option.detail;
+      copy.append(name, detail);
+      const check = svgIcon("#i-check");
+      check.classList.add("phone-access-check");
+      button.append(svgIcon(`#i-${option.icon}`), copy, check);
       options.append(button);
     }
     contents.push(options);
@@ -186,27 +260,44 @@ function renderPhonePermissions() {
   for (const approval of access?.approvals ?? []) {
     const row = document.createElement("article");
     row.className = "phone-approval";
-    const title = document.createElement("h4");
-    title.textContent = [approval.title, approval.agent].filter(Boolean).join(" · ");
-    row.append(title);
+    const header = document.createElement("header");
+    const heading = document.createElement("div");
+    const label = document.createElement("h3");
+    label.textContent = "Approve this action?";
+    const byline = document.createElement("p");
+    byline.textContent = [approval.agent, approval.title].filter(Boolean).join(" · ");
+    heading.append(label, byline);
+    header.append(svgIcon("#i-shield-alert"), heading);
+    row.append(header);
     if (approval.justification) {
+      const field = document.createElement("h4");
+      field.textContent = "Agent’s purpose";
       const purpose = document.createElement("p");
       purpose.textContent = approval.justification;
-      row.append(purpose);
+      row.append(field, purpose);
     }
     if (approval.details) {
+      const field = document.createElement("h4");
+      field.textContent = "Requested action";
       const details = document.createElement("pre");
       details.textContent = approval.details;
-      row.append(details);
+      row.append(field, details);
     }
     const options = document.createElement("div");
     options.className = "phone-approval-actions";
-    options.append(action("Deny", () => void changePhonePermission("approvals", { id: approval.id, decision: "deny" })),
-      action("Allow once", () => void changePhonePermission("approvals", { id: approval.id, decision: "allow" })));
+    options.append(action("Deny", "outline-button", `${approval.id}:deny`,
+      () => void changePhonePermission("approvals", { id: approval.id, decision: "deny" })),
+    action("Allow once", "outline-button phone-allow-once", `${approval.id}:allow`,
+      () => void changePhonePermission("approvals", { id: approval.id, decision: "allow" })));
     row.append(options);
     contents.push(row);
   }
+  const focused = document.activeElement?.dataset.permissionControl;
   permissionsPanel.replaceChildren(...contents);
+  if (focused) {
+    const control = [...permissionsPanel.querySelectorAll("button")].find(button => button.dataset.permissionControl === focused);
+    (control || ui.closeSecurity).focus({ preventScroll: true });
+  }
 }
 
 async function changePhonePermission(resource, body) {
@@ -222,7 +313,7 @@ async function changePhonePermission(resource, body) {
     if (response.status === 200 && response.data?.permissions) {
       chat = { ...chat, permissions: response.data.permissions };
       permissionStatus.textContent = "Permissions updated.";
-    } else permissionStatus.textContent = response.status === 403 ? "Phone approvals are off for this chat." : "The desktop turn or approval changed.";
+    } else permissionStatus.textContent = response.status === 403 ? "Desktop actions are off for this phone link." : "The desktop turn or approval changed.";
   } catch {
     if (chat?.id === id) permissionStatus.textContent = "Could not reach Convoke.";
   } finally {
@@ -240,8 +331,7 @@ function setConnection(next) {
   const ready = next === "ready";
   if (ui.connection.textContent !== label) ui.connection.textContent = label;
   ui.connection.dataset.state = next;
-  ui.openChats.disabled = !ready;
-  ui.workspace.hidden = !ready;
+  renderNavigation();
   ui.shield.hidden = ready;
   updateSecurity();
   if (ready) return;
@@ -250,7 +340,11 @@ function setConnection(next) {
   ui.workspace.classList.remove("is-empty");
   closeDrawer();
   ui.queuedMessageDialog.close();
+  openingChat = "";
+  ui.chatList.removeAttribute("aria-busy");
+  showChatListStatus("");
   chats = [];
+  projects = [];
   chat = null;
   listRefreshedAt = 0;
   runningSince = 0;
@@ -262,6 +356,8 @@ function setConnection(next) {
   ui.composerStatus.textContent = "";
   renderModel(null);
   renderAgents();
+  renderChatActions();
+  renderPhonePermissions();
   ui.chatTitle.textContent = "Phone access";
   ui.shieldTitle.textContent = title;
   ui.shieldDescription.textContent = description;
@@ -273,18 +369,25 @@ function disconnect(next) {
   revision += 1;
   refreshedAt = 0;
   if (next === "expired" || next === "disconnected") {
+    phoneVoice.clear();
     token = "";
     activeId = "";
     transport = "";
+    workspaceScope = false;
+    newChatDraft = null;
+    composingNewChat = false;
     appearance = null;
     renderAppearance();
     saveSession(tokenStorage, "");
     saveSession(activeStorage, "");
     drafts.clear();
     notices.clear();
+    workerDrafts.clear();
+    workerSending.clear();
+    workerNotices.clear();
     sending.clear();
     steering.clear();
-  }
+  } else void phoneVoice.stop({ upload: false });
   setConnection(next);
   scheduleRefresh();
 }
@@ -300,29 +403,37 @@ function applyLink() {
     return;
   }
   if (key !== token) {
+    phoneVoice.clear();
     transport = "";
+    workspaceScope = false;
+    newChatDraft = null;
     appearance = null;
     renderAppearance();
     drafts.clear();
     notices.clear();
+    workerDrafts.clear();
+    workerSending.clear();
+    workerNotices.clear();
     sending.clear();
     steering.clear();
   }
   token = key;
   activeId = nextChat;
+  composingNewChat = false;
   saveSession(tokenStorage, key);
   saveSession(activeStorage, activeId);
   revision += 1;
   setConnection("loading");
 }
 
-async function request(path, { method = "GET", body, historyVersion, agentId, runId } = {}) {
+async function request(path, { method = "GET", body, historyVersion, agentId, agentHistoryVersion, runId } = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 7000);
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (historyVersion) headers["X-Convoke-History"] = historyVersion;
   if (agentId) headers["X-Convoke-Agent"] = agentId;
+  if (agentHistoryVersion) headers["X-Convoke-Agent-History"] = agentHistoryVersion;
   if (runId) headers["X-Convoke-Run"] = runId;
 
   try {
@@ -332,7 +443,7 @@ async function request(path, { method = "GET", body, historyVersion, agentId, ru
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     if (!response.ok) {
-      const data = response.status === 503 && response.headers.get("content-type")?.startsWith("application/json")
+    const data = (response.status === 400 || response.status === 503) && response.headers.get("content-type")?.startsWith("application/json")
         ? await response.json().catch(() => null)
         : null;
       return { status: response.status, data };
@@ -343,10 +454,12 @@ async function request(path, { method = "GET", body, historyVersion, agentId, ru
   }
 }
 
-function selectChat(id) {
-  if (activeId === id) return;
+function selectChat(id, { newChat = false } = {}) {
+  if (activeId === id && composingNewChat === newChat) return;
+  void phoneVoice.stop();
   ui.queuedMessageDialog.close();
   activeId = id;
+  composingNewChat = newChat;
   selectionRevision += 1;
   chat = null;
   ui.composerContext.scrollTop = 0;
@@ -395,6 +508,7 @@ function refresh() {
 
 async function loadChats(currentRevision) {
   if (Date.now() - listRefreshedAt >= 4000) {
+    const beforeSend = sendRevision;
     const list = await request("/chats");
     if (revision !== currentRevision) return;
     if (list.status === 401 || list.status === 403) {
@@ -402,8 +516,15 @@ async function loadChats(currentRevision) {
       return;
     }
     if (!Array.isArray(list.data?.chats)) throw new Error("Unable to load chats");
+    if (beforeSend !== sendRevision) {
+      refreshPending = true;
+      return;
+    }
 
     transport = list.data.mode;
+    workspaceScope = list.data.scope === "workspace";
+    projects = workspaceScope && Array.isArray(list.data.projects)
+      ? list.data.projects.filter(item => typeof item?.id === "string" && item.id && typeof item.name === "string") : [];
     appearance = list.data.appearance;
     renderAppearance();
     chats = list.data.chats.filter(item => typeof item?.id === "string" && item.id);
@@ -414,7 +535,7 @@ async function loadChats(currentRevision) {
     for (const id of notices.keys()) {
       if (!available.has(id)) notices.delete(id);
     }
-    if (!available.has(activeId)) selectChat(chats[0]?.id || "");
+    if (!(workspaceScope && composingNewChat) && !available.has(activeId)) selectChat(workspaceScope ? "" : chats[0]?.id || "");
     listRefreshedAt = Date.now();
     renderDrawer();
   }
@@ -425,7 +546,8 @@ async function loadChats(currentRevision) {
     const beforeSend = sendRevision;
     const historyVersion = chat?.historyVersion;
     const agentId = ui.agentsDialog.open ? selectedAgentId : "";
-    const result = await request(chatRoute(id), { historyVersion, agentId });
+    const previousAgent = chat?.agent?.id === agentId ? chat.agent : undefined;
+    const result = await request(chatRoute(id), { historyVersion, agentId, agentHistoryVersion: previousAgent?.historyVersion });
     if (revision !== currentRevision) return;
     if (result.status === 401 || result.status === 403) {
       disconnect("expired");
@@ -439,7 +561,7 @@ async function loadChats(currentRevision) {
       chats = chats.filter(item => item.id !== id);
       drafts.delete(id);
       notices.delete(id);
-      selectChat(chats[0]?.id || "");
+      selectChat(workspaceScope ? "" : chats[0]?.id || "");
       renderDrawer();
       listRefreshedAt = 0;
       refreshPending = true;
@@ -447,7 +569,18 @@ async function loadChats(currentRevision) {
       const detail = result.data?.chat;
       const messages = detail?.messages ?? (historyVersion && detail?.historyVersion === historyVersion ? chat.messages : null);
       if (detail?.id !== id || !Array.isArray(messages)) throw new Error("Unable to load conversation");
-      chat = { ...detail, messages };
+      const turns = detail.turns ?? (detail.historyVersion === historyVersion ? chat?.turns : undefined);
+      const agent = detail.agent;
+      if (agent && previousAgent?.historyVersion && agent.id === previousAgent.id && agent.historyVersion === previousAgent.historyVersion) {
+        agent.messages ??= previousAgent.messages;
+        agent.turns ??= previousAgent.turns;
+      }
+      chat = { ...detail, messages, turns, agent };
+      const entry = chats.find(item => item.id === id);
+      if (entry && entry.sidebarStatus !== chat.sidebarStatus) {
+        entry.sidebarStatus = chat.sidebarStatus;
+        renderDrawer();
+      }
       runningSince = chat.status === "running" ? runningSince || Date.now() : 0;
     }
   }
@@ -472,11 +605,25 @@ function svgIcon(id) {
   return svg;
 }
 
+const chatStatusLabels = { running: "Working", waiting_for_input: "Needs your input", unread: "Unread", completed: "Complete", failed: "Failed" };
+
+function chatIndicator(status) {
+  const label = chatStatusLabels[status];
+  if (!label) return null;
+  const mark = document.createElement("span");
+  mark.className = "chat-indicator";
+  mark.dataset.status = status;
+  mark.setAttribute("role", "img");
+  mark.setAttribute("aria-label", label);
+  mark.title = label;
+  return mark;
+}
+
 function renderDrawer() {
-  const rows = chats.map(item => ({ id: item.id, title: titleOf(item), running: item.status === "running" }));
+  const rows = chats.map(item => ({ id: item.id, title: titleOf(item), status: item.sidebarStatus ?? (item.status === "running" ? "running" : "") }));
   const changed = rows.length !== renderedChats.length || rows.some((row, index) => {
     const previous = renderedChats[index];
-    return row.id !== previous.id || row.title !== previous.title || row.running !== previous.running;
+    return row.id !== previous.id || row.title !== previous.title || row.status !== previous.status;
   });
 
   if (changed || !ui.chatList.firstChild) {
@@ -491,14 +638,9 @@ function renderDrawer() {
       button.dataset.chatId = row.id;
       title.className = "chat-name";
       title.textContent = row.title;
-      button.append(svgIcon("#i-chat"), title);
-      if (row.running) {
-        const progress = document.createElement("span");
-        progress.className = "chat-progress";
-        progress.setAttribute("aria-hidden", "true");
-        button.append(progress);
-        button.setAttribute("aria-label", `${row.title}, working`);
-      }
+      button.append(title);
+      const indicator = chatIndicator(row.status);
+      if (indicator) button.append(indicator);
       item.append(button);
       tree.append(item);
     }
@@ -510,9 +652,9 @@ function renderDrawer() {
     }
     ui.chatList.replaceChildren(tree);
     renderedChats = rows;
-    if (focusedId && ui.chatDrawer.open) {
+    if (focusedId && (ui.chatDrawer.open || !ui.workspaceChats.hidden)) {
       const focusedRow = Array.from(ui.chatList.querySelectorAll("button")).find(button => button.dataset.chatId === focusedId);
-      (focusedRow || ui.closeChats).focus({ preventScroll: true });
+      (focusedRow || (workspaceScope ? ui.chatTitle : ui.closeChats)).focus({ preventScroll: true });
     }
   }
 
@@ -522,7 +664,83 @@ function renderDrawer() {
   }
 }
 
+function renderChatActions() {
+  const available = connection === "ready" && chat?.id === activeId;
+  ui.openChatActions.hidden = !available;
+  if (!available) {
+    for (const dialog of [ui.chatActionsDialog, ui.renameChatDialog, ui.chatFilesDialog]) {
+      if (dialog.open) dialog.close();
+    }
+    return;
+  }
+  if (!ui.chatFilesDialog.open) return;
+  const artifacts = new Map();
+  for (const message of chat.messages ?? []) {
+    for (const artifact of message?.artifacts ?? []) {
+      if (artifact?.id) artifacts.set(artifact.id, artifact);
+    }
+  }
+  const values = [...artifacts.values()];
+  const signature = JSON.stringify([activeId, values]);
+  if (signature === renderedChatFiles) return;
+  renderedChatFiles = signature;
+  ui.chatFilesEmpty.hidden = values.length > 0;
+  ui.chatFilesList.replaceChildren(...values.map(artifact => {
+    const row = document.createElement("li");
+    row.append(svgIcon(artifact.kind === "folder" ? "#i-folder" : "#i-file"), replyFile(artifact, artifact.name, false));
+    return row;
+  }));
+}
+
+function renameChatNotice(text, error = false) {
+  ui.renameChatStatus.textContent = text;
+  ui.renameChatStatus.hidden = !text;
+  ui.renameChatStatus.classList.toggle("chat-detail-error", error);
+}
+
+function openRenameChat() {
+  if (!chat || renameOperation) return;
+  ui.chatActionsDialog.close();
+  ui.renameChatTitle.value = titleOf(chat);
+  renameChatNotice("");
+  ui.renameChatDialog.showModal();
+  ui.renameChatTitle.select();
+}
+
+async function saveRenameChat(event) {
+  event.preventDefault();
+  const id = activeId;
+  const title = ui.renameChatTitle.value.trim();
+  if (!id || !title || renameOperation) return;
+  const operation = { id, revision };
+  renameOperation = operation;
+  ui.saveRenameChat.disabled = ui.renameChatTitle.readOnly = true;
+  renameChatNotice("Saving…");
+  const response = await request(`${chatRoute(id)}/rename`, { method: "POST", body: { title } }).catch(() => null);
+  renameOperation = null;
+  ui.saveRenameChat.disabled = ui.renameChatTitle.readOnly = false;
+  if (revision !== operation.revision || activeId !== id) return;
+  if (response?.status === 401 || response?.status === 403) {
+    disconnect("expired");
+    return;
+  }
+  if (response?.status !== 200) {
+    renameChatNotice("Could not rename this chat. Try again.", true);
+    return;
+  }
+  sendRevision += 1;
+  const savedTitle = response.data?.title || title;
+  chat = { ...chat, title: savedTitle };
+  chats = chats.map(item => item.id === id ? { ...item, title: savedTitle } : item);
+  ui.renameChatDialog.close();
+  renderDrawer();
+  renderChat();
+  ui.openChatActions.focus({ preventScroll: true });
+  refresh();
+}
+
 const workingAgentStatuses = new Set(["queued", "planning", "running"]);
+const finishedAgentStatuses = new Set(["completed", "failed", "cancelled"]);
 const agentStatusLabels = {
   ready: "Ready", queued: "Queued", planning: "Planning", running: "Working", completed: "Complete",
   waiting_for_input: "Waiting for input", failed: "Failed", cancelled: "Stopped"
@@ -537,7 +755,7 @@ function renderAgentList(agents) {
   if (signature === renderedAgents) return;
   renderedAgents = signature;
   const focused = document.activeElement?.dataset.agentId;
-  const rows = agents.map(agent => {
+  function row(agent) {
     const item = document.createElement("li");
     const button = document.createElement("button");
     const identity = document.createElement("span");
@@ -554,17 +772,38 @@ function renderAgentList(agents) {
     status.dataset.status = agent.status;
     status.textContent = agentStatusLabels[agent.status] || "Ready";
     identity.append(name, model);
-    button.append(svgIcon("#i-agents"), identity, status);
+    const indicator = chatIndicator(workingAgentStatuses.has(agent.status) ? "running" : agent.status);
+    const statusGroup = document.createElement("span");
+    statusGroup.className = "agent-row-state";
+    if (indicator) {
+      indicator.setAttribute("aria-hidden", "true");
+      statusGroup.append(indicator);
+    }
+    statusGroup.append(status);
+    button.append(svgIcon("#i-agents"), identity, statusGroup);
     item.append(button);
     return item;
-  });
-  if (!rows.length) {
-    const empty = document.createElement("li");
-    empty.className = "drawer-empty";
-    empty.textContent = "No sub-agents in this chat";
-    rows.push(empty);
   }
-  ui.agentsList.replaceChildren(...rows);
+  function group(label, entries, emptyText) {
+    const section = document.createElement("section");
+    const heading = document.createElement("h3");
+    heading.textContent = label;
+    section.append(heading);
+    if (entries.length) {
+      const list = document.createElement("ul");
+      list.append(...entries.map(row));
+      section.append(list);
+    } else {
+      const empty = document.createElement("p");
+      empty.textContent = emptyText;
+      section.append(empty);
+    }
+    return section;
+  }
+  ui.agentsList.replaceChildren(
+    group("Active sub-agents", agents.filter(agent => !finishedAgentStatuses.has(agent.status)), "No active sub-agents."),
+    group("Done", agents.filter(agent => finishedAgentStatuses.has(agent.status)), "No finished sub-agents.")
+  );
   if (focused) [...ui.agentsList.querySelectorAll("button")].find(button => button.dataset.agentId === focused)?.focus({ preventScroll: true });
 }
 
@@ -576,56 +815,223 @@ function renderAgentSection(host, label, text, role) {
   host.replaceChildren(heading, messageBody({ role, text }));
 }
 
+function workerKey(agentId = selectedAgentId) {
+  return `${activeId}/${agentId}`;
+}
+
+function renderAgentComposer(data) {
+  const key = workerKey();
+  const draft = workerDrafts.get(key) || "";
+  const pending = workerSending.has(key);
+  const canSend = data?.canSend === true;
+  const notice = workerNotices.get(key);
+  const message = notice?.text || (pending ? "Sending…" : !canSend && draft ? "This sub-agent cannot accept a message right now." : "");
+  ui.agentComposer.hidden = !canSend && !pending && !draft && !notice;
+  if (ui.agentComposerStatus.textContent !== message) ui.agentComposerStatus.textContent = message;
+  ui.agentComposerStatus.hidden = !message;
+  ui.agentComposerStatus.dataset.tone = notice?.tone || "status";
+  if (ui.agentMessage.value !== draft) ui.agentMessage.value = draft;
+  ui.agentMessage.readOnly = pending;
+  ui.sendAgentMessage.disabled = !canSend || pending || !draft.trim();
+}
+
+function renderAgentMessages(agentId, messages) {
+  const switched = agentId !== renderedAgentHistory;
+  if (!switched && messages.length === renderedAgentMessages.length &&
+      messages.every((message, index) => samePhoneMessage(renderedAgentMessages[index], message))) return;
+  const scroll = ui.agentsContent;
+  const followLatest = switched || scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 44;
+  if (switched) {
+    renderedAgentHistory = agentId;
+    renderedAgentMessages = [];
+    ui.agentMessages.replaceChildren();
+  }
+  ui.agentMessages.hidden = !messages.length;
+  for (const [index, message] of messages.entries()) {
+    if (samePhoneMessage(renderedAgentMessages[index], message)) continue;
+    const row = phoneMessageRow(message, agentId, ui.agentsTitle.textContent);
+    const existing = ui.agentMessages.children[index];
+    if (existing) existing.replaceWith(row);
+    else ui.agentMessages.append(row);
+  }
+  while (ui.agentMessages.children.length > messages.length) ui.agentMessages.lastElementChild.remove();
+  renderedAgentMessages = messages;
+  if (followLatest) scroll.scrollTop = scroll.scrollHeight;
+}
+
+async function sendAgentMessage(event) {
+  event.preventDefault();
+  const id = activeId;
+  const agentId = selectedAgentId;
+  const key = workerKey();
+  const draft = workerDrafts.get(key);
+  if (connection !== "ready" || ui.sendAgentMessage.disabled || !id || !agentId || !draft?.trim()) return;
+  const currentRevision = revision;
+  const ticket = Symbol();
+  workerSending.set(key, ticket);
+  workerNotices.delete(key);
+  renderAgents();
+  const response = await request(`${chatRoute(id)}/agents/${encodeURIComponent(agentId)}/messages`, {
+    method: "POST", body: { text: draft.trim() }
+  }).catch(() => null);
+  if (workerSending.get(key) === ticket) workerSending.delete(key);
+  if (currentRevision !== revision) return;
+  if (response?.status === 202 && response.data?.accepted) {
+    sendRevision += 1;
+    if (workerDrafts.get(key) === draft) workerDrafts.delete(key);
+    if (response.data.followUpResult?.mode === "queue") workerNotices.set(key, { text: "Message queued." });
+  } else if (response?.status === 401) {
+    disconnect("expired");
+    return;
+  } else {
+    const text = response?.status === 409 ? "This sub-agent cannot accept messages right now."
+      : "Could not confirm the send. Check the messages before trying again.";
+    workerNotices.set(key, { tone: "error", text });
+  }
+  renderAgents();
+  refresh();
+}
+
 function renderAgents() {
   const available = connection === "ready" && chat?.id && chat.id === activeId;
   ui.openAgents.hidden = !available;
   if (!available) {
     if (ui.agentsDialog.open) ui.agentsDialog.close();
     selectedAgentId = "";
-    renderedAgents = renderedAgentDetail = "";
+    renderedAgents = renderedAgentDetail = renderedAgentHistory = "";
     ui.agentsList.replaceChildren();
     ui.agentDetailStatus.textContent = "";
     ui.agentAssignment.replaceChildren();
-    ui.agentReport.replaceChildren();
+    ui.agentMessages.replaceChildren();
+    renderedAgentMessages = [];
+    ui.agentComposer.hidden = true;
     return;
   }
   const agents = Array.isArray(chat.agents) ? chat.agents : [];
   const working = agents.filter(agent => workingAgentStatuses.has(agent.status)).length;
   ui.agentsCount.hidden = working === 0;
   ui.agentsCount.textContent = working > 9 ? "9+" : String(working);
-  ui.openAgents.setAttribute("aria-label", working ? `Open Agents, ${working} working` : "Open Agents");
+  ui.openAgents.setAttribute("aria-label", working ? `Sub-agents, ${working} working` : "Sub-agents");
   if (!ui.agentsDialog.open) return;
 
   const selected = agents.find(agent => agent.id === selectedAgentId);
   if (!selected) selectedAgentId = "";
-  const title = selected?.label || "Agents";
+  const title = selected?.label || "Sub-agents";
   if (ui.agentsTitle.textContent !== title) ui.agentsTitle.textContent = title;
-  ui.agentsBack.hidden = !selected;
+  ui.agentsDialog.classList.toggle("agents-sheet", Boolean(selected));
+  ui.agentsBack.hidden = ui.agentsGrip.hidden = !selected;
   ui.agentsList.hidden = Boolean(selected);
   ui.agentDetail.hidden = !selected;
-  if (!selected) { renderAgentList(agents); return; }
+  if (!selected) {
+    ui.agentComposer.hidden = true;
+    renderAgentList(agents);
+    return;
+  }
 
   const data = chat.agent?.id === selected.id ? chat.agent : null;
-  const summary = [modelDescription(selected.model), data?.activity || agentStatusLabels[selected.status], !data && "Loading…"]
+  const summary = [modelDescription(selected.model), !data?.turn && agentStatusLabels[selected.status], !data && "Loading…"]
     .filter(Boolean).join(" · ");
   if (ui.agentDetailStatus.textContent !== summary) ui.agentDetailStatus.textContent = summary;
-  const response = [...new Set([data?.update, data?.text])].filter(Boolean).join("\n\n");
-  const signature = JSON.stringify([selected.id, data?.assignment, response, selected.status]);
-  if (renderedAgentDetail === signature) return;
-  renderedAgentDetail = signature;
-  renderAgentSection(ui.agentAssignment, "Assignment", data?.assignment, "user");
-  renderAgentSection(ui.agentReport, workingAgentStatuses.has(selected.status) ? "Live response" : "Report", response, "assistant");
+  const savedMessages = data?.messages ?? [];
+  const report = data?.turn || !savedMessages.some(message => message.role === "assistant" && message.text === data?.text)
+    ? data?.text : "";
+  const messages = phoneTimeline(savedMessages, data?.turns, data?.turn,
+    data?.turn ? report : [...new Set([data?.update, report])].filter(Boolean).join("\n\n"), data?.activity);
+  renderAgentComposer(data);
+  const signature = JSON.stringify([selected.id, data?.assignment]);
+  if (renderedAgentDetail !== signature) {
+    renderedAgentDetail = signature;
+    renderAgentSection(ui.agentAssignment, "Assignment", data?.assignment, "user");
+  }
+  renderAgentMessages(selected.id, messages);
+}
+
+function unavailableReplyFile(label, detail) {
+  const file = document.createElement("span");
+  const note = document.createElement("small");
+  file.className = "reply-file-unavailable";
+  note.textContent = ` (${detail})`;
+  file.append(label, note);
+  return file;
+}
+
+function replyFile(artifact, label = artifact.name, preview = true) {
+  const caption = label || artifact.name || "File";
+  const prefix = `/remote/api${chatRoute(activeId)}/artifacts/`;
+  const source = artifact.url;
+  if (!activeId || typeof source !== "string" || !source.startsWith(prefix) ||
+      !/^[A-Za-z0-9_-]{1,256}$/.test(source.slice(prefix.length))) {
+    return unavailableReplyFile(caption, artifact.kind === "folder" ? "View on desktop" : "File unavailable");
+  }
+
+  const download = document.createElement("a");
+  download.className = "reply-file-download";
+  download.href = source;
+  download.download = artifact.name || "";
+  download.target = "_blank";
+  download.rel = "noopener noreferrer";
+  download.textContent = caption;
+  download.setAttribute("aria-label", `Download ${caption}`);
+  if (!preview || (artifact.kind !== "image" && artifact.kind !== "video")) return download;
+
+  const figure = document.createElement("span");
+  const media = document.createElement(artifact.kind === "image" ? "img" : "video");
+  const note = document.createElement("small");
+  figure.className = "reply-file-preview";
+  download.textContent = `Download ${caption}`;
+  note.hidden = true;
+  note.textContent = "Preview unavailable";
+  note.setAttribute("role", "status");
+  if (artifact.kind === "image") {
+    media.alt = caption;
+    media.loading = "lazy";
+    media.decoding = "async";
+  } else {
+    media.controls = true;
+    media.playsInline = true;
+    media.preload = "metadata";
+    media.setAttribute("aria-label", caption);
+  }
+  media.addEventListener("error", () => {
+    media.hidden = true;
+    note.hidden = false;
+  }, { once: true });
+  figure.append(media, download, note);
+  media.src = source;
+  return figure;
 }
 
 function messageBody(message) {
+  const artifacts = Array.isArray(message.artifacts) ? message.artifacts : [];
+  const byReference = new Map(artifacts.filter(artifact => artifact.reference).map(artifact => [artifact.reference, artifact]));
+  const used = new Set();
+  let body;
   if (message.role === "assistant" && typeof markdown !== "undefined") {
-    const body = markdown.render(message.text);
+    body = markdown.render(message.text, url => window.open(url, "_blank", "noopener,noreferrer"), 0,
+      (reference, label, local) => {
+        const artifact = byReference.get(reference);
+        if (artifact) {
+          const preview = !used.has(artifact.id);
+          used.add(artifact.id);
+          return replyFile(artifact, label, preview);
+        }
+        if (local || /^(?:file:\/\/|sandbox:\/)/i.test(reference)) {
+          return unavailableReplyFile(label || "File", "File unavailable");
+        }
+      });
     body.classList.add("message-body");
-    return body;
+  } else {
+    body = document.createElement("div");
+    body.className = "message-body message-body--text";
+    body.textContent = message.text;
   }
-  const body = document.createElement("p");
-  body.className = "message-body message-body--text";
-  body.textContent = message.text;
+  const remaining = artifacts.filter(artifact => !used.has(artifact.id));
+  if (remaining.length) {
+    const files = document.createElement("div");
+    files.className = "reply-file-list";
+    files.append(...remaining.map(artifact => replyFile(artifact)));
+    body.append(files);
+  }
   return body;
 }
 
@@ -682,46 +1088,152 @@ function messageCopyButton(index) {
   return button;
 }
 
-function renderMessages(forceBottom) {
-  const messages = (chat?.messages || []).filter(message => {
-    return (message?.role === "user" || message?.role === "assistant") && typeof message.text === "string";
-  });
-  if (chat?.status === "running") {
-    const progress = [...new Set([chat.pendingUpdate, chat.pendingText])]
-      .filter(text => typeof text === "string" && text).join("\n\n");
-    if (progress) messages.push({ id: null, role: "assistant", text: progress, pending: true });
+const phoneWork = window.convokeConversationWork.create();
+
+function phoneTimeline(messages = [], turns = {}, current, text, status) {
+  const steers = new Map();
+  const rows = [];
+  for (const message of messages) {
+    if (message?.role !== "user" || message.followUpMode !== "steer" || !message.runId) continue;
+    if (turns[message.runId] || current?.id === message.runId) {
+      const entries = steers.get(message.runId) ?? [];
+      entries.push(message);
+      steers.set(message.runId, entries);
+    }
   }
+  for (const message of messages) {
+    if (!["assistant", "user"].includes(message?.role) || typeof message.text !== "string") continue;
+    if (message.role === "user" && steers.get(message.runId)?.includes(message)) continue;
+    if (message.role === "assistant" && current && message.runId === current.id) continue;
+    const turn = message.role === "assistant" && turns[message.runId];
+    rows.push(turn ? { ...message, turn, steers: steers.get(turn.id) } : message);
+  }
+  if (current || text || status) {
+    rows.push({ id: current?.id ?? "pending-reply", role: "assistant", text: text || "",
+      pending: !current || current.status === "running", turn: current, status, steers: steers.get(current?.id) });
+  }
+  return rows;
+}
+
+function formatPhoneActivity(text) {
+  return messageBody({ role: "assistant", text });
+}
+
+function phoneSteerMessage({ message }) {
+  const row = document.createElement("div");
+  row.className = "message--user phone-steer-message";
+  row.append(messageBody(message));
+  return row;
+}
+
+function phoneAssistantBody(message, lane) {
+  const run = message.turn;
+  if (!run && !message.pending) return messageBody(message);
+  const content = document.createElement("div");
+  content.className = "message-body phone-response";
+  if (run) {
+    const agentId = run.agentId || (lane === "lead" ? "lead" : lane);
+    const key = JSON.stringify([activeId, lane, run.id]);
+    const record = { run, agentId, text: message.text, steers: message.steers };
+    const renderers = { formatMarkup: formatPhoneActivity, makeSteerMessage: phoneSteerMessage };
+    const work = message.pending ? window.convokeConversationWork.renderLive(record) : phoneWork.renderTurn(key, record, renderers);
+    if (work) content.append(work);
+    const { activity, leadingSteers } = window.convokeResponseActivity.render({
+      ...record, ...renderers, key, live: message.pending,
+      formatAnswer: text => messageBody({ ...message, text }),
+    });
+    if (leadingSteers.length) content.prepend(...leadingSteers);
+    if (activity) content.append(activity);
+    const tasks = run.events?.findLast(event => event.type === "checklist" && event.agentId === agentId)?.items;
+    const checklist = window.ConvokeChecklist.render(tasks, { live: message.pending });
+    if (checklist) content.append(checklist);
+    const stopped = { failed: "This turn failed.", cancelled: "This turn was stopped.", interrupted: "This turn was interrupted." }[run.status];
+    if (stopped) {
+      const note = document.createElement("p");
+      note.className = "phone-turn-failed";
+      note.textContent = stopped;
+      content.append(note);
+    }
+  } else if (message.text) content.append(messageBody(message));
+
+  if (message.status && !(content.querySelector(".response-thinking-label[data-active]") && /^Thinking[.…]*$/i.test(message.status))) {
+    const status = document.createElement("p");
+    status.className = "phone-turn-progress";
+    const indicator = chatIndicator("running");
+    if (message.pending && indicator) status.append(indicator);
+    status.append(message.status);
+    content.append(status);
+  }
+  return content;
+}
+
+function phoneMessageRow(message, lane = "lead", agentName, index) {
+  const row = document.createElement("li");
+  row.className = `message message--${message.role}`;
+  if (message.role === "assistant") {
+    const heading = document.createElement("div");
+    const label = document.createElement("strong");
+    const model = message.turn?.modelDisplay ?? (message.pending && lane === "lead" ? chat?.model : undefined);
+    heading.className = "message-heading";
+    label.textContent = agentName || model?.provider || "Assistant";
+    const provider = message.turn?.model?.provider;
+    const brand = provider === "claude" ? "anthropic" : provider;
+    let mark = svgIcon("#i-mark");
+    if (["anthropic", "codex", "gemini", "openai", "ollama", "lmstudio"].includes(brand)) {
+      mark = document.createElement("img");
+      mark.alt = "";
+      mark.src = `/remote/brand/${brand}.png`;
+      mark.addEventListener("error", () => mark.replaceWith(svgIcon("#i-mark")), { once: true });
+    }
+    heading.append(mark, label);
+    const modelName = [model?.model, model?.reasoning].filter(Boolean).join(" · ");
+    if (modelName) {
+      const detail = document.createElement("span");
+      detail.className = "phone-message-model";
+      detail.textContent = modelName;
+      heading.append(detail);
+    }
+    if (message.turn) {
+      row.dataset.runId = message.turn.id;
+      const data = window.convokeResponseActivity.metadata({
+        run: message.turn, agentId: message.turn.agentId || lane, text: message.text,
+        key: JSON.stringify([activeId, lane, message.turn.id]), live: message.pending,
+      });
+      if (data) heading.append(data);
+    }
+    if (message.pending) row.setAttribute("aria-live", "off");
+    row.append(heading, phoneAssistantBody(message, lane));
+  } else {
+    const label = document.createElement("span");
+    label.className = "screen-reader-only";
+    label.textContent = "You";
+    row.append(label, messageBody(message));
+  }
+  if (Number.isInteger(index) && !message.pending && message.text.trim()) row.append(messageCopyButton(index));
+  return row;
+}
+
+function samePhoneMessage(previous, message) {
+  if (previous === message) return true;
+  if (!previous || previous.id !== message.id || previous.role !== message.role || previous.pending !== message.pending ||
+      previous.text !== message.text || previous.status !== message.status) return false;
+  if (previous.turn !== message.turn && JSON.stringify(previous.turn) !== JSON.stringify(message.turn)) return false;
+  if (previous.steers !== message.steers && JSON.stringify(previous.steers) !== JSON.stringify(message.steers)) return false;
+  return previous.artifacts === message.artifacts || JSON.stringify(previous.artifacts) === JSON.stringify(message.artifacts);
+}
+
+function renderMessages(forceBottom) {
+  const busy = chat?.status === "running";
+  const liveText = chat?.turn ? (busy ? chat.pendingText : "") : busy ?
+    [...new Set([chat.pendingUpdate, chat.pendingText])].filter(Boolean).join("\n\n") : "";
+  const messages = phoneTimeline(chat?.messages, chat?.turns, chat?.turn, liveText,
+    busy ? chat.activity || "Starting this turn…" : "");
   const stickToBottom = forceBottom || nearLatestMessage();
 
   for (const [index, message] of messages.entries()) {
-    const previous = renderedMessages[index];
-    const sameMessage = previous && previous.id === message.id && previous.role === message.role &&
-      previous.pending === message.pending && Boolean(previous.text.trim()) === Boolean(message.text.trim());
-    if (sameMessage && previous.text === message.text) continue;
+    if (samePhoneMessage(renderedMessages[index], message)) continue;
     const existing = ui.messages.children[index];
-    const body = messageBody(message);
-    if (existing && sameMessage) {
-      existing.querySelector(".message-body").replaceWith(body);
-      continue;
-    }
-    const row = document.createElement("li");
-    row.className = `message message--${message.role}`;
-    if (message.role === "assistant") {
-      const heading = document.createElement("div");
-      const label = document.createElement("strong");
-      heading.className = "message-heading";
-      label.textContent = "Assistant";
-      heading.append(svgIcon("#i-mark"), label);
-      if (message.pending) row.setAttribute("aria-live", "off");
-      row.append(heading);
-    } else {
-      const label = document.createElement("span");
-      label.className = "screen-reader-only";
-      label.textContent = "You";
-      row.append(label);
-    }
-    row.append(body);
-    if (!message.pending && message.text.trim()) row.append(messageCopyButton(index));
+    const row = phoneMessageRow(message, "lead", undefined, index);
     if (existing) existing.replaceWith(row);
     else ui.messages.append(row);
   }
@@ -782,27 +1294,146 @@ function renderQueue(canSteer) {
   if (followLatest) showLatestMessage();
 }
 
+function renderProjectPicker(draft) {
+  ui.composerProject.hidden = !draft;
+  if (!draft) return;
+  const signature = JSON.stringify([projects, draft.projectId]);
+  if (signature !== renderedProjects) {
+    renderedProjects = signature;
+    const options = [new Option("No project", ""), ...projects.map(project => new Option(project.name, project.id))];
+    if (draft.projectId && !projects.some(project => project.id === draft.projectId)) {
+      const unavailable = new Option("Unavailable project", draft.projectId);
+      unavailable.disabled = true;
+      options.push(unavailable);
+    }
+    ui.newChatProject.replaceChildren(...options);
+    ui.newChatProject.value = draft.projectId;
+  }
+  ui.newChatProject.disabled = draft.sending;
+}
+
+function dictationTarget() {
+  if (connection !== "ready") return null;
+  return composingNewChat ? newChatDraft : chat?.id === activeId ? activeId : null;
+}
+
+async function transcribePhoneAudio(owner, wav, signal) {
+  const path = typeof owner.target === "string" ? `${chatRoute(owner.target)}/dictation` : "/chats/dictation";
+  let response;
+  try {
+    response = await fetch(`/remote/api${path}`, {
+      method: "POST", signal, cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+      headers: { Authorization: `Bearer ${owner.token}`, "Content-Type": "audio/wav", Accept: "application/json" },
+      body: wav
+    });
+  } catch {
+    throw new Error("Could not reach Convoke to transcribe the recording. Try again.");
+  }
+  if (response.status === 401 && owner.token === token) disconnect("expired");
+  const data = await response.json().catch(() => null);
+  if (response.ok && typeof data?.text === "string") return data.text.trim();
+  throw Object.assign(new Error(typeof data?.error === "string" ? data.error.slice(0, 320)
+    : "Could not transcribe the recording. Try again."), {
+    retryable: response.status >= 500 || response.status === 429 || response.status === 408
+  });
+}
+
+let dictationSend;
+const dictationLevels = new Array(12).fill(0);
+
+function drawDictationWave() {
+  const path = dictationLevels.map((level, index) => {
+    const x = index * 6 + 3;
+    const height = 1 + 5 * level;
+    return `M${x} ${7 - height}v${height * 2}`;
+  }).join("");
+  ui.dictationWave.querySelector("path").setAttribute("d", path);
+}
+
+const phoneVoice = window.phoneDictation.create({
+  transcribe: transcribePhoneAudio,
+  onText(owner, text) {
+    if (owner.token !== token) return;
+    const id = typeof owner.target === "string" ? owner.target : null;
+    const draft = id ? null : owner.target;
+    if (draft && newChatDraft !== draft) return;
+    const value = draft ? draft.text : drafts.get(id) || "";
+    const next = window.phoneDictation.insertTranscript(value, owner.selection, text, ui.message.maxLength);
+    if (draft) draft.text = next.value;
+    else drafts.set(id, next.value);
+    if (owner.target === dictationTarget()) {
+      renderComposer();
+      ui.message.setSelectionRange(next.caret, next.caret);
+    }
+  },
+  onChange() { if (connection === "ready") renderComposer(); },
+  onLevel(level) {
+    if (ui.dictationWave.hasAttribute("hidden")) return;
+    dictationLevels.shift();
+    dictationLevels.push(level);
+    drawDictationWave();
+  }
+});
+
+function renderPhoneDictation(target, submitting) {
+  const state = phoneVoice.state;
+  const labels = { idle: "Start dictation", starting: "Cancel microphone request", recording: "Stop recording and transcribe",
+    transcribing: "Finishing transcription…", retry: "Recording ready to transcribe" };
+  const elsewhere = phoneVoice.owner && phoneVoice.owner.target !== target;
+  const context = elsewhere ? " in the previous draft" : "";
+  const status = phoneVoice.message || ({ starting: "Starting microphone…", recording: "Dictating…",
+    transcribing: `Transcribing${context}…` }[state] || "");
+  if (state === "recording" && ui.dictationStatus.dataset.state !== state) {
+    dictationLevels.fill(0);
+    drawDictationWave();
+  }
+  ui.dictationWave.toggleAttribute("hidden", state !== "recording");
+  ui.phoneDictate.dataset.state = ui.dictationStatus.dataset.state = state;
+  ui.phoneDictate.disabled = !target || submitting || state === "transcribing" || state === "retry";
+  ui.phoneDictate.title = state === "idle" ? window.phoneDictation.unavailableReason() || labels[state] : labels[state];
+  ui.phoneDictate.setAttribute("aria-label", labels[state]);
+  ui.phoneDictate.setAttribute("aria-pressed", String(state === "recording"));
+  ui.phoneDictate.setAttribute("aria-busy", String(state === "starting" || state === "transcribing"));
+  ui.phoneDictate.querySelector("use").setAttribute("href", state === "recording" ? "#i-stop" : "#i-microphone");
+  if (ui.dictationMessage.textContent !== status) ui.dictationMessage.textContent = status;
+  ui.dictationStatus.hidden = !status;
+  ui.dictationActions.hidden = state !== "retry";
+  ui.retryDictation.disabled = connection !== "ready";
+}
+
 function renderComposer() {
+  const newDraft = composingNewChat ? newChatDraft : null;
   const busy = chat?.status === "running";
   const canSteer = busy && chat.canSteer === true;
-  const submitting = sending.has(activeId);
+  const submitting = newDraft ? newDraft.sending : sending.has(activeId);
   const requestingStop = stopping.has(activeId);
-  const notice = notices.get(activeId);
-  const status = notice || (requestingStop ? "Stopping…" : submitting ? "Sending…" : chat?.activity || (busy ? "Starting this turn…" : ""));
-  ui.composerArea.hidden = !chat;
-  placeSecurity(Boolean(chat));
-  const draft = drafts.get(activeId) || "";
+  const notice = newDraft ? newDraft.error : notices.get(activeId);
+  const status = notice || (requestingStop ? "Stopping…" : submitting ? "Sending…" : "");
+  ui.composerArea.hidden = !chat && !newDraft;
+  placeSecurity(Boolean(chat || newDraft));
+  renderProjectPicker(newDraft);
+  const draft = newDraft ? newDraft.text : drafts.get(activeId) || "";
   const hasMessage = Boolean(draft.trim());
-  const showStop = busy && !hasMessage && (requestingStop || (chat.canStop === true && Boolean(chat.stopRunId)));
+  const voiceTarget = dictationTarget();
+  const voiceState = voiceTarget && voiceTarget === phoneVoice.owner?.target ? phoneVoice.state : "idle";
+  const dictating = voiceState === "recording";
+  const transcribingToSend = Boolean(voiceTarget && dictationSend?.target === voiceTarget);
+  const showStop = busy && !hasMessage && voiceState === "idle" && !transcribingToSend &&
+    (requestingStop || (chat.canStop === true && Boolean(chat.stopRunId)));
   if (ui.message.value !== draft) ui.message.value = draft;
+  ui.message.readOnly = Boolean(newDraft?.sending);
   if (ui.composerStatus.textContent !== status) ui.composerStatus.textContent = status;
-  ui.composerStatus.dataset.tone = notice || chat?.status === "failed" ? "error" : "status";
+  ui.composerStatus.dataset.tone = notice ? "error" : "status";
   ui.composerStatus.hidden = !status;
   ui.followUpMode.hidden = !busy;
   ui.followUpSelect.options[1].disabled = !canSteer;
   if (!canSteer) ui.followUpSelect.value = "queue";
   ui.followUpSelect.disabled = submitting;
-  ui.send.disabled = !chat || submitting || requestingStop || (!hasMessage && !showStop);
+  const projectAvailable = !newDraft?.projectId || projects.some(project => project.id === newDraft.projectId);
+  renderPhoneDictation(voiceTarget, submitting);
+  ui.send.disabled = (!chat && !newDraft) || submitting || requestingStop || !projectAvailable || transcribingToSend ||
+    (!showStop && !dictating && (voiceState !== "idle" || !hasMessage));
+  ui.send.setAttribute("aria-busy", String(transcribingToSend));
   const action = showStop ? "stop" : "send";
   if (ui.send.dataset.action !== action) {
     ui.send.dataset.action = action;
@@ -811,7 +1442,8 @@ function renderComposer() {
     else ui.send.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
   }
   const messageAction = busy && ui.followUpSelect.value === "steer" ? "Steer with message" : busy ? "Queue message" : "Send message";
-  ui.send.setAttribute("aria-label", showStop ? "Stop current turn" : messageAction);
+  ui.send.setAttribute("aria-label", showStop ? "Stop current turn" : transcribingToSend ? "Transcribing and sending…" :
+    dictating ? "Transcribe and send" : messageAction);
   renderQuestion(submitting);
   renderQueue(canSteer);
   renderModel(chat?.model);
@@ -853,12 +1485,14 @@ function renderQuestion(submitting) {
 }
 
 function renderModel(model) {
-  const available = connection === "ready" && chat?.id === activeId && chat?.canChangeModel;
-  if (ui.modelsDialog.open && (!available || modelPicker?.chatId !== activeId)) ui.modelsDialog.close();
+  const draft = workspaceScope && composingNewChat ? newChatDraft : null;
+  const available = connection === "ready" && (draft || chat?.id === activeId && chat?.canChangeModel);
+  if (ui.modelsDialog.open && (!available || modelPicker?.chatId !== activeId || modelPicker?.draft !== draft)) ui.modelsDialog.close();
+  model = draft ? draft.model : model;
   const label = [model?.provider, model?.model].filter(Boolean).join(" · ") || (available ? "Choose model" : "");
   const reasoning = model?.reasoning || "";
   ui.modelDetails.hidden = !label;
-  ui.modelDetails.disabled = !available || chat.status === "running";
+  ui.modelDetails.disabled = !available || chat?.status === "running" || Boolean(draft?.sending);
   ui.modelDetails.title = chat?.status === "running" ? "Change model when the turn finishes" : [label, reasoning].filter(Boolean).join(" · ");
   ui.modelDetails.setAttribute("aria-label", label ? ["Change chat model", label, reasoning].filter(Boolean).join(", ") : "Choose chat model");
   if (ui.modelLabel.textContent !== label) {
@@ -924,20 +1558,21 @@ function renderModelOptions() {
 
 async function openModelPicker() {
   if (ui.modelDetails.disabled || ui.modelsDialog.open) return;
-  const state = { chatId: activeId, providers: [], provider: "", expanded: "", pending: false };
+  const draft = workspaceScope && composingNewChat ? newChatDraft : null;
+  const state = { chatId: activeId, draft, providers: [], provider: "", expanded: "", pending: false };
   modelPicker = state;
   ui.modelProviders.hidden = ui.modelOptions.hidden = true;
   ui.modelsStatus.textContent = "Loading models…";
   ui.modelsDialog.showModal();
   ui.modelDetails.setAttribute("aria-expanded", "true");
-  const response = await request(`${chatRoute(state.chatId)}/model`).catch(() => null);
+  const response = await request(draft ? "/chats/models" : `${chatRoute(state.chatId)}/model`).catch(() => null);
   if (modelPicker !== state || !ui.modelsDialog.open) return;
   if (response?.status !== 200) {
     ui.modelsStatus.textContent = "Could not load models. Check the connection and try again.";
     return;
   }
   state.providers = response.data.providers;
-  state.selection = response.data.selection;
+  state.selection = draft?.selection ?? response.data.selection;
   state.provider = state.selection?.provider || state.providers[0]?.id || "";
   state.expanded = state.selection?.model || "";
   renderModelOptions();
@@ -947,6 +1582,16 @@ async function openModelPicker() {
 async function savePhoneModel(model, reasoningMode) {
   const state = modelPicker;
   if (!state || state.pending) return;
+  if (state.draft) {
+    const provider = state.providers.find(item => item.id === state.provider);
+    const option = provider?.models.find(item => item.id === model);
+    if (!option) return;
+    state.draft.selection = { provider: provider.id, model, reasoningMode };
+    state.draft.model = { provider: provider.label, model: option.label, reasoning: option.modes.find(item => item.id === reasoningMode)?.label };
+    ui.modelsDialog.close();
+    renderModel();
+    return;
+  }
   if (chat?.status === "running") {
     ui.modelsStatus.textContent = "Wait for the current turn to finish.";
     return;
@@ -973,18 +1618,20 @@ async function savePhoneModel(model, reasoningMode) {
 }
 
 function renderChat(forceBottom = false) {
+  renderNavigation();
   const entry = chats.find(item => item.id === activeId);
-  const title = entry ? titleOf(chat || entry) : "Phone access";
+  const title = entry ? titleOf(chat || entry) : composingNewChat ? "New chat" : workspaceScope ? "Chats" : "Phone access";
   if (ui.chatTitle.textContent !== title) ui.chatTitle.textContent = title;
   renderPhonePermissions();
   renderAgents();
+  renderChatActions();
   renderComposer();
   const count = renderMessages(forceBottom);
   ui.conversationEmpty.hidden = count > 0;
-  ui.workspace.classList.toggle("is-empty", Boolean(chat && !count));
+  ui.workspace.classList.toggle("is-empty", Boolean((chat || composingNewChat) && !count));
   if (count) return;
 
-  const [heading, description] = chat
+  const [heading, description] = chat || composingNewChat
     ? ["How can I help?", ""]
     : activeId
       ? ["Opening conversation", ""]
@@ -994,8 +1641,8 @@ function renderChat(forceBottom = false) {
   ui.emptyDescription.hidden = !description;
 }
 
-function openDrawer() {
-  if (connection !== "ready" || ui.chatDrawer.open) return;
+function browseChats() {
+  if (connection !== "ready" || ui.chatDrawer.open || ui.openChats.hidden || ui.openChats.disabled) return;
   ui.chatDrawer.showModal();
   ui.openChats.setAttribute("aria-expanded", "true");
   ui.chatDrawer.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest", container: "nearest" });
@@ -1005,6 +1652,108 @@ function openDrawer() {
   }
 }
 
+async function openChat(id) {
+  if (connection !== "ready" || openingChat || newChatDraft?.sending) return;
+  if (workspaceScope) {
+    const currentRevision = revision;
+    openingChat = id;
+    renderNavigation();
+    ui.chatList.setAttribute("aria-busy", "true");
+    showChatListStatus("Opening chat on your computer…");
+    const response = await request(`${chatRoute(id)}/open`, { method: "POST" }).catch(() => null);
+    if (currentRevision !== revision) return;
+    openingChat = "";
+    renderNavigation();
+    ui.chatList.removeAttribute("aria-busy");
+    if (response?.status === 401 || response?.status === 403) {
+      disconnect("expired");
+      return;
+    }
+    if (response?.status !== 200 || response.data?.accepted !== true) {
+      showChatListStatus(response?.status === 404 ? "That chat is no longer available." : "Could not open the chat. Try again.");
+      if (response?.status === 404) {
+        listRefreshedAt = 0;
+        refresh();
+      }
+      return;
+    }
+    showChatListStatus("");
+  }
+  selectChat(id);
+  renderDrawer();
+  closeDrawer();
+  ui.chatTitle.focus({ preventScroll: true });
+  refresh();
+}
+
+function startNewChat() {
+  if (!workspaceScope || connection !== "ready" || openingChat || newChatDraft?.sending) return;
+  newChatDraft ||= { projectId: "", text: "", error: "", sending: false, attempt: null };
+  closeDrawer();
+  selectChat("", { newChat: true });
+  renderDrawer();
+  ui.chatTitle.focus({ preventScroll: true });
+}
+
+async function sendNewChat() {
+  const draft = newChatDraft;
+  const currentRevision = revision;
+  if (!draft || draft.sending || !draft.text.trim()) return;
+  const text = draft.text.trim();
+  const projectId = draft.projectId || null;
+  if (draft.attempt?.projectId !== projectId || draft.attempt?.text !== text || draft.attempt?.selection !== draft.selection) {
+    const clientMessageId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+    draft.attempt = { projectId, text, clientMessageId, ...(draft.selection && { selection: draft.selection }) };
+  }
+  draft.sending = true;
+  draft.error = "";
+  renderNavigation();
+  renderComposer();
+
+  const response = await request("/chats", { method: "POST", body: draft.attempt }).catch(() => null);
+  if (newChatDraft !== draft) return;
+  draft.sending = false;
+  if (revision !== currentRevision) {
+    draft.error = "Could not confirm the send. Send again to retry.";
+    if (connection === "ready") {
+      renderNavigation();
+      renderComposer();
+    }
+    return;
+  }
+  const created = response?.data?.chat;
+  if (response?.status === 201 && typeof created?.id === "string" && created.id) {
+    sendRevision += 1;
+    newChatDraft = null;
+    if (!chats.some(item => item.id === created.id)) chats.unshift(created);
+    selectChat(created.id);
+    renderDrawer();
+    ui.chatTitle.focus({ preventScroll: true });
+    listRefreshedAt = 0;
+    refresh();
+    return;
+  }
+  if (response?.status === 401 || response?.status === 403) {
+    disconnect("expired");
+    return;
+  }
+  if (response?.status === 400 && response.data?.error === "Choose an available project or No project.") {
+    draft.error = "Choose an available project or No project.";
+    listRefreshedAt = 0;
+    refresh();
+  } else if (response?.status === 400 && response.data?.error === "This model or reasoning mode is unavailable.") {
+    draft.error = "The selected model is unavailable. Choose another model.";
+  } else if (response?.status === 503 && response.data?.error === "The chat’s model is unavailable. Check the provider on your desktop.") {
+    draft.error = "The chat’s model is unavailable. Check its provider in Convoke on your computer.";
+  } else if (response?.status === 429) {
+    draft.error = "Too many requests. Wait a moment and try again.";
+  } else {
+    draft.error = "Could not start the chat. Try sending again.";
+  }
+  renderNavigation();
+  renderComposer();
+}
+
 async function sendMessage(event) {
   event.preventDefault();
   if (connection !== "ready" || ui.send.disabled) return;
@@ -1012,6 +1761,19 @@ async function sendMessage(event) {
     if (event.submitter === ui.send) await stopTurn();
     return;
   }
+  const target = dictationTarget();
+  if (target && phoneVoice.owner?.target === target && phoneVoice.state === "recording") {
+    const attempt = dictationSend = { target, revision: selectionRevision };
+    renderComposer();
+    let recognized;
+    try { recognized = await phoneVoice.stop(); }
+    finally {
+      if (dictationSend === attempt) dictationSend = null;
+      renderComposer();
+    }
+    if (!recognized || attempt.revision !== selectionRevision || target !== dictationTarget()) return;
+  }
+  if (composingNewChat) return sendNewChat();
   return sendText(drafts.get(activeId)?.trim(), {
     clearDraft: true, questionRunId: chat?.status === "waiting_for_input" ? chat.question?.runId : undefined
   });
@@ -1037,7 +1799,10 @@ async function sendText(text, { clearDraft = false, questionRunId } = {}) {
       const result = response.data.followUpResult;
       if (result?.mode === "queue" && result.reason) notices.set(id, result.reason);
       if (chat?.id === id && chat.status !== "running") {
-        chat = { ...chat, status: "running", activity: "Starting this turn…", canSteer: false, question: undefined };
+        chat = { ...chat, status: "running", sidebarStatus: "running", activity: "Starting this turn…", canSteer: false, question: undefined };
+        const row = chats.find(item => item.id === id);
+        if (row) row.sidebarStatus = "running";
+        renderDrawer();
         runningSince = Date.now();
       }
     } else if (response.status === 401 || response.status === 403) {
@@ -1047,7 +1812,7 @@ async function sendText(text, { clearDraft = false, questionRunId } = {}) {
       drafts.delete(id);
       if (activeId === id) {
         chats = chats.filter(item => item.id !== id);
-        selectChat(chats[0]?.id || "");
+        selectChat(workspaceScope ? "" : chats[0]?.id || "");
         renderDrawer();
       }
     } else if (response.status === 409) {
@@ -1240,11 +2005,30 @@ function watchSwipe(element, direction, action) {
   }, { passive: true });
 }
 
-ui.openChats.addEventListener("click", openDrawer);
+ui.openChats.addEventListener("click", browseChats);
 ui.closeChats.addEventListener("click", closeDrawer);
+ui.newChat.addEventListener("click", startNewChat);
 ui.chatDrawer.addEventListener("close", () => ui.openChats.setAttribute("aria-expanded", "false"));
+ui.openChatActions.addEventListener("click", () => {
+  if (!chat || ui.chatActionsDialog.open) return;
+  ui.chatActionsDialog.style.setProperty("--chat-actions-top", `${ui.openChatActions.getBoundingClientRect().bottom + 4}px`);
+  ui.chatActionsDialog.showModal();
+  ui.openChatActions.setAttribute("aria-expanded", "true");
+});
+ui.chatActionsDialog.addEventListener("close", () => ui.openChatActions.setAttribute("aria-expanded", "false"));
+ui.openRenameChat.addEventListener("click", openRenameChat);
+ui.cancelRenameChat.addEventListener("click", () => ui.renameChatDialog.close());
+ui.renameChatForm.addEventListener("submit", saveRenameChat);
+ui.openChatFiles.addEventListener("click", () => {
+  if (!chat || ui.chatFilesDialog.open) return;
+  ui.chatActionsDialog.close();
+  ui.chatFilesDialog.showModal();
+  renderChatActions();
+});
+ui.closeChatFiles.addEventListener("click", () => ui.chatFilesDialog.close());
 ui.openAgents.addEventListener("click", () => {
   if (connection !== "ready" || !chat || ui.agentsDialog.open) return;
+  ui.chatActionsDialog.close();
   selectedAgentId = "";
   ui.agentsDialog.showModal();
   ui.openAgents.setAttribute("aria-expanded", "true");
@@ -1283,6 +2067,8 @@ ui.modelOptions.addEventListener("click", event => {
 });
 ui.agentsDialog.addEventListener("close", () => {
   selectedAgentId = "";
+  ui.agentsDialog.classList.remove("agents-sheet");
+  ui.agentsDialog.style.removeProperty("--agent-sheet-drag");
   ui.openAgents.setAttribute("aria-expanded", "false");
 });
 ui.agentsList.addEventListener("click", event => {
@@ -1294,23 +2080,64 @@ ui.agentsList.addEventListener("click", event => {
   ui.agentsTitle.focus({ preventScroll: true });
   refresh();
 });
-ui.agentsBack.addEventListener("click", () => {
+function backToAgents() {
   const id = selectedAgentId;
+  if (!id) return;
   selectedAgentId = "";
   renderAgents();
   [...ui.agentsList.querySelectorAll("button")].find(button => button.dataset.agentId === id)?.focus();
+}
+
+let agentDrag;
+ui.agentsGrip.addEventListener("pointerdown", event => {
+  if (!event.isPrimary || event.button !== 0) return;
+  agentDrag = { id: event.pointerId, top: event.clientY };
+  ui.agentsGrip.setPointerCapture(event.pointerId);
 });
-ui.openSecurity.addEventListener("click", () => {
+ui.agentsGrip.addEventListener("pointermove", event => {
+  if (event.pointerId !== agentDrag?.id) return;
+  ui.agentsDialog.style.setProperty("--agent-sheet-drag", `${Math.max(0, event.clientY - agentDrag.top)}px`);
+});
+ui.agentsGrip.addEventListener("pointerup", event => {
+  if (event.pointerId !== agentDrag?.id) return;
+  const distance = event.clientY - agentDrag.top;
+  agentDrag = null;
+  ui.agentsDialog.style.removeProperty("--agent-sheet-drag");
+  if (distance > 64) backToAgents();
+});
+ui.agentsGrip.addEventListener("lostpointercapture", () => {
+  agentDrag = null;
+  ui.agentsDialog.style.removeProperty("--agent-sheet-drag");
+});
+ui.agentsGrip.addEventListener("click", event => {
+  if (event.detail === 0) backToAgents();
+});
+ui.agentsBack.addEventListener("click", backToAgents);
+ui.agentMessage.addEventListener("input", () => {
+  const key = workerKey();
+  workerDrafts.set(key, ui.agentMessage.value);
+  workerNotices.delete(key);
+  renderAgentComposer(chat?.agent);
+});
+ui.agentComposer.addEventListener("submit", sendAgentMessage);
+
+function openPhoneSecurity() {
   if (!token || ui.securityDialog.open) return;
   ui.securityDialog.showModal();
   permissionStatus.hidden = true;
   renderPhonePermissions();
   ui.openSecurity.setAttribute("aria-expanded", "true");
+}
+
+ui.openSecurity.addEventListener("click", openPhoneSecurity);
+ui.openChatPermissions.addEventListener("click", () => {
+  ui.chatActionsDialog.close();
+  openPhoneSecurity();
 });
 ui.closeSecurity.addEventListener("click", () => ui.securityDialog.close());
 ui.securityDialog.addEventListener("close", () => ui.openSecurity.setAttribute("aria-expanded", "false"));
 ui.disconnectBrowser.addEventListener("click", () => disconnect("disconnected"));
-for (const dialog of [ui.chatDrawer, ui.securityDialog, ui.agentsDialog, ui.modelsDialog]) {
+for (const dialog of [ui.chatDrawer, ui.securityDialog, ui.agentsDialog, ui.modelsDialog, ui.chatActionsDialog, ui.renameChatDialog, ui.chatFilesDialog]) {
   dialog.addEventListener("keydown", event => {
     if (event.key === "Escape" && !event.isComposing) {
       event.preventDefault();
@@ -1324,18 +2151,39 @@ for (const dialog of [ui.chatDrawer, ui.securityDialog, ui.agentsDialog, ui.mode
 ui.chatList.addEventListener("click", event => {
   const row = event.target.closest("button[data-chat-id]");
   if (!row || !chats.some(item => item.id === row.dataset.chatId)) return;
-  selectChat(row.dataset.chatId);
-  renderDrawer();
-  closeDrawer();
-  ui.chatTitle.focus({ preventScroll: true });
-  refresh();
+  void openChat(row.dataset.chatId);
 });
-watchSwipe(ui.conversation, 1, openDrawer);
+watchSwipe(ui.conversation, 1, browseChats);
 watchSwipe(ui.chatDrawer, -1, closeDrawer);
 
+ui.phoneDictate.addEventListener("click", () => {
+  if (ui.phoneDictate.disabled) return;
+  if (phoneVoice.state !== "idle") {
+    void phoneVoice.stop();
+    return;
+  }
+  const target = dictationTarget();
+  if (!target) return;
+  const { value, selectionStart: start, selectionEnd: end } = ui.message;
+  void phoneVoice.start({ target, token, selection: { value, start, end } });
+});
+ui.retryDictation.addEventListener("click", () => { if (connection === "ready") void phoneVoice.retry(); });
+ui.discardDictation.addEventListener("click", () => phoneVoice.clear());
+
 ui.message.addEventListener("input", () => {
-  drafts.set(activeId, ui.message.value);
-  notices.delete(activeId);
+  if (composingNewChat) {
+    newChatDraft.text = ui.message.value;
+    newChatDraft.error = "";
+  } else {
+    drafts.set(activeId, ui.message.value);
+    notices.delete(activeId);
+  }
+  renderComposer();
+});
+ui.newChatProject.addEventListener("change", () => {
+  if (!composingNewChat || newChatDraft.sending) return;
+  newChatDraft.projectId = ui.newChatProject.value;
+  newChatDraft.error = "";
   renderComposer();
 });
 ui.message.addEventListener("keydown", event => {
@@ -1369,7 +2217,10 @@ window.addEventListener("hashchange", () => {
 });
 window.addEventListener("offline", () => { if (token) disconnect("offline"); });
 window.addEventListener("online", refresh);
-window.addEventListener("pagehide", () => { if (token) disconnect("loading"); });
+window.addEventListener("pagehide", () => {
+  phoneVoice.clear();
+  if (token) disconnect("loading");
+});
 window.addEventListener("pageshow", event => { fitKeyboard(); if (event.persisted) refresh(); });
 systemDark.addEventListener("change", renderAppearance);
 window.addEventListener("resize", fitKeyboard);
@@ -1381,6 +2232,7 @@ ui.message.addEventListener("blur", fitKeyboard);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     clearTimeout(refreshTimer);
+    void phoneVoice.stop({ upload: false });
   } else if (token) {
     if (connection === "ready" && (chat?.status === "running" || Date.now() - refreshedAt > 5000)) disconnect("loading");
     refresh();

@@ -3,6 +3,11 @@
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const http = require('node:http');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { createReplyMedia } = require('./reply-media');
+const { createAttachmentStore } = require('./attachments');
 const { test } = require('node:test');
 const { createRemoteControl } = require('./remote-control');
 const { ROOM_PATH } = require('./live-room-internet');
@@ -100,6 +105,61 @@ test('phone approvals require separate desktop opt-in and stay scoped to the ena
   assert.equal((await decision('first','approvals',{ id:'approval-first', decision:'deny' })).status, 403);
 });
 
+test('phone project tools use only the desktop grant active when the message arrived', async t => {
+  const requests = new Map();
+  function record({ text, ...access }) {
+    requests.set(text, access);
+    return {};
+  }
+  const { remote } = createFixture(t, { workspace: {
+    sendRemoteText: record,
+    canSendRemoteAgentText: () => true,
+    sendRemoteAgentText: record,
+  } });
+  const link = credentials(await remote.setEnabled({ id: 'first', enabled: true }));
+  await remote.setEnabled({ id: 'second', enabled: true });
+  const workspaceLink = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  async function post({ origin, key }, id, text) {
+    assert.equal((await send(origin, id, key, { text })).status, 202);
+    return requests.get(text);
+  }
+  const before = await post(link, 'first', 'Before opt-in');
+  assert.equal(before.desktopSignal, undefined);
+  assert.equal(before.allowDesktopActions(), false);
+  assert.equal((await send(link.origin, 'first', link.key, { text: 'Escalate', phoneApprovals: true })).status, 400);
+
+  await remote.setEnabled({ id: 'first', enabled: true, phoneApprovals: true });
+  const allowed = await post(link, 'first', 'With opt-in');
+  assert.equal(allowed.allowDesktopActions(), true);
+  assert.equal(allowed.desktopSignal.aborted, false);
+  assert.equal(before.allowDesktopActions(), false);
+  for (const access of [await post(link, 'second', 'Other chat'), await post(workspaceLink, 'first', 'Unprivileged workspace invite')]) {
+    assert.equal(access.allowDesktopActions(), false);
+    assert.equal(access.desktopSignal, undefined);
+  }
+  const worker = await api(link.origin, API + '/first/agents/worker/messages', link.key, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'Worker with opt-in' }),
+  });
+  assert.equal(worker.status, 202);
+  assert.equal(requests.get('Worker with opt-in').desktopSignal, allowed.desktopSignal);
+
+  await remote.setEnabled({ id: 'first', enabled: true, phoneApprovals: false });
+  assert.equal(allowed.allowDesktopActions(), false);
+  assert.equal(allowed.desktopSignal.aborted, true);
+  assert.equal(allowed.signal.aborted, false);
+  assert.equal(allowed.active(), true);
+
+  await remote.setEnabled({ id: 'first', enabled: true, phoneApprovals: true });
+  const renewed = await post(link, 'first', 'New grant');
+  assert.equal(renewed.allowDesktopActions(), true);
+  assert.notEqual(renewed.desktopSignal, allowed.desktopSignal);
+  assert.equal(allowed.allowDesktopActions(), false);
+  await remote.revoke('first');
+  assert.equal(renewed.active(), false);
+  assert.equal(renewed.desktopSignal.aborted, true);
+  assert.equal(renewed.signal.aborted, true);
+});
+
 test('phone invites expose only enabled, active conversations and safe transcript fields', async t => {
   const { remote, conversations } = createFixture(t);
   const first = conversations[0];
@@ -133,14 +193,14 @@ test('phone invites expose only enabled, active conversations and safe transcrip
   assert.ok(!(await page.text()).includes(key));
 
   assert.deepEqual(await (await api(origin, API, key)).json(), {
-    chats: [{ id: 'first', title: 'First chat', updatedAt: DATE, status: 'completed' }], mode: 'lan'
+    chats: [{ id: 'first', title: 'First chat', updatedAt: DATE, status: 'completed', sidebarStatus: 'completed' }], mode: 'lan'
   });
   assert.equal((await api(origin, API + '/second', key)).status, 404);
   assert.equal((await send(origin, 'second', key, { text: 'Denied' })).status, 404);
   const { chat: { historyVersion, ...detail } } = await (await api(origin, API + '/first', key)).json();
   assert.match(historyVersion, /^[A-Za-z0-9_-]{43}$/);
   assert.deepEqual(detail, {
-    id: 'first', title: 'First chat', updatedAt: DATE, status: 'completed', messages: [
+    id: 'first', title: 'First chat', updatedAt: DATE, status: 'completed', sidebarStatus: 'completed', messages: [
       { id: 'u1', role: 'user', text: 'Question', createdAt: DATE },
       { id: 'a1', role: 'assistant', text: 'Answer', createdAt: DATE }
     ]
@@ -163,6 +223,190 @@ test('phone invites expose only enabled, active conversations and safe transcrip
   const next = credentials(await remote.setEnabled({ id: 'first', enabled: true }));
   assert.notEqual(next.key, key);
   assert.equal((await api(next.origin, API, key)).status, 401);
+});
+
+test('workspace pairing lists current chats and opens the desktop only on an authorized tap', async t => {
+  const opened = [];
+  const { remote, conversations } = createFixture(t, {
+    remote: { openConversation: id => opened.push(id) },
+    workspace: { remoteTurnAccess: () => ({ accessMode: 'ask', runId: 'private-run' }) }
+  });
+  const shared = credentials(await remote.setEnabled({ id: 'first', enabled: true, phoneApprovals: true }));
+  assert.equal(remote.workspaceState().enabled, false);
+  const start = await remote.setWorkspaceEnabled({ enabled: true });
+  const { origin, key, chat } = credentials(start);
+  assert.equal(remote.isCurrent(start), true);
+  assert.equal(start.scope, 'workspace');
+  assert.equal(start.enabledCount, 2);
+  assert.equal(chat, null);
+  assert.notEqual(key, shared.key);
+  assert.equal((await api(origin, API, shared.key)).status, 401);
+  assert.equal((await api(shared.origin, API, key)).status, 401);
+  assert.equal((await api(shared.origin, API + '/second', shared.key)).status, 404);
+  const list = async () => (await (await api(origin, API, key)).json());
+  const post = (id, bearer = key, options = {}) => api(origin, API + '/' + id + '/open', bearer, { method: 'POST', ...options });
+  conversations.push({ id: 'third', title: 'New', cwd: 'private-new-path', messages: [], runs: [] });
+  assert.deepEqual((await list()).chats.map(row => row.id), ['first', 'second', 'third']);
+  assert.equal((await list()).scope, 'workspace');
+  assert.doesNotMatch(JSON.stringify(await list()), /private-|archived/);
+  const detail = await (await api(origin, API + '/first', key)).json();
+  assert.deepEqual(detail.chat.permissions, { granted: false, accessMode: 'ask', approvals: [] });
+  assert.equal((await api(origin, API + '/first/permissions', key, { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ runId: 'private-run', accessMode: 'full' }) })).status, 403);
+  assert.equal((await api(shared.origin, API + '/first/open', shared.key, { method: 'POST' })).status, 404);
+  assert.equal((await api(origin, API + '/third/open', key)).status, 404);
+  assert.equal((await post('third', '')).status, 401);
+  assert.equal((await post('third', key, { headers: { Origin: 'https://untrusted.example' } })).status, 404);
+  assert.equal((await post('third', key, { body: 'extra' })).status, 400);
+  assert.equal((await post('archived')).status, 404);
+  assert.equal((await post('missing')).status, 404);
+  assert.deepEqual(opened, []);
+  assert.deepEqual(await (await post('third')).json(), { accepted: true });
+  assert.deepEqual(opened, ['third']);
+
+  conversations[2].archived = false;
+  conversations[0].archived = true;
+  assert.equal((await post('first')).status, 404);
+  assert.deepEqual((await list()).chats.map(row => row.id), ['second', 'archived', 'third']);
+  conversations[0].archived = false;
+  await remote.setWorkspaceEnabled({ enabled: false });
+  assert.equal(remote.workspaceState().url, '');
+  assert.equal(remote.isCurrent(start), false);
+  assert.equal((await api(shared.origin, API + '/first', shared.key)).status, 200);
+  const next = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  assert.notEqual(next.key, key);
+  assert.equal((await api(next.origin, API, key)).status, 401);
+});
+
+test('only workspace links can pick a project and create a phone chat on the first message', async t => {
+  const projects = [{ id: 'project-1', name: 'Demo', folder: 'private-path', importedFrom: 'private-provider' }];
+  const opened = [], runs = [];
+  const { remote, conversations } = createFixture(t, {
+    remote: { openConversation: id => opened.push(id) },
+    workspace: {
+      getState: () => ({ projects, conversations }),
+      createRemoteChat({ projectId, text, accessFor }) {
+        const id = 'created-' + runs.length;
+        const access = accessFor(id);
+        if (text === 'provider failure') throw Object.assign(new Error('private-key'), { code: 'REMOTE_PROVIDER_UNAVAILABLE' });
+        conversations.push({ id, projectId, title: text, runs: [], messages: [] });
+        assert.equal(access.active(), true);
+        assert.equal(access.allowDesktopActions(), false);
+        runs.push({ projectId, text, access });
+        return { id, finished: once(access.signal, 'abort') };
+      },
+    },
+  });
+  const chat = credentials(await remote.setEnabled({ enabled: true, id: 'first' }));
+  const workspace = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  const create = (payload, { origin, key } = workspace) => api(origin, API, key, {
+    method: 'POST', body: JSON.stringify(payload), headers: { 'Content-Type': 'application/json' }
+  });
+  const { projects: listed } = await (await api(workspace.origin, API, workspace.key)).json();
+  assert.deepEqual(listed, [{ id: 'project-1', name: 'Demo' }]);
+  assert.equal((await (await api(chat.origin, API, chat.key)).json()).projects, undefined);
+  const body = { projectId: 'project-1', text: ' First message ', clientMessageId: 'phone-draft-1' };
+  assert.equal((await create(body, chat)).status, 404);
+  assert.equal((await create(body, { ...workspace, key: '' })).status, 401);
+  for (const invalid of [{ ...body, folder: 'private-folder' }, { ...body, projectId: 'missing' },
+    { ...body, clientMessageId: '/invalid' }, { text: 'missing project' }, { ...body, text: '   ' }]) {
+    assert.equal((await create(invalid)).status, 400);
+  }
+  const unavailable = await create({ ...body, text: 'provider failure' });
+  assert.equal(unavailable.status, 503);
+  assert.doesNotMatch(await unavailable.text(), /private-key/);
+  assert.deepEqual(opened, []);
+  const success = await Promise.all([create(body), create(body)]);
+  assert.deepEqual(success.map(r => r.status), [201, 201]);
+  const results = await Promise.all(success.map(r => r.json()));
+  assert.deepEqual(results[0], { chat: { id: 'created-0', title: 'First message', updatedAt: '', status: 'running', sidebarStatus: 'running' } });
+  assert.deepEqual(results[1], results[0]);
+  assert.deepEqual(opened, ['created-0']);
+  assert.equal((await create({ ...body, text: 'different' })).status, 409);
+  projects.length = 0;
+  assert.equal((await create({ ...body, clientMessageId: 'new' })).status, 400);
+  assert.equal((await create({ projectId: null, text: 'No project' })).status, 201);
+  assert.deepEqual(runs.map(({ projectId, text }) => [projectId, text]), [['project-1', 'First message'], [null, 'No project']]);
+  assert.equal((await api(chat.origin, API + '/created-0', chat.key)).status, 404);
+  await remote.setWorkspaceEnabled({ enabled: false });
+  assert.ok(runs.every(({ access }) => access.signal.aborted && !access.active()));
+});
+
+test('phones can rename their chat, use desktop dictation, and select a model for a workspace draft', async t => {
+  const model = { provider: 'claude', model: 'opus', reasoningMode: 'high' };
+  const providers = [{ id: 'claude', installed: true, models: [{ id: 'opus', reasoningModes: [{ id: 'high' }] }] }];
+  const recordings = [];
+  const { remote, conversations } = createFixture(t, {
+    remote: {
+      openConversation: () => {},
+      transcribePhoneAudio: async (wav, { signal }) => {
+        assert.equal(signal.aborted, false);
+        recordings.push(wav);
+        return { text: ' A phone transcript. ' };
+      },
+    },
+    workspace: {
+      getState: () => ({ conversations, providers }),
+      renameConversation: ({ id, title }) => { conversations.find(chat => chat.id === id).title = title.trim(); },
+      createRemoteChat: ({ selection, accessFor }) => {
+        assert.deepEqual(selection, model);
+        const id = 'new-chat';
+        conversations.push({ id, title: 'New chat', runs: [], messages: [] });
+        assert.equal(accessFor(id).active(), true);
+        return { id, finished: Promise.resolve() };
+      },
+    },
+  });
+  const chat = credentials(await remote.setEnabled({ id: 'first', enabled: true }));
+  const workspace = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  const post = (link, suffix, body, type = 'application/json') => api(link.origin, API + suffix, link.key,
+    { method: 'POST', headers: { 'Content-Type': type }, body: type === 'application/json' ? JSON.stringify(body) : body });
+
+  assert.equal((await api(chat.origin, API + '/models', chat.key)).status, 404);
+  assert.equal((await api(workspace.origin, API + '/models')).status, 401);
+  const { providers: draftCatalog } = await (await api(workspace.origin, API + '/models', workspace.key)).json();
+  assert.equal(draftCatalog[0].models[0].id, 'opus');
+  assert.equal((await post(workspace, '', { text: 'Hello', projectId: null, selection: { ...model, reasoningMode: 'invalid' } })).status, 400);
+  assert.equal((await post(workspace, '', { text: 'Hello', projectId: null, selection: model })).status, 201);
+
+  assert.equal((await post(chat, '/second/rename', { title: 'Blocked' })).status, 404);
+  assert.deepEqual(await (await post(chat, '/first/rename', { title: ' My phone chat ' })).json(), { title: 'My phone chat' });
+  assert.equal(conversations[0].title, 'My phone chat');
+  const wav = Buffer.from('fixture audio bytes');
+  assert.equal((await post(chat, '/dictation', wav, 'audio/wav')).status, 404);
+  assert.equal((await post(chat, '/first/dictation', { wav: 'invalid' })).status, 415);
+  assert.deepEqual(await (await post(chat, '/first/dictation', wav, 'audio/wav')).json(), { text: 'A phone transcript.' });
+  assert.deepEqual(await (await post(workspace, '/dictation', wav, 'audio/wav')).json(), { text: 'A phone transcript.' });
+  assert.deepEqual(recordings, [wav, wav]);
+});
+
+test('workspace pairing supports an empty library and revokes its own turns independently', async t => {
+  const turns = new Map();
+  const { remote, conversations } = createFixture(t, { workspace: { sendRemoteText: ({ text, signal, active }) => {
+    turns.set(text, { signal, active });
+    return { finished: once(signal, 'abort') };
+  } } });
+  const previous = conversations.splice(0);
+  const workspaceLink = await remote.setWorkspaceEnabled({ enabled: true });
+  const { origin, key } = credentials(workspaceLink);
+  assert.equal(workspaceLink.enabledCount, 0);
+  assert.deepEqual((await (await api(origin, API, key)).json()).chats, []);
+  conversations.push(...previous);
+  const shared = credentials(await remote.setEnabled({ id: 'first', enabled: true }));
+  assert.equal((await send(shared.origin, 'first', shared.key, { text: 'chat turn' })).status, 202);
+  assert.equal((await send(origin, 'second', key, { text: 'workspace turn' })).status, 202);
+  await remote.setWorkspaceEnabled({ enabled: false });
+  assert.equal(turns.get('workspace turn').signal.aborted, true);
+  assert.equal(turns.get('workspace turn').active(), false);
+  assert.equal(turns.get('chat turn').active(), true);
+  const again = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  await remote.setEnabled({ id: 'first', enabled: false });
+  assert.equal(turns.get('chat turn').signal.aborted, true);
+  assert.equal((await send(again.origin, 'second', again.key, { text: 'after reconnect' })).status, 202);
+  conversations[1].archived = true;
+  await remote.revoke('second');
+  assert.equal(turns.get('after reconnect').signal.aborted, true);
+  assert.equal(remote.workspaceState().status, 'ready');
 });
 
 test('phone questions show choices and accept only an answer to the current turn', async t => {
@@ -263,8 +507,7 @@ test('phone activity follows the live turn without publishing tool payloads or h
   const { remote, conversations: [chat] } = createFixture(t);
   const events = [
     { type: 'assistant_commentary', agentId: 'lead', phase: 'planning', sectionId: 'plan', text: 'private-plan' },
-    { type: 'provider_call_started', agentId: 'lead', phase: 'direct', callId: 'call' },
-    { type: 'reasoning_delta', agentId: 'lead', callId: 'call', text: 'private-reasoning' }
+    { type: 'provider_call_started', agentId: 'lead', phase: 'direct', callId: 'call' }
   ];
   const lead = { id: 'lead', role: 'lead', status: 'running', text: '' };
   const run = { status: 'running', events, agents: [lead], approvals: [] };
@@ -278,6 +521,13 @@ test('phone activity follows the live turn without publishing tool payloads or h
     return JSON.parse(data).chat;
   };
 
+  events.push({ type: 'status', agentId: 'lead', callId: 'call', text: 'private-provider-status' });
+  assert.equal((await getDetail()).activity, 'Preparing a reply…');
+  events.push({ type: 'status', agentId: 'lead', callId: 'call', code: 'codex_workspace_routing_retry', text: 'private-retry-details' });
+  assert.equal((await getDetail()).activity, 'Reconnecting to your ChatGPT workspace…');
+  events.push({ type: 'status', agentId: 'lead', callId: 'call', code: 'codex_workspace_connected' });
+  assert.equal((await getDetail()).activity, 'Preparing a reply…');
+  events.push({ type: 'reasoning_delta', agentId: 'lead', callId: 'call', text: 'private-reasoning' });
   assert.equal((await getDetail()).activity, 'Thinking…');
   events.push({ type: 'assistant_commentary_delta', agentId: 'lead', callId: 'call', sectionId: 'update', text: 'I will ' });
   events.push({ type: 'assistant_commentary_delta', agentId: 'lead', callId: 'call', sectionId: 'update', text: 'check the setup.' });
@@ -313,6 +563,80 @@ test('phone activity follows the live turn without publishing tool payloads or h
   assert.equal(complete.activity, undefined);
   assert.equal(complete.pendingUpdate, undefined);
   assert.equal(complete.pendingText, undefined);
+});
+
+test('phone timelines preserve the public event order, checklist and completed turn history', async t => {
+  const { remote, conversations: [chat, unshared] } = createFixture(t);
+  const events = [
+    { type: 'provider_call_started', agentId: 'lead', at: DATE, phase: 'direct', callId: 'private-call-id', cwd: 'private-cwd' },
+    { type: 'assistant_commentary', agentId: 'lead', phase: 'planning', text: 'private-planning' },
+    { type: 'assistant_commentary_delta', agentId: 'lead', sectionId: 'one', text: 'Checking ' },
+    { type: 'assistant_commentary_delta', agentId: 'lead', sectionId: 'one', text: 'the files.' },
+    { type: 'command_activity', agentId: 'lead', commandId: 'private-tool-id', status: 'running', command: 'private-shell' },
+    { type: 'command_activity', agentId: 'lead', commandId: 'private-tool-id', status: 'succeeded', exitCode: 0,
+      lastLine: 'private-result', files: [{ path: 'C:\\private-folder\\readme.md', action: 'edited', added: 3, removed: 0, patch: 'private-diff' }] },
+    { type: 'workspace_file', agentId: 'lead', path: '/private-directory/notes.txt' },
+    { type: 'reasoning_delta', agentId: 'lead', sectionId: 'thinking', text: 'private-first-thought' },
+    { type: 'reasoning_delta', agentId: 'lead', sectionId: 'thinking', text: 'private-second-thought' },
+    { type: 'reasoning_status', agentId: 'lead', sectionId: 'thinking', status: 'completed', text: 'private-reasoning' },
+    { type: 'assistant_commentary', agentId: 'worker', text: 'private-worker-update' },
+    { type: 'assistant_commentary', agentId: 'lead', sectionId: 'two', text: 'Checking the result.' },
+    { type: 'checklist', agentId: 'lead', items: [{ status: 'pending', text: 'Earlier task' }] },
+    { type: 'checklist', agentId: 'lead', items: [{ status: 'in_progress', text: 'Check the result', extra: 'private-extra' }] },
+    { type: 'text_delta', agentId: 'lead', text: 'Everything passed.' },
+    { type: 'usage', agentId: 'lead', usage: { inputTokens: 120, outputTokens: 20, secret: 'private-use' } }
+  ];
+  const run = { id: 'turn', status: 'running', createdAt: DATE, model: { provider: 'codex', model: 'test', instructions: 'private-model' },
+    agents: [{ id: 'lead', role: 'lead', status: 'running', provider: 'codex', text: 'Everything passed.' }], events };
+  chat.runs.push(run);
+  unshared.runs.push(run);
+  chat.messages.push({ id: 'prompt', role: 'user', runId: 'turn', text: 'Start the tests.' },
+    { id: 'steer', role: 'user', runId: 'turn', followUpMode: 'steer', text: 'Check progress.' });
+  const { origin, key } = credentials(await remote.setEnabled({ id: chat.id, enabled: true }));
+  const route = API + '/' + chat.id;
+  const read = async version => {
+    const response = await api(origin, route, key, { headers: version ? { 'X-Convoke-History': version } : {} });
+    assert.equal(response.status, 200);
+    const json = await response.text();
+    assert.doesNotMatch(json, /private-/);
+    return JSON.parse(json).chat;
+  };
+  assert.equal((await api(origin, route)).status, 401);
+  assert.equal((await api(origin, API + '/' + unshared.id, key)).status, 404);
+  const active = await read();
+  assert.equal(active.turn.id, 'turn');
+  assert.equal(active.turn.agentId, 'lead');
+  assert.deepEqual(active.turn.modelDisplay, { provider: 'codex', model: 'test', reasoning: '' });
+  assert.deepEqual(active.turn.events.map(event => event.type), ['provider_call_started', 'assistant_commentary_delta',
+    'command_activity', 'command_activity', 'workspace_file', 'reasoning_status', 'reasoning_status',
+    'assistant_commentary', 'text_delta', 'usage', 'checklist']);
+  assert.equal(active.turn.events[1].text, 'Checking the files.');
+  assert.equal(active.turn.events[2].commandId, active.turn.events[3].commandId);
+  assert.deepEqual(active.turn.events[3].files, [{ action: 'edited', path: 'readme.md', kind: 'file', added: 3, removed: 0 }]);
+  assert.equal(active.turn.events[4].path, 'notes.txt');
+  assert.deepEqual(active.turn.events.at(-2).usage, { inputTokens: 120, outputTokens: 20 });
+  assert.deepEqual(active.turn.events.at(-1).items, [{ status: 'in_progress', text: 'Check the result' }]);
+  assert.equal(active.messages[1].followUpMode, 'steer');
+
+  const next = await read(active.historyVersion);
+  assert.equal(next.messages, undefined);
+  assert.deepEqual(next.turn, active.turn);
+  run.status = 'completed';
+  run.finishedAt = '2026-12-01T12:00:05.000Z';
+  run.agents[0].status = 'completed';
+  chat.messages.push({ id: 'answer', role: 'assistant', runId: 'turn', text: 'Everything passed.' });
+  const completed = await read(next.historyVersion);
+  assert.equal(completed.turn, undefined);
+  assert.equal(completed.messages.at(-1).runId, 'turn');
+  assert.equal(completed.turns.turn.finishedAt, run.finishedAt);
+  assert.deepEqual(completed.turns.turn.events, active.turn.events);
+  const unchanged = await read(completed.historyVersion);
+  assert.equal(unchanged.messages, undefined);
+  assert.equal(unchanged.turns, undefined);
+
+  chat.runs.push({ id: 'failed', status: 'failed', createdAt: DATE, finishedAt: DATE, error: 'private-error', events: [] });
+  const failed = await read(completed.historyVersion);
+  assert.equal(failed.turn.status, 'failed');
 });
 
 test('phone sends validate text, marshal the right lane, and abort on revocation', async t => {
@@ -462,9 +786,10 @@ test('Internet mode uses a loopback-only origin and revokes access if its relay 
   const { remote } = createFixture(t, { remote: {
     onChange: change => changes.push(change),
     networkAddresses: () => { addressReads++; return LAN; },
-    startTunnel: async (origin, { onExit }) => {
+    startTunnel: async (origin, { onExit, retryProvisioning }) => {
       localOrigin = origin;
       relayExited = onExit;
+      assert.equal(retryProvisioning, true);
       assert.equal(new URL(origin).hostname, '127.0.0.1');
       return { url: 'https://' + publicHost, close: () => { relayClosed++; } };
     },
@@ -485,10 +810,10 @@ test('Internet mode uses a loopback-only origin and revokes access if its relay 
   }});
   const started = await remote.setEnabled({ id: 'first', enabled: true, mode: 'internet' });
   assert.deepEqual(changes, [
-    { revision: 1, status: 'starting', stage: 'listening' },
-    { revision: 2, status: 'starting', stage: 'starting-relay' },
-    { revision: 3, status: 'starting', stage: 'checking-route' },
-    { revision: 4, status: 'ready', stage: '' }
+    { scope: 'chat', revision: 1, status: 'starting', stage: 'listening' },
+    { scope: 'chat', revision: 2, status: 'starting', stage: 'starting-relay' },
+    { scope: 'chat', revision: 3, status: 'starting', stage: 'checking-route' },
+    { scope: 'chat', revision: 4, status: 'ready', stage: '' }
   ]);
   assert.equal(addressReads, 2);
   assert.equal(started.status, 'ready');
@@ -505,6 +830,27 @@ test('Internet mode uses a loopback-only origin and revokes access if its relay 
   const next = credentials(await remote.setEnabled({ id: 'first', enabled: true, mode: 'lan' }));
   assert.notEqual(next.key, key);
   assert.equal(relayClosed, 1);
+});
+
+test('a workspace route failure can be retried without interrupting existing per-chat access', async t => {
+  let checks = 0;
+  const { remote } = createFixture(t, { remote: {
+    startTunnel: async () => ({ url: 'https://workspace-fixture.trycloudflare.com', close() {} }),
+    verifyTunnel: async () => { if (++checks === 1) throw new Error('private internal route diagnostic'); },
+  } });
+  const chatState = await remote.setEnabled({ id: 'first', enabled: true });
+  const failed = await remote.setWorkspaceEnabled({ enabled: true, mode: 'internet' });
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.url, '');
+  assert.match(failed.error, /could not reach the new HTTPS phone link/i);
+  assert.doesNotMatch(failed.error, /private/);
+  const retried = await remote.setWorkspaceEnabled({ enabled: true, mode: 'internet' });
+  assert.equal(retried.status, 'ready');
+  assert.equal(retried.scope, 'workspace');
+  assert.equal(remote.isCurrent(chatState), true);
+  assert.equal(remote.isCurrent(failed), false);
+  const { origin, key } = credentials(chatState);
+  assert.equal((await api(origin, API, key)).status, 200);
 });
 
 test('cancelling Internet startup aborts route verification without exposing a link', async t => {
@@ -589,6 +935,45 @@ test('phone Agents exposes scoped model and status, with only the selected worke
   assert.equal(directReply.agent.text, 'New direct reply');
 });
 
+test('selected phone agent timelines cache direct history and retain their delegated report', async t => {
+  const { remote, conversations: [chat] } = createFixture(t);
+  const worker = { id: 'worker', role: 'worker', provider: 'claude', label: 'Builder', model: 'test', status: 'completed' };
+  const direct = { id: 'direct-turn', status: 'completed', finishedAt: DATE, agents: [worker], events: [
+    { type: 'assistant_commentary', agentId: 'worker', text: 'Checking the report.' },
+    { type: 'command_activity', agentId: 'worker', status: 'succeeded', command: 'private-command' }
+  ] };
+  chat.agentChats = [{ ...worker, runs: [direct], messages: [{ id: 'agent-answer', runId: direct.id, role: 'assistant', text: 'The report is done.' }] }];
+  chat.runs.push({ id: 'delegated-turn', status: 'running', createdAt: DATE, agents: [{ ...worker, status: 'running', text: 'Working on the mockup.' }],
+    events: [{ type: 'assistant_commentary', agentId: 'worker', text: 'Reviewing the mockup.' },
+      { type: 'assistant_commentary', agentId: 'other-worker', text: 'private-other-agent' }] });
+  const { origin, key } = credentials(await remote.setEnabled({ id: chat.id, enabled: true }));
+  const read = async version => {
+    const headers = { 'X-Convoke-Agent': worker.id, ...(version && { 'X-Convoke-Agent-History': version }) };
+    const response = await api(origin, API + '/' + chat.id, key, { headers });
+    const data = await response.text();
+    assert.doesNotMatch(data, /private-/);
+    return JSON.parse(data).chat;
+  };
+  const active = await read();
+  assert.equal(active.turn.events.length, 0);
+  assert.equal(active.agent.turn.id, 'delegated-turn');
+  assert.equal(active.agent.turn.agentId, worker.id);
+  assert.equal(active.agent.turn.events[0].text, 'Reviewing the mockup.');
+  assert.equal(active.agent.messages[0].runId, 'direct-turn');
+  assert.equal(active.agent.turns['direct-turn'].events[0].text, 'Checking the report.');
+  const unchanged = await read(active.agent.historyVersion);
+  assert.equal(unchanged.agent.messages, undefined);
+  assert.equal(unchanged.agent.turns, undefined);
+  assert.deepEqual(unchanged.agent.turn, active.agent.turn);
+
+  chat.agentChats = [];
+  chat.runs[0].status = 'completed';
+  chat.runs[0].agents[0].status = 'completed';
+  const finished = await read();
+  assert.equal(finished.agent.turn.id, 'delegated-turn');
+  assert.equal(finished.agent.turn.status, 'completed');
+});
+
 test('phone model changes are scoped to the enabled idle chat and its safe provider catalog', async t => {
   const providers = [
     { id: 'claude', label: 'Claude', installed: true, authenticated: true, credentials: 'fixture-secret',
@@ -635,4 +1020,113 @@ test('phone model changes are scoped to the enabled idle chat and its safe provi
   assert.deepEqual(await (await update(choice)).json(), { model: { provider: 'Claude', model: 'Opus 5.5', reasoning: 'High' } });
   assert.deepEqual(chat.settings.lead, choice);
   assert.equal(writes, 1);
+});
+
+test('phone files stream only a signed artifact of a still-shared message, with native image and video ranges', async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-phone-files-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const folder = path.join(temp, 'project');
+  const outside = path.join(temp, 'elsewhere');
+  await fs.mkdir(folder);
+  await fs.mkdir(outside);
+  const png = Buffer.from('89504e470d0a1a0a012345', 'hex');
+  await Promise.all([
+    fs.writeFile(path.join(folder, 'still.png'), png), fs.writeFile(path.join(folder, 'clip.mp4'), '0000ftypisomVideo'),
+    fs.writeFile(path.join(folder, 'source.blend'), 'BLENDER'), fs.writeFile(path.join(folder, 'setup.exe'), 'Installer'),
+    fs.writeFile(path.join(folder, 'fake.png'), 'not an image'), fs.writeFile(path.join(outside, 'other.blend'), 'private'),
+    fs.symlink(outside, path.join(folder, 'junction'), process.platform === 'win32' ? 'junction' : 'dir'),
+  ]);
+  const hidden = path.join(folder, '.private');
+  await fs.mkdir(hidden);
+  await Promise.all([
+    fs.writeFile(path.join(hidden, 'hidden.txt'), 'private'),
+    fs.symlink(hidden, path.join(folder, 'alias'), process.platform === 'win32' ? 'junction' : 'dir'),
+    fs.link(path.join(outside, 'other.blend'), path.join(folder, 'hardlink.blend')),
+  ]);
+  const store = createAttachmentStore(temp);
+  t.after(() => store.close());
+  const attachment = await store.stage({ name: 'my image.png', bytes: png });
+  await store.persist([attachment.id]);
+  store.sent([attachment.id]);
+  const media = createReplyMedia({ directory: () => folder });
+  const { remote, conversations } = createFixture(t, { remote: {
+    openPhoneFile: media.openPhoneFile, openPhoneImage: id => store.openPreview(id, true),
+  } });
+  const source = ['still.png', 'clip.mp4', 'source.blend', 'setup.exe', 'fake.png', 'junction/other.blend', 'output/',
+    'alias/hidden.txt', 'hardlink.blend', '.env', 'a.pem'];
+  conversations[0].messages = [{ id: 'upload', role: 'user', text: '', attachments: [attachment] }, {
+    id: 'reply', role: 'assistant', text: source.map(name => '[File](<' + name + '>)').join('\n') + '\n`[Code](secret.zip)`'
+  }];
+  const { origin, key } = credentials(await remote.setEnabled({ enabled: true, id: 'first' }));
+  await remote.setEnabled({ enabled: true, id: 'second' });
+  const getMessages = async () => (await (await api(origin, API + '/first', key)).json()).chat.messages;
+  const [upload, reply] = await getMessages();
+  assert.equal(upload.artifacts[0].name, 'my image.png');
+  assert.equal(upload.artifacts[0].url.includes(attachment.id), false);
+  assert.deepEqual(Buffer.from(await (await api(origin, upload.artifacts[0].url)).arrayBuffer()), png);
+  const files = Object.fromEntries(reply.artifacts.map(item => [item.reference, item]));
+  assert.deepEqual(Object.keys(files), source.slice(0, -2));
+  assert.equal(files['output/'].kind, 'folder');
+  assert.equal(files['output/'].url, undefined);
+  const asset = files['still.png'].url;
+  assert.ok(!asset.includes('still.png') && !asset.includes(key));
+  assert.match((await api(origin, '/remote/')).headers.get('content-security-policy'), /media-src 'self'/);
+  assert.equal((await api(origin, asset, undefined, { method: 'HEAD' })).headers.get('content-type'), 'image/png');
+  const video = await api(origin, files['clip.mp4'].url, undefined, { headers: { Range: 'bytes=4-7' } });
+  assert.equal(video.status, 206);
+  assert.equal(video.headers.get('content-range'), 'bytes 4-7/17');
+  assert.equal(await video.text(), 'ftyp');
+  assert.equal((await api(origin, asset, undefined, { headers: { Range: 'bytes=100-200' } })).status, 416);
+  for (const [name, text] of [['source.blend', 'BLENDER'], ['setup.exe', 'Installer']]) {
+    const response = await api(origin, files[name].url);
+    assert.match(response.headers.get('content-disposition'), /^attachment/);
+    assert.equal(await response.text(), text);
+  }
+  assert.equal((await api(origin, files['fake.png'].url)).status, 404);
+  assert.equal((await api(origin, files['junction/other.blend'].url)).status, 404);
+  assert.equal((await api(origin, files['alias/hidden.txt'].url)).status, 404);
+  assert.equal((await api(origin, files['hardlink.blend'].url)).status, 404);
+  assert.equal((await api(origin, asset.replace('/first/', '/second/'), key)).status, 404);
+  assert.equal((await api(origin, asset + 'x', key)).status, 404);
+  conversations[0].messages[1].text = '[Replaced](other.png)';
+  assert.equal((await api(origin, asset)).status, 404);
+  conversations[0].messages[1].text = '[Again](still.png)';
+  await remote.setEnabled({ enabled: false, id: 'first' });
+  assert.equal((await api(origin, asset)).status, 404);
+  await remote.setEnabled({ enabled: true, id: 'first' });
+  assert.equal((await api(origin, asset)).status, 404);
+  const replacement = (await getMessages())[1].artifacts[0].url;
+  assert.notEqual(asset, replacement);
+  assert.deepEqual(Buffer.from(await (await api(origin, replacement)).arrayBuffer()), png);
+});
+
+test('phone worker messages target an authorized lane, queue while busy and stop with its grant', async t => {
+  const messages = [{ role: 'user', text: 'Worker question', attachments: [{ path: 'private' }] }];
+  const deliveries = [];
+  const { remote, conversations } = createFixture(t, { workspace: {
+    canSendRemoteAgentText: ({ id, agentId }) => id === 'first' && agentId === 'worker',
+    sendRemoteAgentText: ({ id, agentId, text, active, signal }) => {
+      deliveries.push({ id, agentId, text, active, signal });
+      return deliveries.length === 1 ? { finished: once(signal, 'abort') } : { followUpResult: { mode: 'queue' } };
+    },
+  } });
+  conversations[0].agentChats = [{ id: 'worker', label: 'Research', provider: 'test', messages, runs: [] }];
+  const { origin, key } = credentials(await remote.setEnabled({ enabled: true, id: 'first' }));
+  const read = async () => (await (await api(origin, API + '/first', key, { headers: { 'X-Convoke-Agent': 'worker' } })).json()).chat;
+  const post = (chat, agent, body) => api(origin, API + '/' + chat + '/agents/' + agent + '/messages', key, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const chosen = await read();
+  assert.equal(chosen.agent.canSend, true);
+  assert.deepEqual(chosen.agent.messages, [{ id: '0', role: 'user', text: 'Worker question', createdAt: '' }]);
+  assert.equal((await post('second', 'worker', { text: 'unauthorized chat' })).status, 404);
+  assert.equal((await post('first', 'reviewer', { text: 'unknown lane' })).status, 409);
+  assert.equal((await post('first', 'worker', { text: 'Hello', cwd: 'private' })).status, 400);
+  assert.equal((await post('first', 'worker', { text: ' Hello ' })).status, 202);
+  assert.equal((await read()).agents[0].status, 'running');
+  assert.deepEqual(await (await post('first', 'worker', { text: 'Follow-up' })).json(), { accepted: true, followUpResult: { mode: 'queue' } });
+  assert.deepEqual(deliveries.map(item => [item.id, item.agentId, item.text]), [['first', 'worker', 'Hello'], ['first', 'worker', 'Follow-up']]);
+  assert.ok(deliveries[0].active());
+  await remote.setEnabled({ enabled: false, id: 'first' });
+  assert.ok(deliveries.every(item => item.signal.aborted && !item.active()));
 });

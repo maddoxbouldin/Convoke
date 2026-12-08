@@ -18,6 +18,7 @@ const methods = [
   'beginAttachment', 'appendAttachment', 'finishAttachment', 'stageSelection', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia',
   'getComposerDrafts', 'saveComposerDraft',
   'getConversationStorage', 'chooseConversationStorageDirectory', 'listConversationMigration', 'migrateConversations',
+  'conversationArchiveStatus', 'exportConversationArchive', 'importConversationArchive',
   'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
   'importSkillFolder', 'listPlugins', 'importPlugin', 'updatePlugin', 'removePlugin',
   'providerOptions', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
@@ -26,7 +27,7 @@ const methods = [
   'browserOpen', 'browserFocus', 'browserClose', 'browserNavigate', 'browserViewport',
   'liveRoomState', 'liveRoomAddresses', 'liveRoomHost', 'liveRoomJoin', 'liveRoomLeave',
   'liveRoomSend', 'liveRoomContribute', 'liveRoomRequestWorker', 'liveRoomTakeInvite',
-  'remoteControlState', 'remoteControlSetEnabled',
+  'remoteControlState', 'remoteControlSetEnabled', 'remoteControlWorkspaceState', 'remoteControlSetWorkspaceEnabled',
 ];
 
 const api = Object.fromEntries(methods.map(method => [
@@ -51,6 +52,7 @@ api.onLiveRoomState = callback => subscribe('convoke:live-room-state', callback)
 api.onLiveRoomInvite = callback => subscribe('convoke:live-room-invite', callback);
 api.onLiveRoomError = callback => subscribe('convoke:live-room-error', callback);
 api.onRemoteControlState = callback => subscribe('convoke:remote-control-state', callback);
+api.onPhoneChatOpened = callback => subscribe('convoke:phone-chat-opened', callback);
 
 let localLinkError;
 api.onLocalLinkError = callback => { localLinkError = callback; };
@@ -59,7 +61,8 @@ window.addEventListener('click', event => {
   const button = event.target.closest?.('button[data-local-markdown-path]');
   if (!button) return;
   event.preventDefault();
-  void ipcRenderer.invoke('convoke:openLocalLink', { reference: button.dataset.localMarkdownPath })
+  const { localMarkdownPath: reference, replyFileId: id, replyFileRunId: runId, replyFileAgentId: agentId, replyFileMessageId: messageId } = button.dataset;
+  void ipcRenderer.invoke('convoke:openLocalLink', { reference, id, runId, agentId, messageId })
     .catch(error => localLinkError?.(error.message));
 });
 

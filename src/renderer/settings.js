@@ -6,7 +6,8 @@
     ['analytics', 'Analytics', 'activity', 'Explore activity and costs across your saved conversations.'],
     ['appearance', 'Appearance', 'appearance', 'Choose how Convoke looks on this device.'],
     ['personalization', 'Personalization', 'personalization', 'Set chat behavior, reply preferences, and agent instructions.'],
-    ['storage', 'Storage', 'archive', 'Choose where Convoke stores conversations.'],
+    ['remote-control', 'Remote Control', 'phone', 'Connect your phone to this Convoke workspace.'],
+    ['storage', 'Storage', 'archive', 'Manage conversation folders and ZIP archives.'],
     ['mcp', 'MCP servers', 'mcp', 'Manage Model Context Protocol connections for your agents.'],
     ['git', 'Git', 'fork', 'Set defaults for worktrees, pull requests, merges, and pushes.'],
     ['shortcuts', 'Keyboard shortcuts', 'keyboard', 'Assign shortcuts and choose which ones are active.'],
@@ -42,6 +43,7 @@
   let refreshMcpServers;
   let refreshSkills;
   let refreshConversationStorage;
+  let refreshRemoteControl;
 
   function element(tag, className, content) {
     const node = document.createElement(tag);
@@ -228,9 +230,235 @@
     return `${count} ${count === 1 ? 'chat' : 'chats'}`;
   }
 
+  function remoteControl(host) {
+    const panel = group(host, 'Phone access');
+    const toggle = switchControl(false, 'Allow workspace phone access');
+    const mode = select([['lan', 'Local network'], ['internet', 'Internet']], 'lan');
+    mode.setAttribute('aria-label', 'Connection');
+    const address = select([], '');
+    address.setAttribute('aria-label', 'Local network address');
+    const toggleRow = row('Allow phone access', 'Anyone with the pairing link can open active chats and send text-only turns. Turn this off to disconnect the link.', toggle);
+    const connectionRow = row('Connection', '', mode);
+    const connectionNote = element('p', 'settings-muted');
+    connectionRow.firstElementChild.append(connectionNote);
+    const addressRow = row('Local network address', '', address);
+    const progress = status();
+    const errorLine = status();
+    const retry = button('Try again', () => {
+      if (readError || !snapshot) void refresh();
+      else if (actionFailure) void update(actionFailure.operation.enabled, actionFailure.operation);
+      else if (snapshot.enabled) void update(true);
+    });
+    retry.classList.add('settings-remote-retry');
+
+    const pairing = element('div', 'settings-remote-pairing');
+    const qr = Object.assign(element('img', 'settings-remote-qr'), {
+      width: 156, height: 156, alt: 'Scan to open your Convoke workspace on your phone',
+    });
+    const details = element('div', 'settings-remote-pairing-details');
+    const link = input('', { readOnly: true, spellcheck: false });
+    link.setAttribute('aria-label', 'Workspace pairing link');
+    const pairNote = element('p', 'settings-muted');
+    const copied = status();
+    const copy = button('Copy link', () => void copyLink());
+    const linkRow = actions(link, copy);
+    linkRow.classList.add('settings-remote-link');
+    details.append(element('h4', '', 'Pair your phone'), pairNote, linkRow, copied);
+    pairing.append(qr, details);
+    panel.append(toggleRow, connectionRow, addressRow, progress, errorLine, retry, pairing);
+
+    const startupStages = {
+      listening: 'Opening the phone connection…',
+      'starting-relay': 'Connecting to the Internet relay…',
+      'checking-route': 'Checking that the phone link is reachable…',
+    };
+    let snapshot;
+    let change;
+    let pending;
+    let readError;
+    let actionFailure;
+    let readSequence = 0;
+    let draftMode = 'lan';
+    let draftAddress = '';
+    let addressOptions = '';
+
+    function draw() {
+      const newerChange = change?.revision > (snapshot?.revision ?? -1) ? change : null;
+      const phase = newerChange ?? snapshot;
+      const enabled = pending?.enabled ?? snapshot?.enabled === true;
+      const editable = Boolean(snapshot && !pending && !newerChange && phase.status !== 'starting');
+      toggle.checked = enabled;
+      toggle.disabled = !snapshot || Boolean(pending && !pending.enabled);
+      mode.disabled = address.disabled = !editable;
+      const addresses = snapshot?.addresses ?? [];
+      const signature = JSON.stringify(addresses);
+      if (signature !== addressOptions) {
+        addressOptions = signature;
+        address.replaceChildren(...addresses.map(({ address: ip, label }) =>
+          new Option(label && label !== ip ? `${label} (${ip})` : ip, ip)));
+      }
+      mode.options[0].disabled = !addresses.length;
+      mode.value = pending?.mode ?? (snapshot?.enabled ? snapshot.mode : addresses.length ? draftMode : 'internet');
+      const selected = pending?.address ?? (snapshot?.enabled ? snapshot.address : draftAddress);
+      address.value = addresses.some(({ address: ip }) => ip === selected) ? selected : addresses[0]?.address ?? '';
+      addressRow.hidden = mode.value !== 'lan' || addresses.length < 2;
+      connectionNote.textContent = mode.value === 'internet'
+        ? 'Works on any network over HTTPS. Keep Convoke open on this computer.'
+        : 'Connect your phone to the same Wi-Fi or local network.';
+
+      const url = snapshot?.enabled && !pending && !newerChange && snapshot.status === 'ready' ? snapshot.url || '' : '';
+      const image = url && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(snapshot.qr) ? snapshot.qr : '';
+      pairing.hidden = !url;
+      if (link.value !== url) {
+        link.value = url;
+        message(copied);
+      }
+      if (image && qr.getAttribute('src') !== image) qr.src = image;
+      if (!image) qr.removeAttribute('src');
+      qr.hidden = !image;
+      pairNote.textContent = image ? 'Scan the QR code or open the link on your phone.' : 'Open the link on your phone.';
+
+      const failure = !pending && (readError || actionFailure?.error || snapshot?.error);
+      let detail = '';
+      if (!snapshot && !failure) detail = 'Checking phone access…';
+      else if (pending && !pending.enabled) detail = 'Turning off phone access…';
+      else if (pending?.enabled && newerChange?.status === 'ready') detail = 'Preparing the pairing code…';
+      else if (pending || phase?.status === 'starting') detail = startupStages[phase?.stage] ?? 'Starting phone access…';
+      message(progress, detail);
+      message(errorLine, failure ? errorText(failure) : '', true);
+      retry.hidden = Boolean(pending || !failure);
+    }
+
+    async function refresh() {
+      if (pending) return;
+      const sequence = ++readSequence;
+      try {
+        const current = await request('remoteControlWorkspaceState');
+        if (sequence !== readSequence) return;
+        snapshot = current;
+        readError = null;
+      } catch (error) {
+        if (sequence !== readSequence) return;
+        readError = error;
+      }
+      draw();
+    }
+
+    async function update(enabled, previousOperation) {
+      if (!snapshot || (pending && (enabled || !pending.enabled))) return;
+      draftMode = previousOperation?.mode ?? mode.value;
+      draftAddress = previousOperation?.address ?? address.value;
+      const operation = { enabled, mode: draftMode, ...(draftMode === 'lan' && draftAddress && { address: draftAddress }) };
+      pending = operation;
+      actionFailure = null;
+      ++readSequence;
+      draw();
+      try {
+        const current = await request('remoteControlSetWorkspaceEnabled', operation);
+        if (pending !== operation) return;
+        snapshot = current;
+        readError = null;
+      } catch (error) {
+        if (pending !== operation) return;
+        actionFailure = { error, operation };
+      }
+      pending = null;
+      draw();
+      if (actionFailure || change?.revision > snapshot?.revision) void refresh();
+    }
+
+    async function copyLink() {
+      const value = link.value;
+      if (!value || pairing.hidden) return;
+      let feedback;
+      try {
+        if (window.convoke?.copyText) await request('copyText', { text: value });
+        else await navigator.clipboard.writeText(value);
+        feedback = 'Link copied.';
+      } catch {
+        feedback = 'Could not copy the link. Select it to copy it manually.';
+      }
+      if (link.value === value && !pairing.hidden) message(copied, feedback);
+    }
+
+    function changeConnection() {
+      draftMode = mode.value;
+      draftAddress = address.value;
+      if (snapshot?.enabled) void update(true);
+      else draw();
+    }
+
+    toggle.addEventListener('change', () => void update(toggle.checked));
+    mode.addEventListener('change', changeConnection);
+    address.addEventListener('change', changeConnection);
+    window.convoke?.onRemoteControlState?.(next => {
+      if (next?.scope !== 'workspace' || next.revision <= Math.max(change?.revision ?? -1, snapshot?.revision ?? -1)) return;
+      change = next;
+      draw();
+      if (isOpen() && activeTab === 'remote-control') void refresh();
+    });
+    refreshRemoteControl = refresh;
+    draw();
+    void refresh();
+  }
+
   function storageWarning(count) {
     if (!count) return '';
     return count === 1 ? 'One previous directory could not be read.' : `${count} previous directories could not be read.`;
+  }
+
+  function chooseConversationArchiveExport() {
+    return new Promise(resolve => {
+      const dialog = element('dialog');
+      const form = element('form', 'dialog-form');
+      const heading = element('h2', '', 'Export conversations as ZIP');
+      heading.id = 'conversation-zip-heading';
+      dialog.setAttribute('aria-labelledby', heading.id);
+      dialog.setAttribute('closedby', 'any');
+      form.method = 'dialog';
+      const keep = Object.assign(element('input'), { type: 'checkbox', checked: true });
+      const option = element('label', 'conversation-export-option');
+      option.append(keep, 'Keep original files on this PC');
+      const explanation = element('p', 'settings-muted', 'Turn this off to move verified Codex session logs into the ZIP. Convoke removes those logs from Codex on this computer after verifying the ZIP.');
+      explanation.id = 'conversation-zip-move-help';
+      keep.setAttribute('aria-describedby', explanation.id);
+      const notice = status();
+      message(notice, 'Checking for active chats…');
+      let activeCount;
+      const cancel = button('Cancel', () => dialog.close());
+      cancel.autofocus = true;
+      const submit = button('Choose ZIP file…', null, 'primary-button');
+      submit.type = 'submit';
+      submit.value = 'export';
+      submit.disabled = true;
+      function updateLabel() {
+        if (activeCount) submit.textContent = 'Stop active chats and export…';
+        else submit.textContent = keep.checked ? 'Choose ZIP file…' : 'Move logs and export…';
+      }
+      keep.addEventListener('change', updateLabel);
+      const footer = element('div', 'dialog-actions');
+      footer.append(cancel, submit);
+      form.append(heading, option, explanation, notice, footer);
+      dialog.append(form);
+      dialog.addEventListener('close', () => {
+        const selection = dialog.returnValue === 'export' && activeCount !== undefined
+          ? { moveOriginals: !keep.checked, stopActive: activeCount > 0 } : null;
+        dialog.remove();
+        resolve(selection);
+      }, { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+      void Promise.resolve().then(() => request('conversationArchiveStatus')).then(result => {
+        if (!dialog.open) return;
+        if (!Number.isSafeInteger(result?.activeCount) || result.activeCount < 0) throw new Error('Could not check active chats.');
+        activeCount = result.activeCount;
+        message(notice, activeCount ? `Exporting will stop ${chatCount(activeCount)} currently working in Convoke.` : '');
+        updateLabel();
+        submit.disabled = false;
+      }).catch(error => {
+        if (dialog.open) message(notice, errorText(error), true);
+      });
+    });
   }
 
   function openConversationMigration(onMigrated) {
@@ -439,6 +667,49 @@
 
     refreshConversationStorage = refresh;
     void refresh();
+
+    const archives = group(host, 'Conversation ZIP archives', 'Save the ZIP to a drive of your choice. Linked provider logs restore to the Codex and Claude folders on this computer.');
+    const archiveStatus = status();
+    let transferringArchive = false;
+    const exportArchive = button('Export ZIP…', () => void transferArchive('export'));
+    const importArchive = button('Import ZIP…', () => void transferArchive('import'));
+    archives.append(
+      row('Export conversations', 'Save your chats and available linked provider sessions in a ZIP file.', exportArchive),
+      row('Import conversations', 'Choose a Convoke conversation ZIP file.', importArchive),
+      archiveStatus,
+    );
+
+    async function transferArchive(direction) {
+      if (transferringArchive) return;
+      transferringArchive = exportArchive.disabled = importArchive.disabled = true;
+      archives.setAttribute('aria-busy', 'true');
+      message(archiveStatus);
+      const exporting = direction === 'export';
+      try {
+        const selection = exporting ? await chooseConversationArchiveExport() : undefined;
+        if (exporting && !selection) return;
+        message(archiveStatus, exporting ? 'Choose where to save the ZIP. Preparing the archive may take a moment.' :
+          'Choose a ZIP to import. Restoring conversations may take a moment.');
+        const result = await request(exporting ? 'exportConversationArchive' : 'importConversationArchive', selection);
+        if (!result || result.cancelled || result.canceled) {
+          message(archiveStatus);
+          return;
+        }
+        const details = [`${exporting ? 'Exported' : 'Imported'} ${chatCount(result.conversationCount ?? 0)}.`];
+        if (result.nativeSessionCount) {
+          details.push(`${result.nativeSessionCount} provider session log${result.nativeSessionCount === 1 ? '' : 's'} ${exporting ? 'included' : 'restored'}.`);
+        }
+        if (result.movedCount) details.push(`${result.movedCount} Codex session log${result.movedCount === 1 ? '' : 's'} moved.`);
+        if (Array.isArray(result.warnings)) details.push(...result.warnings.filter(warning => typeof warning === 'string'));
+        message(archiveStatus, details.join(' '));
+        if (!exporting) void refresh();
+      } catch (error) {
+        message(archiveStatus, errorText(error), true);
+      } finally {
+        transferringArchive = exportArchive.disabled = importArchive.disabled = false;
+        archives.removeAttribute('aria-busy');
+      }
+    }
   }
 
   function appearanceColor(key, title, detail, update, descriptionId) {
@@ -1674,15 +1945,16 @@
       if (id === 'appearance') refreshColors?.();
       if (id === 'personalization') void refreshDictationModels?.();
       if (id === 'storage') void refreshConversationStorage?.();
+      if (id === 'remote-control') void refreshRemoteControl?.();
       return;
     }
     if (view.loading) return;
     view.loading = true;
     view.host.replaceChildren(element('p', 'settings-muted', 'Loading settings…'));
     try {
-      await loadPreferences();
+      if (id !== 'remote-control') await loadPreferences();
       view.host.replaceChildren();
-      const render = { appearance, personalization, storage, mcp, git, shortcuts, skills, plugins }[id];
+      const render = { appearance, personalization, 'remote-control': remoteControl, storage, mcp, git, shortcuts, skills, plugins }[id];
       render(view.host);
       view.built = true;
     } catch (error) {

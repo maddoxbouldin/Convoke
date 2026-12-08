@@ -84,6 +84,44 @@ test('reply media is restricted to the recorded run and agent workspace', async 
   assert.equal((await media.serve(new Request(lead.url))).status, 404);
 });
 
+test('Codex generation previews only exact output references recorded for the requesting agent', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const home = path.join(dataDir, 'codex-home');
+  const thread = '01910000-0000-7000-8000-000000000001';
+  const anotherThread = '01910000-0000-7000-8000-000000000002';
+  const facts = [
+    `generated_images/${thread}/good.png`,
+    `generated_images/${thread}/unrecorded.png`,
+    `generated_images/${anotherThread}/outside.png`,
+  ];
+  const folder = path.join(home, 'generated_images', thread);
+  const outside = path.join(dataDir, 'outside');
+  await Promise.all([folder, outside].map(name => fs.mkdir(name, { recursive: true })));
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  await Promise.all([fs.writeFile(path.join(home, facts[0]), png), fs.writeFile(path.join(home, facts[1]), png),
+    fs.writeFile(path.join(outside, 'outside.png'), png),
+    fs.symlink(outside, path.join(home, 'generated_images', anotherThread), process.platform === 'win32' ? 'junction' : 'dir')]);
+  const text = facts.map(reference => `![Generated image](${reference})`).join('\n');
+  const store = createSessionStore(dataDir);
+  store.save({ ...store.load(), conversations: [{ id: 'chat', messages: [], runs: [{
+    id: 'run', status: 'completed', agents: [{ id: 'lead', role: 'lead', text }, { id: 'worker', role: 'worker', text }],
+    events: [facts[0], facts[2]].map(reference => ({ type: 'image_generation_activity', status: 'completed',
+      provider: 'codex', agentId: 'lead', reference })),
+  }] }] });
+  const workspace = createWorkspace({ store, dataDir, sessionRoot: () => path.join(home, 'convoke', 'sessions') });
+  const media = createReplyMedia({ directory: workspace.replyMediaDirectory });
+  const scope = { id: 'chat', runId: 'run', agentId: 'lead' };
+  const asset = await media.resolve({ ...scope, reference: facts[0] });
+  assert.equal(asset?.mime, 'image/png');
+  const phone = await media.openPhoneFile({ ...scope, reference: facts[0] });
+  assert.equal(phone?.mime, 'image/png');
+  assert.deepEqual(await phone.handle.readFile(), png);
+  await phone.handle.close();
+  for (const reference of facts.slice(1)) assert.equal(await media.resolve({ ...scope, reference }), null);
+  assert.equal(await media.resolve({ ...scope, agentId: 'worker', reference: facts[0] }), null);
+  await workspace.close();
+});
+
 test('reply media supports protected byte-range GET and HEAD requests', async t => {
   const directory = await temporaryDirectory(t);
   const video = Buffer.from('00000014667479706d703432000000006d703432', 'hex');

@@ -2,6 +2,9 @@
 
 const markdown = (() => {
   const inlinePattern = /\\(?<escaped>[\\`*_~[\]()])|(?<ticks>`+)(?<code>[^\n]+?)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]*)\](?<linkOpen>\\?\()(?:\\?<(?<angle>[^>\n]+?)(?<angleEnd>\\?)>|(?<target>[^)\n]+?))(?<linkEnd>\\?)\)|(?<emphasis>\*\*|__|~~|\*|_)(?=\S)(?<emphasized>[^\n]+?)\k<emphasis>| {2}\n/g;
+  const portableFileExtensions = new Set(('.exe .msi .msix .appx .dmg .pkg .deb .rpm .apk .zip .7z .rar .tar .gz ' +
+    '.blend .fbx .glb .gltf .obj .stl .usd .usda .usdc .usdz .step .stp .ipt .rbxl .rbxm ' +
+    '.pdf .docx .xlsx .pptx .odt .ods .csv .md .txt .wav .mp3 .flac .ogg .bmp .tif .tiff .svg').split(' '));
 
   function linkReference(groups) {
     const reference = (groups.angle ?? groups.target).trim();
@@ -84,12 +87,12 @@ const markdown = (() => {
   const quote = /^ {0,3}> ?(.*)$/;
   const divider = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 
-  function hasReference(source, reference) {
+  function visitReferences(source, visit) {
     if (typeof source !== 'string') return false;
     function inLine(line, depth = 0) {
       if (depth >= 5) return false;
       for (const { groups } of line.matchAll(inlinePattern)) {
-        if (groups.label !== undefined && linkReference(groups) === reference) return true;
+        if (groups.label !== undefined && visit(linkReference(groups))) return true;
         if (groups.emphasized && inLine(groups.emphasized, depth + 1)) return true;
       }
       return false;
@@ -106,6 +109,10 @@ const markdown = (() => {
       else if (inLine(line)) return true;
     }
     return false;
+  }
+
+  function hasReference(source, reference) {
+    return visitReferences(source, value => value === reference);
   }
 
   function rowCells(line) {
@@ -209,7 +216,7 @@ const markdown = (() => {
     return root;
   }
 
-  return { render, hasReference };
+  return { render, hasReference, visitReferences, localLink, portableFileExtensions };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = markdown;

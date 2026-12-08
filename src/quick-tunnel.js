@@ -6,6 +6,7 @@ const { createReadStream } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
+const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
 
 const exec = promisify(execFile);
@@ -29,6 +30,28 @@ const macAssets = {
   }
 };
 const publicUrl = /(?:^|[\s|])(https:\/\/[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.trycloudflare\.com)(?=$|[\s|])/i;
+const STARTUP_TIMEOUT = 45000;
+const PROVISIONING_RETRY_DELAYS = [500, 1000, 2000];
+
+// The desktop can display these messages without exposing raw relay output.
+class QuickTunnelError extends Error {
+  constructor(message, { cause, transient = false } = {}) {
+    super(message, { cause });
+    this.transient = transient;
+  }
+}
+
+function provisioningError(line) {
+  const status = Number(/quick tunnel provisioning failed with status (\d{3})\b/i.exec(line)?.[1]);
+  if (status === 429) return new QuickTunnelError('Cloudflare is limiting new Internet links.');
+  if (status === 408 || (status >= 500 && status <= 599)) {
+    return new QuickTunnelError('Cloudflare’s service could not create the Internet link.', { transient: true });
+  }
+  if (status) return new QuickTunnelError('Cloudflare rejected the request for an Internet link.');
+  if (!/failed to (?:request quick tunnel|read quick-tunnel response)\b/i.test(line)) return;
+  const transient = /\b(?:context deadline exceeded|Client\.Timeout exceeded|i\/o timeout|TLS handshake timeout|connection reset by peer|forcibly closed by the remote host|connection refused|temporary failure in name resolution|EOF)\b/i.test(line);
+  return new QuickTunnelError('Convoke could not reach Cloudflare to create the Internet link.', { transient });
+}
 
 async function matches(file, expected, signal) {
   try {
@@ -46,7 +69,7 @@ async function ensureCloudflared(cacheDir, signal) {
   // Cloudflare publishes an x64 Windows executable, which Windows 11 on Arm can emulate.
   const asset = windows && ['x64', 'arm64'].includes(process.arch) ? windowsAsset :
     process.platform === 'darwin' ? macAssets[process.arch] : null;
-  if (!asset) throw new Error('Internet rooms require 64-bit Windows or macOS.');
+  if (!asset) throw new QuickTunnelError('Internet rooms require 64-bit Windows or macOS.');
   const installed = path.resolve(cacheDir, release, asset.filename.replace(/\.(exe|tgz)$/, ''));
   const name = windows ? 'cloudflared.exe' : 'cloudflared';
   const executable = path.join(installed, name);
@@ -61,16 +84,16 @@ async function ensureCloudflared(cacheDir, signal) {
       '--max-filesize', '64000000', '--output', download, releases + release + '/' + asset.filename];
     await exec(curl, args, { windowsHide: true, timeout: 65000, signal }).catch(error => {
       signal?.throwIfAborted();
-      throw new Error('Convoke could not download the Cloudflare internet relay from GitHub.', { cause: error });
+      throw new QuickTunnelError('Convoke could not download the Cloudflare internet relay from GitHub.', { cause: error });
     });
     let stagedExecutable = download;
     if (asset.archiveHash) {
-      if (!await matches(download, asset.archiveHash, signal)) throw new Error('The Cloudflare relay archive failed its SHA-256 check.');
+      if (!await matches(download, asset.archiveHash, signal)) throw new QuickTunnelError('The Cloudflare relay archive failed its SHA-256 check.');
       await exec('/usr/bin/tar', ['-xzf', download, '-C', staging, name], { timeout: 15000, signal });
       stagedExecutable = path.join(staging, name);
       await fs.chmod(stagedExecutable, 0o700);
     }
-    if (!await matches(stagedExecutable, asset.executableHash, signal)) throw new Error('The Cloudflare relay executable failed its SHA-256 check.');
+    if (!await matches(stagedExecutable, asset.executableHash, signal)) throw new QuickTunnelError('The Cloudflare relay executable failed its SHA-256 check.');
     signal?.throwIfAborted();
     try { await fs.rename(stagedExecutable, executable); }
     catch (error) {
@@ -89,13 +112,7 @@ function closedWithin(closed, millis) {
   return Promise.race([closed, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function startQuickTunnel(origin, { cacheDir, signal, onExit }) {
-  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/?$/.exec(origin)?.[1];
-  if (!port || Number(port) > 65535) throw new Error('An internet room needs a loopback-only relay adapter.');
-  signal?.throwIfAborted();
-  const executable = await ensureCloudflared(cacheDir, signal);
-  signal?.throwIfAborted();
-
+async function startTunnelProcess(executable, port, { signal, onExit, timeout, launch }) {
   const cwd = path.dirname(executable);
   const env = { HOME: cwd, USERPROFILE: cwd };
   for (const name of ['SystemRoot', 'SystemDrive', 'TEMP', 'TMP', 'TMPDIR']) {
@@ -103,10 +120,15 @@ async function startQuickTunnel(origin, { cacheDir, signal, onExit }) {
   }
   // An empty explicit config skips Cloudflare's config discovery. Only this adapter
   // is exposed. The metrics endpoint stays on a separate, OS-assigned loopback port.
-  const child = spawn(executable, ['tunnel', '--config=', '--no-autoupdate', '--no-prechecks',
-    '--metrics', '127.0.0.1:0', '--grace-period', '1s', '--url', `http://127.0.0.1:${port}`], {
-    cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
-  });
+  let child;
+  try {
+    child = launch(executable, ['tunnel', '--config=', '--no-autoupdate', '--no-prechecks',
+      '--metrics', '127.0.0.1:0', '--grace-period', '1s', '--url', `http://127.0.0.1:${port}`], {
+      cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch (cause) {
+    throw new QuickTunnelError('Convoke could not start the Cloudflare internet relay.', { cause });
+  }
   const closed = new Promise(resolve => child.once('close', () => resolve(true)));
   let closePromise;
   let ready = false;
@@ -124,14 +146,17 @@ async function startQuickTunnel(origin, { cacheDir, signal, onExit }) {
   const lines = [child.stdout, child.stderr].map(input => createInterface({ input, crlfDelay: Infinity }));
   let timer;
   let abort;
+  let stopped;
   try {
     const url = await new Promise((resolve, reject) => {
       let assignedUrl;
       let registered = false;
+      let reportedError;
       const onLine = line => {
         assignedUrl ||= publicUrl.exec(line)?.[1]?.toLowerCase();
         registered ||= line.includes('Registered tunnel connection');
         if (assignedUrl && registered) resolve(assignedUrl);
+        else if (!assignedUrl) reportedError ||= provisioningError(line);
       };
       for (const reader of lines) reader.on('line', onLine);
       abort = () => {
@@ -139,19 +164,25 @@ async function startQuickTunnel(origin, { cacheDir, signal, onExit }) {
         else reject(signal.reason);
       };
       signal?.addEventListener('abort', abort, { once: true });
-      timer = setTimeout(() => reject(new Error('Cloudflare did not connect the internet room in time.')), 45000);
-      child.once('error', error => {
-        reject(new Error('Convoke could not start the Cloudflare internet relay.', { cause: error }));
+      timer = setTimeout(() => reject(new QuickTunnelError(assignedUrl
+        ? 'The Cloudflare relay did not establish a connection in time.'
+        : 'Cloudflare did not provide an Internet link in time.')), timeout);
+      child.once('error', cause => {
+        reject(new QuickTunnelError('Convoke could not start the Cloudflare internet relay.', { cause }));
       });
       child.once('close', (code, killedBy) => {
         signal?.removeEventListener('abort', abort);
         if (closePromise) return;
-        const error = new Error(`The Cloudflare internet relay stopped (${killedBy ?? code ?? 'exited'}).`);
+        const error = new QuickTunnelError(`The Cloudflare internet relay stopped (${killedBy ?? code ?? 'exited'}).`);
         if (ready) onExit?.(error);
-        else reject(error);
+        else {
+          stopped = (!assignedUrl && code > 0 && reportedError) || error;
+          reject(stopped);
+        }
       });
     });
     signal?.throwIfAborted();
+    if (stopped) throw stopped;
     ready = true;
     return { url, close };
   } catch (error) {
@@ -166,4 +197,38 @@ async function startQuickTunnel(origin, { cacheDir, signal, onExit }) {
   }
 }
 
-module.exports = { startQuickTunnel };
+async function startQuickTunnel(origin, { cacheDir, signal, onExit, retryProvisioning = false }, {
+  prepare = ensureCloudflared, launch = spawn, wait = delay
+} = {}) {
+  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/?$/.exec(origin)?.[1];
+  if (!port || Number(port) > 65535) throw new Error('An internet room needs a loopback-only relay adapter.');
+  signal?.throwIfAborted();
+  let executable;
+  try {
+    executable = await prepare(cacheDir, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof QuickTunnelError) throw error;
+    throw new QuickTunnelError('Convoke could not prepare the Cloudflare internet relay.', { cause: error });
+  }
+
+  const deadline = performance.now() + STARTUP_TIMEOUT;
+  let attempt = 0;
+  while (true) {
+    signal?.throwIfAborted();
+    try {
+      return await startTunnelProcess(executable, port, {
+        signal, onExit, launch, timeout: Math.ceil(deadline - performance.now())
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      const retryDelay = PROVISIONING_RETRY_DELAYS[attempt++];
+      if (!retryProvisioning || !(error instanceof QuickTunnelError && error.transient) ||
+          retryDelay === undefined || performance.now() + retryDelay >= deadline) throw error;
+      await wait(retryDelay, undefined, { signal });
+      if (performance.now() >= deadline) throw error;
+    }
+  }
+}
+
+module.exports = { startQuickTunnel, QuickTunnelError };
