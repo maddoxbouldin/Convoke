@@ -1796,6 +1796,7 @@ test('streaming checkpoints flush in the background and cannot overwrite a later
   assert.equal(store.load().activeConversationId, 'before');
   store.saveCheckpoint({ ...state, activeConversationId: 'queued partial' });
   store.save({ ...state, activeConversationId: 'committed' });
+  assert.equal(write.mock.calls[0].arguments[2].signal.aborted, true);
   blocked.release();
   await checkpoint;
   assert.equal(store.load().activeConversationId, 'committed');
@@ -1804,6 +1805,46 @@ test('streaming checkpoints flush in the background and cannot overwrite a later
 
   await store.saveCheckpoint({ ...state, activeConversationId: 'latest partial' });
   assert.equal(store.load().activeConversationId, 'latest partial');
+});
+
+test('a failed synchronous save leaves its in-flight checkpoint intact', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const entered = gate();
+  const blocked = gate();
+  const writeFile = fs.promises.writeFile;
+  const write = t.mock.method(fs.promises, 'writeFile', async (...args) => {
+    entered.release();
+    await blocked.promise;
+    return writeFile(...args);
+  });
+  const state = store.load();
+  const checkpoint = store.saveCheckpoint({ ...state, activeConversationId: 'partial' });
+  await entered.promise;
+  const renameSync = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (source, destination) => {
+    if (source.endsWith('.pending')) throw new Error('Destination unavailable');
+    return renameSync(source, destination);
+  });
+  try {
+    assert.throws(() => store.save({ ...state, activeConversationId: 'failed' }), /Destination unavailable/);
+    assert.equal(write.mock.calls[0].arguments[2].signal.aborted, false);
+  } finally {
+    blocked.release();
+    await checkpoint;
+  }
+  assert.equal(store.load().activeConversationId, 'partial');
+});
+
+test('streaming checkpoints preserve characters that cross UTF-8 encoding boundaries', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const conversation = { text: '' };
+  const state = { ...store.load(), conversations: [conversation] };
+  const prefix = JSON.stringify(state).indexOf('"text":""') + '"text":"'.length;
+  conversation.text = 'x'.repeat(512 * 1024 - 1 - prefix) + '\u{1f400}終わり';
+  await store.saveCheckpoint(state);
+  assert.deepEqual(store.load(), state);
 });
 
 test('overlapping slow provider refreshes share work and publish only changed state', async t => {
@@ -2189,14 +2230,22 @@ test('agent browser navigation waits for exact URL approval, and cancellation or
   const interrupted = path.join(root, 'interrupted');
   const url = 'https://example.com/guide';
   const opened = [];
+  const pendingSaved = gate();
+  const store = createSessionStore(dataDir);
   const { workspace, until, finished } = await open(dataDir,
-    () => ({ text: '[[CONVOKE_OPEN_BROWSER]] ' + url + '\nHere is the guide.' }), payload => opened.push(payload.url));
+    () => ({ text: '[[CONVOKE_OPEN_BROWSER]] ' + url + '\nHere is the guide.' }), payload => opened.push(payload.url), catalog, {
+      store: { ...store, async saveCheckpoint(state) {
+        await store.saveCheckpoint(state);
+        pendingSaved.release();
+      } },
+    });
   const id = workspace.createConversation().activeConversationId;
   workspace.sendMessage({ id, text: 'Open the guide', autoDelegate: false });
   await until(state => state.pendingApprovals.length);
   const [entry] = workspace.getState().pendingApprovals;
   assert.equal(entry.details, url);
   assert.deepEqual(opened, []);
+  await pendingSaved.promise;
   fs.mkdirSync(interrupted);
   fs.copyFileSync(path.join(dataDir, 'sessions.json'), path.join(interrupted, 'sessions.json'));
   workspace.cancelRun({ id, runId: entry.runId });
@@ -3027,6 +3076,51 @@ test('parallel workers and their results reach an active chat through stream upd
     complete.release();
     await workspace.close();
   }
+});
+
+test('automatic tool approvals stream their audit entries without synchronously saving chat history', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const start = gate(), approvalsRecorded = gate(), finish = gate();
+  let commits = 0;
+  const { workspace } = await open(dataDir, async input => {
+    await start.promise;
+    for (let index = 0; index < 6; index++) {
+      const details = 'Read example ' + index;
+      assert.equal(await input.approveAction({ kind: 'command', title: 'Read a file', details, cwd: input.cwd }), true);
+    }
+    approvalsRecorded.release();
+    await finish.promise;
+    return { text: 'Reviewed the files.' };
+  }, undefined, catalog, {
+    store: { ...store, save(state) { commits++; store.save(state); } },
+    publishConversationUpdates() {},
+    publishProviderState() {},
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const id = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id, text: 'Review the example files.', lead, autoDelegate: false });
+    workspace.selectConversation({ id: null }, { compact: true });
+    const base = structuredClone(workspace.getState().conversations);
+    const commitsBeforeTools = commits;
+    start.release();
+    await approvalsRecorded.promise;
+    const update = workspace.selectConversation({ id }, { compact: true });
+    const conversations = streamUpdates.apply(base, update.streamUpdates);
+    assert.equal(commits, commitsBeforeTools);
+    assert.deepEqual(update.conversations, []);
+    assert.deepEqual(update.pendingApprovals, []);
+    assert.deepEqual(conversations, workspace.getState().conversations);
+    const run = conversations[0].runs[0];
+    assert.equal(run.approvals.length, 6);
+    assert.ok(run.approvals.every(approval => approval.status === 'approved' && approval.decidedBy === 'policy'));
+    assert.equal(run.agents.find(agent => agent.id === 'lead').events.filter(event => event.type === 'action_approval').length, 6);
+  } finally {
+    finish.release();
+    await workspace.close();
+  }
+  assert.equal(store.load().conversations[0].runs[0].approvals.length, 6);
 });
 
 test('switching chats publishes selection and read markers without serializing the workspace', async t => {

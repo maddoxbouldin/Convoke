@@ -2,6 +2,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const FILE_VERSION = 1;
+const CHECKPOINT_CHUNK_LENGTH = 512 * 1024;
+
+function* checkpointChunks(json) {
+  let start = 0;
+  while (start < json.length) {
+    let end = Math.min(start + CHECKPOINT_CHUNK_LENGTH, json.length);
+    // Each chunk is encoded as UTF-8 independently, so keep surrogate pairs together.
+    const last = json.charCodeAt(end - 1);
+    if (end < json.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
+    yield json.slice(start, end);
+    start = end;
+  }
+}
 
 function parseSessionState(contents, stateFile) {
   let state;
@@ -22,6 +35,7 @@ function createSessionStore(dataDir) {
   let commitRevision = 0;
   let queuedCheckpoint;
   let checkpointWrite;
+  let checkpointAbort;
   fs.mkdirSync(dataDir, { recursive: true });
 
   function emptyState() {
@@ -52,6 +66,7 @@ function createSessionStore(dataDir) {
     fs.renameSync(pendingFile, stateFile);
     commitRevision += 1;
     queuedCheckpoint = undefined;
+    checkpointAbort?.abort();
   }
 
   async function writeCheckpoints() {
@@ -60,8 +75,16 @@ function createSessionStore(dataDir) {
         const state = queuedCheckpoint;
         queuedCheckpoint = undefined;
         const startedAt = commitRevision;
-        await fs.promises.writeFile(checkpointFile, JSON.stringify(state), { encoding: 'utf8', flush: true });
-        // A committed edit or final turn must win over a checkpoint still flushing to disk.
+        checkpointAbort = new AbortController();
+        const { signal } = checkpointAbort;
+        try {
+          // Preserve the snapshot across writes and avoid a synchronous UTF-8 conversion of the entire library.
+          const json = JSON.stringify(state);
+          await fs.promises.writeFile(checkpointFile, checkpointChunks(json), { encoding: 'utf8', flush: true, signal });
+        } catch (error) {
+          if (!signal.aborted || error.name !== 'AbortError') throw error;
+        }
+        // Keep the revision check and promotion together so a synchronous save cannot slip between them.
         if (startedAt === commitRevision) fs.renameSync(checkpointFile, stateFile);
         else await fs.promises.rm(checkpointFile, { force: true });
       }
@@ -69,6 +92,7 @@ function createSessionStore(dataDir) {
       await fs.promises.rm(checkpointFile, { force: true }).catch(() => {});
       throw error;
     } finally {
+      checkpointAbort = undefined;
       checkpointWrite = undefined;
       queuedCheckpoint = undefined;
     }

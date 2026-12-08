@@ -38,8 +38,15 @@
         if (index < 0) agents.push(changed);
         else agents[index] = changed;
       }
+      let approvals;
+      if (update.approvals?.length) {
+        const byId = new Map((run.approvals ?? []).map(approval => [approval.id, approval]));
+        for (const approval of update.approvals) byId.set(approval.id, approval);
+        approvals = [...byId.values()];
+      }
       const runs = lane.runs.slice();
       runs[runIndex] = { ...run, events, agents,
+        ...(approvals && { approvals }),
         ...(update.archiveRoots !== undefined && { archiveRoots: update.archiveRoots }),
         ...(update.usage !== undefined && { usage: update.usage }) };
       const changedLane = { ...lane, runs };

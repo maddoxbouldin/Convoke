@@ -83,7 +83,7 @@ function createActionApprovals({ change, dataDir, reportError = console.error })
       at: new Date().toISOString(), status, text: [entry.title, reason].filter(Boolean).join(' · ') };
     run.events.push(event);
     run.agents.find(agent => agent.id === entry.agentId)?.events.push(event);
-    change(entry.conversationId);
+    change(entry.conversationId, run, event, entry);
   }
 
   function immediateApproval(action, { accessMode, reviewCommands }) {

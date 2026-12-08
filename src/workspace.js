@@ -162,7 +162,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   const pendingNativeForks = new Set();
   const startedText = new WeakMap();
   const versionSummaries = new WeakMap();
-  const approvals = createActionApprovals({ change: id => change(conversationFor(id)), dataDir, reportError });
+  const approvals = createActionApprovals({ change: recordApproval, dataDir, reportError });
 
   function getProviderState() {
     return { providers: descriptions, providerRevision, providerUsage, providerStateRevision, providerDiscoveryPending };
@@ -224,6 +224,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         streamUpdates.push({ id: pending.conversation.id, laneId: pending.laneId, runId: run.id,
           eventsFrom: pending.eventsFrom, events: run.events.slice(pending.eventsFrom),
           ...(pending.providerCall && { archiveRoots: run.archiveRoots, usage: run.usage }),
+          ...(pending.approvals && { approvals: [...pending.approvals.values()] }),
           agents: [...pending.agents].map(([agent, from]) => {
             const { events, ...fields } = agent;
             return { id: agent.id, eventsFrom: from.eventsFrom, events: events.slice(from.eventsFrom),
@@ -1446,9 +1447,21 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return absolutePath ? replyMediaRepository(cwd) : cwd;
   }
 
-  function resolveActionApproval(payload) {
+  function resolveActionApproval(payload, { returnState = true } = {}) {
     approvals.decide(payload);
-    return getState();
+    if (returnState) return getState();
+  }
+
+  function recordApproval(id, run, event, approval) {
+    const conversation = conversationFor(id);
+    const lane = conversation.runs.includes(run) ? conversation
+      : conversation.agentChats?.find(chat => chat.runs.includes(run));
+    const agent = run.agents.find(item => item.id === event.agentId);
+    // Tool actions can occur several times a second. Keep their audit history in
+    // the normal checkpoint queue instead of flushing all chats for every decision.
+    checkpoint();
+    announceRecordedEvent(conversation, lane, run, agent, { type: 'agent_event', event, approval },
+      false, undefined, approval.decidedBy === 'user');
   }
 
   function recordCodexWorker(conversation, run, worker, model) {
@@ -1483,6 +1496,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       pendingStreams.set(run, pending);
     }
     if (event.event?.type === 'provider_call_started' || event.event?.type === 'provider_call_finished') pending.providerCall = true;
+    if (event.approval) (pending.approvals ??= new Map()).set(event.approval.id, event.approval);
     // record() only appends events or extends the last one. Both lists share the event.
     if (agent && (!merged || agent.events.at(-1) === run.events.at(-1))) {
       let from = pending.agents.get(agent);

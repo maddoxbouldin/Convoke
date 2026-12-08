@@ -306,6 +306,7 @@ function registerIpc() {
   ];
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
   actions.selectConversation = payload => workspace.selectConversation(payload, { compact: true });
+  actions.resolveActionApproval = payload => workspace.resolveActionApproval(payload, { returnState: false });
   for (const [suffix, method] of Object.entries({ State: 'state', Addresses: 'addresses', Host: 'host', Join: 'join',
     Leave: 'leave', Send: 'send', Contribute: 'contribute', RequestWorker: 'requestWorker' })) {
     actions['liveRoom' + suffix] = payload => liveRoom[method](payload);
