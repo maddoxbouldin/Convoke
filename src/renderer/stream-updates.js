@@ -1,0 +1,58 @@
+'use strict';
+
+(() => {
+  function eventTail(previous, from, events) {
+    // A stream batch can append new events or extend the previous final event.
+    if (!Array.isArray(previous) || !Array.isArray(events) || !events.length ||
+        !Number.isSafeInteger(from) || from < 0 || from > previous.length || from < previous.length - 1) return null;
+    return previous.slice(0, from).concat(events);
+  }
+
+  function apply(conversations, updates) {
+    if (!updates?.length) return conversations;
+    const next = conversations.slice();
+    for (const update of updates) {
+      const chatIndex = next.findIndex(chat => chat.id === update.id);
+      const chat = next[chatIndex];
+      if (!chat) return null;
+      const laneIndex = update.laneId === null ? -1 : chat.agentChats?.findIndex(lane => lane.id === update.laneId);
+      const lane = update.laneId === null ? chat : chat.agentChats?.[laneIndex];
+      const runIndex = lane?.runs.findIndex(run => run.id === update.runId);
+      const run = lane?.runs[runIndex];
+      if (!run) return null;
+      const events = eventTail(run.events, update.eventsFrom, update.events);
+      if (!events) return null;
+      const agents = run.agents.slice();
+      for (const patch of update.agents) {
+        const index = agents.findIndex(agent => agent.id === patch.id);
+        const agent = agents[index];
+        if ((!agent && !patch.fields) || (patch.fields && patch.fields.id !== patch.id)) return null;
+        const agentEvents = eventTail(agent?.events ?? [], patch.eventsFrom, patch.events);
+        if (!agentEvents) return null;
+        const changed = { ...agent, ...patch.fields, events: agentEvents };
+        if (patch.textFrom !== undefined) {
+          const previous = agent.text ?? '';
+          if (previous.length !== patch.textFrom || typeof patch.text !== 'string') return null;
+          changed.text = previous + patch.text;
+        }
+        if (index < 0) agents.push(changed);
+        else agents[index] = changed;
+      }
+      const runs = lane.runs.slice();
+      runs[runIndex] = { ...run, events, agents,
+        ...(update.archiveRoots !== undefined && { archiveRoots: update.archiveRoots }),
+        ...(update.usage !== undefined && { usage: update.usage }) };
+      const changedLane = { ...lane, runs };
+      if (update.laneId === null) next[chatIndex] = changedLane;
+      else {
+        const agentChats = chat.agentChats.slice();
+        agentChats[laneIndex] = changedLane;
+        next[chatIndex] = { ...chat, agentChats };
+      }
+    }
+    return next;
+  }
+
+  if (typeof module === 'object' && module.exports) module.exports = { apply };
+  else window.convokeStreamUpdates = { apply };
+})();

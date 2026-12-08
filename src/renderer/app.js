@@ -400,9 +400,16 @@ function acceptConversationUpdates(update) {
     loadWorkspaceState(update.revision);
     return;
   }
+  const renderedChats = update.streamUpdates?.length
+    ? state.revision === update.baseRevision && window.convokeStreamUpdates.apply(state.conversations, update.streamUpdates)
+    : state.conversations;
+  if (!renderedChats) {
+    loadWorkspaceState(update.revision);
+    return;
+  }
   const changed = new Map(update.conversations.map(chat => [chat.id, chat]));
   const reads = new Map((update.reads ?? []).map(chat => [chat.id, chat.readAt]));
-  const conversations = state.conversations.map(chat => {
+  const conversations = renderedChats.map(chat => {
     const next = changed.get(chat.id) ?? chat;
     changed.delete(chat.id);
     if (reads.has(chat.id)) {
@@ -1983,10 +1990,16 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   const rows = new Map();
   const modelAppearances = new Map();
   let changed = !sameChat;
-  function addRow(key, data, draw, messageId, runId) {
+  function addRow(key, data, draw, messageId, runId, inputs) {
     definitions.push({ key, messageId, runId, create(previous) {
+      if (inputs && previous?.inputs?.length === inputs.length &&
+          inputs.every((value, index) => value === previous.inputs[index])) return previous;
       const signature = JSON.stringify(typeof data === 'function' ? data() : data);
-      return previous?.signature === signature ? previous : { signature, node: draw() };
+      if (previous?.signature === signature) {
+        previous.inputs = inputs;
+        return previous;
+      }
+      return { inputs, signature, node: draw() };
     } });
   }
   function describeModel(selection) {
@@ -2006,13 +2019,16 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
     const appearance = describeModel(lead ?? run?.model ?? message?.participant);
     const steers = steersByRun.get(run?.id) ?? [];
     const canContinueUsageLimitedTurn = Boolean(run?.usageLimit && run.id === lastRunId && !run.inherited && !chat?.archived);
+    const inputs = [message, run, needsInput, canContinueUsageLimitedTurn, appearance.icon, appearance.name,
+      appearance.model, appearance.reasoning, ...steers];
     let liveStatus;
     addRow(key, () => {
       liveStatus = window.convokeResponseStatus.label(run, lead?.id);
       return [assistantRowData(message, run, needsInput, lead, liveStatus, steers), appearance.icon, message?.participant?.name || appearance.name,
         appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn];
     },
-      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn), message?.id, run?.id);
+      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn),
+      message?.id, run?.id, inputs);
   }
 
   const runs = chat?.runs ?? [];
@@ -2045,7 +2061,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
         makeChatLink,
         onEdit: text => mutate('editMessage', { id: chatId, messageId: message.id, text }),
         onSelectVersion: version => mutate('selectMessageVersion', { id: chatId, messageId: message.id, version }),
-      }), message.id);
+      }), message.id, undefined, [message]);
       if (run && !hasAssistant.has(run.id) && lastUserByRun.get(run.id) === message) {
         const pending = { text: leadAgent(run)?.text };
         addAssistant('pending/' + run.id, pending, run, false);

@@ -33,7 +33,6 @@
 .app > .main { grid-area: 1 / 2; }
 .chat-header { flex: none; background: var(--sidebar-surface); }
 .chat-header > .breadcrumbs { min-height: 34px; padding: 4px 12px 0; }
-.chat-header > .chat-tabs { background: transparent; }
 #agent-tabs { min-height: var(--workspace-tabs-height); }
 .app .sidebar, .app.sidebar-collapsed .sidebar { display: flex; width: var(--sidebar-width); }
 .app .sidebar {

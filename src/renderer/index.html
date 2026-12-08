@@ -211,7 +211,13 @@
         <div class="chat-deck" id="chat-deck" data-pane-count="1">
           <header class="chat-header">
             <div class="breadcrumbs" id="breadcrumbs"><span class="current-title">New chat</span></div>
-            <div class="chat-tabs" id="agent-tabs" role="tablist" aria-label="Agent conversations" aria-multiselectable="true"></div>
+            <div class="chat-tab-bar">
+              <div class="chat-tabs" id="agent-tabs" role="tablist" aria-label="Agent conversations" aria-multiselectable="true"></div>
+              <button class="tool-button agent-turn-workers" id="agent-turn-workers" type="button" popovertarget="agent-turn-workers-menu" title="Sub-agents from the latest delegated turn" hidden>
+                <svg aria-hidden="true"><use href="#i-agents"></use></svg><span></span><svg class="caret" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+              </button>
+              <div class="popover agent-turn-workers-menu" id="agent-turn-workers-menu" popover role="group" aria-label="Sub-agents from the latest delegated turn"></div>
+            </div>
           </header>
           <section id="action-approval-tray" class="action-approval-tray" aria-label="Action approvals" hidden></section>
           <div class="chat-pane-area">
@@ -399,6 +405,7 @@
   <script src="./settings-fonts.js" defer></script>
   <script src="./settings.js" defer></script>
   <script src="./streaming-text.js" defer></script>
+  <script src="./stream-updates.js" defer></script>
   <script src="./response-activity.js" defer></script>
   <script src="./checklist.js" defer></script>
   <script src="./conversation-work.js" defer></script>

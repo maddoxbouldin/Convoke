@@ -173,4 +173,4 @@ button.attachment-selection-badge:hover, button.attachment-selection-badge[aria-
 .attachment-selection-heading { color: var(--dim); font-size: 11px; font-weight: 600; }
 .attachment-selection-text { margin: 3px 0 0; font: inherit; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .user-bubble .attachment-strip { margin-bottom: 4px; }
-.user-message-line .attachment-strip { overscroll-behavior: contain; }
+.user-message-line .attachment-strip { overscroll-behavior-x: contain; }

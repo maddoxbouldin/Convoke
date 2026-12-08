@@ -907,6 +907,45 @@ test('linked Codex transcript versions follow appends and archive moves while re
   assert.equal(await importer.linked('codex', link, { after: moved.version }), null);
 });
 
+test('background Codex imports notice new and moved rollouts on the next pass', async t => {
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const link = { id: uuid(440) };
+  const other = { id: uuid(441) };
+  const basename = `rollout-${link.id}.jsonl`;
+  const homeSessions = path.join(home, 'sessions');
+  const originalFile = write(path.join(homeSessions, basename), [
+    codexMeta(link.id), codexItem('user', 'Linked question'), codexItem('assistant', 'Initial answer'),
+  ]);
+  const importer = createProviderImport(options);
+  const read = (link, directoryCache, after) => importer.linked('codex', link, { directoryCache, after, background: true });
+  try {
+    const firstPass = new Map();
+    const [original, missing] = await Promise.all([read(link, firstPass), read(other, firstPass)]);
+    assert.deepEqual(original, await importer.linked('codex', link));
+    assert.equal(missing, null);
+
+    const otherPath = write(path.join(homeSessions, `rollout-${other.id}.jsonl`), [
+      codexMeta(other.id), codexItem('user', 'Another question'), codexItem('assistant', 'Another answer'),
+    ]);
+    assert.equal(await read(other, firstPass), null, 'the current pass keeps a consistent directory index');
+    const secondPass = new Map();
+    assert.deepEqual(await read(link, secondPass, original.version), { unchanged: true, version: original.version });
+    assert.equal((await read(other, secondPass)).file, fs.realpathSync(otherPath));
+
+    const archive = path.join(home, 'archived_sessions', basename);
+    fs.mkdirSync(path.dirname(archive));
+    fs.renameSync(originalFile, archive);
+    fs.appendFileSync(archive, '\n' + JSON.stringify(codexItem('assistant', 'Appended answer', { phase: 'final_answer' })));
+    const moved = await read(link, new Map(), original.version);
+    assert.equal(moved.file, fs.realpathSync(archive));
+    assert.notEqual(moved.version, original.version);
+    assert.equal(moved.messages.at(-1).text, 'Appended answer');
+  } finally {
+    await importer.closeBackground();
+  }
+});
+
 test('linked Codex follows the active paginated rollout chain and its byte cutoffs across archive and live files', async t => {
   const { DatabaseSync } = require('node:sqlite');
   const { zstdCompressSync } = require('node:zlib');

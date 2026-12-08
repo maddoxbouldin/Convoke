@@ -7,6 +7,7 @@
   const pauseLength = .18 * rate;
   const overlapLength = .65 * rate;
   const recordingLimit = 300 * rate;
+  const silentPeak = 8;
   const labels = {
     idle: 'Start dictation',
     requesting: 'Starting microphone…',
@@ -97,6 +98,12 @@
     let quiet = 0;
     function emit(forced) {
       if (frames <= overlap) return;
+      // Replayed context cannot make an otherwise silent remainder worth transcribing.
+      if (overlap && !pending.slice(1).some(samples => samples.some(sample => Math.abs(sample) > silentPeak))) {
+        pending = [];
+        frames = overlap = quiet = 0;
+        return;
+      }
       const chunk = new Int16Array(frames);
       let offset = 0;
       for (const samples of pending) {
@@ -126,16 +133,32 @@
     next = next.trim();
     if (!previous || !next) return previous || next;
     if (!overlapped) return previous + ' ' + next;
-    const previousWords = previous.split(/\s+/);
-    const nextWords = next.split(/\s+/);
-    const comparable = word => word.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-    for (let size = Math.min(previousWords.length, nextWords.length, 5); size > 0; size--) {
+    const words = text => [...text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)];
+    const previousWords = words(previous);
+    const nextWords = words(next);
+    const comparable = word => word[0].toLowerCase().replace(/['’]/g, '');
+    const clippedStart = nextWords.length >= 5 && nextWords[0].index === 0 &&
+      /^\s+$/.test(next.slice(nextWords[0][0].length, nextWords[1].index));
+    for (let size = Math.min(previousWords.length, nextWords.length, 8); size > 0; size--) {
       const start = previousWords.length - size;
-      if (!nextWords.slice(0, size).every((word, i) => comparable(word) && comparable(word) === comparable(previousWords[start + i]))) continue;
-      const left = previousWords.at(-1);
-      const right = nextWords[size - 1];
-      if (/[.,:;?!]$/.test(right) && !/[.,:;?!]$/.test(left)) previousWords[previousWords.length - 1] = left + right.at(-1);
-      return [...previousWords, ...nextWords.slice(size)].join(' ');
+      const matches = offset => nextWords.length >= offset + size &&
+        nextWords.slice(offset, offset + size).every((word, i) => comparable(word) === comparable(previousWords[start + i]));
+      const preceding = previousWords[start - 1];
+      const compound = preceding && /^[-‐‑]$/.test(previous.slice(preceding.index + preceding[0].length, previousWords[start].index));
+      // A forced cut can mangle the start of a compound such as “sub-agents”.
+      // Require the rest of the echoed phrase to match before discarding it.
+      const skip = matches(0) ? 0 : clippedStart && compound && size >= 4 && matches(1) ? 1 : -1;
+      if (skip < 0) continue;
+      const last = nextWords[skip + size - 1];
+      const remainder = next.slice(last.index + last[0].length);
+      const punctuation = remainder.match(/^[.,:;?!…)\]”"’']+/)?.[0] ?? '';
+      const continuation = remainder.slice(punctuation.length).trimStart();
+      const previousPunctuation = previous.match(/[.,:;?!…)\]”"’']+$/)?.[0] ?? '';
+      const compoundContinuation = /^[-‐‑][\p{L}\p{N}]/u.test(remainder);
+      const head = previousPunctuation === '.' && !punctuation && (compoundContinuation || /^\p{Ll}/u.test(continuation))
+        ? previous.slice(0, -1)
+        : previous;
+      return head + (previousPunctuation ? '' : punctuation) + (continuation && !compoundContinuation ? ' ' : '') + continuation;
     }
     return previous + ' ' + next;
   }
@@ -310,7 +333,9 @@
       try {
         const result = await session.transcribe({ wav, requestId });
         check(session);
-        session.text = joinTranscript(session.text, typeof result?.text === 'string' ? result.text : '', overlapped);
+        const text = typeof result?.text === 'string' ? result.text.trim() : '';
+        session.text = joinTranscript(session.text, text, overlapped && session.previousChunkRecognized);
+        session.previousChunkRecognized = Boolean(text);
       } finally { session.requestId = null; }
     });
     void session.processing.catch(error => session.interrupt(error));

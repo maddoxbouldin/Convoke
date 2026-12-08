@@ -131,6 +131,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let publishedRevision = 0;
   let publishFullState = false;
   const pendingConversations = new Set();
+  const pendingStreams = new Map();
   const pendingAddedConversations = new Set();
   const pendingChatReads = new Map();
   let discovery;
@@ -216,13 +217,31 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const baseRevision = publishedRevision;
     publishedRevision = revision;
     const full = publishFullState || !publishConversationUpdates;
+    const streamUpdates = [];
+    if (!full) {
+      for (const [run, pending] of pendingStreams) {
+        if (pendingConversations.has(pending.conversation)) continue;
+        streamUpdates.push({ id: pending.conversation.id, laneId: pending.laneId, runId: run.id,
+          eventsFrom: pending.eventsFrom, events: run.events.slice(pending.eventsFrom),
+          ...(pending.providerCall && { archiveRoots: run.archiveRoots, usage: run.usage }),
+          agents: [...pending.agents].map(([agent, from]) => {
+            const { events, ...fields } = agent;
+            return { id: agent.id, eventsFrom: from.eventsFrom, events: events.slice(from.eventsFrom),
+              ...(from.upsert ? { fields } : from.textFrom !== undefined && {
+                textFrom: from.textFrom, text: agent.text.slice(from.textFrom),
+              }) };
+          }) });
+      }
+    }
     const update = full ? getState() : { baseRevision, revision, activeConversationId: saved.activeConversationId,
       conversations: [...pendingConversations].map(conversationWithEdits), reads: [...pendingChatReads.values()],
+      ...(streamUpdates.length && { streamUpdates }),
       ...(pendingAddedConversations.size && { addedConversationIds: [...pendingAddedConversations] }),
       pendingApprovals: approvals.pending(),
       hasActiveAccessTurns: [...liveRuns.values()].some(canApplyAccess) };
     publishFullState = false;
     pendingConversations.clear();
+    pendingStreams.clear();
     pendingAddedConversations.clear();
     pendingChatReads.clear();
     if (full) publish(update);
@@ -766,7 +785,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     let source;
     if (observed || historyPending) {
       source = await providerImport.linked(link.kind || providerId, link, observed && {
-        after: observed.version, directoryCache: observed.directoryCache,
+        after: observed.version, directoryCache: observed.directoryCache, background: true,
       });
       if (source?.unchanged) return false;
       if (source) {
@@ -1451,15 +1470,40 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     announce(false, conversation);
   }
 
-  function record(conversation, run, event) {
+  function announceRecordedEvent(conversation, lane, run, agent, event, merged, textFrom, immediately) {
+    // Worker launches and status changes can arrive in the same batch as their provider calls.
+    const upsert = event.type === 'agent_upsert';
+    const streamOnly = upsert || event.type === 'text_delta' || event.type === 'agent_event';
+    if (!lane || !streamOnly || !publishConversationUpdates || publishFullState || pendingConversations.has(conversation)) {
+      return announce(immediately, conversation);
+    }
+    let pending = pendingStreams.get(run);
+    if (!pending) {
+      pending = { conversation, laneId: lane === conversation ? null : lane.id, eventsFrom: run.events.length - 1, agents: new Map() };
+      pendingStreams.set(run, pending);
+    }
+    if (event.event?.type === 'provider_call_started' || event.event?.type === 'provider_call_finished') pending.providerCall = true;
+    // record() only appends events or extends the last one. Both lists share the event.
+    if (agent && (!merged || agent.events.at(-1) === run.events.at(-1))) {
+      let from = pending.agents.get(agent);
+      if (!from) pending.agents.set(agent, from = { eventsFrom: agent.events.length - 1 });
+      if (upsert) from.upsert = true;
+      if (textFrom !== undefined && from.textFrom === undefined) from.textFrom = textFrom;
+    }
+    return publishSoon(immediately);
+  }
+
+  function record(conversation, run, event, lane) {
     if (run.status !== 'running') return;
     if (event.type === 'computer_use_turn') {
       run.computerUse = true;
+      announce(false, conversation);
       return;
     }
     const at = new Date().toISOString();
     const agentId = event.agent?.id ?? event.agentId ?? null;
     let agent = run.agents.find(item => item.id === agentId);
+    const textFrom = event.type === 'text_delta' && agent ? (agent.text ?? '').length : undefined;
     let item;
     if (event.type === 'agent_upsert') {
       if (!agent) {
@@ -1494,7 +1538,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       last.text += item.text;
       last.updatedAt = at;
       checkpoint();
-      announce(firstText, conversation);
+      announceRecordedEvent(conversation, lane, run, agent, event, true, textFrom, firstText);
       return;
     }
     if (item.type === 'provider_call_finished') {
@@ -1505,7 +1549,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     run.events.push(item);
     if (agent) agent.events.push(item);
     checkpoint();
-    announce(firstText, conversation);
+    announceRecordedEvent(conversation, lane, run, agent, event, false, textFrom, firstText);
   }
 
   async function execute(conversation, lane, run, details, controller) {
@@ -1630,6 +1674,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
               run.nativeSession.turnId = turnId;
               link.lastMessageId = details.nativeSession.userMessageId;
               checkpoint();
+              announce(false, conversation);
             }
             return;
           }
@@ -1637,7 +1682,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             const title = topicTitle(event.text);
             if (title) conversation.title = title;
           }
-          record(conversation, run, event);
+          record(conversation, run, event, lane);
         },
       }).finally(async () => {
         live.finishing = true;
@@ -1687,6 +1732,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         } else drainQueue(conversation, target);
       }
       try {
+        // The finished run and its message must travel together if a stream timer
+        // fires while the final checkpoint is being written.
+        if (pendingStreams.has(run)) pendingConversations.add(conversation);
         await flushCheckpoint();
       } catch (error) {
         if (!closing) checkpoint();
@@ -1821,6 +1869,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const steeredAt = new Date().toISOString();
     const boundary = { type: 'user_steer_pending', agentId, messageId: id, at: steeredAt };
     run.events.push(boundary);
+    announce(false, conversation);
     let delivered;
     // Claude acknowledges stream input at a tool boundary, which may follow a long command or approval.
     const waitForToolBoundary = agentId === 'lead' && run.model?.provider === 'claude' && Boolean(run.nativeSession);
@@ -1840,6 +1889,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (!delivered) {
       run.events.splice(run.events.indexOf(boundary), 1);
       if (lane.queuePaused) change(conversation);
+      else announce(false, conversation);
       return false;
     }
     lane.queuedMessages = lane.queuedMessages.filter(item => item !== entry);
@@ -2998,7 +3048,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     clearTimeout(usageContinuationTimer);
     const jobs = [...liveRuns.values()];
     for (const { controller } of jobs) controller.abort();
-    await Promise.allSettled([...jobs.map(({ job }) => job), ...pendingNativeForks]);
+    await Promise.allSettled([...jobs.map(({ job }) => job), ...pendingNativeForks, providerImport.closeBackground?.()]);
     await checkpointWrite?.catch(() => {});
     await flushCheckpoint();
   }

@@ -3,6 +3,8 @@
 window.convokeAgentTabs = (() => {
   const mainId = 'main';
   const tabList = document.getElementById('agent-tabs');
+  const workerMenuButton = document.getElementById('agent-turn-workers');
+  const workerMenu = document.getElementById('agent-turn-workers-menu');
   const showUnderline = window.convokeTabUnderline(tabList);
   const panes = document.getElementById('chat-panes');
   const deck = document.getElementById('chat-deck');
@@ -42,6 +44,7 @@ window.convokeAgentTabs = (() => {
   let mainVisible = true;
   let selectedChat;
   let selectedTab;
+  let workerMenuSignature;
 
   function make(tag, className, label) {
     const element = document.createElement(tag);
@@ -589,6 +592,51 @@ window.convokeAgentTabs = (() => {
       }
     }
     showUnderline(tabElements.get(layout.selected)?.button);
+  }
+
+  function latestTurnWorkers(conversation) {
+    const runs = conversation?.runs ?? [];
+    for (let index = runs.length - 1; index >= 0; index--) {
+      const run = runs[index];
+      const dispatched = (run.agents ?? []).filter(agent => agent.role === 'worker' &&
+        (agent.text?.trim() || agent.status === 'running' || agent.status === 'completed' ||
+          agent.events?.some(event => event.type === 'agent_assignment' || event.type === 'provider_call_started')));
+      const ids = dispatched.map(agent => agent.id);
+      for (const worker of run.nativeWorkers ?? []) ids.push('codex/' + worker.id.toLowerCase());
+      const workers = [...new Set(ids)].map(id => tabs.get(id)).filter(Boolean);
+      if (workers.length) return workers;
+    }
+    return [];
+  }
+
+  function paintWorkerMenu() {
+    const workers = latestTurnWorkers(context.conversation);
+    const signature = JSON.stringify([chatKey, workers.map(({ id, label, provider, status, serviceTier }) =>
+      [id, label, provider, status, serviceTier])]);
+    if (signature === workerMenuSignature) return;
+    workerMenuSignature = signature;
+    const focused = workerMenu.contains(document.activeElement) && document.activeElement.dataset.workerTab;
+    if (!workers.length) workerMenu.hidePopover();
+    workerMenuButton.hidden = !workers.length;
+    workerMenuButton.querySelector('span').textContent = workers.length + (workers.length === 1 ? ' sub-agent' : ' sub-agents');
+    const choices = workers.map((worker, index) => {
+      const choice = make('button', 'menu-choice');
+      choice.type = 'button';
+      choice.autofocus = index === 0;
+      choice.dataset.workerTab = worker.id;
+      choice.append(glyph(['claude', 'codex'].includes(worker.provider) ? worker.provider : 'agents'),
+        make('span', 'menu-label', worker.label || 'Sub-agent'));
+      const status = context.statusTag?.(worker.status, worker.serviceTier);
+      if (status) choice.append(status);
+      choice.addEventListener('click', () => {
+        workerMenu.hidePopover();
+        selectTab(worker.id, true);
+        tabElements.get(worker.id)?.button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      });
+      return choice;
+    });
+    workerMenu.replaceChildren(...choices);
+    if (focused) (choices.find(choice => choice.dataset.workerTab === focused) ?? choices[0])?.focus({ preventScroll: true });
   }
 
   function readDraft(input) {
@@ -1468,6 +1516,7 @@ window.convokeAgentTabs = (() => {
     const nextKey = next.conversation?.id ?? null;
     const changedChat = !layout || chatKey !== nextKey;
     if (changedChat) {
+      workerMenu.hidePopover();
       for (const record of agentPanes.values()) {
         if (record.queueEdit) cancelQueueEdit(record);
         // The dictation result may arrive after this textarea and its current selection are gone.
@@ -1497,6 +1546,7 @@ window.convokeAgentTabs = (() => {
     layout.order = [...new Set([...layout.order, ...tabs.keys()])].filter(id => tabs.has(id));
     syncLayout();
     paint();
+    paintWorkerMenu();
   }
 
   function updateCodexWorkers(id, workers) {

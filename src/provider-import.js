@@ -8,6 +8,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
 const { createZstdDecompress } = require('node:zlib');
+const { Worker } = require('node:worker_threads');
 const { digest, stripCodexContext, isCodexPluginContext } = require('./native-conversations');
 
 const sources = {
@@ -679,7 +680,67 @@ function claudeProjects(home) {
   };
 }
 
+function createBackgroundCodexImport(options) {
+  const passes = new WeakMap();
+  const requests = new Map();
+  let currentWorker;
+  let sequence = 0;
+  let passSequence = 0;
+
+  function stop(worker, error) {
+    if (worker !== currentWorker) return;
+    currentWorker = undefined;
+    for (const { reject } of requests.values()) reject(error);
+    requests.clear();
+  }
+
+  function startWorker() {
+    const worker = new Worker(require.resolve('./provider-import-worker'), { workerData: options });
+    worker.on('message', ({ requestId, result, error }) => {
+      const pending = requests.get(requestId);
+      if (worker !== currentWorker || !pending) return;
+      requests.delete(requestId);
+      if (!requests.size) worker.unref();
+      if (error) pending.reject(new Error(error));
+      else pending.resolve(result);
+    });
+    worker.once('error', error => stop(worker, error));
+    worker.once('exit', () => stop(worker, new Error('The Codex history reader stopped.')));
+    return worker;
+  }
+
+  function lookup(link, after, directoryCache) {
+    let pass = directoryCache ? passes.get(directoryCache) : undefined;
+    if (pass === undefined) {
+      pass = ++passSequence;
+      if (directoryCache) passes.set(directoryCache, pass);
+    }
+    const worker = currentWorker ??= startWorker();
+    const requestId = ++sequence;
+    worker.ref();
+    return new Promise((resolve, reject) => {
+      requests.set(requestId, { resolve, reject });
+      try { worker.postMessage({ requestId, link, after, pass }); }
+      catch (error) {
+        requests.delete(requestId);
+        if (!requests.size) worker.unref();
+        reject(error);
+      }
+    });
+  }
+
+  async function close() {
+    if (!currentWorker) return;
+    const worker = currentWorker;
+    stop(worker, new Error('The Codex history reader is closing.'));
+    await worker.terminate();
+  }
+
+  return { lookup, close };
+}
+
 function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
+  const backgroundCodex = createBackgroundCodexImport({ dataDir, cwd, homes });
   const catalog = new Map();
   const linkedFiles = new Map();
   const codexSegmentCache = new Map();
@@ -1155,7 +1216,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
       ...(source.forkHasBaseHistory && { historyBase: source.forkedFrom }) };
   }
 
-  async function linked(providerId, { id, home: reportedHome }, { after, directoryCache } = {}) {
+  async function linked(providerId, { id, home: reportedHome }, { after, directoryCache, background = false } = {}) {
     if (providerId === 'copilot-cli') {
       const { readCopilotHistory } = require('./providers/copilot-history');
       return readCopilotHistory({ id, home: reportedHome || homes[providerId] }, { openHistory, records });
@@ -1177,6 +1238,9 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     validate(providerId);
     if (typeof id !== 'string' || !nativeIdPattern.test(id)) throw new Error('Invalid linked session.');
     const nativeId = id.toLowerCase();
+    if (background && providerId === 'codex') {
+      return backgroundCodex.lookup({ id: nativeId, home: reportedHome }, after, directoryCache);
+    }
     const home = await providerHome(providerId, reportedHome);
     if (!home) return null;
     if (providerId === 'codex') return linkedCodex(home, nativeId, after, directoryCache);
@@ -1323,7 +1387,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return { ...row, messages, ...(result?.cwd && { cwd: result.cwd }) };
   }
 
-  return { list, read, original, linked, claudeWorkerSessions, codexWorkers, codexConversationTitles, codexAttachedImports,
+  return { list, read, original, linked, closeBackground: backgroundCodex.close, claudeWorkerSessions, codexWorkers, codexConversationTitles, codexAttachedImports,
     codexSideConversations, codexSideConversation };
 }
 

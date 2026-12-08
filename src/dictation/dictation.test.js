@@ -46,11 +46,34 @@ test('a forced cut overlaps samples once and avoids sending overlap alone at sto
   assert.equal(chunks[1].bytes.readInt16LE(44 + 20800), 2100);
 });
 
+test('a silent remainder does not replay the previous audio and quiet new speech is still sent', () => {
+  const { chunks, segments } = collect();
+  segments.add(new Int16Array(7 * 16000).fill(1000));
+  segments.add(new Int16Array(1600).fill(8));
+  segments.finish();
+  assert.deepEqual(chunks.map(({ seconds, overlap }) => [seconds, overlap]), [[7, false]]);
+  segments.add(new Int16Array(1600).fill(9));
+  segments.finish();
+  assert.deepEqual(chunks.map(({ seconds, overlap }) => [seconds, overlap]), [[7, false], [.1, false]]);
+});
+
 test('transcript merging removes overlaps without dropping repeated words across pauses', () => {
   assert.equal(joinTranscript('Open the blue folder', 'Blue folder, then check the notes.', true),
     'Open the blue folder, then check the notes.');
   assert.equal(joinTranscript('Wait.', 'Wait again.', false), 'Wait. Wait again.');
   assert.equal(joinTranscript('Previous phrase.', '', true), 'Previous phrase.');
+  assert.equal(joinTranscript('You can use sub-agents if you want.', 'of agents if you want to help.', true),
+    'You can use sub-agents if you want to help.');
+  assert.equal(joinTranscript('You can use sub-agents if you want.', 'of agents if you want.', true),
+    'You can use sub-agents if you want.');
+  assert.equal(joinTranscript('You can use sub-agents if you want.', 'No, agents if you want.', true),
+    'You can use sub-agents if you want. No, agents if you want.');
+  assert.equal(joinTranscript('We will try it again.', 'No we will try it again.', true),
+    'We will try it again. No we will try it again.');
+  assert.equal(joinTranscript('We chose blue', 'blue-green paint.', true), 'We chose blue-green paint.');
+  assert.equal(joinTranscript('Pause…', 'pause… then continue.', true), 'Pause… then continue.');
+  assert.equal(joinTranscript('We can run it again.', 'We can run it again.', false),
+    'We can run it again. We can run it again.');
 });
 
 test('dictation inserts at the current caret or replaces the selection without losing surrounding text', () => {
@@ -149,9 +172,50 @@ function rendererDictation(t, { onOpen, onAudioGraph } = {}) {
       const view = window.convokeDictation.attach({ button, prepare() {}, cancelAudio() {}, ...options });
       return { button, view };
     },
-    sample(frames = 1600) { captures.at(-1).onmessage({ data: new Int16Array(frames).fill(1500) }); },
+    sample(frames = 1600, level = 1500) { captures.at(-1).onmessage({ data: new Int16Array(frames).fill(level) }); },
   };
 }
+
+test('stopping after an overlapped cut saves the spoken sentence once with either pause trim setting', async t => {
+  for (const trimSilence of [false, true]) {
+    await t.test('trim pauses ' + (trimSilence ? 'on' : 'off'), async t => {
+      const dictation = rendererDictation(t);
+      const durations = [];
+      const transcripts = [];
+      const phrase = 'You can use sub-agents if you want.';
+      const { view } = dictation.attach({
+        async transcribe({ wav }) {
+          durations.push(readWav(wav, { trimSilence }).seconds);
+          return { text: durations.length === 1 ? phrase : 'of agents if you want to.' };
+        },
+        onTranscript: text => transcripts.push(text),
+      });
+      await view.toggle();
+      dictation.sample(22400, 0);
+      dictation.sample(88000);
+      dictation.sample(1600, 0);
+      dictation.sample(1600, 0);
+      assert.equal(await view.finish(), phrase);
+      assert.deepEqual(transcripts, [phrase]);
+      assert.deepEqual(durations, [trimSilence ? 6.35 : 7]);
+    });
+  }
+});
+
+test('an empty chunk does not hide speech repeated after it', async t => {
+  const dictation = rendererDictation(t);
+  const results = ['Try again.', '', 'Try again.'];
+  const { view } = dictation.attach({
+    transcribe: async () => ({ text: results.shift() }),
+    onTranscript() {},
+  });
+  await view.toggle();
+  dictation.sample(7 * 16000);
+  dictation.sample(7 * 16000);
+  dictation.sample();
+  assert.equal(await view.finish(), 'Try again. Try again.');
+  assert.deepEqual(results, []);
+});
 
 test('switching a composer key leaves the original capture running and restores its Stop button', async t => {
   const dictation = rendererDictation(t);

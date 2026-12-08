@@ -1336,7 +1336,9 @@ window.convokeWorkbench = (() => {
       if (event.target === event.currentTarget && event.propertyName === 'translate') void syncBrowserViewport();
     });
     window.addEventListener('resize', scheduleViewport);
-    document.addEventListener('scroll', scheduleViewport, true);
+    document.addEventListener('scroll', ({ target }) => {
+      if (target === document || target instanceof Element && target.contains(browserView.viewport)) scheduleViewport();
+    }, true);
     document.addEventListener('toggle', scheduleViewport, true);
     document.addEventListener('fullscreenchange', syncBrowserViewport);
     let pickerFrame = 0;

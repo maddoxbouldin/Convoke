@@ -11,6 +11,7 @@ const { createWorkspace } = require('./workspace');
 const { createSessionStore } = require('./session-store');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { totalsFor } = require('./renderer/usage-data');
+const streamUpdates = require('./renderer/stream-updates');
 const { makeBranch } = require('./conversation-branch');
 const { createOrchestrator } = require('./orchestration');
 const { runCommand } = require('./providers/command');
@@ -496,7 +497,7 @@ test('native Codex worker updates persist without becoming Convoke-dispatched ag
   const dataDir = tempDir(t);
   const live = gate();
   const workerId = '1c991678-ffee-4a1f-af15-2627c900af36';
-  const { workspace, until, finished, calls } = await open(dataDir, async ({ onEvent }) => {
+  const { workspace, until, calls } = await open(dataDir, async ({ onEvent }) => {
     onEvent({ type: 'codex_worker', worker: { id: workerId, label: 'Reviewer', status: 'running' } });
     await live.promise;
     onEvent({ type: 'codex_worker', worker: { id: workerId, status: 'completed', text: 'Map reviewed' } });
@@ -508,8 +509,10 @@ test('native Codex worker updates persist without becoming Convoke-dispatched ag
     workspace.sendMessage({ id, text: 'Inspect the map.' });
     await until(state => state.conversations[0].runs[0]?.nativeWorkers?.[0]?.status === 'running');
     live.release();
-    await finished(id);
-    const run = createSessionStore(dataDir).load().conversations[0].runs[0];
+    const store = createSessionStore(dataDir);
+    // A notification already scheduled by the worker can arrive while the checkpoint is flushing.
+    await until(() => Boolean(store.load().conversations[0].runs[0].finishedAt));
+    const run = store.load().conversations[0].runs[0];
     assert.equal(run.nativeWorkers.length, 1);
     assert.deepEqual(run.agents.map(agent => agent.id), ['lead']);
     const child = await workspace.readCodexWorker({ id, workerId });
@@ -2879,7 +2882,7 @@ test('stream updates publish only changed chats and follow the full-state revisi
     publishProviderState: () => {},
     publishConversationUpdates(update) {
       capture(update);
-      if (update.conversations.some(chat => chat.runs.at(-1)?.agents.some(agent => agent.text === 'First chunk'))) delivered.release();
+      if (update.streamUpdates?.some(patch => patch.agents.some(agent => agent.text === ' chunk'))) delivered.release();
     },
   });
   const untouched = workspace.createConversation().activeConversationId;
@@ -2892,19 +2895,134 @@ test('stream updates publish only changed chats and follow the full-state revisi
     streams[0]({ type: 'text_delta', text: 'First' });
     const immediate = updates.at(-1);
     assert.equal(immediate.baseRevision, updates.at(-2).revision);
-    assert.ok(immediate.conversations.some(chat => chat.id === first));
+    assert.ok([...immediate.conversations, ...(immediate.streamUpdates ?? [])].some(chat => chat.id === first));
     assert.ok(!immediate.conversations.some(chat => chat.id === untouched));
+    const previous = structuredClone(workspace.getState().conversations);
     streams[0]({ type: 'text_delta', text: ' chunk' });
     streams[1]({ type: 'status', text: 'Second run is still working' });
     await delivered.promise;
     const batch = updates.at(-1);
     assert.equal(batch.baseRevision, immediate.revision);
     assert.ok(batch.revision > batch.baseRevision);
-    assert.deepEqual(batch.conversations.map(chat => chat.id).sort(), [first, second].sort());
+    assert.deepEqual(batch.conversations, []);
+    assert.deepEqual(batch.streamUpdates.map(chat => chat.id).sort(), [first, second].sort());
+    assert.deepEqual(streamUpdates.apply(previous, batch.streamUpdates), workspace.getState().conversations);
     assert.equal(batch.hasActiveAccessTurns, true);
     workspace.createProject({ name: 'Publish project state' });
     assert.equal(updates.at(-1).baseRevision, undefined);
     assert.equal(updates.at(-1).conversations.length, 3);
+  } finally {
+    complete.release();
+    await workspace.close();
+  }
+});
+
+test('streaming a long worker chat transfers only its changed tail and preserves history', async t => {
+  const dataDir = tempDir(t);
+  const complete = gate();
+  const updates = [];
+  let emit;
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, {
+    store: { load: createSessionStore(dataDir).load, save() {} },
+    orchestrator: { async run({ onEvent }) {
+      emit = onEvent;
+      onEvent({ type: 'agent_upsert', agent: { ...worker, role: 'worker', status: 'running' } });
+      await complete.promise;
+      return { text: 'Finished' };
+    } },
+    publishConversationUpdates: update => updates.push(structuredClone(update)),
+    publishProviderState() {},
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, workers: [worker] });
+    workspace.sendAgentMessage({ id, agentId: worker.id, text: 'Inspect the status.' });
+    for (let index = 0; index < 3500; index++) {
+      emit({ type: 'agent_event', agentId: worker.id, event: { type: 'status', text: String(index).padEnd(1280, '.') } });
+    }
+    const chunk = text => emit({ type: 'text_delta', agentId: worker.id, text });
+    chunk('First');
+    const base = structuredClone(workspace.getState().conversations);
+    chunk(' more');
+    chunk(' words');
+    const update = workspace.selectConversation({ id: null }, { compact: true });
+    const [patch] = update.streamUpdates;
+    assert.deepEqual(update.conversations, []);
+    assert.equal(patch.laneId, worker.id);
+    assert.equal(patch.events.length, 1);
+    assert.equal(patch.events[0].text, 'First more words');
+    assert.equal(patch.agents[0].text, ' more words');
+    const { serialize } = require('node:v8');
+    const fullSize = serialize({ ...update, conversations: workspace.getState().conversations, streamUpdates: undefined }).length;
+    const tailSize = serialize(update).length;
+    assert.ok(fullSize > 4_500_000);
+    assert.ok(tailSize < 1024);
+    t.diagnostic('Synthetic worker conversation: ' + fullSize + ' bytes with history, ' + tailSize + ' bytes for the stream update.');
+    const merged = streamUpdates.apply(base, update.streamUpdates);
+    assert.deepEqual(merged, workspace.getState().conversations);
+    assert.equal(merged[0].messages, base[0].messages);
+    assert.equal(merged[0].agentChats[0].runs[0].events[1], base[0].agentChats[0].runs[0].events[1]);
+    assert.equal(base[0].agentChats[0].runs[0].agents[0].text, 'First');
+    assert.equal(streamUpdates.apply(base, [{ ...patch, laneId: 'missing' }]), null);
+    assert.equal(streamUpdates.apply(merged, update.streamUpdates), null);
+    assert.equal(streamUpdates.apply(base, [{ ...patch, eventsFrom: patch.eventsFrom + 10 }]), null);
+    chunk(' more');
+    emit({ type: 'agent_upsert', agent: { ...worker, role: 'worker', status: 'completed' } });
+    workspace.selectConversation({ id }, { compact: true });
+    const statusUpdate = updates.at(-1);
+    assert.deepEqual(statusUpdate.conversations, []);
+    assert.equal(statusUpdate.streamUpdates[0].agents[0].fields.status, 'completed');
+    assert.deepEqual(streamUpdates.apply(merged, statusUpdate.streamUpdates), workspace.getState().conversations);
+  } finally {
+    complete.release();
+    await workspace.close();
+  }
+});
+
+test('parallel workers and their results reach an active chat through stream updates', async t => {
+  const complete = gate();
+  const updates = [];
+  let emit;
+  const { workspace } = await open(tempDir(t), undefined, undefined, catalog, {
+    orchestrator: { async run({ onEvent }) {
+      emit = onEvent;
+      await complete.promise;
+      return { text: 'Lead finished' };
+    } },
+    publishConversationUpdates: update => updates.push(structuredClone(update)),
+    publishProviderState() {},
+  });
+  const current = () => structuredClone(workspace.getState().conversations);
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id, text: 'Delegate three reviews.', lead, autoDelegate: false });
+    const base = current();
+    const agents = ['Visual review', 'Town detail', 'Creek detail'].map((label, index) =>
+      ({ ...lead, id: 'worker-' + index, label, role: 'worker' }));
+    for (const agent of agents) {
+      emit({ type: 'agent_upsert', agent: { ...agent, status: 'queued' } });
+      emit({ type: 'agent_upsert', agent: { ...agent, status: 'running' } });
+      emit({ type: 'agent_event', agentId: agent.id, event: { type: 'provider_call_started', provider: agent.provider } });
+    }
+    const startUpdate = workspace.selectConversation({ id: null }, { compact: true });
+    assert.deepEqual(startUpdate.conversations, []);
+    const active = streamUpdates.apply(base, startUpdate.streamUpdates);
+    assert.deepEqual(active, current());
+    assert.deepEqual(active[0].runs[0].agents.filter(agent => agent.role === 'worker').map(agent => agent.status),
+      ['running', 'running', 'running']);
+
+    const [first] = agents;
+    emit({ type: 'text_delta', agentId: first.id, text: 'Review result' });
+    const withReport = streamUpdates.apply(active, updates.at(-1).streamUpdates);
+    emit({ type: 'agent_event', agentId: first.id, event: { type: 'provider_call_finished', usage: { inputTokens: 20 } } });
+    emit({ type: 'agent_upsert', agent: { ...first, status: 'completed', text: 'Review result' } });
+    const finishUpdate = workspace.selectConversation({ id }, { compact: true });
+    assert.deepEqual(finishUpdate.conversations, []);
+    const finished = streamUpdates.apply(withReport, finishUpdate.streamUpdates);
+    assert.deepEqual(finished, current());
+    assert.equal(finished[0].runs[0].status, 'running');
+    assert.equal(finished[0].runs[0].agents.find(agent => agent.id === first.id).status, 'completed');
+    assert.equal(finished[0].runs[0].usage.inputTokens, 20);
   } finally {
     complete.release();
     await workspace.close();

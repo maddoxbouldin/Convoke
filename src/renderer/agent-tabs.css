@@ -1,5 +1,9 @@
 .chat-deck { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.chat-tab-bar { display: flex; align-items: center; }
 .chat-tabs { position: relative; display: flex; flex: 0 0 auto; align-items: center; gap: 3px; min-height: 37px; padding: 3px 12px; overflow: auto hidden; scrollbar-width: thin; background: var(--sidebar-surface); -webkit-app-region: no-drag; app-region: no-drag; }
+.chat-tab-bar > .chat-tabs { flex: 1 1 auto; min-width: 0; background: transparent; }
+.agent-turn-workers { flex: none; min-height: 28px; margin-inline: 0 9px; }
+.agent-turn-workers-menu.popover { position: fixed; inset: auto; position-area: block-end span-inline-start; justify-self: end; position-try-fallbacks: flip-block; margin: 4px 0; width: min(270px, calc(100vw - 18px)); max-height: min(320px, 60vh); overflow: auto; }
 .chat-tab { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; max-width: 218px; padding: 4px 8px; min-height: 28px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-drag: none; }
 .chat-tab:hover, .chat-tab.selected { color: var(--ink); }
 .chat-tab:active { cursor: grabbing; }
