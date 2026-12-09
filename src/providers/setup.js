@@ -7,12 +7,14 @@ const { promisify } = require('node:util');
 const exec = promisify(execFile);
 const { locate, environment, endProcess } = require('./process');
 const { locateGemini } = require('./gemini-connection');
+const { locateAntigravity, antigravityEnvironment } = require('./antigravity-connection');
 const { findOpenCode } = require('./opencode-connection');
 
 const login = {
   claude: ['auth', 'login'],
   codex: ['login'],
   'gemini-cli': [],
+  'antigravity-cli': ['acp', '--login'],
   'copilot-cli': ['login'],
   'opencode-cli': ['auth', 'login'],
 };
@@ -21,6 +23,7 @@ const destinations = {
   claude: 'https://code.claude.com/docs/en/quickstart',
   codex: 'https://developers.openai.com/codex/cli/',
   'gemini-cli': 'https://geminicli.com/docs/get-started/authentication/',
+  'antigravity-cli': 'https://antigravity.google/docs/cli/acp/',
   'copilot-cli': 'https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli',
   'opencode-cli': 'https://opencode.ai/docs/cli/providers/',
   'aider-cli': 'https://aider.chat/docs/config/api-keys.html',
@@ -53,6 +56,7 @@ function setupLabel(kind) {
 
 async function loginCommand(kind) {
   if (kind === 'gemini-cli') return locateGemini();
+  if (kind === 'antigravity-cli') return locateAntigravity();
   if (kind === 'opencode-cli') return { file: await findOpenCode(), prefix: [] };
   if (kind !== 'copilot-cli') return locate(kind);
   for (const entry of (process.env.PATH || '').split(path.delimiter)) {
@@ -73,7 +77,7 @@ function shellLiteral(value) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-async function openMacTerminal(command, args, cwd) {
+async function openMacTerminal(command, args, cwd, overrides) {
   const folder = await fs.mkdtemp(path.join(cwd, 'login-'));
   const file = path.join(folder, 'Provider Login.command');
   const cleanup = () => fs.rm(folder, { recursive: true, force: true });
@@ -85,6 +89,7 @@ async function openMacTerminal(command, args, cwd) {
     '/bin/rmdir ' + shellLiteral(folder),
     'unset OPENAI_API_KEY OPENAI_BASE_URL CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDECODE',
     'unset GH_TOKEN GITHUB_TOKEN COPILOT_GITHUB_TOKEN GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI GOOGLE_GENAI_USE_GCA',
+    ...Object.entries(overrides).map(([key, value]) => value === null ? 'unset ' + key : 'export ' + key + '=' + shellLiteral(value)),
     ...(command.asNode ? ['export ELECTRON_RUN_AS_NODE=1'] : []),
     'exec ' + commandLine,
   ].join('\n') + '\n';
@@ -113,10 +118,15 @@ async function start(kind, { dataDir, openExternal }) {
 
   const cwd = path.join(dataDir, 'provider-workspace');
   await fs.mkdir(cwd, { recursive: true });
-  if (process.platform === 'darwin') return openMacTerminal(command, login[kind], cwd);
+  const overrides = kind === 'antigravity-cli' ? await antigravityEnvironment(cwd) : {};
+  if (process.platform === 'darwin') return openMacTerminal(command, login[kind], cwd, overrides);
   const env = environment(command);
   for (const key of Object.keys(env)) {
     if (/^(GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN|COPILOT_PROVIDER_.*|COPILOT_PROVIDERS_CONFIG|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENAI_USE_VERTEXAI|GOOGLE_GENAI_USE_GCA)$/i.test(key)) delete env[key];
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === null) delete env[key];
+    else env[key] = value;
   }
   // A real console lets the provider display device codes and handle pasted input
   // itself. Never route credentials, login URLs, or interactive prompts through IPC.
@@ -148,6 +158,7 @@ async function start(kind, { dataDir, openExternal }) {
       child.once('close', () => clearTimeout(timer));
     });
     if (result !== 0) return { failed: true, message: 'The sign-in command did not finish successfully. Try signing in again.' };
+    if (kind === 'antigravity-cli') return { message: 'Sign-in finished. Select Check connection to load your Antigravity models.' };
     return { verify: true };
   } finally {
     terminals.delete(child);

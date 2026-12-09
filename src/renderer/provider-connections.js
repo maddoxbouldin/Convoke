@@ -217,7 +217,9 @@
     signingIn.add(option.kind);
     control.disabled = true;
     setStatus(option.setupLabel === 'Log in'
-      ? (option.kind === 'gemini-cli' ? 'Choose Sign in with Google in Gemini CLI. You can check the connection once signed in.' : 'Complete sign-in in the browser or terminal. Convoke will check the connection when the sign-in command finishes.')
+      ? (option.kind === 'gemini-cli' || option.kind === 'antigravity-cli'
+        ? 'Complete Google sign-in, then select Check connection.'
+        : 'Complete sign-in in the browser or terminal. Convoke will check the connection when the sign-in command finishes.')
       : 'Opening official setup…');
     try {
       const result = await window.convoke.startProviderSetup({ kind: option.kind });

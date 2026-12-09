@@ -160,3 +160,76 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
   assert.equal((await discoverGemini()).models[0].id,'default-model');
   assert.deepEqual(await runGemini({model:'default-model',prompt:'/init'}),{text:'answer',usage:{inputTokens:2,outputTokens:3,totalTokens:5}});
 });
+
+test('Antigravity connects through ACP, switches models and declines native tool requests', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-antigravity-test-'));
+  const previous = process.env.CONVOKE_ANTIGRAVITY_PATH;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.CONVOKE_ANTIGRAVITY_PATH;
+    else process.env.CONVOKE_ANTIGRAVITY_PATH = previous;
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const script = path.join(dataDir, 'agy.js');
+  await fs.writeFile(script, `
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const send = message => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
+assert.deepEqual(process.argv.slice(2), ['acp', '--agent', 'convoke-chat', '--include-default-customizations=false']);
+assert.equal(process.env.HOME, process.env.USERPROFILE);
+assert.notEqual(process.cwd(), process.env.HOME);
+const settings = JSON.parse(fs.readFileSync(path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'settings.json')));
+assert(settings.permissions.deny.includes('command(*)'));
+assert.match(fs.readFileSync(path.join(process.env.HOME, '.gemini', 'config', 'agents', 'convoke-chat.md'), 'utf8'), /inheritMcp: false/);
+let selected = 'gemini-flash';
+let pending;
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  const reply = result => send({ id: request.id, result });
+  if (request.method === 'initialize') {
+    assert.deepEqual(request.params.clientCapabilities, {});
+    reply({ protocolVersion: 1 });
+  } else if (request.method === 'session/new') {
+    assert.equal(request.params.cwd, process.cwd());
+    assert.deepEqual(request.params.mcpServers, []);
+    assert.deepEqual(request.params._meta.agy.enabledTools, ['send_message']);
+    reply({ sessionId: 'current', configOptions: [{ id: 'model', category: 'model', type: 'select',
+      currentValue: selected, options: [{ group: 'Gemini', options: [
+        { value: 'gemini-flash', name: 'Flash' }, { value: 'gemini-pro', name: 'Pro' },
+      ] }] }] });
+  } else if (request.method === 'session/set_config_option') {
+    assert.equal(request.params.configId, 'model');
+    selected = request.params.value;
+    reply({});
+  } else if (request.method === 'session/prompt') {
+    assert.equal(selected, 'gemini-pro');
+    assert.match(request.params.prompt[0].text, /^Convoke chat message/);
+    pending = request.id;
+    send({ id: 'permission', method: 'session/request_permission', params: { sessionId: 'current' } });
+  } else if (request.id === 'permission') {
+    assert.equal(request.result.outcome.outcome, 'cancelled');
+    send({ method: 'session/update', params: { sessionId: 'other', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ignore' },
+    } } });
+    send({ method: 'session/update', params: { sessionId: 'current', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP reply' },
+    } } });
+    send({ id: pending, result: { stopReason: 'end_turn' } });
+  }
+});
+`, { mode: 0o700 });
+  process.env.CONVOKE_ANTIGRAVITY_PATH = path.join(dataDir, 'missing');
+  const connections = createConnections({ dataDir });
+  const kind = 'antigravity-cli';
+  assert.equal(connections.catalog().find(option => option.kind === kind).authMode, 'cli');
+  await assert.rejects(connections.add({ kind }), /Install Google Antigravity CLI/);
+  process.env.CONVOKE_ANTIGRAVITY_PATH = script;
+  const provider = await connections.add({ kind });
+  assert.deepEqual(provider.models.map(model => model.id), ['gemini-flash', 'gemini-pro']);
+  assert.equal((await connections.add({ kind })).id, provider.id);
+  const events = [];
+  assert.deepEqual(await connections.run({ provider: provider.id, model: 'gemini-pro', prompt: '/help',
+    onEvent: event => events.push(event) }), { text: 'ACP reply', usage: {} });
+  assert.deepEqual(events, [{ type: 'text_delta', text: 'ACP reply' }]);
+});

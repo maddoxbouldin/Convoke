@@ -221,6 +221,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       if (skipped.length || contents.missing.length) prompt += '\n\nEarlier attachments unavailable: ' + JSON.stringify([...skipped, ...contents.missing]);
     }
     if (signal?.aborted) throw canceled();
+    // Antigravity owns this ACP chat. Keep its tool surface separate from Convoke's managed tools.
+    if (catalog.kind === 'antigravity-cli') return connections.run({ provider, model: selected.id, prompt, signal, onEvent });
     await fs.mkdir(privateCwd, { recursive: true });
     const lifetime = new AbortController();
     const runSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;

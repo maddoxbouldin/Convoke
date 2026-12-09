@@ -7,12 +7,14 @@ const { apiCatalog, kinds, endpoint, validId } = require('./hosted-catalog');
 const hosted = require('./hosted-http');
 const { copilotOption, discoverCopilot, runCopilot } = require('./copilot-connection');
 const { geminiOption, discoverGemini, runGemini } = require('./gemini-connection');
+const { antigravityOption, discoverAntigravity, runAntigravity } = require('./antigravity-connection');
 const { opencodeOption, discoverOpenCode, runOpenCode } = require('./opencode-connection');
 const { aiderOption, discoverAider, runAider } = require('./aider-connection');
 
 const cli = {
   'copilot-cli': { option:copilotOption, discover:discoverCopilot, run:runCopilot },
   'gemini-cli': { option:geminiOption, discover:discoverGemini, run:runGemini },
+  'antigravity-cli': { option:antigravityOption, discover:discoverAntigravity, run:runAntigravity },
   'opencode-cli': { option:opencodeOption, discover:discoverOpenCode, run:runOpenCode },
   'aider-cli': { option:aiderOption, discover:discoverAider, run:runAider },
 };
