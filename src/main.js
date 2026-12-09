@@ -1,5 +1,5 @@
 const setConsoleDiagnosticDirectory = require('./console-pipes').guardConsolePipes();
-const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, clipboard, safeStorage, net, powerMonitor,
+const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, clipboard, safeStorage, net, powerMonitor, powerSaveBlocker,
   screen, desktopCapturer, globalShortcut, systemPreferences, nativeTheme, protocol } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -955,6 +955,8 @@ async function initializeWorkspace() {
       return response === 1;
     },
   });
+  const phoneListeners = new Set();
+  let phoneSleepBlocker;
   remoteControl = createRemoteControl({
     openPhoneFile: replyMedia.openPhoneFile,
     openPhoneImage: id => attachmentStore.openPreview(id, true),
@@ -970,6 +972,14 @@ async function initializeWorkspace() {
       emit('phone-chat-opened', { id });
     },
     onChange: state => {
+      if (['starting', 'ready', 'reconnecting'].includes(state.status)) phoneListeners.add(state.scope);
+      else phoneListeners.delete(state.scope);
+      if (phoneListeners.size && phoneSleepBlocker === undefined) {
+        phoneSleepBlocker = powerSaveBlocker.start('prevent-app-suspension');
+      } else if (!phoneListeners.size && phoneSleepBlocker !== undefined) {
+        powerSaveBlocker.stop(phoneSleepBlocker);
+        phoneSleepBlocker = undefined;
+      }
       if (state.status !== 'ready') remoteQrs.clear();
       emit('remote-control-state', state);
     },

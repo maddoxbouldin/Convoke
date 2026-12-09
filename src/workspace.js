@@ -25,12 +25,13 @@ const { detectUsageLimit } = require('./usage-limit');
 
 const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex' };
 const ACTIVE_AGENT_STATES = new Set(['queued', 'planning', 'running']);
-const MAX_WORKERS = 12;
 const CONVOKE_AGENT = 'convoke-agent';
 const DEFAULT_ACCESS_SETTINGS = { accessMode: 'ask', reviewCommands: false, safetyReviewer: null };
 const REMOTE_PHONE = { id: 'remote-phone', name: 'Phone' };
 const SAVED_QUEUE_NOTICE = 'Saved locally until you continue.';
 const DEFAULT_CHAT_TITLE = 'New conversation';
+const backgroundCheckpointMinimumMs = 600;
+const backgroundCheckpointMaximumMs = 3000;
 const codexPluginTitle = /^<recommended_plugins>(?:\s|$)/;
 const USAGE_FIELDS = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
@@ -54,7 +55,7 @@ function initialProviders() {
 
 function requiredString(value, label, limit) {
   if (typeof value !== 'string' || value.trim().length === 0) throw new Error(label + ' is required.');
-  if (value.length > limit) throw new Error(label + ' must be at most ' + limit.toLocaleString() + ' characters.');
+  if (limit !== undefined && value.length > limit) throw new Error(label + ' must be at most ' + limit.toLocaleString() + ' characters.');
   return value.trim();
 }
 
@@ -144,8 +145,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let pendingProviderState = {};
   let checkpointTimer;
   let checkpointWrite;
+  let checkpointDelay = backgroundCheckpointMinimumMs;
+  let checkpointWaiting = false;
   let usageContinuationTimer;
   let nativeSyncTimer;
+  let nativeSelectionTimer;
+  let nativeSyncDirectoryCache;
   let nativeSyncSaveTimer;
   let nativeSyncSaving = false;
   let nativeSyncStarted = false;
@@ -211,6 +216,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     clearTimeout(checkpointTimer);
     checkpointTimer = undefined;
     store.save(saved);
+    checkpointWaiting = false;
   }
 
   function publishUpdate() {
@@ -299,9 +305,26 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     checkpointTimer = undefined;
     if (!store.saveCheckpoint) return commit();
     const writing = store.saveCheckpoint(saved);
+    checkpointWaiting = false;
+    if (checkpointWrite === writing) return writing;
+    const startedAt = performance.now();
     checkpointWrite = writing;
-    try { await writing; }
-    finally { if (checkpointWrite === writing) checkpointWrite = undefined; }
+    try {
+      await writing;
+      // An active run should not immediately start another full-workspace write
+      // when time spent saving is already competing with input and rendering.
+      checkpointDelay = Math.min(backgroundCheckpointMaximumMs,
+        Math.max(backgroundCheckpointMinimumMs, Math.ceil((performance.now() - startedAt) * 3)));
+    }
+    finally {
+      if (checkpointWrite === writing) {
+        checkpointWrite = undefined;
+        if (checkpointWaiting && !closing) {
+          checkpointWaiting = false;
+          checkpoint();
+        }
+      }
+    }
   }
 
   async function saveBackgroundChange(conversation) {
@@ -311,7 +334,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function checkpoint() {
     if (checkpointTimer) return;
-    checkpointTimer = setTimeout(() => void flushCheckpoint().catch(reportError), 600);
+    if (checkpointWrite) {
+      checkpointWaiting = true;
+      return;
+    }
+    checkpointTimer = setTimeout(() => void flushCheckpoint().catch(reportError), checkpointDelay);
   }
 
   function refreshProviders({ returnState = true, afterCurrent = false } = {}) {
@@ -360,11 +387,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return returnState ? discovery.then(getState) : discovery;
   }
 
-  async function refreshWorkerCatalog() {
-    const previous = descriptions.find(row => row.id === 'claude');
-    const refreshed = await providers.refreshClaudeCatalog();
+  async function refreshNativeCatalog(id) {
+    const previous = descriptions.find(row => row.id === id);
+    const refreshed = await providers.refreshNativeCatalog(id);
     if (!closing && refreshed) {
-      const index = descriptions.findIndex(row => row.id === 'claude');
+      const index = descriptions.findIndex(row => row.id === id);
       const current = descriptions[index];
       if (current === previous && !isDeepStrictEqual(current, refreshed)) {
         descriptions = [...descriptions];
@@ -377,16 +404,25 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return descriptions;
   }
 
+  function refreshNativeSignIn(selections) {
+    if (!providers.refreshNativeCatalog) return;
+    const pending = descriptions.filter(row => Object.hasOwn(PROVIDER_LABELS, row.id) &&
+      (row.status === 'sign_in' || (row.status === 'unavailable' && row.authenticated == null)) &&
+      selections.some(selection => selection?.provider === row.id));
+    if (pending.length) return Promise.all(pending.map(row => refreshNativeCatalog(row.id)));
+  }
+
   function refreshUsage({ refresh = true, returnState = true } = {}) {
     if (closing || typeof providers.usage !== 'function') return Promise.resolve(returnState ? getState() : undefined);
     if (!usageDiscovery) {
       function retainOnTimeout(row) {
-        if (!row.timedOut) return row;
+        if (!row.timedOut && !row.transient) return row;
         const previous = providerUsage.find(entry => entry.id === row.id);
         if (!previous || !['ready','stale'].includes(previous.status)) return row;
         const windows = (previous.windows || []).filter(window => !window.resetAt || Date.parse(window.resetAt) > Date.now());
         if (!windows.length && !previous.balance && !previous.balances?.length) return row;
-        return { ...previous, windows, status:'stale', message:'Refresh timed out. Showing the last reported usage.' };
+        return { ...previous, windows, status:'stale', message: row.timedOut
+          ? 'Refresh timed out. Showing the last reported usage.' : 'Refresh unavailable. Showing the last reported usage.' };
       }
       function update(rows) {
         if (!closing && !isDeepStrictEqual(providerUsage, rows)) {
@@ -663,7 +699,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (link.historyPending && conversation.importedFrom?.providerId === providerId) {
         return providerImport.original(kind, conversation.importedFrom.id);
       }
-      const original = await providerImport.linked(kind, link);
+      const original = await providerImport.linked(kind, link, { background: kind === 'codex' });
       if (!original) throw new Error('The linked provider session could not be found.');
       return { providerId: kind, nativeId: link.id, home: original.home, cwd: original.cwd || link.cwd, file: original.file };
     }
@@ -699,7 +735,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   async function readNativeMessages(conversation, providerId, link) {
     if (link.kind === 'aider-cli') return [];
-    const source = await providerImport.linked(link.kind || providerId, link);
+    const kind = link.kind || providerId;
+    const source = await providerImport.linked(kind, link, { background: kind === 'codex' });
     if (!source) return null;
     return nativeMessages(conversation, providerId, link.id, source.messages, source.cwd || link.cwd, source.historyBase);
   }
@@ -788,8 +825,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     let incoming;
     let source;
     if (observed || historyPending) {
-      source = await providerImport.linked(link.kind || providerId, link, observed && {
-        after: observed.version, directoryCache: observed.directoryCache, background: true,
+      const kind = link.kind || providerId;
+      source = await providerImport.linked(kind, link, {
+        after: observed?.version, directoryCache: observed?.directoryCache, background: kind === 'codex',
       });
       if (source?.unchanged) return false;
       if (source) {
@@ -868,6 +906,55 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }, delay).unref();
   }
 
+  function codexSyncObservation(link) {
+    let observed = nativeSyncSnapshots.get(link);
+    if (!observed) nativeSyncSnapshots.set(link, observed = {});
+    return observed;
+  }
+
+  function noteNativeSync(conversation, changed) {
+    if (!changed || closing) return;
+    nativeSyncChanges.add(conversation);
+    saveNativeSyncChanges();
+  }
+
+  function backgroundCodexSync(conversation, providerId, link, observed, directoryCache) {
+    if (observed.pending) return observed.pending;
+    if (observed.retryAt > Date.now() || nativeHistoryLoads.has(link)) return;
+    const next = { version: observed.version, directoryCache };
+    observed.pending = mergeNativeConversation({ id: conversation.id, providerId }, next).then(changed => {
+      observed.version = next.version;
+      noteNativeSync(conversation, changed);
+    }).catch(() => {
+      observed.retryAt = Date.now() + 15000;
+    }).finally(() => {
+      observed.checkedAt = Date.now();
+      observed.pending = undefined;
+    });
+    return observed.pending;
+  }
+
+  function scheduleSelectedNativeSync(conversation) {
+    clearTimeout(nativeSelectionTimer);
+    if (!conversation || !canSyncNative(conversation)) return;
+    nativeSelectionTimer = setTimeout(() => {
+      if (saved.activeConversationId !== conversation.id || !canSyncNative(conversation)) return;
+      const directoryCache = nativeSyncDirectoryCache ?? new Map();
+      for (const providerId of Object.keys(conversation.nativeSessions || {})) {
+        const link = nativeLink(conversation, providerId);
+        if (!link || link.historyPending || openingNative.has(link) || nativeHistoryLoads.has(link)) continue;
+        if ((link.kind || providerId) === 'codex') {
+          const observed = codexSyncObservation(link);
+          if (!observed.checkedAt || Date.now() - observed.checkedAt >= 2000) {
+            void backgroundCodexSync(conversation, providerId, link, observed, directoryCache);
+          }
+        } else {
+          void mergeNativeConversation({ id: conversation.id, providerId }).then(changed => noteNativeSync(conversation, changed)).catch(() => {});
+        }
+      }
+    }, 120).unref();
+  }
+
   function watchNativeSessions() {
     if (closing || nativeSyncStarted) return;
     nativeSyncStarted = true;
@@ -888,35 +975,27 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         for (const providerId of Object.keys(chat.nativeSessions ?? {})) {
           const link = nativeLink(chat, providerId);
           if (!link || link.historyPending || (link.kind || providerId) !== 'codex' || openingNative.has(link)) continue;
-          const observed = nativeSyncSnapshots.get(link) ?? {};
+          const observed = codexSyncObservation(link);
           if (observed.retryAt > Date.now()) continue;
-          nativeSyncSnapshots.set(link, observed);
-          ready.push({ chat, providerId, observed });
+          ready.push({ chat, providerId, link, observed });
         }
       }
       ready.sort((a, b) => Number(b.chat.id === saved.activeConversationId) - Number(a.chat.id === saved.activeConversationId));
       // Look up each provider directory once per pass, even when every chat is a cache miss.
-      const directoryCache = new Map();
+      const directoryCache = nativeSyncDirectoryCache = new Map();
       let nextChat = 0;
       async function readChats() {
         while (!closing && nextChat < ready.length) {
-          const { chat, providerId, observed } = ready[nextChat++];
-          const next = { version: observed.version, directoryCache };
-          try {
-            const changed = await mergeNativeConversation({ id: chat.id, providerId }, next);
-            observed.version = next.version;
-            if (changed) {
-              nativeSyncChanges.add(chat);
-              saveNativeSyncChanges();
-            }
-          } catch {
-            observed.retryAt = Date.now() + 15000;
-          }
+          const { chat, providerId, link, observed } = ready[nextChat++];
+          // A selection may have changed after the poll built its work list.
+          if (!canSyncNative(chat) || nativeLink(chat, providerId) !== link || openingNative.has(link)) continue;
+          await backgroundCodexSync(chat, providerId, link, observed, directoryCache);
         }
       }
       // A cold transcript can take much longer than a regular update. The other
       // readers can keep moving and publish without waiting for that transcript.
-      await Promise.all(Array.from({ length: Math.min(3, ready.length) }, readChats));
+      try { await Promise.all(Array.from({ length: Math.min(3, ready.length) }, readChats)); }
+      finally { nativeSyncDirectoryCache = undefined; }
     }
   }
 
@@ -1054,17 +1133,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         update = publishSoon(true);
       } else update = change();
     }
-    if (switched && conversation && !conversation.runs.some(run => run.status === 'running')) {
-      for (const providerId of Object.keys(conversation.nativeSessions || {})) {
-        const link = nativeLink(conversation, providerId);
-        if (!link || link.historyPending) continue;
-        void mergeNativeConversation({ id, providerId }).then(changed => {
-          if (!changed || closing) return;
-          nativeSyncChanges.add(conversation);
-          saveNativeSyncChanges();
-        }).catch(() => {});
-      }
-    }
+    if (switched) scheduleSelectedNativeSync(conversation);
     if (update) return update;
     return compact ? { baseRevision: revision, revision, activeConversationId: id, conversations: [] } : getState();
   }
@@ -1247,18 +1316,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (patch.lead != null) settings.lead = selectionFor(patch.lead, settings.lead?.provider);
     if (patch.autoDelegate != null) settings.autoDelegate = patch.autoDelegate === true;
     if (patch.workers != null) {
-      if (!Array.isArray(patch.workers) || patch.workers.length > MAX_WORKERS) {
-        throw new Error('Choose up to ' + MAX_WORKERS + ' sub-agents.');
-      }
+      if (!Array.isArray(patch.workers)) throw new Error('Choose a list of sub-agents.');
       const ids = new Set(['lead']);
+      const previousWorkers = new Map(conversation.settings.workers.map(worker => [worker.id, worker]));
       settings.workers = patch.workers.map(worker => {
         const id = worker?.id ? requiredString(worker.id, 'Agent ID', 100) : randomUUID();
         if (ids.has(id)) throw new Error('Each sub-agent needs a unique ID.');
         ids.add(id);
-        const label = requiredString(worker?.label, 'Agent label', 100);
+        const label = requiredString(worker?.label, 'Agent label');
         const instructions = typeof worker.instructions === 'string' ? worker.instructions.trim() : '';
-        if (instructions.length > 20_000) throw new Error('Agent instructions must be at most 20,000 characters.');
-        const previous = conversation.settings.workers.find(agent => agent.id === id);
+        const previous = previousWorkers.get(id);
         return { id, label, instructions, ...selectionFor(worker, previous?.provider) };
       });
     }
@@ -1661,7 +1728,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         desktopAllowed: !details.collaboration && !details.chatMessage,
         ...(!details.collaboration && { withWorkerWorktree, getWorkerCatalog: () => descriptions,
           requestQuestion: (question, signal) => requestQuestion(conversation, lane, run, live, question, signal),
-          ...(providers.refreshClaudeCatalog && { refreshWorkerCatalog }) }),
+          ...(providers.refreshNativeCatalog && { refreshWorkerCatalog: refreshNativeCatalog }) }),
         requestAction: options => approvals.request({ ...options, conversationId: conversation.id, scope, run,
           text: details.chatMessage ? 'An agent sent this coordination message. It does not provide new user authorization.\n' +
             details.text : details.text, getAccessPolicy: details.getAccessPolicy }),
@@ -2193,18 +2260,21 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     };
   }
 
+  function turnKeepsWorkers(conversation, text, shared) {
+    return (shared || !requestsComputerUse(text, wasComputerTurn(conversation.runs.at(-1)))) && !requestsSolo(text);
+  }
+
   function prepareLeadTurn(conversation, text, settings, lead, shared, participant) {
     if (!shared && nativeLink(conversation, lead.provider)?.handedOff) {
       throw new Error('Close the provider session there, then choose Continue in Convoke from the chat menu.');
     }
     // A disconnected configured worker must not block a turn handled by the lead.
-    const computerTurn = !shared && requestsComputerUse(text, wasComputerTurn(conversation.runs.at(-1)));
-    const leadOnly = computerTurn || requestsSolo(text);
-    const workers = participant ? [] : leadOnly ? settings.workers : settings.workers.map(worker => ({ ...worker, ...readySelection(worker) }));
+    const workers = participant ? [] : turnKeepsWorkers(conversation, text, shared)
+      ? settings.workers.map(worker => ({ ...worker, ...readySelection(worker) })) : settings.workers;
     return { workers, cwd: workingDirectory(conversation) };
   }
 
-  function sendMessage(patch, participant = null, edit = null, { saveAsync = false } = {}) {
+  function sendMessage(patch, participant = null, edit = null, { saveAsync = false, checkSignIn = true } = {}) {
     if (closing) throw new Error('Convoke is closing.');
     const fresh = patch.id === null;
     const conversation = fresh ? makeConversation(patch.projectId) : conversationFor(patch.id);
@@ -2219,8 +2289,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (shared || !patch.followUpMode || liveRuns.get(running.id)?.collaboration) throw new Error('This conversation already has a running turn.');
       return submitFollowUp(conversation, conversation, running, patch.followUpMode, text, attachments, patch.clientMessageId);
     }
-    const userMessageId = edit?.userMessageId ?? followUpMessageId(conversation, patch.clientMessageId);
     const settings = settingsFor(conversation, patch);
+    if (saveAsync && checkSignIn && !edit) {
+      const selections = !participant && turnKeepsWorkers(conversation, text, shared) ? [settings.lead, ...settings.workers] : [settings.lead];
+      const refresh = refreshNativeSignIn(selections);
+      if (refresh) return refresh.then(() => sendMessage(patch, participant, edit, { saveAsync, checkSignIn: false }));
+    }
+    const userMessageId = edit?.userMessageId ?? followUpMessageId(conversation, patch.clientMessageId);
     const lead = readySelection(settings.lead);
     const { workers, cwd } = prepareLeadTurn(conversation, text, settings, lead, shared, participant);
     if (!edit && (!participant || fresh)) conversation.settings = { ...settings, lead, workers };
@@ -2493,8 +2568,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return trackRemoteTurn(conversation.agentChats.find(chat => chat.id === agentId), access, desktop);
   }
 
-  function sendAgentMessage({ id, agentId, text, attachments = [], followUpMode, clientMessageId }, edit = null, remoteAccess = null,
-    { saveAsync = false } = {}) {
+  function sendAgentMessage(patch, edit = null, remoteAccess = null, { saveAsync = false, checkSignIn = true } = {}) {
+    const { id, agentId, text, attachments = [], followUpMode, clientMessageId } = patch;
     if (closing) throw new Error('Convoke is closing.');
     const conversation = conversationFor(id);
     if (conversation.archived) throw new Error('Restore this archived conversation before sending a message.');
@@ -2513,6 +2588,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       return submitFollowUp(conversation, lane, running, followUpMode, message, attachments, clientMessageId, remoteAccess);
     }
     if (running) throw new Error('This agent chat already has a running turn.');
+    const requested = edit?.worker ?? withWorkerSpeed(conversation.settings, worker);
+    if (saveAsync && checkSignIn && !edit) {
+      const refresh = refreshNativeSignIn([requested]);
+      if (refresh) return refresh.then(() => sendAgentMessage(patch, edit, remoteAccess, { saveAsync, checkSignIn: false }));
+    }
     const userMessageId = edit?.userMessageId ?? followUpMessageId(lane, clientMessageId);
     const workerContext = [];
     const requests = new Map(conversation.messages.filter(item => item.role === 'user' && item.followUpMode !== 'steer').map(item => [item.runId, item.text]));
@@ -2523,7 +2603,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (!agent) continue;
       workerContext.push({ request: requests.get(run.id), assignment: agent.instructions, status: agent.status, output: agent.text });
     }
-    const selection = readySelection(edit?.worker ?? withWorkerSpeed(conversation.settings, worker));
+    const selection = readySelection(requested);
     const directWorker = { id: agentId, label: worker.label, instructions: worker.instructions || '', ...selection };
     const restricted = remoteAccess && !phoneDesktopAllowed(conversation, remoteAccess);
     const cwd = restricted ? path.join(dataDir, 'provider-workspace') : workingDirectory(conversation);
@@ -2881,12 +2961,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     catch { return selected; }
   }
 
-  function editMessage(options = {}, { saveAsync = false } = {}) {
+  function editMessage(options = {}, { saveAsync = false, checkSignIn = true } = {}) {
     const { conversation, lane, message, index } = editableVersion(options);
     const text = message.attachments?.length && typeof options.text === 'string' && !options.text.trim()
       ? '' : requiredString(options.text, 'Message', 200_000);
     const main = lane === conversation;
     const run = lane.runs.find(item => item.id === message.runId);
+    if (saveAsync && checkSignIn) {
+      const refresh = refreshNativeSignIn([run?.model, main ? conversation.settings.lead : lane, ...(run?.settings?.workers ?? [])]);
+      if (refresh) return refresh.then(() => editMessage(options, { saveAsync, checkSignIn: false }));
+    }
     const selection = editSelection(run?.model, main ? conversation.settings.lead : lane);
     const group = versionGroup(lane, message, index);
     const { prefix, tail } = splitHistory(lane, group.after);
@@ -3221,6 +3305,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     closing = true;
     clearTimeout(providerUpdateTimer);
     clearTimeout(nativeSyncTimer);
+    clearTimeout(nativeSelectionTimer);
     clearTimeout(nativeSyncSaveTimer);
     clearTimeout(usageContinuationTimer);
     const jobs = [...liveRuns.values()];

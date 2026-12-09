@@ -141,7 +141,14 @@ test('Claude persists only designated leads, resumes their UUID and refuses conc
     const args = process.argv.slice(2);
     const state = require('./state.json');
     const send = obj => console.log(JSON.stringify(obj));
-    if (args[0] === 'auth') return send({ loggedIn: true, authMethod: state.authMethod || 'claude.ai', configDirectory: './fixture-home' });
+    if (args[0] === 'auth') {
+      if (state.refreshing && !fs.existsSync('auth-checked')) {
+        fs.writeFileSync('auth-checked', '');
+        send({ loggedIn: false });
+        return process.exitCode = 1;
+      }
+      return send({ loggedIn: true, authMethod: state.authMethod || 'claude.ai', configDirectory: './fixture-home' });
+    }
     if (args[0] === 'agents') return send(state.sessions || []);
     const value = key => args.includes(key) ? args[args.indexOf(key) + 1] : null;
     const id = value('--session-id') || value('--resume');
@@ -159,7 +166,7 @@ test('Claude persists only designated leads, resumes their UUID and refuses conc
     });
   }
   await fs.writeFile(cli, '(' + fixture.toString() + ')();');
-  await fs.writeFile(stateFile, '{}');
+  await fs.writeFile(stateFile, JSON.stringify({ refreshing: true }));
   const command = { file: process.execPath, prefix: [cli] };
   const events = [];
   const options = { cwd: dir, model: 'claude-haiku-5-5', onEvent: event => events.push(event),
@@ -167,6 +174,7 @@ test('Claude persists only designated leads, resumes their UUID and refuses conc
   const messageId = require('node:crypto').randomUUID();
   const turn = { ...options, prompt: 'First question', nativeSession: { title: 'My chat', instructions: 'Style guide', messageId } };
   const first = await claude.run(command, turn);
+  assert.equal((await fs.stat(path.join(dir, 'auth-checked'))).isFile(), true);
   assert.equal(first.usage.reportedCostUsd, 0.25);
   const [linked] = events.filter(event => event.type === 'native_session');
   const id = linked.sessionId;
@@ -482,6 +490,76 @@ test('turns wait for their selected catalog, reject removed models and cancel du
   assert.equal(dispatch.mock.callCount(), 2);
 });
 
+test('parallel Claude workers recheck cached sign-out after an external login', { timeout: 5000 }, async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-external-login-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const cli = path.join(dataDir, 'fixture.cjs');
+  await fs.writeFile(cli, '', { mode: 0o700 });
+  setTestEnv(t, 'CONVOKE_CLAUDE_PATH', cli);
+  const signedOut = { authenticated: false, models: [], status: 'sign_in', message: 'Sign in to Claude.' };
+  const discoveryStarted = Promise.withResolvers();
+  const discoveryFinished = Promise.withResolvers();
+  let signedIn = false;
+  const discovery = t.mock.method(claude, 'discover', async () => {
+    if (!signedIn) return signedOut;
+    discoveryStarted.resolve();
+    return discoveryFinished.promise;
+  });
+  const dispatch = t.mock.method(claude, 'run', async (_cli, { model }) => ({ text: model, usage: {} }));
+  const providers = createProviders({ dataDir });
+  assert.equal((await providers.describe('claude')).status, 'sign_in');
+  signedIn = true;
+
+  const worker = index => ({ provider: 'claude', model: 'opus', reasoningMode: 'high', prompt: `Worker ${index}`,
+    toolsDisabled: true, sessionInfo: { agentId: `worker-${index}`, phase: 'worker' } });
+  const controller = new AbortController();
+  const canceledWorker = assert.rejects(providers.run({ ...worker(0), signal: controller.signal }), { name: 'AbortError' });
+  const delegated = [1, 2, 3].map(index => providers.run(worker(index)));
+  await discoveryStarted.promise;
+  controller.abort();
+  await canceledWorker;
+  discoveryFinished.resolve({ authenticated: true, status: 'ready', models: [
+    { id: 'opus', resolvedModel: 'claude-opus-5-5', reasoningModes: [{ id: 'high' }] },
+  ] });
+
+  for (const result of await Promise.all(delegated)) assert.equal(result.text, 'claude-opus-5-5');
+  assert.equal((await providers.run(worker(4))).text, 'claude-opus-5-5');
+  assert.equal(discovery.mock.callCount(), 2);
+  assert.equal(dispatch.mock.callCount(), 4);
+});
+
+test('native providers keep their verified models through failed checks and confirm a real logout', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-native-auth-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const cli = path.join(dataDir, 'fixture.cjs');
+  await fs.writeFile(cli, '', { mode: 0o700 });
+  const providers = createProviders({ dataDir });
+  for (const [id, adapter] of [['codex', codex], ['claude', claude]]) {
+    setTestEnv(t, `CONVOKE_${id.toUpperCase()}_PATH`, cli);
+    const ready = { status: 'ready', authenticated: true, models: [{ id: `${id}-model`, isDefault: true }] };
+    const signedOut = { status: 'sign_in', authenticated: false, models: [], message: 'Sign in.' };
+    const outcomes = [ready, signedOut, ready, new Error('Temporary timeout.'), signedOut, signedOut, ready];
+    const discovery = t.mock.method(adapter, 'discover', async () => {
+      const next = outcomes.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    t.mock.method(adapter, 'run', async (_cli, { model }) => ({ text: model }));
+    assert.equal((await providers.refreshNativeCatalog(id)).status, 'ready');
+    assert.equal((await providers.refreshNativeCatalog(id)).status, 'ready');
+    const stale = await providers.refreshNativeCatalog(id);
+    assert.equal(stale.status, 'stale');
+    assert.equal(stale.authenticated, true);
+    assert.deepEqual(stale.models, ready.models);
+    const turn = { provider: id, model: ready.models[0].id, prompt: 'Status fixture', toolsDisabled: true };
+    assert.equal((await providers.run(turn)).text, turn.model);
+    assert.equal(discovery.mock.callCount(), 4);
+    assert.equal((await providers.refreshNativeCatalog(id)).status, 'sign_in');
+    assert.equal((await providers.run(turn)).text, turn.model);
+    assert.equal(discovery.mock.callCount(), 7);
+  }
+});
+
 test('selected excerpts and complete text attachments reach the model together', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-selection-provider-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -757,6 +835,30 @@ test('the Convoke worker tool delegates through the host only in an eligible lea
     await providers.run({ ...turn, toolsDisabled, launchWorker: available ? launchWorker : undefined, sessionInfo: { phase, agentId } });
     assert.equal(prompts.at(-1).includes('"name":"' + workerLaunchToolName + '"'), exposed);
   }
+});
+
+test('text-based connections can launch more workers than their general MCP call budget', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-worker-launch-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const requests = Array.from({ length: 14 }, (_, index) => ({ provider: 'claude', model: 'opus-5.5',
+    label: index ? `Reviewer ${index}` : 'Detailed reviewer name '.repeat(6).trim(),
+    instructions: index ? 'Review the design.' : 'Review this fixture. '.repeat(1100).trim(),
+  }));
+  const received = [];
+  let replies = 0;
+  const providers = createProviders({ dataDir, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [modelRow('compatible', { id: 'model' })] }),
+    async run() {
+      const input = requests[replies++];
+      return { text: input ? '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: workerLaunchToolName, input }) : 'Done.' };
+    },
+  } });
+  const result = await providers.run({ provider: 'fixture', model: 'model', prompt: 'Review the design',
+    sessionInfo: { phase: 'direct', agentId: 'lead' },
+    async launchWorker(input) { received.push(input); return { status: 'completed' }; },
+  });
+  assert.equal(result.text, 'Done.');
+  assert.deepEqual(received, requests);
 });
 
 test('Codex and Claude advertise managed agent tools and return their results over their native transports', { timeout: 10000 }, async t => {

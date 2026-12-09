@@ -1,12 +1,13 @@
 'use strict';
 
-const { createHash, randomBytes, timingSafeEqual } = require('node:crypto');
+const { createHash, randomBytes, randomInt, timingSafeEqual } = require('node:crypto');
 const { readFile } = require('node:fs/promises');
 const http = require('node:http');
 const { isIPv4 } = require('node:net');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { liveRoomAddresses } = require('./live-room');
-const { HOST_PATTERN, ROOM_PATH, waitForRoute } = require('./live-room-internet');
+const { HOST_PATTERN, ROOM_PATH, checkRoute, waitForRoute } = require('./live-room-internet');
 const { startQuickTunnel, QuickTunnelError } = require('./quick-tunnel');
 const { label: responseStatus } = require('./renderer/response-status');
 const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
@@ -25,7 +26,6 @@ const PENDING_UPDATE_LIMIT = 4_000;
 const MESSAGE_LIMIT = 250;
 const ARCHIVED_TURN_LIMIT = 24;
 const ARCHIVED_ACTIVITY_LIMIT = 160_000;
-const AGENT_LIMIT = 100;
 const AGENT_TEXT_LIMIT = 16_000;
 const MODEL_PROVIDER_LIMIT = 32;
 const MODEL_PER_PROVIDER_LIMIT = 64;
@@ -39,6 +39,8 @@ const SEND_RATE = 12;
 const OPEN_RATE = 60;
 const CREATE_RETRY_LIMIT = 512;
 const EARLY_ROUTE_RETRY_DELAYS = [200, 400, 700];
+const RELAY_RECONNECT_DELAYS = [1000, 2500, 5000, 15000, 30000, 60000];
+const RELAY_CHECK_INTERVAL = 30000;
 const CHAT_ID = /^[a-z0-9_-]{1,160}$/i;
 const STATUS = new Set(['running', 'completed', 'waiting_for_input', 'failed', 'cancelled']);
 const BUSY_AGENT = new Set(['queued', 'planning', 'running']);
@@ -69,8 +71,12 @@ const HEADERS = {
 };
 
 function phoneAddresses() {
-  return liveRoomAddresses().filter(({ address }) => !address.startsWith('127.'));
+  return liveRoomAddresses({ systemOrder: true }).filter(({ address }) => !address.startsWith('127.'));
 }
+
+const lanHelp = process.platform === 'win32'
+  ? 'Same Wi-Fi. If blocked on a trusted network, set it to Private and allow Convoke in Windows Firewall.'
+  : 'Same Wi-Fi. If blocked, allow incoming connections for Convoke in your firewall.';
 
 function isLocalPeer(address) {
   if (!isIPv4(address)) return false;
@@ -85,7 +91,7 @@ function accepts(req, secret) {
 }
 
 function respond(res, status, body, extra) {
-  res.writeHead(status, { ...HEADERS, 'Content-Type': 'application/json; charset=utf-8', ...extra });
+  res.writeHead(status, { ...HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'X-Convoke-Phone': '1', ...extra });
   res.end(JSON.stringify(body));
 }
 
@@ -337,7 +343,7 @@ function publicAgents(chat, providers, selectedId, canMessage, activeWorkers, re
   const byId = new Map();
   function add(agent, run, lane) {
     if (!agent || typeof agent.id !== 'string' || !CHAT_ID.test(agent.id) || agent.id === 'lead' ||
-        !agent.label || !agent.provider) return;
+        typeof agent.label !== 'string' || !agent.label || !agent.provider) return;
     const status = activeWorkers?.has(agent.id) && lane ? 'running'
       : STATUS.has(agent.status) || BUSY_AGENT.has(agent.status) ? agent.status : 'ready';
     const at = time(run?.finishedAt || run?.createdAt);
@@ -358,10 +364,10 @@ function publicAgents(chat, providers, selectedId, canMessage, activeWorkers, re
   }
 
   const records = [...byId.values()].sort((left, right) => Number(right.busy) - Number(left.busy) || right.at.localeCompare(left.at));
-  const agents = records.slice(0, AGENT_LIMIT).map(({ agent, status }) => ({
-    id: agent.id, label: field(agent.label, 120), status, model: publicModel(agent, providers)
+  const agents = records.map(({ agent, status }) => ({
+    id: agent.id, label: agent.label, status, model: publicModel(agent, providers)
   }));
-  const selected = agents.some(agent => agent.id === selectedId) && byId.get(selectedId);
+  const selected = byId.get(selectedId);
   if (!selected) return agents.length ? { agents } : {};
   const { agent, run, lane, status } = selected;
   const assignment = run?.events?.findLast(event => event.type === 'agent_assignment' && event.agentId === agent.id && event.senderAgentId === 'lead');
@@ -384,7 +390,7 @@ function publicAgents(chat, providers, selectedId, canMessage, activeWorkers, re
   } };
 }
 
-function listen(server, address, signal) {
+function listenOnPort(server, address, port, signal) {
   return new Promise((resolve, reject) => {
     function finish(error) {
       server.off('listening', onListening);
@@ -399,9 +405,21 @@ function listen(server, address, signal) {
     server.once('listening', onListening);
     server.once('error', onError);
     signal.addEventListener('abort', onAbort, { once: true });
-    try { server.listen({ host: address, port: 0, signal }); }
+    try { server.listen({ host: address, port, signal }); }
     catch (error) { finish(error); }
   });
+}
+
+async function listen(server, address, signal) {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    // A system-assigned port can be in the browser's forbidden HTTP port list.
+    // Use the dynamic/private range even when the OS has a lower port range.
+    try { return await listenOnPort(server, address, randomInt(49152, 65536), signal); }
+    catch (error) {
+      if (attempt >= 11 || !['EADDRINUSE', 'EACCES'].includes(error.code)) throw error;
+    }
+  }
 }
 
 function stopServer(server) {
@@ -414,7 +432,8 @@ function stopServer(server) {
 
 function createPhoneSession({
   scope, workspace, tunnelCacheDir, onChange, openConversation, openPhoneFile, openPhoneImage, transcribePhoneAudio, networkAddresses = phoneAddresses,
-  startTunnel = startQuickTunnel, verifyTunnel = waitForRoute, getAppearance = () => undefined
+  startTunnel = startQuickTunnel, verifyTunnel = waitForRoute, probeTunnel = checkRoute,
+  relayCheckInterval = RELAY_CHECK_INTERVAL, reconnectDelays = RELAY_RECONNECT_DELAYS, getAppearance = () => undefined
 }) {
   const enabled = new Set();
   let workspaceEnabled = false;
@@ -449,13 +468,14 @@ function createPhoneSession({
     const enabledCount = workspaceEnabled ? visible.size : [...enabled].filter(item => visible.has(item)).length;
     const addresses = networkAddresses();
     let url = '';
-    if ((workspaceEnabled || enabledCount) && session?.origin && status === 'ready') {
+    if ((workspaceEnabled || enabledCount) && session?.origin && (status === 'ready' || session.relay?.verified)) {
       const fragment = new URLSearchParams({ key: session.secret.toString() });
       if (permitted && scope === 'chat') fragment.set('chat', id);
       url = session.origin.origin + REMOTE_PATH + '#' + fragment;
     }
     return { scope, id, enabled: permitted, phoneApprovals: permitted && phoneApprovalChats.has(id), enabledCount,
-      mode, status, stage: stage(), url, error, address, addresses, revision };
+      mode, status, stage: stage(), url, error, address, addresses, lanHelp, revision,
+      ...(session?.linkRenewed && { linkRenewed: true }) };
   }
 
   function isCurrent(snapshot) {
@@ -482,7 +502,8 @@ function createPhoneSession({
     turns.clear();
     const shutdown = Promise.allSettled([
       stopServer(previous.server),
-      previous.tunnel?.close(),
+      closeRelay(previous.relay),
+      previous.recovery,
       previous.ready
     ]);
     cleanup = Promise.all([cleanup, shutdown]).then(() => undefined);
@@ -882,11 +903,11 @@ function createPhoneSession({
         (current.mode === 'lan' && !isLocalPeer(req.socket.remoteAddress))) {
       return reject(res, 404, 'Page unavailable.', { Connection: 'close' });
     }
-    if (current.mode === 'internet' && status === 'starting' && req.method === 'HEAD' && route === ROOM_PATH + '/ready') {
+    if (current.mode === 'internet' && req.method === 'HEAD' && route === ROOM_PATH + '/ready') {
       res.writeHead(204, { ...HEADERS, 'X-Convoke-Room': current.readiness });
       return res.end();
     }
-    if (status !== 'ready') return reject(res, 503, 'Phone access is starting.');
+    if (status !== 'ready' && !current.relay?.verified) return reject(res, 503, 'Phone access is starting.');
     const asset = STATIC.get(route);
     if (asset && (req.method === 'GET' || req.method === 'HEAD')) {
       const [filename, type] = asset;
@@ -1000,6 +1021,97 @@ function createPhoneSession({
     return reject(res, 404, 'Page unavailable.', { Connection: 'close' });
   }
 
+  function closeRelay(relay) {
+    if (!relay) return;
+    relay.controller.abort();
+    clearTimeout(relay.probeTimer);
+    if (relay.tunnel) return relay.closing ??= Promise.resolve().then(() => relay.tunnel.close());
+  }
+
+  function watchRelay(current, relay, signal) {
+    let failures = 0;
+    function schedule() {
+      if (!signal.aborted) relay.probeTimer = setTimeout(probe, relayCheckInterval).unref();
+    }
+    async function probe() {
+      let reachable = false;
+      try { reachable = await probeTunnel(current.origin.origin, current.readiness, signal); }
+      catch { /* Let the existing connector recover from a route failure. */ }
+      if (signal.aborted || current !== session || current.relay !== relay) return;
+      failures = reachable ? 0 : failures + 1;
+      const next = reachable ? 'ready' : failures >= 3 ? 'reconnecting' : status;
+      if (status !== next) {
+        status = next;
+        notify();
+      }
+      schedule();
+    }
+    schedule();
+  }
+
+  async function connectRelay(current, local) {
+    const relay = { controller: new AbortController(), verified: false };
+    current.relay = relay;
+    const signal = AbortSignal.any([current.controller.signal, relay.controller.signal]);
+    const advance = stage => {
+      current.stage = stage;
+      if (status === 'starting') notify();
+    };
+    try {
+      advance('starting-relay');
+      relay.tunnel = await startTunnel(local, {
+        cacheDir: tunnelCacheDir, signal, retryProvisioning: true, keepConnected: true,
+        onExit() {
+          if (signal.aborted || session !== current || current.relay !== relay) return;
+          relay.controller.abort();
+          clearTimeout(relay.probeTimer);
+          if (relay.verified) {
+            current.origin = undefined;
+            recoverRelay(current, local, relay);
+          }
+        },
+      });
+      signal.throwIfAborted();
+      const origin = new URL(relay.tunnel.url);
+      if (origin.protocol !== 'https:' || origin.origin !== relay.tunnel.url || !HOST_PATTERN.test(origin.hostname)) {
+        throw new Error('Invalid HTTPS phone link.');
+      }
+      current.origin = origin;
+      advance('checking-route');
+      await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS });
+      signal.throwIfAborted();
+      relay.verified = true;
+      current.linkRenewed ||= Boolean(current.lastRelayOrigin && current.lastRelayOrigin !== origin.origin);
+      current.lastRelayOrigin = origin.origin;
+      status = 'ready';
+      notify();
+      watchRelay(current, relay, signal);
+    } catch (error) {
+      current.origin = undefined;
+      await Promise.allSettled([closeRelay(relay)]);
+      throw error;
+    }
+  }
+
+  function recoverRelay(current, local, previous) {
+    if (current.recovery) return;
+    status = 'reconnecting';
+    const { signal } = current.controller;
+    current.recovery = (async () => {
+      await Promise.allSettled([closeRelay(previous)]);
+      let attempt = 0;
+      while (!signal.aborted) {
+        const wait = reconnectDelays[Math.min(attempt++, reconnectDelays.length - 1)];
+        await delay(wait, undefined, { signal, ref: false });
+        try {
+          await connectRelay(current, local);
+          return;
+        } catch { /* Retry while phone access is still enabled. */ }
+      }
+    })().catch(() => {}).finally(() => { current.recovery = undefined; });
+    notify();
+  }
+
   function start(nextMode, nextAddress) {
     const barrier = detach();
     mode = nextMode;
@@ -1032,7 +1144,7 @@ function createPhoneSession({
         server.maxRequestsPerSocket = 24;
         server.setTimeout(15000, socket => socket.destroy());
         server.on('error', () => {
-          if (status === 'ready') fail(current, 'The phone connection stopped. Start phone access again.');
+          if (status === 'ready' || status === 'reconnecting') fail(current, 'The phone connection stopped. Start phone access again.');
         });
 
         const host = nextMode === 'lan' ? nextAddress : '127.0.0.1';
@@ -1040,29 +1152,12 @@ function createPhoneSession({
         signal.throwIfAborted();
         const local = 'http://' + host + ':' + server.address().port;
         if (nextMode === 'internet') {
-          current.stage = 'starting-relay';
+          await connectRelay(current, local);
+        } else {
+          current.origin = new URL(local);
+          status = 'ready';
           notify();
-          const tunnel = await startTunnel(local, {
-            cacheDir: tunnelCacheDir, signal, retryProvisioning: true,
-            onExit: () => fail(current, 'The Internet phone connection ended. Start phone access again.')
-          });
-          if (signal.aborted) {
-            await tunnel.close();
-            return;
-          }
-          current.tunnel = tunnel;
-          const origin = new URL(tunnel.url);
-          if (origin.protocol !== 'https:' || origin.origin !== tunnel.url || !HOST_PATTERN.test(origin.hostname)) {
-            throw new Error('Invalid HTTPS phone link.');
-          }
-          current.origin = origin;
-          current.stage = 'checking-route';
-          notify();
-          await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS });
-          signal.throwIfAborted();
-        } else current.origin = new URL(local);
-        status = 'ready';
-        notify();
+        }
       } catch (cause) {
         if (signal.aborted) return;
         const message = nextMode === 'lan'
@@ -1130,7 +1225,9 @@ function createPhoneSession({
     for (const id of phoneApprovalChats.keys()) revokePhoneApproval(id);
     status = 'off';
     error = '';
-    await detach();
+    const done = detach();
+    notify();
+    await done;
   }
 
   return { state, isCurrent, setEnabled, revoke, close };

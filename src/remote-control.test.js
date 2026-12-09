@@ -58,17 +58,44 @@ function send(origin, id, key, body) {
   });
 }
 
-function useHost(url, headers, method = 'GET') {
+function useHost(url, headers, method = 'GET', body) {
   return new Promise((resolve, reject) => {
+    if (body) headers = { ...headers, 'Content-Length': Buffer.byteLength(body) };
     const req = http.request(url, { headers, method }, res => {
       res.resume();
       res.once('end', () => resolve(res));
     });
     req.once('error', reject);
     req.setTimeout(3000, () => req.destroy(new Error('Timed out')));
-    req.end();
+    req.end(body);
   });
 }
+
+test('phone access prefers system Wi-Fi order, filters loopback, and keeps adapter selection available', async t => {
+  t.mock.method(os, 'networkInterfaces', () => ({
+    'vEthernet (WSL)': [{ address: '172.19.96.1' }],
+    'Wi-Fi 2': [{ address: '10.0.0.180' }],
+    'Wi-Fi': [{ address: '10.0.0.152' }],
+    'Loopback Pseudo-Interface': [{ address: '127.0.0.1' }],
+    Bluetooth: [{ address: '169.254.133.198' }],
+  }));
+  const { remote } = createFixture(t, { remote: { networkAddresses: undefined } });
+  for (const state of [remote.state(), remote.workspaceState()]) {
+    assert.deepEqual(state.addresses.map(({ address }) => address), ['10.0.0.180', '10.0.0.152', '172.19.96.1', '169.254.133.198']);
+    assert.match(state.lanHelp, /Same Wi-Fi/);
+  }
+  await assert.rejects(remote.setEnabled({ id: 'first', enabled: true, address: '127.0.0.1' }), /available local network/);
+});
+
+test('phone access binds the explicitly selected LAN address without trying earlier choices', async t => {
+  const networkAddresses = () => [{ address: '192.0.2.1', label: 'Alternate adapter' }, ...LAN];
+  const { remote } = createFixture(t, { remote: { networkAddresses } });
+  const state = await remote.setEnabled({ id: 'first', enabled: true, address: LAN[0].address });
+  const { origin, key } = credentials(state);
+  assert.equal(new URL(origin).hostname, LAN[0].address);
+  assert.ok(Number(new URL(origin).port) >= 49152);
+  assert.equal((await api(origin, API, key)).status, 200);
+});
 
 test('phone approvals require separate desktop opt-in and stay scoped to the enabled chat', async t => {
   const decisions = [];
@@ -779,29 +806,41 @@ test('phone sends have a bounded rate and hide provider internals', async t => {
   assert.equal((await send(origin, 'first', key, { text: 'Limited' })).status, 429);
 });
 
-test('Internet mode uses a loopback-only origin and revokes access if its relay ends', async t => {
-  const publicHost = 'fixture-phone.trycloudflare.com';
-  let localOrigin, relayExited, relayClosed = 0, addressReads = 0;
+test('Internet mode renews a stopped relay while preserving the loopback session and phone turns', { timeout: 5000 }, async t => {
+  const hosts = ['fixture-phone.trycloudflare.com', 'fixture-renewed.trycloudflare.com'];
+  const renewed = Promise.withResolvers();
+  const turn = Promise.withResolvers();
+  t.after(turn.resolve);
+  let localOrigin, relayExited, phoneSignal, relayClosed = 0, addressReads = 0, launches = 0;
   const changes = [];
-  const { remote } = createFixture(t, { remote: {
-    onChange: change => changes.push(change),
+  const { remote } = createFixture(t, { workspace: {
+    sendRemoteText({ signal }) { phoneSignal = signal; return { finished: turn.promise }; },
+  }, remote: {
+    reconnectDelays: [1],
+    onChange(change) {
+      changes.push(change);
+      if (launches === 2 && change.status === 'ready') renewed.resolve();
+    },
     networkAddresses: () => { addressReads++; return LAN; },
-    startTunnel: async (origin, { onExit, retryProvisioning }) => {
+    startTunnel: async (origin, { onExit, retryProvisioning, keepConnected }) => {
+      if (localOrigin) assert.equal(origin, localOrigin);
       localOrigin = origin;
       relayExited = onExit;
       assert.equal(retryProvisioning, true);
+      assert.equal(keepConnected, true);
       assert.equal(new URL(origin).hostname, '127.0.0.1');
-      return { url: 'https://' + publicHost, close: () => { relayClosed++; } };
+      return { url: 'https://' + hosts[launches++], close: () => { relayClosed++; } };
     },
     verifyTunnel: async (origin, readiness, signal, { initialRetryDelays }) => {
+      const publicHost = hosts[launches - 1];
       assert.equal(origin, 'https://' + publicHost);
       assert.equal(signal.aborted, false);
       assert.deepEqual(initialRetryDelays, [200, 400, 700]);
-      assert.equal(addressReads, 0);
+      if (launches === 1) assert.equal(addressReads, 0);
       const pending = remote.state({ id: 'first' });
       assert.equal(pending.url, '');
-      assert.equal(pending.status, 'starting');
-      assert.equal(pending.stage, 'checking-route');
+      assert.equal(pending.status, launches === 1 ? 'starting' : 'reconnecting');
+      if (launches === 1) assert.equal(pending.stage, 'checking-route');
       assert.equal((await useHost(localOrigin + '/remote/', { Host: publicHost })).statusCode, 503);
       const response = await useHost(localOrigin + ROOM_PATH + '/ready', { Host: publicHost }, 'HEAD');
       assert.equal(response.statusCode, 204);
@@ -819,17 +858,56 @@ test('Internet mode uses a loopback-only origin and revokes access if its relay 
   assert.equal(started.status, 'ready');
   assert.equal(remote.isCurrent(started), true);
   const { origin, key } = credentials(started);
+  const publicHost = hosts[0];
   assert.equal(origin, 'https://' + publicHost);
   assert.equal((await api(localOrigin, API, key)).status, 404);
+  const denied = await useHost(localOrigin + API, { Host: publicHost });
+  assert.equal(denied.statusCode, 401);
+  assert.equal(denied.headers['x-convoke-phone'], '1');
   assert.equal((await useHost(localOrigin + API, { Host: publicHost, Authorization: 'Bearer ' + key })).statusCode, 200);
-  assert.equal((await useHost(localOrigin + ROOM_PATH + '/ready', { Host: publicHost }, 'HEAD')).statusCode, 404);
+  assert.equal((await useHost(localOrigin + ROOM_PATH + '/ready', { Host: publicHost }, 'HEAD')).statusCode, 204);
+  const sent = await useHost(localOrigin + API + '/first/messages', { Host: publicHost, Authorization: 'Bearer ' + key,
+    'Content-Type': 'application/json' }, 'POST', JSON.stringify({ text: 'Keep running' }));
+  assert.equal(sent.statusCode, 202);
   relayExited();
   assert.equal(remote.isCurrent(started), false);
-  assert.equal(remote.state({ id: 'first' }).status, 'error');
+  assert.equal(remote.state({ id: 'first' }).status, 'reconnecting');
   assert.equal(remote.state({ id: 'first' }).url, '');
-  const next = credentials(await remote.setEnabled({ id: 'first', enabled: true, mode: 'lan' }));
-  assert.notEqual(next.key, key);
+  await renewed.promise;
+  const next = remote.state({ id: 'first' });
+  assert.equal(next.linkRenewed, true);
+  assert.equal(phoneSignal.aborted, false);
+  assert.deepEqual(credentials(next), { origin: 'https://' + hosts[1], key, chat: 'first' });
+  assert.equal((await useHost(localOrigin + API, { Host: publicHost, Authorization: 'Bearer ' + key })).statusCode, 404);
+  assert.equal((await useHost(localOrigin + API, { Host: hosts[1], Authorization: 'Bearer ' + key })).statusCode, 200);
   assert.equal(relayClosed, 1);
+});
+
+test('a temporary Internet route failure keeps the pairing URL and recovers without a new relay', { timeout: 5000 }, async t => {
+  const unavailable = Promise.withResolvers();
+  const recovered = Promise.withResolvers();
+  let online = false;
+  let launches = 0;
+  const { remote } = createFixture(t, { remote: {
+    relayCheckInterval: 10,
+    startTunnel: async () => { launches++; return { url: 'https://retained.trycloudflare.com', close() {} }; },
+    verifyTunnel: async () => {},
+    probeTunnel: async () => online,
+    onChange(state) {
+      if (state.status === 'reconnecting') unavailable.resolve();
+      if (online && state.status === 'ready') recovered.resolve();
+    },
+  } });
+  const paired = await remote.setWorkspaceEnabled({ enabled: true, mode: 'internet' });
+  await unavailable.promise;
+  const reconnecting = remote.workspaceState();
+  assert.equal(reconnecting.status, 'reconnecting');
+  assert.equal(reconnecting.url, paired.url);
+  online = true;
+  await recovered.promise;
+  assert.equal(remote.workspaceState().url, paired.url);
+  assert.equal(remote.workspaceState().linkRenewed, undefined);
+  assert.equal(launches, 1);
 });
 
 test('a workspace route failure can be retried without interrupting existing per-chat access', async t => {
@@ -878,6 +956,34 @@ test('cancelling Internet startup aborts route verification without exposing a l
   assert.equal(relayClosed, 1);
   assert.deepEqual(await starting, stopped);
   assert.equal(changes.some(change => change.status === 'ready'), false);
+});
+
+test('phone Agents lists the entire roster and can open and message agents beyond the first hundred', async t => {
+  const lastId = 'worker-104';
+  const longLabel = 'Field test reviewer and quality assurance specialist '.repeat(3).trim();
+  const messages = [];
+  const { remote, conversations: [chat] } = createFixture(t, { workspace: {
+    canSendRemoteAgentText: ({ id, agentId }) => id === 'first' && agentId === lastId,
+    sendRemoteAgentText: ({ id, agentId, text }) => { messages.push({ id, agentId, text }); return {}; },
+  } });
+  chat.settings = { workers: Array.from({ length: 105 }, (_, index) => ({
+    id: 'worker-' + index, label: index === 104 ? longLabel : 'Worker ' + index, provider: 'claude', model: 'opus',
+  })) };
+  const { origin, key } = credentials(await remote.setEnabled({ id: chat.id, enabled: true }));
+  const route = `${API}/${chat.id}`;
+  const response = await api(origin, route, key, { headers: { 'X-Convoke-Agent': lastId } });
+  assert.equal(response.status, 200);
+  const { chat: detail } = await response.json();
+  assert.equal(detail.agents.length, 105);
+  assert.equal(detail.agents.at(-1).id, lastId);
+  assert.equal(detail.agents.at(-1).label, longLabel);
+  assert.equal(detail.agent.id, lastId);
+  assert.equal(detail.agent.canSend, true);
+
+  const sent = await api(origin, `${route}/agents/${lastId}/messages`, key, { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'Follow up' }) });
+  assert.equal(sent.status, 202);
+  assert.deepEqual(messages, [{ id: chat.id, agentId: lastId, text: 'Follow up' }]);
 });
 
 test('phone Agents exposes scoped model and status, with only the selected worker’s public output', async t => {

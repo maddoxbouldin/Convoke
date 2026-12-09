@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
+const { sameSnapshotValue } = require('./stream-updates');
 
 function element(tagName) {
   const listeners = new Map();
@@ -38,6 +39,17 @@ const command = { type: 'command_activity', agentId: 'lead', callId: 'call', com
 const run = { status: 'running', createdAt: startedAt, agents: [{ id: 'lead', status: 'running' }], events: [command] };
 const steer = { id: 'steer', role: 'user', text: 'Check the other folder too.', createdAt: steeredAt };
 const formatMarkup = text => Object.assign(element(), { textContent: text });
+
+test('keeps the same transcript rows through equivalent workspace snapshots and detects changed activity', () => {
+  const initial = { ...run, events: [{ ...command, lastLine: 'Finished\n'.repeat(2000), files: [{ path: 'app.js', added: 3 }] }] };
+  const snapshot = structuredClone(initial);
+  assert.ok(sameSnapshotValue(initial, snapshot));
+  snapshot.events[0].files[0].added = 4;
+  assert.equal(sameSnapshotValue(initial, snapshot), false);
+  snapshot.events[0].files[0].added = 3;
+  snapshot.events[0].lastLine += 'Updated';
+  assert.equal(sameSnapshotValue(initial, snapshot), false);
+});
 
 test('renders a steer while a live command is still running', () => {
   const result = window.convokeResponseActivity.render({ run, agentId: 'lead', key: 'live', live: true, text: '',

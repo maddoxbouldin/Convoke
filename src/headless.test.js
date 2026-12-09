@@ -90,6 +90,28 @@ test('a pipeline without delegation or a worker roster uses the lead once', asyn
   assert.match(calls[0].prompt, /Respond directly/);
 });
 
+test('a pipeline accepts larger rosters and more providers for delegation', async t => {
+  const { cwd, write } = await workspace(t);
+  const providers = Array.from({ length: 15 }, (_, index) => `fixture-${index}`);
+  const instructions = 'Verify the source. '.repeat(400).trim();
+  const workers = providers.map((provider, index) => ({ provider, model: 'fixture', instructions, label: `Reviewer ${index}` }));
+  await write({ providers, workers });
+  const lines = [];
+  const calls = [];
+  const status = await main(['run', '--cwd', cwd, '--json'], {
+    stdout: { write: line => lines.push(line) },
+    createProviders: () => ({
+      describe: async id => ({ id, authenticated: true, models: [{ id: 'fixture' }] }),
+      async run(call) { calls.push(call); return { text: 'Verified.' }; },
+    }),
+  });
+  assert.equal(status, 0);
+  assert.equal(JSON.parse(lines.at(-1)).agents.filter(agent => agent.role === 'worker').length, workers.length);
+  const dispatched = calls.filter(call => call.sessionInfo.phase === 'worker');
+  assert.deepEqual(new Set(dispatched.map(call => call.provider)), new Set(providers));
+  assert.ok(dispatched.every(call => call.prompt.includes(instructions)));
+});
+
 test('PR publication receives only the finished report and is skipped on failed or paused pipelines', async t => {
   const { cwd } = await workspace(t);
   const { env } = await provider(t, prompt => prompt.includes('Worker assignment\n') && prompt.includes('fail this worker') ? undefined

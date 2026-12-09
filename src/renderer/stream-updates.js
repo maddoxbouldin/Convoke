@@ -18,6 +18,25 @@
     if (previous) return { previous, from: tail.from };
   }
 
+  // Workspace snapshots carry plain JSON values. Comparing those directly lets
+  // transcript rows retain their DOM without copying large strings from tools.
+  function sameSnapshotValue(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    const array = Array.isArray(left);
+    if (array !== Array.isArray(right)) return false;
+    if (array) {
+      if (left.length !== right.length) return false;
+      for (let index = 0; index < left.length; index++) {
+        if (!sameSnapshotValue(left[index], right[index])) return false;
+      }
+      return true;
+    }
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length && keys.every(key =>
+      Object.hasOwn(right, key) && sameSnapshotValue(left[key], right[key]));
+  }
+
   function apply(conversations, updates) {
     if (!updates?.length) return conversations;
     const next = conversations.slice();
@@ -70,6 +89,6 @@
     return next;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { apply, eventTailFor };
-  else window.convokeStreamUpdates = { apply, eventTailFor };
+  if (typeof module === 'object' && module.exports) module.exports = { apply, eventTailFor, sameSnapshotValue };
+  else window.convokeStreamUpdates = { apply, eventTailFor, sameSnapshotValue };
 })();

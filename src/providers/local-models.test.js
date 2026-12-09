@@ -8,6 +8,7 @@ const { createLocalModels } = require('./local-models');
 const { estimateFit } = require('./local-hardware');
 const { parseFamily, parseDetails } = require('./local-catalog');
 const { localKeys } = require('./lmstudio-inventory');
+const { workerLaunchToolName, withWorkerLaunchTool } = require('./worker-launch-tool');
 const GiB = 1024 ** 3;
 const hardware = async () => ({ gpus: [{ name: 'Fixture GPU', bytes: 8*GiB, free: 7*GiB }], ram: 32*GiB, freeRam: 20*GiB });
 
@@ -29,6 +30,33 @@ async function fixture(t, handle, options = {}) {
     catalogFetch: async () => { throw Error('offline'); }, ...options });
 }
 const json = (res, value) => { res.setHeader('Content-Type','application/json'); res.end(JSON.stringify(value)); };
+
+test('Ollama can dispatch more tracked workers than its general tool-call budget', async () => {
+  const assignments = Array.from({ length: 14 }, (_, index) => ({ label: `Reviewer ${index}`, provider: 'claude',
+    model: 'opus', instructions: `Review fixture ${index}.` }));
+  const dispatched = [];
+  const mcp = withWorkerLaunchTool(undefined, async assignment => {
+    dispatched.push(assignment);
+    return { status: 'completed' };
+  });
+  const service = createLocalModels({ localFetch: async (url, options) => {
+    const route = new URL(url).pathname;
+    if (route === '/api/tags') return Response.json({ models: [{ name: 'fixture' }] });
+    assert.equal(route, '/api/chat');
+    const { messages } = JSON.parse(options.body);
+    const completed = messages.filter(message => message.role === 'tool');
+    if (completed.length) {
+      assert.equal(completed.length, assignments.length);
+      return Response.json({ done: true, message: { content: 'All reviewed.' } });
+    }
+    return Response.json({ done: true, message: { tool_calls: assignments.map(assignment => ({
+      type: 'function', function: { name: workerLaunchToolName, arguments: assignment },
+    })) } });
+  } });
+  const result = await service.run({ provider: 'ollama', model: 'fixture', prompt: 'Review the fixtures.', mcp });
+  assert.equal(result.text, 'All reviewed.');
+  assert.deepEqual(dispatched, assignments);
+});
 
 test('Hub search admits public chat GGUFs with an Ollama manifest and verifies pulls locally', async t => {
   const repo = 'Example/Fixture-GGUF';

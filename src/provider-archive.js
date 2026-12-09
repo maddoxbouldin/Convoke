@@ -117,7 +117,7 @@ function archiveProviders({ providers, sessionRoot }) {
   }
 
   return { list: providers.list, usage: providers.usage, forkCodex: providers.forkCodex,
-    refreshClaudeCatalog: providers.refreshClaudeCatalog, run, close };
+    refreshNativeCatalog: providers.refreshNativeCatalog, run, close };
 }
 
 module.exports = { archiveProviders };

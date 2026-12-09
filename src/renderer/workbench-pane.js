@@ -1493,18 +1493,18 @@ window.convokeWorkbench = (() => {
     view.approvals.checked = currentUpdate?.phoneApprovals ?? (state?.phoneApprovals === true);
     view.approvals.disabled = !editable || !enabled;
     view.mode.disabled = !editable;
-    view.mode.value = (currentUpdate?.enabled ? currentUpdate.mode : null) ?? (connected ? state.mode : view.draftMode);
-
     const addresses = Array.isArray(state?.addresses) ? state.addresses : [];
+    view.mode.options[0].disabled = !addresses.length;
+    view.mode.value = (currentUpdate?.enabled ? currentUpdate.mode : null) ?? (connected ? state.mode : addresses.length ? view.draftMode : 'internet');
     patchList(view.address, JSON.stringify(addresses), () => addresses.map(({ address, label }) =>
       new Option(label && label !== address ? `${label} (${address})` : address, address)));
     const selectedAddress = currentUpdate?.address ?? (connected ? state.address : view.draftAddress);
     view.address.value = addresses.some(({ address }) => address === selectedAddress) ? selectedAddress : addresses[0]?.address ?? '';
     view.addressLabel.hidden = view.mode.value !== 'lan' || addresses.length < 2;
     view.address.disabled = !editable;
-    view.connection.textContent = view.mode.value === 'internet' ? 'Any network. Keep Convoke open.' : 'Same Wi-Fi or LAN.';
+    view.connection.textContent = view.mode.value === 'internet' ? 'Any network. Keep Convoke open.' : state?.lanHelp ?? 'Same Wi-Fi.';
 
-    const url = usable && !busy && !newerChange && enabled && state.status === 'ready' && typeof state.url === 'string' ? state.url : '';
+    const url = usable && !busy && !newerChange && enabled && typeof state.url === 'string' ? state.url : '';
     const qr = url && typeof state.qr === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(state.qr) ? state.qr : '';
     let status;
     if (!id) status = 'Select or start a chat to enable phone access.';
@@ -1519,6 +1519,8 @@ window.convokeWorkbench = (() => {
     else if (!state) status = failure ? 'Phone access status is unavailable.' : 'Checking phone access…';
     else if (!enabled) status = 'Phone access is off for this chat.';
     else if (progress.status === 'starting') status = remoteStartupMessages[progress.stage] ?? 'Starting phone access…';
+    else if (progress.status === 'reconnecting') status = 'Reconnecting to the Internet relay…';
+    else if (url && state.linkRenewed) status = 'The Internet link changed. Scan the new QR code or copy the new link.';
     else if (url) status = qr ? 'Scan the code or open the link on your phone.' : 'Open the link on your phone.';
     else status = 'Phone access is enabled. The connection is unavailable.';
     if (view.status.textContent !== status) view.status.textContent = status;

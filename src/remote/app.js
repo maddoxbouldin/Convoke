@@ -22,7 +22,7 @@ const ui = Object.fromEntries([
 const connectionCopy = {
   loading: ["Connecting", "Connecting to Convoke", "Keep Convoke open on your computer."],
   ready: ["Connected"],
-  offline: ["Offline", "Convoke is unavailable", "Check your connection and make sure Convoke is open on your computer."],
+  offline: ["Reconnecting", "Reconnecting to Convoke", "This page will retry. If the Internet link changed, scan the new QR code on your computer."],
   expired: ["Disconnected", "Phone link required", "Open a current phone link from Convoke or scan its QR code."],
   disconnected: ["Disconnected", "Disconnected from Convoke", "Reopen the phone link or scan its QR code to reconnect."]
 };
@@ -368,6 +368,7 @@ function setConnection(next) {
 function disconnect(next) {
   revision += 1;
   refreshedAt = 0;
+  listRefreshedAt = 0;
   if (next === "expired" || next === "disconnected") {
     phoneVoice.clear();
     token = "";
@@ -442,6 +443,7 @@ async function request(path, { method = "GET", body, historyVersion, agentId, ag
       redirect: "error", referrerPolicy: "no-referrer",
       body: body === undefined ? undefined : JSON.stringify(body)
     });
+    if (response.headers.get("x-convoke-phone") !== "1") throw new Error("Convoke could not be reached");
     if (!response.ok) {
     const data = (response.status === 400 || response.status === 503) && response.headers.get("content-type")?.startsWith("application/json")
         ? await response.json().catch(() => null)
@@ -910,7 +912,7 @@ function renderAgents() {
   const agents = Array.isArray(chat.agents) ? chat.agents : [];
   const working = agents.filter(agent => workingAgentStatuses.has(agent.status)).length;
   ui.agentsCount.hidden = working === 0;
-  ui.agentsCount.textContent = working > 9 ? "9+" : String(working);
+  ui.agentsCount.textContent = String(working);
   ui.openAgents.setAttribute("aria-label", working ? `Sub-agents, ${working} working` : "Sub-agents");
   if (!ui.agentsDialog.open) return;
 
@@ -1328,6 +1330,9 @@ async function transcribePhoneAudio(owner, wav, signal) {
     });
   } catch {
     throw new Error("Could not reach Convoke to transcribe the recording. Try again.");
+  }
+  if (response.headers.get("x-convoke-phone") !== "1") {
+    throw Object.assign(new Error("Could not reach Convoke to transcribe the recording. Try again."), { retryable: true });
   }
   if (response.status === 401 && owner.token === token) disconnect("expired");
   const data = await response.json().catch(() => null);

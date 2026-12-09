@@ -304,9 +304,9 @@
       addressRow.hidden = mode.value !== 'lan' || addresses.length < 2;
       connectionNote.textContent = mode.value === 'internet'
         ? 'Works on any network over HTTPS. Keep Convoke open on this computer.'
-        : 'Connect your phone to the same Wi-Fi or local network.';
+        : snapshot?.lanHelp ?? 'Connect your phone to the same Wi-Fi.';
 
-      const url = snapshot?.enabled && !pending && !newerChange && snapshot.status === 'ready' ? snapshot.url || '' : '';
+      const url = snapshot?.enabled && !pending && !newerChange ? snapshot.url || '' : '';
       const image = url && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(snapshot.qr) ? snapshot.qr : '';
       pairing.hidden = !url;
       if (link.value !== url) {
@@ -316,7 +316,8 @@
       if (image && qr.getAttribute('src') !== image) qr.src = image;
       if (!image) qr.removeAttribute('src');
       qr.hidden = !image;
-      pairNote.textContent = image ? 'Scan the QR code or open the link on your phone.' : 'Open the link on your phone.';
+      pairNote.textContent = snapshot?.linkRenewed ? 'The Internet link changed. Scan the new QR code or copy the new link.'
+        : image ? 'Scan the QR code or open the link on your phone.' : 'Open the link on your phone.';
 
       const failure = !pending && (readError || actionFailure?.error || snapshot?.error);
       let detail = '';
@@ -324,6 +325,7 @@
       else if (pending && !pending.enabled) detail = 'Turning off phone access…';
       else if (pending?.enabled && newerChange?.status === 'ready') detail = 'Preparing the pairing code…';
       else if (pending || phase?.status === 'starting') detail = startupStages[phase?.stage] ?? 'Starting phone access…';
+      else if (phase?.status === 'reconnecting') detail = 'Reconnecting to the Internet relay…';
       message(progress, detail);
       message(errorLine, failure ? errorText(failure) : '', true);
       retry.hidden = Boolean(pending || !failure);

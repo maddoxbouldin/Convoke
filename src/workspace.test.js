@@ -69,6 +69,27 @@ function gate() {
   return { promise, release };
 }
 
+test('a desktop roster can save and dispatch more than twelve workers and retain their full assignments', async t => {
+  const { workspace, calls, finished } = await open(tempDir(t), async () => ({ text: 'Done.' }));
+  const instructions = 'Review this fixture. '.repeat(1100).trim();
+  const workers = Array.from({ length: 15 }, (_, index) => ({ ...worker, id: `worker-${index}`,
+    label: index === 0 ? 'Detailed worker name '.repeat(6).trim() : `Worker ${index}`, instructions: index === 0 ? instructions : worker.instructions }));
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, workers, autoDelegate: false });
+    assert.throws(() => workspace.updateSettings({ id, workers: [workers[0], workers[0]] }), /unique ID/);
+    assert.equal(workspace.getState().conversations[0].settings.workers[0].label, workers[0].label);
+    assert.equal(workspace.getState().conversations[0].settings.workers[0].instructions, instructions);
+    workspace.sendMessage({ id, text: 'Review the fixture.' });
+    await finished(id);
+    const dispatched = calls.filter(call => call.sessionInfo.phase === 'worker');
+    assert.equal(dispatched.length, workers.length);
+    assert.ok(dispatched.find(call => call.sessionInfo.agentId === workers[0].id).prompt.includes(instructions));
+  } finally {
+    await workspace.close();
+  }
+});
+
 test('an unavailable Codex catalog keeps the saved model and does not start a different turn', async t => {
   const codex = { id: 'codex', label: 'Codex', installed: true };
   const modelCatalog = [catalog[0], { ...codex, authenticated: null, status: 'unavailable', models: [],
@@ -92,6 +113,51 @@ test('an unavailable Codex catalog keeps the saved model and does not start a di
     await finished(id);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].model, selection.model);
+  } finally {
+    await workspace.close();
+  }
+});
+
+test('desktop lead and agent sends refresh a stale native sign-in before validating their model', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const opus = { id: 'opus', label: 'Opus 5.5', reasoningModes: [{ id: 'high' }] };
+  const ready = { ...catalog[0], status: 'ready', models: [opus] };
+  const signedOut = { ...ready, status: 'sign_in', authenticated: false, models: [], message: 'Sign in to Claude.' };
+  const selection = { provider: 'claude', model: opus.id, reasoningMode: 'high' };
+  const dispatched = Promise.withResolvers();
+  const calls = [];
+  let signedIn = false;
+  let refreshes = 0;
+  const providers = {
+    list: async () => [signedOut, catalog[1]],
+    async refreshNativeCatalog(id) { assert.equal(id, 'claude'); refreshes++; return signedIn ? ready : signedOut; },
+    async run(input) {
+      calls.push(input);
+      if (calls.length === 2) dispatched.resolve();
+      return { text: 'Done.' };
+    },
+  };
+  const workspace = createWorkspace({ dataDir, providers, store: createSessionStore(dataDir),
+    orchestrator: createOrchestrator({ providers }) });
+  const options = { saveAsync: true };
+  try {
+    await workspace.refreshProviders();
+    await assert.rejects(workspace.sendMessage({ id: null, text: 'Before sign-in', lead: selection }, null, null, options), /Sign in to Claude/);
+    assert.equal(workspace.getState().conversations.length, 0);
+    assert.equal(calls.length, 0);
+
+    signedIn = true;
+    await workspace.sendMessage({ id: null, text: 'Lead after sign-in', lead: selection }, null, null, options);
+    await workspace.refreshProviders();
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, workers: [{ ...worker, ...selection }] });
+    await workspace.sendAgentMessage({ id, agentId: worker.id, text: 'Agent after sign-in' }, null, null, options);
+    await dispatched.promise;
+
+    assert.equal(refreshes, 3);
+    assert.deepEqual(calls.map(call => [call.provider, call.model, call.reasoningMode, call.sessionInfo.phase]),
+      [['claude', 'opus', 'high', 'direct'], ['claude', 'opus', 'high', 'agent_chat']]);
+    assert.equal(workspace.getProviderState().providers.find(provider => provider.id === 'claude').status, 'ready');
   } finally {
     await workspace.close();
   }
@@ -546,6 +612,48 @@ test('completed replies persist the final answer and retain separate progress in
   ]);
 });
 
+test('streaming defers background saves behind an in-flight write and still saves the completed reply', { timeout: 6000 }, async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const initialWrite = gate();
+  const allowWrite = gate();
+  const complete = gate();
+  const save = store.saveCheckpoint;
+  let writes = 0;
+  let emit;
+  store.saveCheckpoint = async state => {
+    if (++writes === 1) {
+      initialWrite.release();
+      await allowWrite.promise;
+    }
+    return save(state);
+  };
+  const { workspace, finished } = await open(dataDir, async ({ onEvent }) => {
+    emit = onEvent;
+    onEvent({ type: 'text_delta', text: 'First update' });
+    await complete.promise;
+    return { text: 'Completed reply' };
+  }, undefined, catalog, { store });
+  try {
+    workspace.sendMessage({ id: null, text: 'Start' });
+    const id = workspace.getState().activeConversationId;
+    await initialWrite.promise;
+    emit({ type: 'text_delta', text: 'Another update' });
+    await new Promise(resolve => setTimeout(resolve, 750));
+    assert.equal(writes, 1);
+    allowWrite.release();
+    complete.release();
+    await finished(id);
+    const saved = store.load().conversations[0];
+    assert.equal(saved.runs[0].status, 'completed');
+    assert.equal(saved.messages.at(-1).text, 'Completed reply');
+  } finally {
+    allowWrite.release();
+    complete.release();
+    await workspace.close();
+  }
+});
+
 test('a finished turn flushes asynchronously and shutdown waits for its durable checkpoint', async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);
@@ -585,7 +693,9 @@ test('linked history synchronization can return a narrow durable update to the d
     messages: [], runs: [], nativeSessions: { codex: { id: nativeId, adopted: true } } }] });
   const updates = [];
   const workspace = createWorkspace({ store, dataDir, publishConversationUpdates: update => updates.push(update),
-    providerImport: { async linked() {
+    providerImport: { async linked(provider, _link, options) {
+      assert.equal(provider, 'codex');
+      assert.equal(options.background, true);
       return { messages: [{ role: 'user', text: 'Prompt from Codex', createdAt: '2026-12-03T21:02:00.000Z', itemId: 'external' }] };
     } } });
   const sync = () => workspace.syncNativeConversation({ id, providerId: 'codex' }, { compact: true });
@@ -598,6 +708,57 @@ test('linked history synchronization can return a narrow durable update to the d
     assert.deepEqual(await sync(), { baseRevision: changed.revision, revision: changed.revision, conversations: [] });
     assert.equal(updates.length, 1);
   } finally {
+    await workspace.close();
+  }
+});
+
+test('rapid chat switches defer linked history work and join the in-flight Codex read', { timeout: 8000 }, async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const requested = gate();
+  const release = gate();
+  const changed = gate();
+  const rechecked = gate();
+  const calls = [];
+  const chats = ['first', 'second'].map((id, index) => ({ id, title: id, titleEdited: true, runs: [], messages: [],
+    nativeSessions: { codex: { id: '6b1c4ed3-7706-4d62-a375-1f54da745d2' + index } } }));
+  const [first, second] = chats;
+  store.save({ ...store.load(), conversations: chats });
+  const workspace = createWorkspace({ store, dataDir,
+    publishConversationUpdates(update) {
+      if (update.conversations.find(chat => chat.id === second.id)?.messages.length) changed.release();
+    },
+    providerImport: { async linked(_provider, link, options) {
+      calls.push({ id: link.id, options });
+      if (link.id !== second.nativeSessions.codex.id) return { unchanged: true, version: 'other' };
+      if (options.after === 'observed') {
+        rechecked.release();
+        return { unchanged: true, version: 'observed' };
+      }
+      requested.release();
+      await release.promise;
+      return { version: 'observed', messages: [{ role: 'user', text: 'New Codex message', createdAt: '2026-12-03T21:02:00.000Z', itemId: 'external' }] };
+    } } });
+  try {
+    workspace.selectConversation({ id: first.id }, { compact: true });
+    const selected = workspace.selectConversation({ id: second.id }, { compact: true });
+    assert.equal(selected.activeConversationId, second.id);
+    assert.deepEqual(selected.conversations, []);
+    assert.deepEqual(calls, []);
+    await requested.promise;
+    assert.equal(calls[0].options.background, true);
+    workspace.selectConversation({ id: first.id }, { compact: true });
+    workspace.selectConversation({ id: second.id }, { compact: true });
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.deepEqual(calls.map(call => call.id), [second.nativeSessions.codex.id]);
+    release.release();
+    await changed.promise;
+    assert.equal(store.load().conversations.find(chat => chat.id === second.id).messages[0].text, 'New Codex message');
+    workspace.watchNativeSessions();
+    await rechecked.promise;
+    assert.equal(calls.filter(call => call.id === second.nativeSessions.codex.id).length, 2);
+  } finally {
+    release.release();
     await workspace.close();
   }
 });

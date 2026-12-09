@@ -7,11 +7,11 @@ const tool = {
   inputSchema: {
     type: 'object',
     properties: {
-      label: { type: 'string', minLength: 1, maxLength: 100 },
-      provider: { type: 'string', minLength: 1, maxLength: 160 },
-      model: { type: 'string', minLength: 1, maxLength: 512 },
-      instructions: { type: 'string', minLength: 1, maxLength: 20_000 },
-      reasoningMode: { type: 'string', minLength: 1, maxLength: 100 },
+      label: { type: 'string', minLength: 1 },
+      provider: { type: 'string', minLength: 1 },
+      model: { type: 'string', minLength: 1 },
+      instructions: { type: 'string', minLength: 1 },
+      reasoningMode: { type: 'string', minLength: 1 },
     },
     required: ['label', 'provider', 'model', 'instructions'],
     additionalProperties: false,
@@ -27,7 +27,7 @@ function workerRequest(input) {
   const request = {};
   for (const [key, value] of Object.entries(input)) {
     const controls = key === 'instructions' ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/ : /[\x00-\x1f\x7f]/;
-    if (typeof value !== 'string' || !value.trim() || value.length > properties[key].maxLength || controls.test(value)) {
+    if (typeof value !== 'string' || !value.trim() || controls.test(value)) {
       throw new Error('Invalid sub-agent ' + key + '.');
     }
     request[key] = value.trim();

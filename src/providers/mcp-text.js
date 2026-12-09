@@ -4,6 +4,7 @@ const marker = '[[CONVOKE_MCP]]';
 const { screenshotResult } = require('./screenshot-result');
 const { nativeToolResult } = require('../native-conversations');
 const { formatSteerDirections } = require('../steer-directions');
+const { workerLaunchToolName } = require('./worker-launch-tool');
 
 function addUsage(total, usage) {
   for (const [name, count] of Object.entries(usage || {})) {
@@ -26,11 +27,12 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
   const messages = [];
   const directions = [];
   const usage = {};
-  const maxCalls = mcp.tools.some(tool => tool.name === 'computer_start') ? 32 : 8;
+  const toolNames = new Set(mcp.tools.map(tool => tool.name));
+  let remaining = toolNames.has('computer_start') ? 32 : 8;
   let nextImage;
-  for (let attempt = 0; attempt <= maxCalls; attempt++) {
+  for (;;) {
     signal?.throwIfAborted();
-    const additions = attempt && takePendingSteers ? await takePendingSteers() : [];
+    const additions = messages.length && takePendingSteers ? await takePendingSteers() : [];
     signal?.throwIfAborted();
     directions.push(...additions);
     let output = '';
@@ -62,13 +64,17 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
       if (!forwarding && text) onEvent({ type: 'text_delta', text });
       return { ...result, text, usage };
     }
-    if (attempt === maxCalls) throw Object.assign(new Error('The model reached the MCP call limit for this response.'), { usage });
-    preventSteerRestart?.();
     let request;
+    let parseError;
+    try { request = JSON.parse(trimmed.slice(marker.length).trim()); }
+    catch (error) { parseError = error; }
+    const workerLaunch = request?.name === workerLaunchToolName && toolNames.has(workerLaunchToolName);
+    if (!workerLaunch && remaining-- <= 0) throw Object.assign(new Error('The model reached the MCP call limit for this response.'), { usage });
+    preventSteerRestart?.();
     let value;
     try {
-      request = JSON.parse(trimmed.slice(marker.length).trim());
-      if (!mcp.tools.some(tool => tool.name === request?.name)) throw new Error('Unknown Convoke MCP tool.');
+      if (parseError) throw parseError;
+      if (!toolNames.has(request?.name)) throw new Error('Unknown Convoke MCP tool.');
       if (!supportsDesktopImages && ['computer_screenshot', 'desktop_view'].includes(request.name)) {
         throw new Error('This connection cannot receive screenshot images.');
       }

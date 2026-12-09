@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { anthropicContent } = require('../attachments');
 const { digest } = require('../native-conversations');
 const { createReasoningFeed } = require('./reasoning');
@@ -31,7 +32,7 @@ const loginMessage = 'Sign in to your Claude subscription with claude auth login
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const activeSessions = new Set();
 
-async function account(command, options) {
+async function account(command, options, { retrySignedOut = false } = {}) {
   let raw;
   try { raw = await capture(command, ['auth', 'status'], options); }
   catch (err) {
@@ -40,6 +41,12 @@ async function account(command, options) {
   }
   const auth = JSON.parse(raw);
   if (typeof auth?.loggedIn !== 'boolean') throw new Error('Claude Code could not confirm its sign-in status.');
+  if (!auth.loggedIn && retrySignedOut) {
+    // Auth status can see a temporary miss while another Claude Code process
+    // is updating its credentials. Read again before sending any prompt.
+    await delay(250, undefined, { signal: options.signal });
+    return account(command, options);
+  }
   return auth.loggedIn === true && ['claude.ai', 'oauth_token'].includes(auth.authMethod) ? auth : null;
 }
 
@@ -274,7 +281,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   const envOverrides = { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', CLAUDE_CODE_TASK_LIST_ID: sessionId ? null : randomUUID() };
   if (reasoningMode) envOverrides.MAX_THINKING_TOKENS = reasoningMode === 'off' ? '0' : null;
   const options = { cwd, signal, envOverrides };
-  const auth = await account(command, options);
+  const auth = await account(command, options, { retrySignedOut: true });
   if (!auth) throw new Error(loginMessage);
   if (runOptions.nativeSession?.id) {
     const sessions = JSON.parse(await capture(command, ['agents', '--json'], options));

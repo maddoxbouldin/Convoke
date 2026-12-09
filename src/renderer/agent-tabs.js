@@ -1285,12 +1285,7 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  function sameValue(before, after) {
-    return before === after || (before != null && after != null && typeof before === 'object' && typeof after === 'object' &&
-      JSON.stringify(before) === JSON.stringify(after));
-  }
-
-  function sameItems(before, after, same = sameValue) {
+  function sameItems(before, after, same = window.convokeStreamUpdates.sameSnapshotValue) {
     return before === after || before.length === after.length && before.every((item, index) => same(item, after[index]));
   }
 
@@ -1312,7 +1307,7 @@ window.convokeAgentTabs = (() => {
     const tail = window.convokeStreamUpdates?.eventTailFor?.(after.events);
     if (tail?.previous && tail.previous === before.events &&
         !sameItems(before.events.slice(tail.from), after.events.slice(tail.from))) return false;
-    return sameValue(before, after);
+    return window.convokeStreamUpdates.sameSnapshotValue(before, after);
   }
 
   function sameReport(before, after, agentId) {
@@ -1336,7 +1331,8 @@ window.convokeAgentTabs = (() => {
   }
 
   function sameTranscript(before, after, agentId) {
-    return before && sameItems(before.appearance, after.appearance) && sameValue(before.unacknowledgedSend, after.unacknowledgedSend) &&
+    return before && sameItems(before.appearance, after.appearance) &&
+      window.convokeStreamUpdates.sameSnapshotValue(before.unacknowledgedSend, after.unacknowledgedSend) &&
       sameItems(before.pendingEntries, after.pendingEntries) && sameItems(before.messages, after.messages) &&
       sameItems(before.runs, after.runs, sameRun) && sameItems(before.reports, after.reports, (a, b) => sameReport(a, b, agentId));
   }

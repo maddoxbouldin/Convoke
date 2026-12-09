@@ -27,7 +27,7 @@ function localAddress(address) {
     (a === 192 && b === 168) || (a === 169 && b === 254);
 }
 
-function liveRoomAddresses() {
+function liveRoomAddresses({ systemOrder = false } = {}) {
   const options = [];
   for (const [label,entries] of Object.entries(os.networkInterfaces())) {
     for (const {address} of entries || []) {
@@ -40,7 +40,9 @@ function liveRoomAddresses() {
       options.push({address,label:priority === 4 ? 'This computer only' : label,priority});
     }
   }
-  options.sort((a,b) => a.priority - b.priority || a.label.localeCompare(b.label));
+  // Keep physical adapters ahead of VPN and virtual adapters. Phone pairing
+  // keeps the OS's interface order within each group for the default link.
+  options.sort((a,b) => a.priority - b.priority || (systemOrder ? 0 : a.label.localeCompare(b.label)));
   const seen = new Set();
   return options.filter(({address}) => {
     if (seen.has(address)) return false;

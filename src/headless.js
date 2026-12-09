@@ -42,8 +42,8 @@ function redact(text, env) {
 function object(value) { return value && typeof value === 'object' && !Array.isArray(value); }
 
 function textValue(value, label, limit) {
-  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || Buffer.byteLength(value) > limit) {
-    throw new Error(`${label} must contain up to ${limit} bytes of text.`);
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || (limit !== undefined && Buffer.byteLength(value) > limit)) {
+    throw new Error(limit === undefined ? `${label} must contain text.` : `${label} must contain up to ${limit} bytes of text.`);
   }
   return value.trim();
 }
@@ -64,14 +64,14 @@ function pipelineConfig(raw, promptOverride) {
   if (!object(raw)) throw new Error('Pipeline configuration must be a JSON object.');
   const lead = modelSelection(raw.lead, 'the lead');
   const { workers = [], providers = [], files = [], autoDelegate = false, timeoutSeconds = 900 } = raw;
-  if (!Array.isArray(workers) || workers.length > 12) throw new Error('Configure up to 12 workers.');
+  if (!Array.isArray(workers)) throw new Error('Configure workers as a list.');
   const roster = workers.map((worker, index) => ({
     ...modelSelection(worker, `worker ${index + 1}`), id: 'worker-' + (index + 1),
-    label: textValue(worker.label, 'Worker label', 120),
-    instructions: textValue(worker.instructions, 'Worker instructions', 6000),
+    label: textValue(worker.label, 'Worker label'),
+    instructions: textValue(worker.instructions, 'Worker instructions'),
   }));
-  if (!Array.isArray(providers) || providers.length > 12 || providers.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,49}$/.test(id))) {
-    throw new Error('List up to 12 additional provider IDs for automatic delegation.');
+  if (!Array.isArray(providers) || providers.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,49}$/.test(id))) {
+    throw new Error('List valid additional provider IDs for automatic delegation.');
   }
   if (!Array.isArray(files) || files.length > 24 || files.some(file => typeof file !== 'string' || !file.trim() || file.includes('\0'))) {
     throw new Error('List up to 24 workspace text files.');

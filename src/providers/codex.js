@@ -33,6 +33,8 @@ class WorkspaceRoutingTimeout extends Error {
   }
 }
 
+class AccountReadRetry extends Error {}
+
 async function readAccount(call, signal, retryRead) {
   signal?.throwIfAborted();
   try {
@@ -55,16 +57,22 @@ async function connect(command, options, work) {
     const initialized = await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
       capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
-    const { account } = options.metadataOnly ? {} : await readAccount(call, options.signal, retryRead);
+    const accountState = options.metadataOnly ? {} : await readAccount(call, options.signal, retryRead);
+    if (!options.metadataOnly && !Object.hasOwn(accountState ?? {}, 'account')) {
+      throw new Error('Codex could not confirm your ChatGPT sign-in. Try again in a moment.');
+    }
     options.signal?.throwIfAborted();
-    return work(call, account, initialized?.codexHome);
+    if (retryRead && options.onRoutingRetry && accountState.account === null && accountState.requiresOpenaiAuth !== false) {
+      throw new AccountReadRetry();
+    }
+    return work(call, accountState.account, initialized?.codexHome);
   });
   try {
     return await open(true);
   } catch (error) {
-    // This error is raised only by account/read before work can touch a thread.
+    // Both errors are raised by the account check before work can touch a thread.
     // Recover a foreground send with one fresh private server after closing the first.
-    if (!(error instanceof WorkspaceRoutingTimeout) || !options.onRoutingRetry) throw error;
+    if (!(error instanceof WorkspaceRoutingTimeout || error instanceof AccountReadRetry) || !options.onRoutingRetry) throw error;
     options.signal?.throwIfAborted();
     options.onRoutingRetry();
     await delay(750, undefined, { signal: options.signal });

@@ -87,4 +87,4 @@ async function waitForRoute(origin, readiness, signal, {initialRetryDelays = []}
   throw new Error('The Internet room address could not be reached. Try hosting again or choose LAN.');
 }
 
-module.exports = { createInternetOrigin, connectInternet, waitForRoute, HOST_PATTERN, ROOM_PATH };
+module.exports = { createInternetOrigin, connectInternet, checkRoute, waitForRoute, HOST_PATTERN, ROOM_PATH };

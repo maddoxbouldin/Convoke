@@ -54,6 +54,9 @@ function fixture(steps, options = { retryProvisioning: true }, wait = async () =
     },
     launch: (_file, args) => {
       assert.deepEqual(args.slice(-2), ['--url', localOrigin]);
+      const retries = args.indexOf('--retries');
+      if (options.keepConnected) assert.equal(args[retries + 1], '6');
+      else assert.equal(retries, -1);
       const previous = children.at(-1);
       assert.ok(!previous || previous.exitCode !== null || previous.signalCode);
       const step = steps[children.length];
@@ -106,10 +109,26 @@ test('limits retries and keeps raw provisioning diagnostics out of the error', a
   assert.deepEqual(delays, [500, 1000, 2000]);
 });
 
-test('does not retry a rate limit, certificate failure, or a local launch failure', async t => {
+test('retries a transient edge registration failure without returning its unregistered URL', async () => {
+  const { start, children, delays } = fixture([relay => {
+    relay.stderr.write('INF | https://not-registered.trycloudflare.com |\n');
+    failWith('ERR Failed to create new quic connection error="failed to dial to edge with quic: timeout: no recent network activity"')(relay);
+  }, signalReady], { retryProvisioning: true, keepConnected: true });
+  const tunnel = await start;
+  assert.equal(tunnel.url, publicOrigin);
+  assert.equal(children.length, 2);
+  assert.deepEqual(delays, [500]);
+  await tunnel.close();
+});
+
+test('does not retry rate limits, authentication failures, or a local launch failure', async t => {
   const cases = [
     ['rate limit', failWith('quick tunnel provisioning failed with status 429: private diagnostics'), /limiting new Internet links/],
     ['certificate failure', failWith('failed to request quick Tunnel: tls: x509: certificate signed by unknown authority'), /could not reach Cloudflare/],
+    ['edge authorization failure', relay => {
+      relay.stderr.write(`INF | ${publicOrigin} |\n`);
+      failWith('ERR Register tunnel error from server side: Unauthorized: Failed to get tunnel')(relay);
+    }, /relay stopped/],
     ['local launch failure', relay => {
       relay.emit('error', new Error('spawn EACCES'));
       relay.stop(1);
@@ -179,4 +198,13 @@ test('rejects a relay that exits immediately after reporting readiness', async (
   }]);
   await assert.rejects(start, /relay stopped/);
   assert.equal(children.length, 1);
+});
+
+test('does not report a deliberate close as an unexpected relay exit', async () => {
+  let exits = 0;
+  const { start, children } = fixture([signalReady], { onExit: () => { exits++; } });
+  const tunnel = await start;
+  await tunnel.close();
+  assert.equal(children[0].signalCode, 'SIGTERM');
+  assert.equal(exits, 0);
 });

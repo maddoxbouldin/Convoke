@@ -5,6 +5,7 @@ const { digest } = require('../native-conversations');
 const { binaryMime } = require('../attachments');
 const path = require('node:path');
 const os = require('node:os');
+const { setTimeout: delay } = require('node:timers/promises');
 const { locate, usageCommands, canceled } = require('./process');
 const codex = require('./codex');
 const { runWithMcpText } = require('./mcp-text');
@@ -61,11 +62,23 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         commands.set(id, command);
         if (!command) return { ...base, status: 'missing', message: `Install the ${labels[id]} CLI and refresh.` };
         base.installed = true;
-        return { ...base, ...await adapters[id].discover(command, { cwd: privateCwd, signal: AbortSignal.timeout(60000), onCatalogUpdate: onModels }) };
+        const signal = AbortSignal.timeout(60000);
+        const discover = () => adapters[id].discover(command, { cwd: privateCwd, signal, onCatalogUpdate: onModels });
+        let result = await discover();
+        if (result.status === 'sign_in' && previous?.row.authenticated === true) {
+          // A CLI may be replacing its cached credentials as we check them.
+          await delay(250, undefined, { signal });
+          result = await discover();
+        }
+        return { ...base, ...result };
       } catch (err) {
         return { ...base, authenticated: null, status: 'unavailable', message: err.message };
       }
     }).then(row => {
+      if (row.status === 'unavailable' && row.authenticated == null && previous?.row.authenticated === true && previous.row.models.length) {
+        row = { ...row, installed: true, authenticated: true, models: previous.row.models, status: 'stale',
+          message: `${labels[id]} could not refresh its model list. Using the last verified list.` };
+      }
       view.row = updatedModels ? { ...row, models: updatedModels } : row;
       view.at = Date.now();
       nativeViews.set(id, view);
@@ -95,14 +108,22 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     return results.flatMap(result => result.status === 'fulfilled' && Array.isArray(result.value) ? result.value : []);
   }
 
-  async function selectedCatalog(provider) {
-    if (Object.hasOwn(adapters, provider)) return nativeCatalog(provider);
+  async function selectedCatalog(provider, { retrySignIn, signal } = {}) {
+    if (Object.hasOwn(adapters, provider)) {
+      const row = await nativeCatalog(provider);
+      // Sign-in in the provider's app or a terminal doesn't notify Convoke.
+      if (retrySignIn && row.status === 'sign_in' && !signal?.aborted) {
+        return nativeCatalog(provider, { refresh: true });
+      }
+      return row;
+    }
     const connection = await connections?.get(provider).catch(() => undefined);
     return connection ?? await localModels?.get(provider).catch(() => undefined);
   }
 
-  async function turnCatalog(provider, signal) {
-    if (!signal) return selectedCatalog(provider);
+  async function turnCatalog(provider, signal, { retrySignIn = false } = {}) {
+    const options = { retrySignIn, signal };
+    if (!signal) return selectedCatalog(provider, options);
     if (signal.aborted) throw canceled();
     let abort;
     const stopped = new Promise((_, reject) => {
@@ -110,7 +131,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       signal.addEventListener('abort', abort, { once: true });
     });
     try {
-      return await Promise.race([selectedCatalog(provider), stopped]);
+      return await Promise.race([selectedCatalog(provider, options), stopped]);
     } finally {
       signal.removeEventListener('abort', abort);
     }
@@ -139,7 +160,14 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     if (pendingUsage) return pendingUsage;
     pendingUsage = (async () => {
       await fs.mkdir(privateCwd, { recursive: true });
-      const subscriptionUsage = Object.keys(adapters).map(id => checkProvider(id, () => subscriptionLimits(id)).then(row => {
+      const subscriptionUsage = Object.keys(adapters).map(id => checkProvider(id, () => subscriptionLimits(id)).then(async row => {
+        if (row.status === 'sign_in' && nativeViews.get(id)?.row.authenticated === true) {
+          // Quota checks can use a different CLI installation. Confirm an
+          // apparent sign-out with the CLI used for turns before reporting it.
+          const primary = await nativeCatalog(id, { refresh: true });
+          if (primary.status !== 'sign_in') row = { id, status: 'unavailable', windows: [], transient: true,
+            message: `${labels[id]} could not check usage right now.` };
+        }
         onProvider?.(row);
         return row;
       }));
@@ -158,7 +186,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A nonempty prompt is required.');
     if (model != null && (typeof model !== 'string' || model.startsWith('-') || /[\x00-\x1f]/.test(model))) throw new Error('Invalid model identifier.');
-    const catalog = await turnCatalog(provider, signal);
+    const catalog = await turnCatalog(provider, signal, { retrySignIn: true });
     if (!catalog?.authenticated) throw new Error(catalog?.message || 'Connect this provider and refresh its models.');
     const selected = !model || model === 'default' ? catalog.models.find(m => m.isDefault) : catalog.models.find(m => m.id === model);
     if (!selected || selected.creditOnly) throw new Error('The selected model is excluded or no longer available. Choose another model.');
@@ -291,7 +319,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
   }
 
   return { list, run, usage, forkCodex, describe: (provider, { signal } = {}) => turnCatalog(provider, signal),
-    refreshClaudeCatalog: () => nativeCatalog('claude', { refresh: true }) };
+    refreshNativeCatalog: id => Object.hasOwn(adapters, id) ? nativeCatalog(id, { refresh: true }) : null };
 }
 
 module.exports = { createProviders };

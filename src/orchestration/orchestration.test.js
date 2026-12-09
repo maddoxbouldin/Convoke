@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createOrchestrator } = require('./index');
+const { workerLaunchToolName, withWorkerLaunchTool } = require('../providers/worker-launch-tool');
 const { questionToolName, withUserQuestionTool } = require('../user-question');
 
 const lead = { provider: 'one', model: 'large' };
@@ -83,6 +84,24 @@ test('an active lead can launch and track a Claude worker after a steer', { time
   assert.equal(calls.length, 2);
   assert.equal(result.usage.totalTokens, 23);
   assert.equal(snapshots().findLast(agent => agent.id === worktreeId).status, 'completed');
+});
+
+test('a running lead can launch every requested worker through the tracked tool', async () => {
+  const assignments = Array.from({ length: 14 }, (_, index) => ({ ...other, label: `Worker ${index + 1}`,
+    instructions: `Review section ${index + 1}.` }));
+  const { run, snapshots } = setup(async ({ sessionInfo, launchWorker, signal }) => {
+    if (sessionInfo.phase === 'worker') return { text: 'Review finished.' };
+    const workerTool = withWorkerLaunchTool(undefined, launchWorker, signal);
+    const reports = await Promise.all(assignments.map(async assignment =>
+      JSON.parse(await workerTool.execute(workerLaunchToolName, assignment))));
+    assert.deepEqual(reports.map(report => [report.label, report.status]),
+      assignments.map(assignment => [assignment.label, 'completed']));
+    assert.equal(new Set(reports.map(report => report.id)).size, assignments.length);
+    return { text: 'All workers finished.' };
+  });
+  assert.equal((await run({ autoDelegate: true })).text, 'All workers finished.');
+  const completed = snapshots().filter(agent => agent.role === 'worker' && agent.status === 'completed');
+  assert.deepEqual(completed.map(agent => agent.label), assignments.map(assignment => assignment.label));
 });
 
 test('stopping a worker tool call cancels its tracked agent without stopping the lead', { timeout: 5000 }, async () => {
@@ -540,6 +559,27 @@ test('a plan can customize and add workers, preserve manual work, overlap execut
   assert.deepEqual(result.usage, {
     inputTokens: 20, totalTokens: 59, cacheCreationInputTokens: 5, reportedCostUsd: 0.75, reasoningTokens: 1,
   });
+});
+
+test('planning keeps all requested new and previously dispatched workers', async () => {
+  const priorWorker = { ...worker, id: 'prior-worker', label: 'Earlier editor', status: 'completed', text: 'First review finished.' };
+  const assignments = [
+    { ...other, id: priorWorker.id, label: priorWorker.label, instructions: 'Review the revision.' },
+    ...Array.from({ length: 13 }, (_, index) => ({ ...other, label: `Worker ${index + 1}`, instructions: `Review section ${index + 1}.` })),
+  ];
+  const { run, events, snapshots } = setup(({ prompt, sessionInfo }) => {
+    if (sessionInfo.phase === 'planning') {
+      assert.match(prompt, /Honor the user’s delegation request and their requested worker count/);
+      assert.match(prompt, /"id":"prior-worker"/);
+      return { text: JSON.stringify({ agents: assignments }) };
+    }
+    return { text: 'Review finished.' };
+  });
+  await run({ text: 'Ask 14 workers to review the revised draft.', autoDelegate: true, priorWorkers: [priorWorker] });
+  assert.equal(events.some(event => event.event?.type === 'warning'), false);
+  const completed = snapshots().filter(agent => agent.role === 'worker' && agent.status === 'completed');
+  assert.deepEqual(completed.map(agent => agent.label), assignments.map(assignment => assignment.label));
+  assert.equal(completed[0].id, priorWorker.id);
 });
 
 test('invalid planner output falls back to explicit workers without dispatching any part of the proposal', async () => {

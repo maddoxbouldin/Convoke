@@ -20,6 +20,8 @@ function server() {
   writeFileSync('launch-args.json', JSON.stringify(process.argv.slice(2)));
   const needsFreshServer = mode === 'routing-fresh' && !existsSync('routing-attempted');
   if (needsFreshServer) writeFileSync('routing-attempted', '');
+  const missingAccount = mode === 'signed-out' || (mode === 'auth-refresh' && !existsSync('auth-attempted'));
+  if (missingAccount) writeFileSync('auth-attempted', '');
   let bridge;
   let accountReads = 0;
   const send = object => console.log(JSON.stringify(object));
@@ -38,7 +40,7 @@ function server() {
       if (mode === 'routing-timeout' || needsFreshServer || (mode === 'routing-retry' && accountReads === 1)) {
         return error('workspace routing discovery timed out');
       }
-      return reply({ account: { type: 'chatgpt' } });
+      return reply({ account: missingAccount ? null : { type: 'chatgpt' }, requiresOpenaiAuth: true });
     }
     if (msg.method === 'config/read') return reply({ config: {
       mcp_servers: { [msg.params.cwd === originalCwd ? 'projectTool' : 'other']: { enabled: true } },
@@ -273,6 +275,18 @@ test('Codex starts a fresh private server when workspace routing stays stuck bef
   assert.equal(requests.filter(r => r.method === 'thread/resume').length, 1);
   assert.equal(requests.filter(r => r.method === 'turn/start').length, 1);
   assert.ok(f.events.some(event => event.type === 'status' && /Reconnecting/.test(event.text)));
+});
+
+test('Codex rechecks a missing account before opening a thread or sending the prompt', async t => {
+  for (const mode of ['auth-refresh', 'signed-out']) {
+    const f = await setup(t, mode, { id });
+    if (mode === 'auth-refresh') assert.equal((await f.invoke()).text, 'Answer');
+    else await assert.rejects(f.invoke, /Sign in with your ChatGPT account/);
+    const requests = await f.requests();
+    assert.equal(requests.filter(r => r.method === 'initialize').length, 2);
+    assert.deepEqual(requests.filter(r => r.method === 'account/read').map(r => r.params), [{ refreshToken: false }, { refreshToken: false }]);
+    assert.equal(requests.filter(r => r.method === 'turn/start').length, mode === 'auth-refresh' ? 1 : 0);
+  }
 });
 
 test('Codex does not start a new server for a routing timeout after submitting a turn', async t => {

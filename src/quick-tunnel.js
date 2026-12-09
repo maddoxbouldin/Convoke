@@ -32,6 +32,7 @@ const macAssets = {
 const publicUrl = /(?:^|[\s|])(https:\/\/[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.trycloudflare\.com)(?=$|[\s|])/i;
 const STARTUP_TIMEOUT = 45000;
 const PROVISIONING_RETRY_DELAYS = [500, 1000, 2000];
+const TRANSIENT_NETWORK_ERROR = /\b(?:context deadline exceeded|Client\.Timeout exceeded|i\/o timeout|TLS handshake timeout|no recent network activity|connection reset by peer|forcibly closed by the remote host|connection refused|temporary failure in name resolution|EOF)\b/i;
 
 // The desktop can display these messages without exposing raw relay output.
 class QuickTunnelError extends Error {
@@ -49,8 +50,14 @@ function provisioningError(line) {
   }
   if (status) return new QuickTunnelError('Cloudflare rejected the request for an Internet link.');
   if (!/failed to (?:request quick tunnel|read quick-tunnel response)\b/i.test(line)) return;
-  const transient = /\b(?:context deadline exceeded|Client\.Timeout exceeded|i\/o timeout|TLS handshake timeout|connection reset by peer|forcibly closed by the remote host|connection refused|temporary failure in name resolution|EOF)\b/i.test(line);
+  const transient = TRANSIENT_NETWORK_ERROR.test(line);
   return new QuickTunnelError('Convoke could not reach Cloudflare to create the Internet link.', { transient });
+}
+
+function registrationError(line) {
+  if (!/\b(?:failed to dial to edge|unable to establish connection|failed to serve quic connection|register tunnel error)\b/i.test(line) ||
+      !TRANSIENT_NETWORK_ERROR.test(line)) return;
+  return new QuickTunnelError('The Cloudflare internet relay lost its connection during startup.', { transient: true });
 }
 
 async function matches(file, expected, signal) {
@@ -112,7 +119,7 @@ function closedWithin(closed, millis) {
   return Promise.race([closed, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function startTunnelProcess(executable, port, { signal, onExit, timeout, launch }) {
+async function startTunnelProcess(executable, port, { signal, onExit, timeout, launch, keepConnected }) {
   const cwd = path.dirname(executable);
   const env = { HOME: cwd, USERPROFILE: cwd };
   for (const name of ['SystemRoot', 'SystemDrive', 'TEMP', 'TMP', 'TMPDIR']) {
@@ -123,7 +130,9 @@ async function startTunnelProcess(executable, port, { signal, onExit, timeout, l
   let child;
   try {
     child = launch(executable, ['tunnel', '--config=', '--no-autoupdate', '--no-prechecks',
-      '--metrics', '127.0.0.1:0', '--grace-period', '1s', '--url', `http://127.0.0.1:${port}`], {
+      '--metrics', '127.0.0.1:0', '--grace-period', '1s',
+      // Keep the existing hostname through ordinary connection interruptions.
+      ...(keepConnected ? ['--retries', '6'] : []), '--url', `http://127.0.0.1:${port}`], {
       cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
     });
   } catch (cause) {
@@ -131,8 +140,10 @@ async function startTunnelProcess(executable, port, { signal, onExit, timeout, l
   }
   const closed = new Promise(resolve => child.once('close', () => resolve(true)));
   let closePromise;
+  let closing = false;
   let ready = false;
   function close() {
+    closing = true;
     closePromise ??= (async () => {
       if (child.pid && child.exitCode === null && !child.signalCode) child.kill();
       if (!await closedWithin(closed, 1500)) {
@@ -156,7 +167,8 @@ async function startTunnelProcess(executable, port, { signal, onExit, timeout, l
         assignedUrl ||= publicUrl.exec(line)?.[1]?.toLowerCase();
         registered ||= line.includes('Registered tunnel connection');
         if (assignedUrl && registered) resolve(assignedUrl);
-        else if (!assignedUrl) reportedError ||= provisioningError(line);
+        else if (assignedUrl) reportedError ||= registrationError(line);
+        else reportedError ||= provisioningError(line);
       };
       for (const reader of lines) reader.on('line', onLine);
       abort = () => {
@@ -172,11 +184,11 @@ async function startTunnelProcess(executable, port, { signal, onExit, timeout, l
       });
       child.once('close', (code, killedBy) => {
         signal?.removeEventListener('abort', abort);
-        if (closePromise) return;
+        if (closing) return;
         const error = new QuickTunnelError(`The Cloudflare internet relay stopped (${killedBy ?? code ?? 'exited'}).`);
         if (ready) onExit?.(error);
         else {
-          stopped = (!assignedUrl && code > 0 && reportedError) || error;
+          stopped = (!registered && code > 0 && reportedError) || error;
           reject(stopped);
         }
       });
@@ -197,7 +209,7 @@ async function startTunnelProcess(executable, port, { signal, onExit, timeout, l
   }
 }
 
-async function startQuickTunnel(origin, { cacheDir, signal, onExit, retryProvisioning = false }, {
+async function startQuickTunnel(origin, { cacheDir, signal, onExit, retryProvisioning = false, keepConnected = false }, {
   prepare = ensureCloudflared, launch = spawn, wait = delay
 } = {}) {
   const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/?$/.exec(origin)?.[1];
@@ -218,7 +230,7 @@ async function startQuickTunnel(origin, { cacheDir, signal, onExit, retryProvisi
     signal?.throwIfAborted();
     try {
       return await startTunnelProcess(executable, port, {
-        signal, onExit, launch, timeout: Math.ceil(deadline - performance.now())
+        signal, onExit, launch, keepConnected, timeout: Math.ceil(deadline - performance.now())
       });
     } catch (error) {
       signal?.throwIfAborted();

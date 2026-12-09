@@ -16,7 +16,6 @@ const usageFields = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
   'reasoningTokens', 'totalTokens', 'reportedCostUsd',
 ];
-const maxNewWorkers = 4;
 const inputMarker = '[[CONVOKE_NEEDS_INPUT]]';
 const browserMarker = '[[CONVOKE_OPEN_BROWSER]]';
 const browserInstructions = 'When the user needs to see a specific public web page or localhost preview, you may put ' +
@@ -130,7 +129,7 @@ function plannerPrompt(context, manual, reusable, catalog, requestTitle, desktop
       'Previously dispatched workers available to reuse\n' + JSON.stringify([...reusable.values()].map(worker =>
         workerConfig({ ...worker, label: excerpt(worker.label, 100), instructions: undefined }))),
     ] : []),
-    `Select at most ${maxNewWorkers} previous or new workers in addition to configured workers. Honor the user’s delegation request and any worker limit they give. If automatic delegation is enabled and the user requests no specific delegation, use an empty array when the lead can handle the work alone.`,
+    'Honor the user’s delegation request and their requested worker count. If automatic delegation is enabled and the user requests no specific delegation, use an empty array when the lead can handle the work alone.',
     'Use only the provider/model pairs supplied below. Identify the requested model by its label or resolved ID if shown, then copy its id exactly into the model field. Give distinct assignments grounded in the request. Assign non-overlapping file ownership if workers will edit files.',
     'Respect the existing worker assignments and the user’s model preferences.',
     'For a new worker you may give a reasoningMode from the corresponding list. Keep an existing worker’s explicitly selected model and reasoning mode.', 
@@ -149,7 +148,6 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed) {
   if (desktopAllowed && plan.computerUse === true) return { workers: [], title: plan.title, computerUse: true };
   const workers = new Map(manual.map(worker => [worker.id, worker]));
   const seen = new Set();
-  let added = 0;
   for (const entry of plan.agents) {
     if (!nonempty(entry?.label) || !nonempty(entry.instructions)) {
       throw new Error('Each planned worker needs a label and instructions.');
@@ -161,7 +159,6 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed) {
     }
     const selection = previous || ((existing?.reasoningMode || existing?.serviceTier) ? existing : entry);
     const model = validateModel(catalog, selection, selection === entry);
-    if (!existing && ++added > maxNewWorkers) throw new Error('The plan exceeds the new worker limit.');
     const id = existing?.id ?? previous?.id ?? randomUUID();
     seen.add(id);
     let instructions = entry.instructions.trim();
@@ -293,23 +290,26 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       } finally { peerConnections.get(worker.id)?.close(); }
     }
 
-    let workerCatalogRefresh;
+    const workerCatalogRefreshes = new Map();
     async function launchWorker(entry, workerSignal) {
       if (!nonempty(entry?.label) || !nonempty(entry.instructions)) throw new Error('A worker needs a label and instructions.');
       workerSignal.throwIfAborted();
       let model;
       try { model = validateModel(getWorkerCatalog?.() ?? catalog, entry, true); }
       catch (error) {
-        if (entry.provider !== 'claude' || !refreshWorkerCatalog || computerTurn) throw error;
-        const updated = await interruptible(workerSignal, () => workerCatalogRefresh ??= Promise.resolve()
-          .then(refreshWorkerCatalog).finally(() => { workerCatalogRefresh = undefined; }));
+        if (!['claude', 'codex'].includes(entry.provider) || !refreshWorkerCatalog || computerTurn) throw error;
+        const updated = await interruptible(workerSignal, () => {
+          if (!workerCatalogRefreshes.has(entry.provider)) {
+            const checking = Promise.resolve().then(() => refreshWorkerCatalog(entry.provider))
+              .finally(() => workerCatalogRefreshes.delete(entry.provider));
+            workerCatalogRefreshes.set(entry.provider, checking);
+          }
+          return workerCatalogRefreshes.get(entry.provider);
+        });
         model = validateModel(updated, entry, true);
       }
       workerSignal.throwIfAborted();
       if (computerTurn) throw new Error('Computer Use stays with the lead for this turn.');
-      if ([...agents.values()].filter(agent => agent.role === 'worker').length >= turnWorkers.length + maxNewWorkers) {
-        throw new Error('This turn has reached its worker limit.');
-      }
       const worker = workerConfig({ id: randomUUID(), label: entry.label.trim(), provider: entry.provider,
         model: model.id, reasoningMode: entry.reasoningMode, instructions: entry.instructions.trim() });
       configure(worker);

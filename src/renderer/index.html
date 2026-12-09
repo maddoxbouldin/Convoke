@@ -331,7 +331,7 @@
         <button type="button" class="icon-button" data-close="agent-dialog" title="Close" aria-label="Close"><svg><use href="#i-close"></use></svg></button>
       </div>
       <div class="fields">
-        <label for="agent-label">Agent label</label><input type="text" id="agent-label" maxlength="100" required placeholder="e.g. Code reviewer" autocomplete="off">
+        <label for="agent-label">Agent label</label><input type="text" id="agent-label" required placeholder="e.g. Code reviewer" autocomplete="off">
         <label id="agent-model-field-label" for="agent-model-button">Model</label>
         <div class="agent-model-anchor">
           <button type="button" class="outline-button agent-model-button" id="agent-model-button" aria-expanded="false" aria-controls="agent-model-menu"><svg id="agent-model-indicator" aria-hidden="true"><use href="#i-codex"></use></svg><span id="agent-model-label">Choose model</span><svg class="caret" aria-hidden="true"><use href="#i-chevron-down"></use></svg></button>
@@ -339,7 +339,7 @@
           <div class="popover agent-model-popover" id="agent-model-menu" hidden></div>
         </div>
         <label for="agent-instructions">Instructions <span class="optional">(optional)</span></label>
-        <textarea id="agent-instructions" rows="4" maxlength="20000" placeholder="What should this agent focus on?"></textarea>
+        <textarea id="agent-instructions" rows="4" placeholder="What should this agent focus on?"></textarea>
       </div>
       <p class="dialog-error" id="agent-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" class="outline-button" data-close="agent-dialog">Cancel</button><button type="submit" class="primary-button" id="save-agent">Add agent</button></div>

@@ -197,11 +197,17 @@ function providerReady(configuration) {
   return window.convokePickers.providerReady(configuration);
 }
 
+function canRecheckNativeSignIn(configuration) {
+  return ['codex', 'claude'].includes(configuration?.id) &&
+    (configuration.status === 'sign_in' || (configuration.status === 'unavailable' && configuration.authenticated == null));
+}
+
 function resolvedLead(settings = currentSettings()) {
   const saved = resolveSavedModel(settings.lead);
   if (saved) return saved;
   const preferred = settings.lead?.provider;
   const ready = id => providerReady(provider(id)) && modelOptions(id).length > 0;
+  if (settings.lead?.model && canRecheckNativeSignIn(provider(preferred))) return settings.lead;
   if (preferred === 'codex' && settings.lead.model && !ready(preferred)) return settings.lead;
   if (preferred && state.providerDiscoveryPending && (provider(preferred)?.status ?? 'checking') === 'checking') return null;
   const chosen = [preferred, 'claude', 'codex', ...state.providers.map(item => item.id)].find(ready);
@@ -1705,7 +1711,8 @@ async function sendMessage(followUpMode = followUpBehavior) {
   const lead = resolvedLead(settings);
   const leadProvider = provider(lead?.provider);
   const missingCodexCatalog = lead?.provider === 'codex' && !leadProvider?.models?.length;
-  if (!activeRun() && (!lead || !providerReady(leadProvider) || missingCodexCatalog)) {
+  const canSend = canRecheckNativeSignIn(leadProvider) || (providerReady(leadProvider) && !missingCodexCatalog);
+  if (!activeRun() && (!lead || !canSend)) {
     const codexProblem = lead?.provider === 'codex' && (leadProvider?.status === 'checking' ? 'Convoke is still checking Codex models.'
       : leadProvider?.message || 'Could not load the Codex model list. Refresh providers and try again.');
     showError(codexProblem || (lead ? providerName(lead.provider) + ' is unavailable. Check the provider status or choose another lead.'
@@ -2044,21 +2051,19 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
           inputs.every((value, index) => value === previous.inputs[index])) return previous;
       if (data === null) return { inputs, node: draw() };
       let pendingData = data;
-      let signature;
-      function readSignature() {
-        if (signature === undefined) {
-          signature = JSON.stringify(typeof pendingData === 'function' ? pendingData() : pendingData);
-          pendingData = undefined;
-        }
-        return signature;
+      function readData() {
+        if (typeof pendingData === 'function') pendingData = pendingData();
+        return pendingData;
       }
       // First-time rows loaded while scrolling have nothing to compare against.
-      // Pay for a content comparison only if a later snapshot replaces their inputs.
-      if (previous?.readSignature && previous.readSignature() === readSignature()) {
+      // Full snapshots replace object identities. Compare without allocating copies of
+      // the saved tool output or reasoning, and keep working disclosure nodes in place.
+      if (previous?.readData && window.convokeStreamUpdates.sameSnapshotValue(previous.readData(), readData())) {
         previous.inputs = inputs;
+        previous.readData = readData;
         return previous;
       }
-      return { inputs, readSignature, node: draw() };
+      return { inputs, readData, node: draw() };
     } });
   }
   function describeModel(selection) {
