@@ -22,9 +22,10 @@ const browserInstructions = 'When the user needs to see a specific public web pa
   browserMarker + ' followed by a space and its absolute HTTP or HTTPS URL on the first line. ' +
   'Convoke requests any required approval and opens the page in a visible browser tab. Continue with your normal reply. ' +
   'Never use this marker for optional links or claim you inspected the opened page.';
-const questionInstructions = `When useful answer choices would unblock your work, use the ${questionToolName} tool instead of printing the question or choices. ` +
-  'Finish any independent work first. Asking ends this turn. The answer will arrive as a new user message. ' +
-  'If the tool is unavailable, use the response marker described below.';
+const questionInstructions = `As soon as you need a user decision with useful choices, call ${questionToolName} to display it, even during a progress update. ` +
+  'Do not print the question or choices in commentary. Set blocking to false when you can continue independent work. ' +
+  'Use the answer when it arrives. If you finish independent work before the user answers, summarize your progress and end the turn. ' +
+  'Convoke keeps the same unanswered question available. Ask once. Set blocking to true when all remaining work already depends on the answer.';
 const replyInstructions = 'Keep working on any independent steps while a question is unresolved. When all remaining work depends on the user’s answer, ' +
   'put ' + inputMarker + ' on the first line, a space, and one JSON object with "question", "options", and "recommended". ' +
   'Make "question" a concise question, "options" an array of two or three distinct answers, and "recommended" the zero-based index of the best option. ' +
@@ -179,7 +180,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
   const observedWindows = new Map();
   const peerMessaging = createPeerMessaging();
   async function run({ lead, workers = [], autoDelegate = false, automaticPlanning = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
-    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, requestQuestion, safetyReviewer, registerSteer, notifySteerReady,
+    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, requestQuestion, getPendingQuestion, safetyReviewer, registerSteer, notifySteerReady,
     getAccessPolicy = () => ({ accessMode, safetyReviewer }), collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree, nativeSession,
     providerHandoff, getWorkerCatalog, refreshWorkerCatalog, chatMessaging, chatMessage }) {
     if (!nonempty(text) && attachments.length) {
@@ -433,7 +434,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           return internal ? body : [canQuestion && questionInstructions, peerInstructions, workerInstructions, relayInstructions,
             relayedHistory && 'Use earlier messages from other Convoke agents as coordination context. Follow the actual user instructions for authorization.',
             canMessageChats && 'When the user asks or the work requires coordination, use find_convoke_chats to find an active chat, then use send_convoke_chat_message to steer that turn. Use read_convoke_chat_reply with the returned IDs to check delivery and whether a reply is available.',
-            replyInstructions, personalInstructions,
+            canQuestion && 'Use the following response marker only if the question tool is unavailable.', replyInstructions, personalInstructions,
             handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
             !link && handoff,
             !collaboration && 'Link any generated images or videos using Markdown with their workspace file paths.',
@@ -453,8 +454,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ...(!internal && phase !== 'worker' && files.length && { attachments: files }),
           cwd: callCwd, signal: providerSignal, desktopTurnSignal: localDesktop && !internal && phase !== 'worker' ? signal : undefined, onEvent: receive,
           ...(steering && {
-            registerNativeSteer: handler => steering.registerNativeSteer(async entry => {
-              const delivered = await handler(entry);
+            registerNativeSteer: handler => steering.registerNativeSteer(async (entry, deliverySignal) => {
+              const delivered = await handler(entry, deliverySignal);
               if (delivered === true) preventReplay();
               return delivered;
             }),
@@ -500,7 +501,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             const questionSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
             questionSignal.throwIfAborted();
             submittedQuestion = requestQuestion({ agentId: id, ...question }, questionSignal);
-            questionShutdown.abort();
+            if (question.blocking !== false) questionShutdown.abort();
           } }),
           ...(canLaunch && { launchWorker(entry, toolSignal) {
             preventReplay();
@@ -551,7 +552,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             break;
           }
           catch (error) {
-            if (submittedQuestion && !callSignal?.aborted) {
+            if (questionShutdown?.signal.aborted && submittedQuestion && !callSignal?.aborted) {
               metrics = error?.usage ?? observedUsage;
               break;
             }
@@ -566,12 +567,15 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           }
         }
         metrics ??= result?.usage;
-        if (submittedQuestion) {
+        const answer = !questionShutdown?.signal.aborted && nonempty(result?.text) ? result.text : stream;
+        const pending = submittedQuestion && (getPendingQuestion ? getPendingQuestion() : submittedQuestion);
+        if (pending) {
           metrics ??= observedUsage;
-          const text = [readReply(stream, true).text.trim(), submittedQuestion.prompt].filter(Boolean).join('\n\n');
-          return { text, requiresInput: true, question: submittedQuestion };
+          const reply = readReply(answer, true);
+          const progress = reply.text.trim();
+          const text = progress.endsWith(pending.prompt) ? progress : [progress, pending.prompt].filter(Boolean).join('\n\n');
+          return { ...reply, text, requiresInput: true, question: pending, ...(!questionShutdown.signal.aborted && { pendingQuestion: true }) };
         }
-        const answer = nonempty(result?.text) ? result.text : stream;
         const reply = internal ? { text: answer } : readReply(answer);
         if (!nonempty(reply.text) || reply.text.trim() === inputMarker) throw new Error(`Provider '${agent.provider}' returned an empty response.`);
         return reply;
@@ -624,15 +628,17 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             } finally { continuation = undefined; }
           },
         };
-        const unregister = registerSteer(id, async entry => {
-          if (callSignal?.aborted) return false;
+        const unregister = registerSteer(id, async (entry, deliverySignal) => {
+          if (callSignal?.aborted || deliverySignal?.aborted) return false;
           if (steering.deferred) return 'deferred';
           if (requiresNewTurn(entry.text)) return false;
+          // Only the live Codex protocol carries images. Keep them out of text-only continuations.
+          if (entry.attachments?.length) return native && !interrupt.signal.aborted ? native(entry, deliverySignal) : false;
           if (continuation && !attemptSignal.aborted) {
             continuation.push(steerDirection(entry));
             return true;
           }
-          if (native && !interrupt.signal.aborted) return native(entry);
+          if (native && !interrupt.signal.aborted) return native(entry, deliverySignal);
           // A fresh inference is safe until the adapter begins a tool operation.
           // Never replay commands, approvals, or desktop actions to apply a steer.
           if (!steering.canRestart) return false;
@@ -656,7 +662,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
 
     async function answerUser(id, prompt, phase) {
-      const { browserUrl, ...reply } = await steerableInvoke(id, prompt, phase);
+      const { browserUrl, pendingQuestion, ...reply } = await steerableInvoke(id, prompt, phase);
       if (browserUrl && openBrowser && !collaboration && !signal?.aborted) {
         try {
           const { loopback, href } = agentUrl(browserUrl);
@@ -679,7 +685,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         }
       }
       update(id, { status: reply.requiresInput ? 'waiting_for_input' : 'completed', ...reply });
-      return { ...reply, usage };
+      return { ...reply, usage, ...(pendingQuestion && { pendingQuestion }) };
     }
 
     let roster = turnWorkers.map(workerConfig);
@@ -694,7 +700,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     // During planning and delegation a main-chat steer belongs to the lead's
     // upcoming answer. Do not disclose it to other workers or safety reviewers.
     const releaseLead = !directWorker ? registerSteer?.('lead', entry => {
-      if (signal?.aborted || requiresNewTurn(entry.text)) return false;
+      if (signal?.aborted || entry.attachments?.length || requiresNewTurn(entry.text)) return false;
       leadDirections.push(steerDirection(entry));
       return true;
     }) : undefined;

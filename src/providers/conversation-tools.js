@@ -13,7 +13,7 @@ function tool(name, description, properties, required) {
 const tools = [
   tool(findName, 'Find other private Convoke chats with an active turn. Search by title or project. Returns chat metadata only.',
     { query: { type: 'string', maxLength: 160 } }, []),
-  tool(sendName, 'Steer an active turn in another Convoke chat. Omit agentId to contact its lead, or use the agentId shown on an incoming message to reply to that agent. Cannot start a new turn.',
+  tool(sendName, 'Steer an active turn in another Convoke chat. Omit agentId to contact its lead, or use an agentId from chat discovery or an incoming message to contact that agent. Cannot start a new turn.',
     { conversationId: id, agentId: id, message: { type: 'string', minLength: 1, maxLength: 2000 } }, ['conversationId', 'message']),
   tool(readName, 'Check delivery and any reply to a message sent from this chat. Use both IDs returned by the send tool.',
     { conversationId: id, messageId: id }, ['conversationId', 'messageId']),

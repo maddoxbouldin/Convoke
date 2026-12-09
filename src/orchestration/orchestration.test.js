@@ -278,6 +278,66 @@ test('asking a question closes the provider call and keeps its partial reply and
   assert.equal(events.find(event => event.event?.type === 'provider_call_finished').event.status, 'completed');
 });
 
+test('a nonblocking question appears immediately and remains attached to the final progress report', { timeout: 5000 }, async () => {
+  const asked = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const question = 'Which draft should I publish?';
+  let pending;
+  const { calls, run } = setup(async ({ requestQuestion, signal, onEvent }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    const status = JSON.parse(await tools.execute(questionToolName, { question, options: ['First', 'Second'], blocking: false }));
+    assert.equal(status.status, 'question_pending');
+    onEvent({ type: 'text_delta', text: 'Comparing drafts.' });
+    asked.resolve();
+    await finish.promise;
+    assert.equal(signal.aborted, false);
+    return { text: 'Compared both drafts.\n\n' + question, usage: { totalTokens: 19 } };
+  });
+  const completed = run({ requestQuestion(request) { return pending = { ...request, id: 'draft-question' }; },
+    getPendingQuestion: () => pending });
+  await asked.promise;
+  assert.equal(pending.blocking, false);
+  assert.equal(pending.prompt, question);
+  finish.resolve();
+  const result = await completed;
+  assert.equal(result.text, 'Compared both drafts.\n\n' + question);
+  assert.equal(result.requiresInput, true);
+  assert.equal(result.pendingQuestion, true);
+  assert.equal(result.question, pending);
+  assert.equal(result.usage.totalTokens, 19);
+  assert.equal(calls.length, 1);
+});
+
+test('answering a nonblocking question during independent work completes the same provider call', { timeout: 5000 }, async () => {
+  let steer;
+  let pending;
+  const { run, calls } = setup(async ({ requestQuestion, registerNativeSteer, signal }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    const received = Promise.withResolvers();
+    const unregister = registerNativeSteer(entry => { received.resolve(entry.text); return true; });
+    try {
+      await tools.execute(questionToolName, { question: 'Which draft?', options: ['First', 'Second'], blocking: false });
+      assert.equal(await steer({ text: 'Second' }), true);
+      pending = undefined;
+      return { text: 'Published: ' + await received.promise };
+    } finally { unregister(); }
+  });
+  const result = await run({ requestQuestion(request) { return pending = { ...request, id: 'draft-question' }; },
+    getPendingQuestion: () => pending, registerSteer(id, handler) { steer = handler; return () => {}; } });
+  assert.equal(result.text, 'Published: Second');
+  assert.equal(result.requiresInput, undefined);
+  assert.equal(result.question, undefined);
+  assert.equal(calls.length, 1);
+});
+
+test('a pending nonblocking question preserves provider failures', async () => {
+  const { run } = setup(async ({ requestQuestion, signal }) => {
+    await requestQuestion({ prompt: 'Which draft?', options: ['First', 'Second'], blocking: false }, signal);
+    throw new Error('Draft comparison failed.');
+  });
+  await assert.rejects(run({ requestQuestion: request => request }), /Draft comparison failed/);
+});
+
 test('registering native steering wakes pending delivery on the same provider call', async () => {
   let live;
   const queued = { id: 'pending', text: 'Keep the examples.' };

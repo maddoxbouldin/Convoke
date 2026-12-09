@@ -475,6 +475,145 @@ test('cross-chat messages that miss a steer stay recoverable without blocking or
   }
 });
 
+test('same-project agent delivery expires without a handler and can be sent to the idle worker once', { timeout: 8000 }, async t => {
+  const receiver = gate();
+  const sender = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  let targetCall, sourceCall, manualCall;
+  let automaticCalls = 0;
+  const { workspace, until } = await open(tempDir(t), undefined, undefined, catalog, {
+    agentSteerTimeoutMs: 100,
+    orchestrator: { async run(call) {
+      if (call.chatMessage) {
+        manualCall = call;
+        return { text: 'Reply to the agent.' };
+      }
+      if (call.directWorker) {
+        targetCall = call;
+        call.onEvent({ type: 'agent_upsert', agent: { ...call.directWorker, role: 'worker', status: 'running' } });
+        await receiver.promise;
+      } else {
+        sourceCall = call;
+        call.onEvent({ type: 'agent_upsert', agent });
+        await sender.promise;
+      }
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const projectId = workspace.createProject({ name: 'Studio' }).projects.at(-1).id;
+    const targetId = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.updateSettings({ id: targetId, lead, workers: [worker] });
+    const senderId = workspace.createConversation({ projectId }).activeConversationId;
+    const readChat = id => workspace.getState().conversations.find(chat => chat.id === id);
+    workspace.sendAgentMessage({ id: targetId, agentId: worker.id, text: 'Edit the draft.' });
+    workspace.sendMessage({ id: senderId, text: 'Coordinate', lead });
+    const [match] = sourceCall.chatMessaging.list({ query: worker.label }).chats;
+    assert.equal(match.id, targetId);
+    assert.deepEqual(match.agents, [{ agentId: worker.id, label: worker.label }]);
+    const receipt = await sourceCall.chatMessaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Check the conclusion.' });
+    const lane = () => readChat(targetId).agentChats[0];
+    const outgoing = () => readChat(senderId).runs[0].events.find(event => event.messageId === receipt.messageId);
+    await until(() => lane().queuedMessages[0]?.deliveryStatus === 'manual');
+    assert.equal(outgoing().status, 'manual');
+    assert.equal(outgoing().recipientAgentId, worker.id);
+    targetCall.registerSteer(worker.id, () => { automaticCalls++; return true; });
+    await targetCall.notifySteerReady(worker.id);
+    assert.equal(automaticCalls, 0);
+    const unregister = targetCall.registerSteer(worker.id, () => false);
+    const second = await sourceCall.chatMessaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'A separate update.' });
+    await until(() => lane().queuedMessages.find(entry => entry.id === second.messageId)?.deliveryStatus === 'manual');
+    unregister();
+    let manualSteers = 0;
+    targetCall.registerSteer(worker.id, entry => {
+      manualSteers++;
+      assert.equal(entry.fromConvokeAgent, true);
+      assert.equal(entry.id, second.messageId);
+      return true;
+    });
+    const activeRequest = { id: targetId, agentId: worker.id, messageId: second.messageId };
+    workspace.retryAgentMessage(activeRequest);
+    assert.throws(() => workspace.retryAgentMessage(activeRequest), /already being sent or was removed/);
+    await until(() => lane().messages.some(message => message.id === second.messageId));
+    assert.equal(manualSteers, 1);
+    receiver.release();
+    await until(() => lane().runs[0].status === 'completed');
+    const request = { id: targetId, agentId: worker.id, messageId: receipt.messageId };
+    workspace.retryAgentMessage(request);
+    assert.throws(() => workspace.retryAgentMessage(request), /already being sent or was removed/);
+    await until(() => lane().runs.at(-1).status === 'completed');
+    assert.equal(lane().runs.length, 2);
+    assert.equal(lane().queuedMessages.length, 0);
+    assert.equal(lane().messages.find(message => message.id === receipt.messageId).participant.conversationId, senderId);
+    assert.equal(manualCall.chatMessage.senderLabel, 'Lead agent · ' + readChat(senderId).title);
+    assert.equal(manualCall.collaboration, true);
+    assert.equal(manualCall.desktopAllowed, false);
+    assert.equal(manualCall.chatMessaging, undefined);
+    assert.equal(manualCall.directWorker.id, worker.id);
+    assert.equal(manualCall.text, 'Check the conclusion.');
+    assert.equal(outgoing().status, 'sent');
+    assert.deepEqual(sourceCall.chatMessaging.read(receipt), { status: 'completed', text: 'Reply to the agent.' });
+  } finally {
+    receiver.release();
+    sender.release();
+    await workspace.close();
+  }
+});
+
+test('a timed-out agent write is never replayed and a late positive receipt removes manual Send', { timeout: 8000 }, async t => {
+  const receiver = gate();
+  const sender = gate();
+  const acknowledgement = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  let sourceCall, targetCall, signal;
+  let writes = 0;
+  const { workspace, until } = await open(tempDir(t), undefined, undefined, catalog, {
+    agentSteerTimeoutMs: 150,
+    orchestrator: { async run(call) {
+      call.onEvent({ type: 'agent_upsert', agent });
+      if (call.text === 'Receive') {
+        targetCall = call;
+        call.registerSteer('lead', async (_entry, deliverySignal) => {
+          writes++;
+          signal = deliverySignal;
+          await acknowledgement.promise;
+          return true;
+        });
+        await receiver.promise;
+      } else {
+        sourceCall = call;
+        await sender.promise;
+      }
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const projectId = workspace.createProject({ name: 'Studio' }).projects.at(-1).id;
+    const id = workspace.createConversation({ projectId }).activeConversationId;
+    const source = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.sendMessage({ id, text: 'Receive', lead });
+    workspace.sendMessage({ id: source, text: 'Send', lead });
+    const receipt = await sourceCall.chatMessaging.send({ agent, conversationId: id, message: 'Check the draft.' });
+    const chat = () => workspace.getState().conversations.find(chat => chat.id === id);
+    await until(() => chat().queuedMessages[0]?.deliveryStatus === 'unconfirmed');
+    assert.equal(signal.aborted, true);
+    await targetCall.notifySteerReady('lead');
+    assert.equal(writes, 1);
+    acknowledgement.release();
+    await until(() => chat().messages.some(message => message.id === receipt.messageId));
+    assert.equal(chat().queuedMessages.length, 0);
+    assert.deepEqual(sourceCall.chatMessaging.read(receipt), { status: 'steered' });
+    assert.equal(writes, 1);
+  } finally {
+    acknowledgement.release();
+    receiver.release();
+    sender.release();
+    await workspace.close();
+  }
+});
+
 test('a failed settings save keeps the previous lead model', async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);
@@ -1771,8 +1910,8 @@ test('a steer blocked by an approval and a queued attachment survive stopping an
   assert.equal(state.conversations[0].queuedMessages[0].sending, true);
   const attachment = { id: 'saved-file', name: 'notes.txt', mime: 'text/plain', size: 6 };
   const attached = opened.workspace.sendMessage({ id, text: '', attachments: [attachment], followUpMode: 'steer' });
-  assert.deepEqual(attached.followUpResult, { mode: 'steering' });
-  assert.equal(attached.conversations[0].queuedMessages[1].sending, true);
+  assert.deepEqual(attached.followUpResult, { mode: 'queue' });
+  assert.equal(attached.conversations[0].queuedMessages[1].steerDeferred, true);
   let chat = opened.workspace.exportData({ id }).conversation;
   opened.workspace.cancelRun({ id, runId: chat.runs[0].id });
   await opened.finished(id);
@@ -1998,8 +2137,8 @@ for (const agentId of ['lead', worker.id]) {
       [toWorker ? 'sourceRunId' : 'runId']: chat.runs[0].id,
     });
     assert.deepEqual(chat.runs[0].events.filter(event => event.type === 'user_steered').map(event => [event.agentId, event.messageId]), [[agentId, original.id]]);
-    assert.deepEqual(workspace.steerQueuedMessage({ ...request, messageId: attached.id }).followUpResult, { mode: 'steering' });
-    assert.equal(lane.queuedMessages[0].sending, true);
+    assert.deepEqual(workspace.steerQueuedMessage({ ...request, messageId: attached.id }).followUpResult, { mode: 'queue' });
+    assert.equal(lane.queuedMessages[0].steerDeferred, true);
     assert.equal(lane.messages.some(message => message.id === attached.id), false);
     finish.release();
     await until(() => lane.runs[toWorker ? 0 : 1]?.finishedAt);
@@ -2012,6 +2151,52 @@ for (const agentId of ['lead', worker.id]) {
     assert.equal(nextTurn.runId, lane.runs[toWorker ? 0 : 1].id);
     assert.deepEqual(nativeMessages, [{ id: original.id, text: original.text }]);
     await workspace.close();
+  });
+}
+
+for (const mime of ['image/png', 'text/plain']) {
+  test(`steering with ${mime} preserves the attachment and does not block later text`, { timeout: 5000 }, async t => {
+    const ready = gate(), finish = gate();
+    const received = [];
+    const { workspace, until, finished, calls } = await open(tempDir(t), async (input, number) => {
+      if (number === 1) {
+        input.registerNativeSteer(entry => { received.push(entry); return true; });
+        ready.release();
+        await finish.promise;
+      }
+      return { text: 'Done' };
+    });
+    try {
+      const id = workspace.createConversation().activeConversationId;
+      workspace.sendMessage({ id, lead, text: 'Original', autoDelegate: false });
+      await ready.promise;
+      const attachment = { id: 'saved-file', name: 'reference', mime, size: 6 };
+      const sent = workspace.sendMessage({ id, text: 'Use this reference', attachments: [attachment], followUpMode: 'steer' });
+      const later = workspace.sendMessage({ id, text: 'Keep the lighting', followUpMode: 'steer' });
+      const chat = workspace.exportData({ id }).conversation;
+      await until(() => chat.messages.some(message => message.text === 'Keep the lighting'));
+      assert.equal(later.followUpResult.mode, 'steering');
+      if (mime === 'image/png') {
+        assert.equal(sent.followUpResult.mode, 'steering');
+        assert.deepEqual(received.map(entry => entry.text), ['Use this reference', 'Keep the lighting']);
+        assert.deepEqual(received[0].attachments, [attachment]);
+        assert.deepEqual(chat.messages[1].attachments, [attachment]);
+        assert.equal(chat.messages[1].runId, chat.runs[0].id);
+        assert.equal(chat.queuedMessages.length, 0);
+      } else {
+        assert.equal(sent.followUpResult.mode, 'queue');
+        assert.deepEqual(received.map(entry => entry.text), ['Keep the lighting']);
+        assert.equal(chat.queuedMessages[0].steerDeferred, true);
+      }
+      finish.release();
+      if (mime === 'text/plain') {
+        await until(() => chat.runs[1]?.finishedAt);
+        assert.deepEqual(calls[1].attachments, [{ ...attachment, current: true }]);
+      } else await finished(id);
+    } finally {
+      finish.release();
+      await workspace.close();
+    }
   });
 }
 
@@ -4041,6 +4226,107 @@ test('structured questions wait after completed work, accept one answer, and kee
   assert.match(calls[2].prompt, /Review the notes afterwards/);
   await workspace.close();
 });
+
+for (const finishBeforeAcknowledgment of [false, true]) {
+  test(`a mid-turn question accepts one live answer (${finishBeforeAcknowledgment ? 'late acknowledgment' : 'before completion'})`, { timeout: 5000 }, async t => {
+    const asked = gate(), answerArrived = gate(), acknowledge = gate(), finish = gate();
+    const prompt = 'Which preview should I use?';
+    const options = ['First', 'Second'];
+    const { workspace, calls, until, finished } = await open(tempDir(t), async input => {
+      input.registerNativeSteer(entry => { answerArrived.release(entry); return acknowledge.promise; });
+      await input.requestQuestion({ prompt, options, blocking: false }, input.signal);
+      input.signal.throwIfAborted();
+      input.onEvent({ type: 'text_delta', text: 'I can check the logs in the meantime.' });
+      asked.release();
+      await finish.promise;
+      return { text: 'Checked the logs.' };
+    });
+    try {
+      const id = workspace.createConversation().activeConversationId;
+      workspace.sendMessage({ id, text: 'Check the preview.', lead, autoDelegate: false });
+      await asked.promise;
+      const chat = workspace.exportData({ id }).conversation;
+      const [run] = chat.runs;
+      const question = run.pendingQuestion;
+      assert.equal(run.status, 'running');
+      assert.equal(question.prompt, prompt);
+      assert.match(run.agents[0].text, /check the logs/);
+      workspace.answerQuestion({ id, runId: run.id, questionId: question.id, text: options[1] });
+      const answer = await answerArrived.promise;
+      assert.match(answer.text, /Which preview should I use.*:\nSecond/s);
+      assert.equal(run.pendingQuestion.answerPending, true);
+      assert.throws(() => workspace.answerQuestion({ id, runId: run.id, questionId: question.id, text: options[0] }),
+        /already queued/);
+      if (finishBeforeAcknowledgment) {
+        finish.release();
+        await until(() => run.agents[0].status === 'waiting_for_input');
+      }
+      acknowledge.release(true);
+      await until(() => !run.pendingQuestion);
+      assert.equal(chat.messages.at(-1).text, 'Second');
+      assert.equal(chat.messages.at(-1).runId, run.id);
+      assert.equal(chat.messages.at(-1).inReplyToQuestion, prompt);
+      assert.equal(run.events.findLast(event => event.type === 'user_steered').questionId, question.id);
+      finish.release();
+      await finished(id);
+      assert.equal(calls.length, 1);
+      assert.equal(run.status, 'completed');
+      assert.equal(chat.messages.at(-1).text, 'Checked the logs.');
+      assert.equal(chat.messages.at(-1).question, undefined);
+      assert.equal(run.agents[0].question, undefined);
+    } finally {
+      acknowledge.release(false);
+      finish.release();
+      await workspace.close();
+    }
+  });
+}
+
+for (const answerBeforeFinish of [false, true]) {
+  test(`a mid-turn question falls back at completion (${answerBeforeFinish ? 'answer queued' : 'still unanswered'})`, { timeout: 5000 }, async t => {
+    const asked = gate(), finish = gate();
+    const prompt = 'Which preview should I use?';
+    const options = ['First', 'Second'];
+    const { workspace, calls, until } = await open(tempDir(t), async (input, index) => {
+      if (index === 1) {
+        await input.requestQuestion({ prompt, options, blocking: false }, input.signal);
+        asked.release();
+        await finish.promise;
+        return { text: 'The logs are clean.' };
+      }
+      return { text: 'Checked the selected preview.' };
+    });
+    try {
+      const id = workspace.createConversation().activeConversationId;
+      workspace.sendMessage({ id, text: 'Check the preview.', lead, autoDelegate: false });
+      await asked.promise;
+      const chat = workspace.exportData({ id }).conversation;
+      const [run] = chat.runs;
+      const question = run.pendingQuestion;
+      const answer = () => workspace.answerQuestion({ id, runId: run.id, questionId: question.id, text: options[0] });
+      if (answerBeforeFinish) answer();
+      finish.release();
+      await until(() => run.finishedAt);
+      assert.equal(run.status, 'waiting_for_input');
+      assert.equal(run.pendingQuestion, undefined);
+      const response = chat.messages.find(message => message.role === 'assistant' && message.runId === run.id);
+      assert.equal(response.question.id, question.id);
+      assert.equal(response.text, 'The logs are clean.\n\n' + prompt);
+      if (!answerBeforeFinish) {
+        assert.equal(calls.length, 1);
+        answer();
+      }
+      await until(() => chat.runs[1]?.finishedAt);
+      assert.equal(calls.length, 2);
+      const reply = chat.messages.find(message => message.runId === chat.runs[1].id && message.role === 'user');
+      assert.equal(reply.inReplyToQuestion, prompt);
+      assert.equal(reply.text, options[0]);
+    } finally {
+      finish.release();
+      await workspace.close();
+    }
+  });
+}
 
 test('a tool question finishes the linked provider turn before a selected answer starts a fresh turn', { timeout: 5000 }, async t => {
   const prompt = 'Can I stop the preview before applying the change?';

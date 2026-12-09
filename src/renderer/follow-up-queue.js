@@ -26,7 +26,7 @@
     return button;
   }
 
-  function create({ onResume, onRemove, onSteer, onEdit, onError }) {
+  function create({ onResume, onRemove, onSteer, onEdit, onRetry, onError }) {
     const box = element('section', 'composer-queue');
     const notice = element('div', 'composer-queue-notice');
     const list = element('ul', 'composer-queue-list');
@@ -63,7 +63,7 @@
     });
 
     function updateRow(row) {
-      const { message, label, author, status, steer, remove, more, menu, pending } = row;
+      const { message, label, author, status, send, steer, remove, more, menu, pending } = row;
       const attachmentCount = message.attachments?.length || 0;
       const text = message.text || (attachmentCount > 1 ? `${attachmentCount} attachments` : 'Attachment');
       if (label.textContent !== text) label.textContent = label.title = text;
@@ -73,13 +73,18 @@
       author.hidden = !sender;
       steer.hidden = Boolean(sender);
       more.hidden = Boolean(sender);
+      const manual = Boolean(sender && onRetry && (message.deliveryStatus === 'manual' || message.deliveryStatus === 'unconfirmed'));
       const editing = message.id === editingId || message.editing === true;
       const blocked = Boolean(message.sending || editing || pending);
       const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…'
-        : sender ? (message.sending ? 'Steering…' : 'Not delivered') : '';
+        : pending === 'send' ? 'Sending…'
+        : sender ? (message.sending ? 'Steering…' : message.deliveryStatus === 'unconfirmed' ? 'Delivery unconfirmed' : 'Not delivered') : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
       row.item.classList.toggle('is-editing', editing);
+      row.item.classList.toggle('composer-queue-manual', manual);
+      send.hidden = !manual;
+      send.setAttribute('aria-disabled', String(blocked || !manual));
       const steerRestriction = (blocked || !onSteer || sender) ? 'Steering is unavailable for this message'
         : paused ? 'Continue previous work to steer'
         : !canSteer ? 'Steering requires an active turn' : '';
@@ -95,21 +100,23 @@
 
     function createRow(message) {
       const item = element('li', 'composer-queue-item');
+      item.dataset.messageId = message.id;
       const label = element('span', 'composer-queue-text');
       const author = element('span', 'composer-queue-author');
       const status = element('span', 'composer-queue-status');
       const preview = element('div', 'composer-queue-preview');
       const description = element('div', 'composer-queue-description');
       const actions = element('div', 'composer-queue-actions');
+      const send = element('button', 'tool-button composer-queue-send', 'Send');
       const steer = element('button', 'tool-button composer-queue-steer', 'Steer');
       const remove = iconButton('Delete queued message', 'trash');
       const more = iconButton('More queued message actions', 'ellipsis');
       const menu = element('div', 'popover composer-queue-popover');
       const edit = element('button', 'menu-choice');
-      description.append(author, label);
+      description.append(author, label, send);
       preview.append(icon('chat'), description);
       status.setAttribute('role', 'status');
-      steer.type = edit.type = 'button';
+      send.type = steer.type = edit.type = 'button';
       menu.setAttribute('popover', 'auto');
       edit.autofocus = true;
       edit.append(icon('pencil'), 'Edit message');
@@ -124,7 +131,7 @@
       });
       actions.append(steer, remove, more, menu);
       item.append(preview, status, actions);
-      const row = { message, item, label, author, status, steer, remove, more, menu, pending: null };
+      const row = { message, item, label, author, status, send, steer, remove, more, menu, pending: null };
 
       function action(button, kind, run, trigger = button) {
         button.addEventListener('click', async () => {
@@ -139,6 +146,7 @@
           }
         });
       }
+      action(send, 'send', entry => onRetry(entry.id));
       action(steer, 'steer', entry => onSteer(entry.id));
       action(remove, 'remove', entry => onRemove(entry.id));
       action(edit, 'edit', onEdit, more);
@@ -217,7 +225,7 @@
     const attachments = entry.attachments;
     const text = entry.text || (!attachments?.length && count ? (count === 1 ? '1 attachment' : count + ' attachments') : '');
     const message = window.convokeMessageActions.user({
-      message: { ...entry, text }, key, deliveryStatus: 'Steering…',
+      message: { ...entry, text }, key, deliveryStatus: entry.steerDeferred ? 'Queued for next turn' : 'Steering…',
     });
     message.classList.add('response-steer-message');
     return message;

@@ -7,6 +7,8 @@ window.convokeResponseActivity = (() => {
     ['queued', 'Queued a message to '],
     ['steering', 'Requested a steer in '],
     ['steered', 'Steered '],
+    ['manual', 'Message awaiting Send in '],
+    ['unconfirmed', 'Message delivery unconfirmed in '],
     ['not_delivered', 'Could not steer '],
   ]);
   const reasoningTypes = new Set(['reasoning_status', 'reasoning_delta']);
@@ -743,7 +745,8 @@ window.convokeResponseActivity = (() => {
     if (event.type === 'convoke_chat_message') {
       const destination = event.conversationTitle || 'another chat';
       const label = (chatDeliveryLabels.get(event.status) ?? 'Sent a message to ') + destination;
-      const link = makeChatLink?.({ id: event.conversationId, messageId: event.messageId }, 'Open chat', 'Open ' + destination);
+      const link = makeChatLink?.({ id: event.conversationId, agentId: event.recipientAgentId, messageId: event.messageId },
+        'Open chat', 'Open ' + destination);
       body.append(link ?? node('p', '', 'Chat unavailable'));
       const { details, text } = disclosure({ key: rowKey, label, glyph: 'chat', body });
       text.title = label;

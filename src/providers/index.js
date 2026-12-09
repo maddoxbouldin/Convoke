@@ -255,8 +255,9 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         const service = catalog.local ? localModels : connections;
         if (!service) throw new Error('Unsupported provider.');
         const directions = [];
-        const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(async entry => {
-          const delivered = await handler(entry);
+        const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(async (entry, deliverySignal) => {
+          deliverySignal?.throwIfAborted();
+          const delivered = await handler(entry, deliverySignal);
           if (delivered === true) directions.push(steerDirection(entry));
           return delivered;
         }));
@@ -302,10 +303,22 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       if (!(await fs.stat(root)).isDirectory()) throw new Error('The linked folder is unavailable.');
       const command = commands.get(provider) || await locate(provider);
       if (!command) throw new Error(`Install the ${labels[provider]} CLI and refresh.`);
+      const registerSteer = provider === 'codex' && registerNativeSteer
+        ? handler => registerNativeSteer(async (entry, deliverySignal) => {
+          deliverySignal?.throwIfAborted();
+          if (!entry.attachments?.length) return handler(entry, deliverySignal);
+          if (!attachmentStore || selected.supportsImageInput === false) return 'deferred';
+          if (runSignal.aborted) return false;
+          const { media: images } = await attachmentStore.forProvider(entry.attachments.map(file => ({ ...file, current: true })));
+          if (images.length !== entry.attachments.length || images.some(image => !image.mime.startsWith('image/'))) return 'deferred';
+          deliverySignal?.throwIfAborted();
+          if (runSignal.aborted) return false;
+          return handler({ id: entry.id, text: entry.text, images }, deliverySignal);
+        }) : registerNativeSteer;
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
         ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false }),
-        registerNativeSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
+        registerNativeSteer: registerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
         onEvent: event => onEvent(event.type === 'native_session' ? { ...event, inputHash: event.inputHash || digest(prompt.trim()) } : event) });
     } finally {
       try { await mcpTurn?.close(); } finally { lifetime.abort(); }

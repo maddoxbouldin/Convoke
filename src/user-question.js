@@ -3,11 +3,12 @@
 const questionToolName = 'ask_user_question';
 const questionTool = {
   type: 'function', name: questionToolName,
-  description: 'End this turn and ask one question when all remaining work depends on the answer. Include two or three distinct choices and the zero-based index of your recommendation. Convoke also offers a custom answer. The answer starts a new turn.',
+  description: 'Show the user a clickable question immediately. Include two or three distinct choices and the zero-based index of your recommendation. The user may also type a custom answer. Set blocking to false if you have independent work to continue. When all remaining work needs the answer, set blocking to true to end the turn.',
   inputSchema: { type: 'object', properties: {
     question: { type: 'string', minLength: 1, maxLength: 1500 },
     options: { type: 'array', minItems: 2, maxItems: 3, items: { type: 'string', minLength: 1, maxLength: 160 } },
     recommended: { type: 'integer', minimum: 0, maximum: 2 },
+    blocking: { type: 'boolean', description: 'True when all remaining work depends on the answer. Defaults to true.' },
   }, required: ['question', 'options'], additionalProperties: false },
 };
 
@@ -36,9 +37,11 @@ function withUserQuestionTool(mcp, requestQuestion, signal) {
       if (!question?.options) throw new Error('Enter a question and two or three distinct answer choices.');
       const active = AbortSignal.any([signal, callSignal].filter(Boolean));
       active.throwIfAborted();
-      await requestQuestion(question, active);
+      const blocking = input.blocking !== false;
+      await requestQuestion(blocking ? question : { ...question, blocking: false }, active);
       active.throwIfAborted();
-      return JSON.stringify({ status: 'waiting_for_input' });
+      return JSON.stringify(blocking ? { status: 'waiting_for_input' } : { status: 'question_pending',
+        message: 'The choices are visible. Continue independent work. When blocked, summarize progress and finish this turn. Convoke keeps the question available.' });
     },
   };
 }

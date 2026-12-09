@@ -560,6 +560,36 @@ test('native providers keep their verified models through failed checks and conf
   }
 });
 
+test('Codex live steering resolves stored images and preserves text-only input', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-steer-media-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const cli = path.join(dataDir, 'fixture.cjs');
+  await fs.writeFile(cli, '', { mode: 0o700 });
+  setTestEnv(t, 'CONVOKE_CODEX_PATH', cli);
+  t.mock.method(codex, 'discover', async () => ({ status: 'ready', authenticated: true,
+    models: [{ id: 'fixture', isDefault: true, supportsImageInput: true }] }));
+  const attachmentStore = createAttachmentStore(dataDir);
+  const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/tS8AAAAASUVORK5CYII=';
+  const draft = await attachmentStore.stage({ name: 'reference.png', bytes: Buffer.from(base64, 'base64') });
+  const [attachment] = await attachmentStore.persist([draft.id]);
+  attachmentStore.sent([draft.id]);
+  let sendSteer;
+  const received = [];
+  t.mock.method(codex, 'run', async (_cli, { registerNativeSteer }) => {
+    registerNativeSteer(entry => { received.push(entry); return true; });
+    assert.equal(await sendSteer({ id: 'first', text: 'Use this image', attachments: [attachment] }), true);
+    assert.equal(await sendSteer({ id: 'second', text: 'Keep the lighting' }), true);
+    return { text: 'Done' };
+  });
+  const providers = createProviders({ dataDir, attachmentStore });
+  await providers.run({ provider: 'codex', model: 'fixture', prompt: 'Original',
+    registerNativeSteer: handler => { sendSteer = handler; } });
+  assert.deepEqual(received, [
+    { id: 'first', text: 'Use this image', images: [{ name: 'reference.png', mime: 'image/png', base64 }] },
+    { id: 'second', text: 'Keep the lighting' },
+  ]);
+});
+
 test('selected excerpts and complete text attachments reach the model together', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-selection-provider-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));

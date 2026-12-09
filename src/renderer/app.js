@@ -9,6 +9,7 @@ const dragType = 'application/x-convoke-conversation';
 const app = byId('app');
 const prompt = byId('prompt');
 const showError = window.convokeComposerError(byId('error-banner'), prompt);
+const renderLeadQuestion = window.convokeAgentQuestion.create(byId('lead-question'));
 const transcript = byId('conversation-scroll');
 const projectMenu = byId('project-menu');
 const modelMenu = byId('model-menu');
@@ -341,14 +342,17 @@ function acceptProviderState(snapshot) {
   else window.convokeUsage.render(state);
 }
 
-let streamPaintFrame;
+let streamPaintPending = false;
+const streamPaint = new MessageChannel();
+streamPaint.port1.onmessage = () => {
+  if (streamPaintPending) render();
+};
 
 function scheduleStreamPaint() {
-  if (streamPaintFrame !== undefined) return;
-  streamPaintFrame = requestAnimationFrame(() => {
-    streamPaintFrame = undefined;
-    render();
-  });
+  if (streamPaintPending) return;
+  streamPaintPending = true;
+  // Update the transcript even when Chromium suspends background animation frames.
+  streamPaint.port2.postMessage(null);
 }
 
 function acceptState(snapshot, sequence = null, deferRender = false) {
@@ -1901,15 +1905,6 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   if (run?.status === 'cancelled') row.append(element('p', 'message-failure', run.error || 'This turn was cancelled.'));
   if (liveStatus && !(liveStatus === 'Thinking…' && activity?.querySelector('.response-thinking-label[data-active]'))) row.append(window.convokeResponseStatus.render(liveStatus, statusTag(
     lead?.status === 'planning' ? 'planning' : 'running', lead?.serviceTier)));
-  const question = needsInput && message?.question;
-  if (question && !currentConversation()?.archived) {
-    const choices = window.convokeAgentQuestion.render({
-      question,
-      onAnswer: text => mutate('answerQuestion', { id: chatId, runId: run.id, text }),
-      onError: error => showError(errorMessage(error)),
-    });
-    if (choices) row.append(choices);
-  }
   return row;
 }
 
@@ -2089,7 +2084,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
       liveKey = key;
       // Stream patches retain the unchanged event objects. Comparing the visible
       // inputs avoids stringifying command output and reasoning on every update.
-      const liveStatus = window.convokeResponseStatus.label(run, lead?.id);
+      const liveStatus = run.pendingQuestion ? '' : window.convokeResponseStatus.label(run, lead?.id);
       const fields = assistantRowData(message?.id ? message : message?.text, run, needsInput, lead, liveStatus, steers);
       addRow(key, null,
         () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn),
@@ -2264,10 +2259,7 @@ function renderChatNavigation(chat, project) {
 }
 
 function render() {
-  if (streamPaintFrame !== undefined) {
-    cancelAnimationFrame(streamPaintFrame);
-    streamPaintFrame = undefined;
-  }
+  streamPaintPending = false;
   if (bootstrapping) return;
   const chat = currentConversation();
   const historyPending = hasPendingCodexHistory(chat);
@@ -2306,6 +2298,15 @@ function render() {
   renderOnce('access', [state.accessSettings ?? chat?.settings, catalog], () => renderAccessMenu());
   renderOnce('composer', [chat?.id, project, state.projects, currentSettings(), catalog, state.providerDiscoveryPending,
     Boolean(running), chat?.archived, chat?.runs?.at(-1)?.status, followUpBehavior], renderComposer);
+  renderLeadQuestion({
+    id: chat?.id,
+    lane: chat,
+    archived: chat?.archived,
+    onAnswer: payload => mutate('answerQuestion', { id: chat.id, ...payload }),
+    onError: error => {
+      if (currentConversation()?.id === chat?.id) showError(errorMessage(error));
+    },
+  });
   paintLeadFollowUps(chat);
   window.convokeAgentTabs.render({
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider,
@@ -2315,11 +2316,12 @@ function render() {
       { id: chat?.id, agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft }),
     onResumeQueue: agentId => mutate('resumeQueue', { id: chat?.id, agentId }),
     onRemoveQueued: (agentId, messageId) => mutate('removeQueuedMessage', { id: chat?.id, agentId, messageId }),
+    onRetryAgentMessage: (agentId, messageId) => mutate('retryAgentMessage', { id: chat?.id, agentId, messageId }),
     onBeginQueueEdit: (agentId, messageId) => mutate('beginQueuedMessageEdit', { id: chat?.id, agentId, messageId }),
     onCancelQueueEdit: (agentId, messageId) => mutate('cancelQueuedMessageEdit', { id: chat?.id, agentId, messageId }),
     onEditQueue: (agentId, messageId, text) => mutate('editQueuedMessage', { id: chat?.id, agentId, messageId, text }),
     onSteerQueue: (agentId, messageId) => mutate('steerQueuedMessage', { id: chat?.id, agentId, messageId }),
-    onAnswerQuestion: (agentId, runId, text) => mutate('answerQuestion', { id: chat?.id, agentId, runId, text }),
+    onAnswerQuestion: (agentId, payload) => mutate('answerQuestion', { id: chat?.id, agentId, ...payload }),
     onToggleUsageLimit: (agentId, runId, enabled) => mutate('setUsageLimitAutoContinue', { id: chat?.id, agentId, runId, enabled }),
     onContinueUsageLimit: (agentId, runId) => mutate('continueUsageLimitedTurn', { id: chat?.id, agentId, runId }),
     getFollowUpMode: () => followUpBehavior,
@@ -2428,6 +2430,7 @@ for (const dialogButton of document.querySelectorAll('[data-close]')) {
 const leadQueue = window.convokeFollowUpQueue.create({
   onResume: () => mutate('resumeQueue', { id: currentConversation()?.id }),
   onRemove: messageId => mutate('removeQueuedMessage', { id: currentConversation()?.id, messageId }),
+  onRetry: messageId => mutate('retryAgentMessage', { id: currentConversation()?.id, messageId }),
   onEdit: beginLeadQueueEdit,
   onSteer: steerLeadQueueMessage,
   onError: error => showError(errorMessage(error)),

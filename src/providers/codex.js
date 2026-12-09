@@ -5,6 +5,7 @@ const path = require('node:path');
 const { realpath } = require('node:fs/promises');
 const { communicate } = require('./process');
 const { nativeIdPattern } = require('../native-conversations');
+const { questionToolName } = require('../user-question');
 const { imageUrl } = require('../attachments');
 const { hasReference } = require('../renderer/markdown');
 const { screenshotResult } = require('./screenshot-result');
@@ -180,6 +181,10 @@ function normalizedUsage(raw) {
     if (Number.isFinite(raw[field])) usage[key] = raw[field];
   }
   return usage;
+}
+
+function turnInput(text, images = []) {
+  return [{ type: 'text', text, text_elements: [] }, ...images.map(item => ({ type: 'image', url: imageUrl(item) }))];
 }
 
 function generatedImageReference(item, home, threadId) {
@@ -396,6 +401,7 @@ async function run(command, options) {
       };
       if (nativeSession && !nativeSession.adopted && !toolsDisabled) common.developerInstructions +=
         ' During Convoke turns, convoke_tools can list and call the tools currently available in Convoke.' +
+        (mcpTools.some(tool => tool.name === questionToolName) ? ` If ${questionToolName} is missing from the thread’s direct tools, call it through convoke_tools to show clickable choices.` : '') +
         (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
       if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
       const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge)
@@ -409,7 +415,7 @@ async function run(command, options) {
       const startedTurn = await call('turn/start', { threadId, environments: [], summary: 'auto',
         ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
         serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
-        input: [{ type: 'text', text: prompt, text_elements: [] }, ...(options.media ?? []).map(item => ({ type: 'image', url: imageUrl(item) }))] });
+        input: turnInput(prompt, options.media ?? []) });
       const expectedTurnId = startedTurn.turn?.id;
       activeTurnId = expectedTurnId;
       if (nativeSession) {
@@ -418,12 +424,14 @@ async function run(command, options) {
       }
       const queued = queuedMessages;
       queuedMessages = undefined;
-      for (const [msg, send] of queued) await onMessage(msg, send);
-      if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text }) => {
-        if (turnFinished || signal?.aborted) return false;
+      // Dispatch buffered messages like live stdio events. An early tool call may
+      // wait for approval while the user sends more input to the active turn.
+      const replay = Promise.all(queued.map(([msg, send]) => onMessage(msg, send)));
+      if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text, images }, deliverySignal) => {
+        if (turnFinished || signal?.aborted || deliverySignal?.aborted) return false;
         try {
           const reply = await call('turn/steer', { threadId, expectedTurnId, clientUserMessageId: id,
-            input: [{ type: 'text', text, text_elements: [] }] });
+            input: turnInput(text, images) });
           if (reply.turnId !== expectedTurnId) throw new Error('Unexpected Codex steering receipt.');
           return true;
         } catch (error) {
@@ -431,6 +439,7 @@ async function run(command, options) {
           throw error;
         }
       });
+      await replay;
       const turn = await completed;
       if (turn.status !== 'completed') {
         const error = new Error(turn.error?.message || `Codex turn ${turn.status}.`);

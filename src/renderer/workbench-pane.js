@@ -1952,7 +1952,7 @@ window.convokeWorkbench = (() => {
     const view = codexWorkersView;
     const parent = view?.parent;
     if (!parent?.key || parent.loading || document.hidden) return;
-    clearTimeout(parent.timer);
+    stopCodexWorkerRefresh();
     parent.loading = true;
     view.list.setAttribute('aria-busy', 'true');
     try {
@@ -1967,20 +1967,32 @@ window.convokeWorkbench = (() => {
       parent.loading = false;
       if (view.parent === parent) {
         view.list.removeAttribute('aria-busy');
-        if (!document.hidden) parent.timer = setTimeout(() => void refreshCodexWorkers(), 5000);
+        scheduleCodexWorkerRefresh();
       }
     }
   }
 
   function stopCodexWorkerRefresh() {
     const parent = codexWorkersView?.parent;
-    if (parent) clearTimeout(parent.timer);
+    if (!parent) return;
+    clearTimeout(parent.timer);
+    parent.timer = undefined;
+  }
+
+  function scheduleCodexWorkerRefresh() {
+    const parent = codexWorkersView?.parent;
+    if (!parent?.key || parent.loading || parent.timer !== undefined || document.hidden) return;
+    parent.timer = setTimeout(() => {
+      parent.timer = undefined;
+      void refreshCodexWorkers();
+    }, 5000);
   }
 
   window.addEventListener('pagehide', stopCodexWorkerRefresh);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopCodexWorkerRefresh();
-    else void refreshCodexWorkers();
+    // Keep the normal polling cadence so returning to the chat doesn't start a history scan.
+    else scheduleCodexWorkerRefresh();
   });
 
   async function refreshRecoveredClaudeWorkers() {

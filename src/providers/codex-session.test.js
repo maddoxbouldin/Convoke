@@ -65,11 +65,16 @@ function server() {
       if (mode === 'wrong-policy') permissions.sandbox.type = 'workspaceWrite';
       return reply({ thread, ...permissions });
     }
+    if (msg.method === 'turn/steer') return reply({ turnId: 'turn' });
     if (msg.method === 'turn/start') {
       if (mode === 'turn-error') return error('Cannot start turn');
       if (mode === 'turn-routing-timeout') return error('workspace routing discovery timed out');
       if (mode === 'writer-start') return error(`thread-store conflict: thread ${id} already has an active writer`);
       // These notifications may arrive alongside the turn/start receipt.
+      if (mode === 'steer-during-tool') {
+        send({ id: 102, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'new_tool', arguments: {} } });
+        return reply({ turn: { id: 'turn' } });
+      }
       if (mode === 'resume') emit('item/agentMessage/delta', { itemId: 'old', turnId: 'old-turn', delta: 'Do not replay' });
       emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 56 }, last: { totalTokens: 6 } } });
       if (mode === 'native-workers') {
@@ -227,6 +232,41 @@ test('Codex creates, groups, and names new durable sessions with the exact user 
   assert.equal(get('thread/name/set').name, 'A chat');
   assert.equal(get('turn/start').clientUserMessageId, 'message-id');
   assert.equal(get('turn/start').input[0].text, 'Current message');
+});
+
+test('Codex steers an image and then text into the same turn while an early tool call is pending', async t => {
+  const ready = Promise.withResolvers();
+  const toolStarted = Promise.withResolvers();
+  const finishTool = Promise.withResolvers();
+  const f = await setup(t, 'steer-during-tool', undefined, {
+    registerNativeSteer(handler) { ready.resolve(handler); },
+    mcp: { tools: [{ name: 'new_tool' }], execute() {
+      toolStarted.resolve();
+      return finishTool.promise;
+    } },
+  });
+  const answer = f.invoke();
+  try {
+    const [steer] = await Promise.race([Promise.all([ready.promise, toolStarted.promise]), answer.then(() => {
+      throw new Error('Codex finished before accepting steering.');
+    })]);
+    const images = [{ mime: 'image/png', base64: 'cG5n' }];
+    assert.equal(await steer({ id: 'image-message', text: 'Use this reference.', images }), true);
+    assert.equal(await steer({ id: 'text-message', text: 'Keep the frame.' }), true);
+    const requests = await f.requests();
+    assert.equal(requests.filter(row => row.method === 'turn/start').length, 1);
+    assert.deepEqual(requests.filter(row => row.method === 'turn/steer').map(row => row.params), [
+      { threadId: id, expectedTurnId: 'turn', clientUserMessageId: 'image-message', input: [
+        { type: 'text', text: 'Use this reference.', text_elements: [] }, { type: 'image', url: 'data:image/png;base64,cG5n' },
+      ] },
+      { threadId: id, expectedTurnId: 'turn', clientUserMessageId: 'text-message', input: [
+        { type: 'text', text: 'Keep the frame.', text_elements: [] },
+      ] },
+    ]);
+  } finally {
+    finishTool.resolve('Finished');
+    await answer;
+  }
 });
 
 test('Codex enables native image generation for chat and returns only that turn’s saved artifact', async t => {

@@ -115,8 +115,13 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .composer-queue-notice { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 0 0 4px; padding-inline: 9px; }
 .composer-queue-reason { overflow-wrap: anywhere; }
 .composer-queue-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 0; margin: 0; max-height: 134px; overflow: auto; scrollbar-width: thin; list-style: none; }
+.composer-queue-list:has(.composer-queue-manual) { max-height: max(134px, min(30vh, 240px)); }
 .composer-queue-item { display: flex; align-items: center; gap: 6px; min-height: 34px; padding: 2px 4px 2px 9px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); }
 .composer-queue-item.is-editing { border-color: var(--border-strong); }
+.composer-queue-manual { align-items: start; padding-block: 6px; }
+.composer-queue-manual .composer-queue-preview { align-items: start; }
+.composer-queue-manual .composer-queue-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.composer-queue-send { margin-top: 5px; }
 .composer-queue-preview { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
 .composer-queue-preview svg { width: 15px; height: 15px; flex: 0 0 15px; }
 .composer-queue-description { min-width: 0; }

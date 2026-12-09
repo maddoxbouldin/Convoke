@@ -7,7 +7,7 @@ const methods = [
   'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'openOriginalConversation', 'syncNativeConversation', 'resumeQueue', 'removeQueuedMessage',
   'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
   'listCodexWorkers', 'readCodexWorker',
-  'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
+  'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'retryAgentMessage', 'answerQuestion',
   'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   'exportConversation', 'exportAllConversations', 'exportUsage', 'importUsage', 'openExternal', 'copyText', 'prepareDictation', 'transcribeAudio', 'cancelDictationAudio', 'readAloud', 'stopReadAloud',
   'getDictationApiKeyStatus', 'setDictationApiKey', 'getDictationModels', 'downloadDictationModel',

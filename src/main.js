@@ -321,7 +321,7 @@ function registerIpc() {
     'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'resumeQueue', 'removeQueuedMessage',
     'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
     'listCodexWorkers', 'readCodexWorker',
-    'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'answerQuestion',
+    'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'retryAgentMessage', 'answerQuestion',
     'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   ];
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));

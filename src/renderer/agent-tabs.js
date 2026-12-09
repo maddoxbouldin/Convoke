@@ -92,6 +92,11 @@ window.convokeAgentTabs = (() => {
 
   function busyAgent(tab) { return Boolean(runningAgent(tab)); }
 
+  function needsAnswer(lane) {
+    const question = window.convokeAgentQuestion.pendingRun(lane)?.pendingQuestion;
+    return Boolean(question && !question.answerPending);
+  }
+
   function collectCodexWorkers(conversation) {
     const workers = new Map();
     const add = (worker, live = false) => {
@@ -115,7 +120,8 @@ window.convokeAgentTabs = (() => {
 
   function buildTabs(conversation) {
     const mainRun = activeRun(conversation) ?? conversation?.runs?.at(-1);
-    const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainRun?.status }]]);
+    const mainStatus = needsAnswer(conversation) ? 'waiting_for_input' : mainRun?.status;
+    const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainStatus }]]);
     const update = (id, data) => {
       if (!id || id === mainId || id === 'lead') return;
       entries.set(id, { ...entries.get(id), ...data, id });
@@ -145,7 +151,8 @@ window.convokeAgentTabs = (() => {
       const report = tab?.reports?.at(-1);
       const lastDirect = lane.runs?.at(-1);
       const mainIsNewer = report && (!lastDirect || report.run.createdAt > lastDirect.createdAt);
-      const currentStatus = running?.status ?? (working.has(tab?.status) || mainIsNewer ? tab.status : status ?? tab?.status);
+      const currentStatus = needsAnswer(lane) ? 'waiting_for_input'
+        : running?.status ?? (working.has(tab?.status) || mainIsNewer ? tab.status : status ?? tab?.status);
       update(id, { ...lane, lane, status: currentStatus });
     }
     for (const [id, tab] of layout.recoveredWorkers) entries.set(id, tab);
@@ -687,6 +694,9 @@ window.convokeAgentTabs = (() => {
     const composerArea = make('div', 'agent-composer-area');
     const error = make('div', 'error-banner');
     error.hidden = true;
+    const questionHost = make('div', 'agent-question-host');
+    questionHost.hidden = true;
+    const renderQuestion = window.convokeAgentQuestion.create(questionHost);
     const form = make('form', 'composer agent-composer');
     const editBanner = make('div', 'composer-queue-edit');
     editBanner.hidden = true;
@@ -718,13 +728,13 @@ window.convokeAgentTabs = (() => {
     actions.append(description, speed, mic, send);
     toolbar.append(tools, actions);
     form.append(editBanner, input, toolbar);
-    composerArea.append(error, form);
+    composerArea.append(error, questionHost, form);
     transcript.append(composerArea);
 
     const conversationId = chatKey;
     const key = JSON.stringify([conversationId, id]);
     writeDraft(input, drafts.get(key));
-    const record = { ...pane, id, conversationId, key, form, input, description, modelText, speed, send, mic, showError,
+    const record = { ...pane, id, conversationId, key, form, input, description, modelText, speed, send, mic, showError, renderQuestion,
       addAttachment, editBanner, cancelEdit, dictation: null, pending: false, cancelling: false, signature: '', optimisticSteers: new Map() };
     if (dictationErrors.has(key)) {
       showPaneError(record, dictationErrors.get(key));
@@ -734,6 +744,7 @@ window.convokeAgentTabs = (() => {
     record.queue = window.convokeFollowUpQueue.create({
       onResume: () => context.onResumeQueue(id),
       onRemove: messageId => context.onRemoveQueued(id, messageId),
+      onRetry: messageId => context.onRetryAgentMessage(id, messageId),
       onEdit: entry => beginQueueEdit(record, entry),
       onSteer: messageId => steerQueuedMessage(record, messageId),
       onError: error => showPaneError(record, error),
@@ -1130,7 +1141,7 @@ window.convokeAgentTabs = (() => {
     if (metadata) heading.append(metadata);
     if (reportAgent) heading.append(make('span', 'agent-report-label', reviewing ? 'Action review' : 'Report to lead'));
     const statusIcon = context.statusTag?.(status, agent?.serviceTier || run?.model?.serviceTier);
-    const liveStatus = window.convokeResponseStatus.label(run, tab.id, status);
+    const liveStatus = !reportAgent && run?.pendingQuestion ? '' : window.convokeResponseStatus.label(run, tab.id, status);
     const awaitingReply = !reportAgent && status === 'waiting_for_input' && tab.lane?.runs?.at(-1)?.id === run?.id;
     if (!liveStatus && !awaitingReply && statusIcon && (working.has(status) || finished.has(status))) heading.append(statusIcon);
     article.append(heading);
@@ -1179,18 +1190,6 @@ window.convokeAgentTabs = (() => {
     } else if (error) article.append(make('p', 'message-failure', error));
     if (liveStatus && !error && !(liveStatus === 'Thinking…' && activity?.querySelector('.response-thinking-label[data-active]'))) {
       article.append(window.convokeResponseStatus.render(liveStatus, statusIcon));
-    }
-    const answerQuestion = context.onAnswerQuestion;
-    const question = awaitingReply && sourceMessage?.question;
-    if (question && answerQuestion && !context.conversation?.archived) {
-      const choices = window.convokeAgentQuestion?.render({
-        question,
-        onAnswer: text => answerQuestion(tab.id, run.id, text),
-        onError: error => {
-          if (agentPanes.get(tab.id) === record) showPaneError(record, error);
-        },
-      });
-      if (choices) article.append(choices);
     }
     if (!text && !error && status === 'cancelled') article.append(make('p', 'thinking', 'Cancelled.'));
     if (text && !working.has(status) && (sourceMessage || reportAgent && finished.has(status))) {
@@ -1364,6 +1363,16 @@ window.convokeAgentTabs = (() => {
       record.description.replaceChildren(...(selection.provider ? [context.providerIcon(selection.provider)] : []), record.modelText);
     }
     context.renderAgentSpeed?.(record.speed, selection);
+    const answerQuestion = context.onAnswerQuestion;
+    record.renderQuestion({
+      id: chatKey,
+      lane,
+      archived: context.conversation?.archived,
+      onAnswer: answerQuestion && (payload => answerQuestion(tab.id, payload)),
+      onError: error => {
+        if (agentPanes.get(tab.id) === record) showPaneError(record, error);
+      },
+    });
     syncComposer(record);
     refreshQueue(record, steering);
     record.slash.refresh();
