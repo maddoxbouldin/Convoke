@@ -389,20 +389,21 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return returnState ? discovery.then(getState) : discovery;
   }
 
+  function updateNativeCatalog(row) {
+    if (closing || !row) return;
+    const index = descriptions.findIndex(item => item.id === row.id);
+    if (isDeepStrictEqual(descriptions[index], row)) return;
+    descriptions = [...descriptions];
+    descriptions[index < 0 ? descriptions.length : index] = row;
+    providerRevision += 1;
+    announceProviderState({ providers: descriptions, providerRevision });
+    scheduleUsageContinuations();
+  }
+
   async function refreshNativeCatalog(id) {
     const previous = descriptions.find(row => row.id === id);
     const refreshed = await providers.refreshNativeCatalog(id);
-    if (!closing && refreshed) {
-      const index = descriptions.findIndex(row => row.id === id);
-      const current = descriptions[index];
-      if (current === previous && !isDeepStrictEqual(current, refreshed)) {
-        descriptions = [...descriptions];
-        descriptions[index < 0 ? descriptions.length : index] = refreshed;
-        providerRevision += 1;
-        announceProviderState({ providers: descriptions, providerRevision });
-        scheduleUsageContinuations();
-      }
-    }
+    if (descriptions.find(row => row.id === id) === previous) updateNativeCatalog(refreshed);
     return descriptions;
   }
 
@@ -3547,7 +3548,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   recover();
   return {
-    getState, getProviderState, refreshProviders, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
+    getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
     createRemoteChat, sendRemoteText, sendRemoteAgentText, canSendRemoteAgentText, remoteLeadControls, steerRemoteMessage,
     changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,

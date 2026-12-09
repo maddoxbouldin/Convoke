@@ -902,6 +902,7 @@ async function initializeWorkspace() {
   }
   const sessionRoot = (provider, cwd) => convokeSessionRoot(dataDir, provider, cwd);
   providers = archiveProviders({ providers: createProviders({ dataDir, connections, localModels, mcp, attachmentStore, computerControl,
+    onTurnCatalog: row => workspace?.updateNativeCatalog(row),
     retainActivityScreenshot: activityScreenshots.retain,
     desktopDispatch: (name, args, context) => {
       if (name.startsWith('computer_')) {

@@ -26,7 +26,8 @@ const pdfKinds = new Set(['openai', 'anthropic', 'gemini', 'vertex']);
 const labels = { codex: 'Codex', claude: 'Claude' };
 const interactivePhases = new Set(['direct', 'agent_chat', 'synthesis']);
 
-function createProviders({ dataDir, connections, localModels, mcp, webFetch, desktopDispatch, computerControl, attachmentStore, retainActivityScreenshot } = {}) {
+function createProviders({ dataDir, connections, localModels, mcp, webFetch, desktopDispatch, computerControl, attachmentStore, retainActivityScreenshot,
+  onTurnCatalog } = {}) {
   const privateCwd = path.resolve(dataDir || path.join(os.tmpdir(), 'Convoke'), 'provider-workspace');
   const commands = new Map();
   const nativeViews = new Map();
@@ -108,22 +109,23 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     return results.flatMap(result => result.status === 'fulfilled' && Array.isArray(result.value) ? result.value : []);
   }
 
-  async function selectedCatalog(provider, { retrySignIn, signal } = {}) {
+  async function selectedCatalog(provider, { retrySignIn, requestedModel, signal } = {}) {
     if (Object.hasOwn(adapters, provider)) {
       const row = await nativeCatalog(provider);
       // Sign-in in the provider's app or a terminal doesn't notify Convoke.
-      if (retrySignIn && row.status === 'sign_in' && !signal?.aborted) {
-        return nativeCatalog(provider, { refresh: true });
-      }
-      return row;
+      const signedOut = retrySignIn && row.status === 'sign_in';
+      // The picker can still show a model from before Codex reloaded its catalog.
+      const missingCodexModel = provider === 'codex' && row.authenticated && requestedModel && requestedModel !== 'default' &&
+        !row.models.some(item => item.id === requestedModel);
+      return (signedOut || missingCodexModel) && !signal?.aborted ? nativeCatalog(provider, { refresh: true }) : row;
     }
     const connection = await connections?.get(provider).catch(() => undefined);
     return connection ?? await localModels?.get(provider).catch(() => undefined);
   }
 
-  async function turnCatalog(provider, signal, { retrySignIn = false } = {}) {
-    const options = { retrySignIn, signal };
-    if (!signal) return selectedCatalog(provider, options);
+  async function turnCatalog(provider, signal, options) {
+    const discovery = { ...options, signal };
+    if (!signal) return selectedCatalog(provider, discovery);
     if (signal.aborted) throw canceled();
     let abort;
     const stopped = new Promise((_, reject) => {
@@ -186,9 +188,15 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A nonempty prompt is required.');
     if (model != null && (typeof model !== 'string' || model.startsWith('-') || /[\x00-\x1f]/.test(model))) throw new Error('Invalid model identifier.');
-    const catalog = await turnCatalog(provider, signal, { retrySignIn: true });
+    const catalog = await turnCatalog(provider, signal, { retrySignIn: true, requestedModel: model });
+    if (Object.hasOwn(adapters, provider)) onTurnCatalog?.(catalog);
     if (!catalog?.authenticated) throw new Error(catalog?.message || 'Connect this provider and refresh its models.');
     const selected = !model || model === 'default' ? catalog.models.find(m => m.isDefault) : catalog.models.find(m => m.id === model);
+    if (!selected && provider === 'codex' && model && model !== 'default') {
+      const detail = catalog.status === 'stale' || !catalog.models.length ? catalog.message
+        : 'The signed-in Codex CLI no longer lists this model.';
+      throw new Error(`Model '${model}' is no longer available in Convoke. ${detail} Refresh Codex or choose another model.`);
+    }
     if (!selected || selected.creditOnly) throw new Error('The selected model is excluded or no longer available. Choose another model.');
     if (serviceTier && !selected.serviceTiers?.some(tier => tier.id === serviceTier)) throw new Error('This speed is unavailable for the selected model.');
     if (reasoningMode && !selected.reasoningModes?.some(m => m.id === reasoningMode)) throw new Error('This model does not offer the selected reasoning mode.');

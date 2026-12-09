@@ -490,6 +490,36 @@ test('turns wait for their selected catalog, reject removed models and cancel du
   assert.equal(dispatch.mock.callCount(), 2);
 });
 
+test('switching Codex models rechecks a missing selection and publishes the catalog used for the turn', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-codex-model-switch-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const cli = path.join(dataDir, 'fixture.cjs');
+  await fs.writeFile(cli, '', { mode: 0o700 });
+  setTestEnv(t, 'CONVOKE_CODEX_PATH', cli);
+
+  const sol = { id: 'gpt-6.2-sol', isDefault: true, reasoningModes: [{ id: 'high' }] };
+  const astra = { id: 'gpt-6.2-astra', reasoningModes: [{ id: 'high' }] };
+  const both = { authenticated: true, status: 'ready', models: [sol, astra] };
+  const solOnly = { ...both, models: [sol] };
+  const catalogs = [both, solOnly, both, solOnly, solOnly];
+  const discover = t.mock.method(codex, 'discover', async () => catalogs.shift());
+  const dispatch = t.mock.method(codex, 'run', async (_cli, { model, reasoningMode }) => ({ text: model + '/' + reasoningMode }));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const published = [];
+  const providers = createProviders({ dataDir, onTurnCatalog: row => published.push(row.models) });
+  const turn = { provider: 'codex', model: astra.id, reasoningMode: 'high', prompt: 'Fixture', toolsDisabled: true };
+
+  assert.deepEqual((await providers.describe('codex')).models, both.models);
+  now += 181000;
+  assert.equal((await providers.run(turn)).text, astra.id + '/high');
+  now += 181000;
+  await assert.rejects(providers.run(turn), /gpt-6\.2-astra.*no longer available/);
+  assert.deepEqual(published, [both.models, solOnly.models]);
+  assert.equal(discover.mock.callCount(), 5);
+  assert.equal(dispatch.mock.callCount(), 1);
+});
+
 test('parallel Claude workers recheck cached sign-out after an external login', { timeout: 5000 }, async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-external-login-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
