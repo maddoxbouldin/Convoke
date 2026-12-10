@@ -224,3 +224,34 @@ test('a run in a repository subfolder can preview an absolute GIF elsewhere in t
   for (const reference of references.slice(2)) assert.equal(await request(reference), null);
   await workspace.close();
 });
+
+test('desktop previews can open images left in the same chat’s former managed workspace', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const projectId = 'fe40703a-854a-45cb-9f2c-d786ec717999';
+  const formerData = path.join(dataDir, 'old-profile', 'Data');
+  const formerWorkspace = path.join(formerData, 'Workspaces', projectId);
+  const cwd = path.join(dataDir, 'Workspaces', projectId);
+  await Promise.all([formerWorkspace, cwd, path.join(formerData, '.git')].map(folder => fs.mkdir(folder, { recursive: true })));
+  const image = path.join(formerWorkspace, 'Road revision.jpg');
+  const outside = path.join(formerData, 'outside.jpg');
+  const linked = path.join(formerWorkspace, 'linked', 'outside.jpg');
+  const bytes = Buffer.from('ffd8ff', 'hex');
+  await Promise.all([fs.writeFile(image, bytes), fs.writeFile(outside, bytes),
+    fs.symlink(formerData, path.join(formerWorkspace, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')]);
+  const event = cwd => ({ type: 'provider_call_started', agentId: 'lead', phase: 'direct', cwd });
+  const store = createSessionStore(dataDir);
+  store.save({ ...store.load(), projects: [{ id: projectId }], conversations: [{ id: 'chat', projectId, messages: [], runs: [
+    { id: 'old', status: 'completed', agents: [{ id: 'lead', role: 'lead' }], events: [event(formerWorkspace)] },
+    { id: 'new', status: 'completed', agents: [{ id: 'lead', role: 'lead', text: [image, outside, linked]
+      .map(file => `[Preview](<${pathToFileURL(file).href}>)`).join('\n') }], events: [event(cwd)] },
+  ] }] });
+  const workspace = createWorkspace({ store, dataDir });
+  const media = createReplyMedia({ directory: workspace.replyMediaDirectory });
+  const query = file => ({ id: 'chat', runId: 'new', agentId: 'lead', reference: pathToFileURL(file).href });
+  const preview = await media.resolve(query(image));
+  assert.equal(preview?.mime, 'image/jpeg');
+  assert.deepEqual(Buffer.from(await (await media.serve(new Request(preview.url))).arrayBuffer()), bytes);
+  for (const file of [outside, linked]) assert.equal(await media.resolve(query(file)), null);
+  assert.equal(await media.openPhoneFile({ ...query(image), previewPath: image }).catch(() => null), null);
+  await workspace.close();
+});

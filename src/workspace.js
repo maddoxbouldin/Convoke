@@ -1495,7 +1495,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return folder;
   }
 
-  async function replyMediaDirectory({ id, runId, agentId, messageId, reference, absolutePath, archivedOnly }) {
+  async function replyMediaDirectory({ id, runId, agentId, messageId, reference, absolutePath, archivedOnly, previewPath }) {
     const conversation = conversationFor(id);
     const archived = archivedMediaLocation(conversation, { runId, agentId, messageId, reference }, dataDir);
     if (archived || archivedOnly) return archived;
@@ -1533,6 +1533,28 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const cwd = run.events?.findLast(event => event.type === 'provider_call_started' && event.agentId === agentId &&
       event.phase !== 'planning' && event.phase !== 'review' && typeof event.cwd === 'string' && path.isAbsolute(event.cwd))?.cwd
       ?? workingDirectory(conversation);
+    // A migrated chat can still link images left in its former app-managed workspace.
+    const project = projectFor(conversation.projectId);
+    const workspaceId = project?.id ?? conversation.workspaceId ?? conversation.id;
+    if (previewPath && !project?.folder &&
+        !path.relative(path.join(dataDir, 'Workspaces', workspaceId), cwd)) {
+      for (const { lane, history } of histories) {
+        if (lane !== match.lane) continue;
+        for (const pastRun of history.runs) {
+          if (pastRun.id === runId || pastRun.createdAt > run.createdAt ||
+              !pastRun.agents?.some(item => item.id === agentId && item.role !== 'reviewer')) continue;
+          const previous = pastRun.events?.find(event => {
+            if (event.type !== 'provider_call_started' || event.agentId !== agentId ||
+                ['planning', 'review'].includes(event.phase) || typeof event.cwd !== 'string' || !path.isAbsolute(event.cwd) ||
+                path.basename(event.cwd) !== workspaceId || path.basename(path.dirname(event.cwd)) !== 'Workspaces' ||
+                path.basename(path.dirname(path.dirname(event.cwd))) !== 'Data') return false;
+            const relative = path.relative(event.cwd, previewPath);
+            return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+          });
+          if (previous && path.relative(cwd, previous.cwd)) return previous.cwd;
+        }
+      }
+    }
     // A run started in a subfolder can link an absolute output elsewhere in the same worktree.
     // Relative links still start at that run's working directory.
     return absolutePath ? replyMediaRepository(cwd) : cwd;

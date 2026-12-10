@@ -62,9 +62,10 @@ function byteRange(header, size) {
 
 function createReplyMedia({ directory, openAttachment }) {
   const links = new Map();
-  async function location(reference, turn) {
+  async function location(reference, turn, desktopPreview = false) {
     const requested = localPath(reference);
     const result = await directory({ ...turn, reference, absolutePath: Boolean(requested && path.isAbsolute(requested)),
+      previewPath: desktopPreview && requested && path.isAbsolute(requested) ? requested : null,
       ...(!requested && { archivedOnly: true }) });
     return typeof result === 'string' ? requested && { root: result, requested } : result;
   }
@@ -76,19 +77,22 @@ function createReplyMedia({ directory, openAttachment }) {
       if (!phoneReference(relative) || path.extname(file).toLowerCase() !== path.extname(requested).toLowerCase()) return null;
     }
     // Check the file type before opening so device nodes and named pipes can't block a preview.
-    const checked = await fs.stat(file);
-    if (!checked.isFile() || !Number.isSafeInteger(checked.size) || (forPhone && checked.nlink !== 1)) return null;
+    const checked = await fs.stat(file, { bigint: true });
+    if (!checked.isFile() || (forPhone && checked.nlink !== 1n)) return null;
     const handle = await fs.open(file, 'r');
     try {
-      const stat = await handle.stat();
+      const stat = await handle.stat({ bigint: true });
       const current = await scopedPath(root, requested);
-      const sameFile = current === file && stat.isFile() && Number.isSafeInteger(stat.size) &&
-        checked.ino === stat.ino && checked.dev === stat.dev && (!forPhone || stat.nlink === 1);
-      if (sameFile && !format) return { file, handle, size: stat.size };
-      if (sameFile && stat.size > 0) {
+      const size = Number(stat.size);
+      // A Windows path stat can omit the volume ID even though the handle stat reports it.
+      const sameDevice = checked.dev === stat.dev || (process.platform === 'win32' && checked.dev === 0n);
+      const sameFile = current === file && stat.isFile() && Number.isSafeInteger(size) &&
+        checked.ino === stat.ino && sameDevice && (!forPhone || stat.nlink === 1n);
+      if (sameFile && !format) return { file, handle, size };
+      if (sameFile && size > 0) {
         const header = Buffer.alloc(16);
         const { bytesRead } = await handle.read(header, 0, header.length, 0);
-        if (format[1](header.subarray(0, bytesRead))) return { file, handle, size: stat.size };
+        if (format[1](header.subarray(0, bytesRead))) return { file, handle, size };
       }
       await handle.close();
       return null;
@@ -115,7 +119,7 @@ function createReplyMedia({ directory, openAttachment }) {
     const format = formats[path.extname(name).toLowerCase()];
     if (!format) return null;
     try {
-      const destination = await location(reference, turn);
+      const destination = await location(reference, turn, true);
       if (!destination) return null;
       const { root, requested } = destination;
       const media = await open(root, requested, format);
