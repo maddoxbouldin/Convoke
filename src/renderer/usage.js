@@ -12,6 +12,9 @@
   const creditCount = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 });
   const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
   const cost = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+  const resetDay = new Intl.DateTimeFormat(undefined, { weekday: 'long' });
+  const resetHour = new Intl.DateTimeFormat(undefined, { hour: 'numeric' });
+  const resetMinute = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
   let state = {};
   let filter = 'all';
   let footerSignature;
@@ -102,14 +105,17 @@
   }
 
   function resetText(reset, now = Date.now()) {
+    const date = new Date(reset);
+    const time = (date.getMinutes() === 0 ? resetHour : resetMinute).format(date);
+    const schedule = `Resets ${resetDay.format(date)} at ${time}`;
     const remaining = reset - now;
-    if (remaining <= 0) return 'Reset time passed';
+    if (remaining <= 0) return `${schedule} (reset time passed)`;
     const minutes = Math.floor(remaining / 60_000);
-    if (!minutes) return 'Resets in less than a minute';
+    if (!minutes) return `${schedule} (in less than a minute)`;
     const hours = Math.floor(minutes / 60);
     const days = Math.floor(hours / 24);
     const duration = days ? `${days}d ${hours % 24}h` : hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
-    return 'Resets in ' + duration;
+    return `${schedule} (in ${duration})`;
   }
 
   function updateResetTimes(root, now = Date.now()) {
@@ -119,10 +125,13 @@
     }
   }
 
-  window.setInterval(() => {
+  function refreshResetTimes() {
     if (modal?.open) updateResetTimes(content);
     if (overview?.host.isConnected && !overview.host.closest('[hidden]')) updateResetTimes(overview.limits);
-  }, 30_000);
+  }
+
+  window.setInterval(refreshResetTimes, 30_000);
+  window.addEventListener('focus', refreshResetTimes);
 
   function providerButton(provider) {
     const { id } = provider;

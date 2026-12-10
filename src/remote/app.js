@@ -220,8 +220,8 @@ function renderPhonePermissions() {
   note.textContent = desktopActions
     ? "Phone turns can use this chat’s project files and tools under its current permissions."
     : workspaceScope
-      ? "For project tools, enable Allow desktop actions in this chat’s Remote Control panel on your computer, then open the chat’s phone link."
-      : "For project tools, enable Allow desktop actions in this chat’s Remote Control panel on your computer.";
+      ? "For project tools, enable ‘Allow desktop actions from the workspace phone link’ in this chat’s Remote Control panel on your computer."
+      : "For project tools, enable ‘Allow desktop actions from this chat link’ in this chat’s Remote Control panel on your computer.";
   const contents = [tools, note];
   const action = (label, className, key, operation) => {
     const button = document.createElement("button");

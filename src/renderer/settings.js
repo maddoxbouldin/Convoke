@@ -233,11 +233,12 @@
   function remoteControl(host) {
     const panel = group(host, 'Phone access');
     const toggle = switchControl(false, 'Allow workspace phone access');
-    const mode = select([['lan', 'Local network'], ['internet', 'Internet']], 'lan');
+    const mode = select([['internet', 'Internet'], ['lan', 'Local network']], 'internet');
+    const lanOption = mode.querySelector('option[value="lan"]');
     mode.setAttribute('aria-label', 'Connection');
     const address = select([], '');
     address.setAttribute('aria-label', 'Local network address');
-    const toggleRow = row('Allow phone access', 'Anyone with the pairing link can open active chats and send text-only turns. Turn this off to disconnect the link.', toggle);
+    const toggleRow = row('Allow phone access', 'Anyone with the workspace phone link can open active chats and send text-only turns by default. To allow desktop actions for a chat, use its Remote Control panel. Turn this off to disconnect the link.', toggle);
     const connectionRow = row('Connection', '', mode);
     const connectionNote = element('p', 'settings-muted');
     connectionRow.firstElementChild.append(connectionNote);
@@ -278,7 +279,7 @@
     let readError;
     let actionFailure;
     let readSequence = 0;
-    let draftMode = 'lan';
+    let draftMode = 'internet';
     let draftAddress = '';
     let addressOptions = '';
 
@@ -297,7 +298,7 @@
         address.replaceChildren(...addresses.map(({ address: ip, label }) =>
           new Option(label && label !== ip ? `${label} (${ip})` : ip, ip)));
       }
-      mode.options[0].disabled = !addresses.length;
+      lanOption.disabled = !addresses.length;
       mode.value = pending?.mode ?? (snapshot?.enabled ? snapshot.mode : addresses.length ? draftMode : 'internet');
       const selected = pending?.address ?? (snapshot?.enabled ? snapshot.address : draftAddress);
       address.value = addresses.some(({ address: ip }) => ip === selected) ? selected : addresses[0]?.address ?? '';

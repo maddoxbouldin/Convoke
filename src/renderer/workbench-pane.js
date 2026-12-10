@@ -1391,20 +1391,34 @@ window.convokeWorkbench = (() => {
     toggle.type = 'checkbox';
     toggle.setAttribute('role', 'switch');
     const toggleLabel = node('label', 'workbench-remote-toggle');
-    toggleLabel.append(node('span', '', 'Allow phone access'), toggle);
+    toggleLabel.append(node('span', '', 'Enable this chat’s phone link'), toggle);
     toggle.addEventListener('change', () => void updateRemoteControl(toggle.checked));
     const approvals = node('input', 'settings-switch');
     approvals.type = 'checkbox';
     approvals.setAttribute('role', 'switch');
     const approvalsLabel = node('label', 'workbench-remote-toggle');
-    approvalsLabel.append(node('span', '', 'Allow desktop actions'), approvals);
+    approvalsLabel.append(node('span', '', 'Allow desktop actions from this chat link'), approvals);
     const approvalsNote = node('p', 'workbench-remote-detail', 'Anyone with the link can start turns that use this chat’s project files and tools under its current permissions. They can also steer or stop turns, approve actions, and change turn permissions.');
     approvalsNote.id = 'workbench-remote-approvals-note';
     approvals.setAttribute('aria-describedby', approvalsNote.id);
     approvals.addEventListener('change', () => void updateRemoteControl(true, approvals.checked));
 
+    const workspaceControls = node('div', 'workbench-remote-controls');
+    const workspaceActions = node('input', 'settings-switch');
+    workspaceActions.type = 'checkbox';
+    workspaceActions.setAttribute('role', 'switch');
+    const workspaceActionsLabel = node('label', 'workbench-remote-toggle');
+    workspaceActionsLabel.append(node('span', '', 'Allow desktop actions from the workspace phone link'), workspaceActions);
+    const workspaceNote = node('p', 'workbench-remote-detail', 'Anyone with the workspace phone link can use this chat’s project files and tools under its current permissions, steer or stop turns, approve actions, and change turn permissions.');
+    workspaceNote.id = 'workbench-remote-workspace-actions-note';
+    workspaceActions.setAttribute('aria-describedby', workspaceNote.id);
+    workspaceActions.addEventListener('change', () => void updateWorkspacePhoneActions(workspaceActions.checked));
+    const workspaceError = errorNotice();
+    workspaceControls.append(workspaceActionsLabel, workspaceNote, workspaceError);
+
     const mode = node('select', 'workbench-input');
-    mode.append(new Option('Local network', 'lan'), new Option('Internet', 'internet'));
+    const lanOption = new Option('Local network', 'lan');
+    mode.append(new Option('Internet', 'internet'), lanOption);
     const address = node('select', 'workbench-input');
     const addressLabel = fieldLabel('Local network address', address);
     const connection = node('p', 'workbench-remote-detail');
@@ -1438,10 +1452,11 @@ window.convokeWorkbench = (() => {
     copied.setAttribute('role', 'status');
     const access = node('div', 'workbench-remote-access');
     access.append(qr, linkRow, copied);
-    root.append(heading, controls, status, error, retry, access);
+    root.append(heading, controls, status, error, retry, access, workspaceControls);
     return {
-      root, controls, status, toggle, approvals, approvalsLabel, approvalsNote, mode, address, addressLabel, connection, error, retry, access, qr, link, copied,
-      revision: 0, draftMode: 'lan', draftAddress: '',
+      root, controls, status, toggle, approvals, approvalsLabel, approvalsNote, mode, lanOption, address, addressLabel, connection,
+      workspaceControls, workspaceActions, workspaceError,
+      error, retry, access, qr, link, copied, revision: 0, draftMode: 'internet', draftAddress: '',
       available: typeof api?.remoteControlState === 'function' && typeof api?.remoteControlSetEnabled === 'function',
     };
   }
@@ -1451,13 +1466,19 @@ window.convokeWorkbench = (() => {
   }
 
   function remoteControlChanged(change) {
-    if (change?.scope === 'workspace') return;
+    if (!change) return;
     const view = remoteView;
-    if (change?.revision <= Math.max(view.change?.revision ?? -1, view.state?.revision ?? -1)) return;
-    view.change = change;
+    const workspaceChanged = change.scope === 'workspace';
+    if (workspaceChanged) {
+      if (change.revision <= Math.max(view.workspaceChange?.revision ?? -1, view.state?.workspaceRevision ?? -1)) return;
+      view.workspaceChange = change;
+    } else {
+      if (change.revision <= Math.max(view.change?.revision ?? -1, view.state?.revision ?? -1)) return;
+      view.change = change;
+    }
     if (remoteControlMayBeVisible() || view.state) {
       drawRemoteControlView();
-      void refreshRemoteControl();
+      void refreshRemoteControl(workspaceChanged);
     }
   }
 
@@ -1467,7 +1488,8 @@ window.convokeWorkbench = (() => {
     const archived = chat?.archived === true;
     if (view.id === id && view.archived === archived) return;
     Object.assign(view, {
-      id, archived, state: null, readError: null, actionError: null, draftMode: 'lan', draftAddress: '',
+      id, archived, state: null, readError: null, actionError: null, draftMode: 'internet', draftAddress: '',
+      workspaceUpdate: null, workspaceActionError: null,
     });
     ++view.revision;
     drawRemoteControlView();
@@ -1476,7 +1498,7 @@ window.convokeWorkbench = (() => {
 
   function drawRemoteControlView() {
     const view = remoteView;
-    const { id, archived, available, state, update } = view;
+    const { id, archived, available, state, update, workspaceUpdate } = view;
     const usable = Boolean(id && !archived && available);
     const busy = Boolean(update);
     const currentUpdate = update?.id === id ? update : null;
@@ -1492,9 +1514,18 @@ window.convokeWorkbench = (() => {
     view.approvalsLabel.hidden = view.approvalsNote.hidden = !enabled;
     view.approvals.checked = currentUpdate?.phoneApprovals ?? (state?.phoneApprovals === true);
     view.approvals.disabled = !editable || !enabled;
+
+    const newerWorkspaceChange = view.workspaceChange?.revision > (state?.workspaceRevision ?? -1) ? view.workspaceChange : null;
+    const workspaceLinkEnabled = state?.workspaceLinkEnabled === true && newerWorkspaceChange?.status !== 'off';
+    view.workspaceControls.hidden = !usable || !workspaceLinkEnabled;
+    view.workspaceActions.checked = workspaceUpdate?.enabled ?? (state?.workspaceDesktopActions === true);
+    view.workspaceActions.disabled = !usable || !workspaceLinkEnabled || Boolean(workspaceUpdate || newerWorkspaceChange) ||
+      typeof api?.remoteControlSetWorkspaceChatActions !== 'function';
+    message(view.workspaceError, workspaceLinkEnabled && view.workspaceActionError);
+
     view.mode.disabled = !editable;
     const addresses = Array.isArray(state?.addresses) ? state.addresses : [];
-    view.mode.options[0].disabled = !addresses.length;
+    view.lanOption.disabled = !addresses.length;
     view.mode.value = (currentUpdate?.enabled ? currentUpdate.mode : null) ?? (connected ? state.mode : addresses.length ? view.draftMode : 'internet');
     patchList(view.address, JSON.stringify(addresses), () => addresses.map(({ address, label }) =>
       new Option(label && label !== address ? `${label} (${address})` : address, address)));
@@ -1517,7 +1548,7 @@ window.convokeWorkbench = (() => {
       else status = remoteStartupMessages[change?.stage] ?? 'Starting phone access…';
     }
     else if (!state) status = failure ? 'Phone access status is unavailable.' : 'Checking phone access…';
-    else if (!enabled) status = 'Phone access is off for this chat.';
+    else if (!enabled) status = workspaceLinkEnabled ? 'This chat is available through the workspace phone link.' : 'This chat’s phone link is off.';
     else if (progress.status === 'starting') status = remoteStartupMessages[progress.stage] ?? 'Starting phone access…';
     else if (progress.status === 'reconnecting') status = 'Reconnecting to the Internet relay…';
     else if (url && state.linkRenewed) status = 'The Internet link changed. Scan the new QR code or copy the new link.';
@@ -1537,15 +1568,16 @@ window.convokeWorkbench = (() => {
     view.qr.hidden = !qr;
   }
 
-  async function refreshRemoteControl() {
+  async function refreshRemoteControl(workspaceChanged = false) {
     const view = remoteView;
     const { id, archived, available } = view;
-    if (!id || archived || !available || (view.update?.id === id && view.state)) return;
+    if (!id || archived || !available || (!workspaceChanged && view.update?.id === id && view.state)) return;
     const revision = ++view.revision;
     try {
       const state = await api.remoteControlState({ id });
       if (revision !== view.revision) return;
       if (state?.id !== id) throw new Error('Could not read phone access for this chat.');
+      if (remoteControlResultIsStale(view, state)) return;
       view.state = state;
       view.readError = null;
     } catch (error) {
@@ -1554,6 +1586,11 @@ window.convokeWorkbench = (() => {
       view.readError = error;
     }
     drawRemoteControlView();
+  }
+
+  function remoteControlResultIsStale(view, result) {
+    return result.revision < Math.max(view.change?.revision ?? -1, view.state?.revision ?? -1) ||
+      (result.workspaceRevision ?? -1) < Math.max(view.workspaceChange?.revision ?? -1, view.state?.workspaceRevision ?? -1);
   }
 
   function changeRemoteConnection(mode, address) {
@@ -1593,7 +1630,7 @@ window.convokeWorkbench = (() => {
     if (sameChat) {
       ++view.revision;
       if (failure) view.actionError = failure;
-      refresh = Boolean(failure || result.revision < Math.max(view.change?.revision ?? -1, view.state?.revision ?? -1));
+      refresh = Boolean(failure || remoteControlResultIsStale(view, result));
       if (!refresh) {
         view.state = result;
         view.readError = null;
@@ -1601,6 +1638,35 @@ window.convokeWorkbench = (() => {
     }
     drawRemoteControlView();
     if (refresh) void refreshRemoteControl();
+  }
+
+  async function updateWorkspacePhoneActions(enabled) {
+    const view = remoteView;
+    const { id, workspaceActions } = view;
+    if (workspaceActions.disabled) return;
+    const operation = { id, enabled };
+    view.workspaceUpdate = operation;
+    view.workspaceActionError = null;
+    ++view.revision;
+    drawRemoteControlView();
+    let refresh = false;
+    try {
+      const result = await api.remoteControlSetWorkspaceChatActions(operation);
+      if (view.workspaceUpdate !== operation) return;
+      if (result?.id !== id) throw new Error('Could not update workspace phone access for this chat.');
+      refresh = remoteControlResultIsStale(view, result);
+      if (!refresh) {
+        view.state = result;
+        view.readError = null;
+      }
+    } catch (error) {
+      if (view.workspaceUpdate !== operation) return;
+      view.workspaceActionError = error;
+      refresh = true;
+    }
+    view.workspaceUpdate = null;
+    drawRemoteControlView();
+    if (refresh) void refreshRemoteControl(true);
   }
 
   async function copyRemoteControlLink() {

@@ -2607,23 +2607,30 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return lead;
   }
 
-  function canSteerRemoteRun(conversation, run, access) {
+  function canControlRemoteRun(conversation, run, access) {
     const live = liveRuns.get(run?.id);
     return Boolean(live && !conversation.archived && !isShared(conversation) && !live.finishing && !live.controller.signal.aborted &&
       access.active() && (live.collaboration ? live.remotePhone : access.allowDesktopActions?.()));
   }
 
+  function canSteerRemoteRun(conversation, run, access) {
+    if (!canControlRemoteRun(conversation, run, access)) return false;
+    // A grant can apply to a new turn, but cannot add tools to a text-only turn already in progress.
+    return !liveRuns.get(run.id).collaboration || !access.allowDesktopActions?.();
+  }
+
   function remoteLeadControls({ id, ...access }) {
     const conversation = conversationFor(id);
     const run = activeLaneRun(conversation, conversation);
-    if (!canSteerRemoteRun(conversation, run, access)) return {};
-    return { canStop: true, stopRunId: run.id, ...(!conversation.queuePaused && { canSteer: true }) };
+    if (!canControlRemoteRun(conversation, run, access)) return {};
+    return { canStop: true, stopRunId: run.id,
+      ...(!conversation.queuePaused && canSteerRemoteRun(conversation, run, access) && { canSteer: true }) };
   }
 
   function stopRemoteText({ id, runId, ...access }) {
     const conversation = remoteConversation(id, access.active, access.signal);
     const run = activeLaneRun(conversation, conversation);
-    if (run?.id !== runId || !canSteerRemoteRun(conversation, run, access)) throw new Error('This running turn is unavailable.');
+    if (run?.id !== runId || !canControlRemoteRun(conversation, run, access)) throw new Error('This running turn is unavailable.');
     liveRuns.get(runId).controller.abort();
   }
 

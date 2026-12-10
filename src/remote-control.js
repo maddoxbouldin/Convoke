@@ -525,12 +525,33 @@ function createPhoneSession({
     grant.abort();
   }
 
+  function setPhoneApproval(id, granted) {
+    if (phoneApprovalChats.has(id) === granted) return false;
+    if (granted) phoneApprovalChats.set(id, new AbortController());
+    else revokePhoneApproval(id);
+    return true;
+  }
+
+  function setWorkspaceChatActions({ id, enabled: granted } = {}) {
+    if (scope !== 'workspace' || !workspaceEnabled || closing) throw new Error('Turn on the workspace phone link first.');
+    if (typeof granted !== 'boolean' || typeof id !== 'string' || !CHAT_ID.test(id) || !allowed(id)) {
+      throw new Error('Choose an active saved chat and whether to allow desktop actions.');
+    }
+    if (setPhoneApproval(id, granted)) notify();
+    return workspaceChatActionsState(id);
+  }
+
+  function workspaceChatActionsState(id) {
+    return { workspaceLinkEnabled: workspaceEnabled, workspaceDesktopActions: workspaceEnabled && phoneApprovalChats.has(id),
+      workspaceRevision: revision };
+  }
+
   function revoke(id) {
     session?.artifacts.revoke(id);
     if (session) session.transcriptVersions = new WeakMap();
     const shared = enabled.delete(id);
-    if (!shared && !turns.has(id)) return cleanup;
-    revokePhoneApproval(id);
+    const grantRevoked = setPhoneApproval(id, false);
+    if (!shared && !grantRevoked && !turns.has(id)) return cleanup;
     turns.get(id)?.controller.abort();
     turns.delete(id);
     if (!workspaceEnabled && !enabled.size) {
@@ -1182,6 +1203,7 @@ function createPhoneSession({
       if (scope === 'workspace') {
         if (workspaceEnabled) {
           workspaceEnabled = false;
+          for (const id of phoneApprovalChats.keys()) revokePhoneApproval(id);
           status = 'off';
           error = '';
           detach();
@@ -1202,13 +1224,9 @@ function createPhoneSession({
     } else nextAddress = '';
 
     const added = !shares(id);
-    const permissionChanged = typeof phoneApprovals === 'boolean' && phoneApprovalChats.has(id) !== phoneApprovals;
+    const permissionChanged = typeof phoneApprovals === 'boolean' && setPhoneApproval(id, phoneApprovals);
     if (scope === 'workspace') workspaceEnabled = true;
     else enabled.add(id);
-    if (permissionChanged) {
-      if (phoneApprovals) phoneApprovalChats.set(id, new AbortController());
-      else revokePhoneApproval(id);
-    }
     if (!session || mode !== nextMode || address !== nextAddress) {
       await start(nextMode, nextAddress);
     } else {
@@ -1230,7 +1248,7 @@ function createPhoneSession({
     await done;
   }
 
-  return { state, isCurrent, setEnabled, revoke, close };
+  return { state, isCurrent, setEnabled, workspaceChatActionsState, setWorkspaceChatActions, revoke, close };
 }
 
 function createRemoteControl(options) {
@@ -1240,6 +1258,8 @@ function createRemoteControl(options) {
   return {
     state: chat.state,
     setEnabled: chat.setEnabled,
+    workspaceChatActionsState: workspace.workspaceChatActionsState,
+    setWorkspaceChatActions: workspace.setWorkspaceChatActions,
     workspaceState: () => workspace.state(),
     setWorkspaceEnabled: workspace.setEnabled,
     isCurrent: snapshot => (snapshot.scope === 'workspace' ? workspace : chat).isCurrent(snapshot),

@@ -164,6 +164,22 @@ test('phone project tools use only the desktop grant active when the message arr
     assert.equal(access.allowDesktopActions(), false);
     assert.equal(access.desktopSignal, undefined);
   }
+  const workspaceBefore = requests.get('Unprivileged workspace invite');
+  const workspaceOptIn = remote.setWorkspaceChatActions({ id: 'first', enabled: true });
+  assert.equal(workspaceOptIn.workspaceDesktopActions, true);
+  assert.equal(remote.workspaceChatActionsState('second').workspaceDesktopActions, false);
+  const workspaceAllowed = await post(workspaceLink, 'first', 'Workspace opt-in');
+  assert.equal(workspaceAllowed.allowDesktopActions(), true);
+  assert.equal(workspaceBefore.allowDesktopActions(), false);
+  assert.notEqual(workspaceAllowed.desktopSignal, allowed.desktopSignal);
+  assert.equal((await post(workspaceLink, 'second', 'Other workspace chat')).allowDesktopActions(), false);
+
+  await remote.setWorkspaceEnabled({ enabled: false });
+  assert.ok(remote.workspaceChatActionsState('first').workspaceRevision > workspaceOptIn.workspaceRevision);
+  assert.equal(workspaceAllowed.desktopSignal.aborted, true);
+  assert.equal(allowed.allowDesktopActions(), true);
+  const reopenedWorkspace = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  assert.equal((await post(reopenedWorkspace, 'first', 'Reopened workspace link')).allowDesktopActions(), false);
   const worker = await api(link.origin, API + '/first/agents/worker/messages', link.key, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'Worker with opt-in' }),
   });

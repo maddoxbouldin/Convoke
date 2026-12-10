@@ -3890,6 +3890,45 @@ test('phone desktop-action grants restore project tools and isolate and revoke a
   }
 });
 
+test('a phone grant added mid-turn queues tool-enabled instructions for a fresh turn', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const started = gate();
+  const release = gate();
+  const grant = new AbortController();
+  let steered = false;
+  const { workspace, calls, until } = await open(dataDir, async (input, count) => {
+    if (count === 1) {
+      input.registerNativeSteer(() => { steered = true; return true; });
+      started.release();
+      await release.promise;
+    }
+    return { text: 'Reply' };
+  });
+  try {
+    const projectId = workspace.createProject({ name: 'Project', folder: dataDir }).projects[0].id;
+    const id = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.updateSettings({ id, lead, autoDelegate: false });
+    const access = { id, active: () => true };
+    const first = workspace.sendRemoteText({ ...access, text: 'Start text-only' });
+    await started.promise;
+    assert.equal(calls[0].toolsDisabled, true);
+
+    const trusted = { ...access, desktopSignal: grant.signal, allowDesktopActions: () => !grant.signal.aborted };
+    assert.deepEqual(workspace.remoteLeadControls(trusted), { canStop: true, stopRunId: first.runId });
+    const followUp = workspace.sendRemoteText({ ...trusted, followUpMode: 'steer', text: 'Update my project' });
+    assert.equal(followUp.followUpResult.mode, 'queue');
+    release.release();
+    await first.finished;
+    await until(() => workspace.exportData({ id }).conversation.runs.at(-1).status === 'completed' && calls.length === 2);
+    assert.equal(steered, false);
+    assert.equal(calls[1].cwd, dataDir);
+    assert.equal(calls[1].toolsDisabled, false);
+  } finally {
+    release.release();
+    await workspace.close();
+  }
+});
+
 test('workspace phone first sends create a chat in the selected project', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const { workspace, calls } = await open(dataDir, async () => ({ text: 'Phone reply.' }), undefined, [catalog[0]]);

@@ -28,6 +28,7 @@ const methods = [
   'liveRoomState', 'liveRoomAddresses', 'liveRoomHost', 'liveRoomJoin', 'liveRoomLeave',
   'liveRoomSend', 'liveRoomContribute', 'liveRoomRequestWorker', 'liveRoomTakeInvite',
   'remoteControlState', 'remoteControlSetEnabled', 'remoteControlWorkspaceState', 'remoteControlSetWorkspaceEnabled',
+  'remoteControlSetWorkspaceChatActions',
 ];
 
 const api = Object.fromEntries(methods.map(method => [

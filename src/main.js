@@ -337,14 +337,20 @@ function registerIpc() {
     pendingInvite = '';
     return invite;
   };
-  actions.remoteControlState = ({ id } = {}) => {
+  async function chatPhoneSnapshot(id, initial) {
     const read = () => remoteControl.state({ id });
-    return remoteControlSnapshot(read(), read);
-  };
+    const snapshot = await remoteControlSnapshot(initial ?? read(), read);
+    return { ...snapshot, ...remoteControl.workspaceChatActionsState(id) };
+  }
+  actions.remoteControlState = ({ id } = {}) => chatPhoneSnapshot(id);
   actions.getComputerControlState = () => computerControl?.state() ?? null;
   actions.stopComputerControl = () => computerControl?.stop();
   actions.remoteControlSetEnabled = async payload => {
-    return remoteControlSnapshot(await remoteControl.setEnabled(payload), () => remoteControl.state({ id: payload.id }));
+    return chatPhoneSnapshot(payload.id, await remoteControl.setEnabled(payload));
+  };
+  actions.remoteControlSetWorkspaceChatActions = payload => {
+    remoteControl.setWorkspaceChatActions(payload);
+    return chatPhoneSnapshot(payload.id);
   };
   const workspacePhoneState = () => remoteControl.workspaceState();
   actions.remoteControlWorkspaceState = () => remoteControlSnapshot(workspacePhoneState(), workspacePhoneState);
