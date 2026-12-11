@@ -133,7 +133,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       signal.addEventListener('abort', abort, { once: true });
     });
     try {
-      return await Promise.race([selectedCatalog(provider, options), stopped]);
+      return await Promise.race([selectedCatalog(provider, discovery), stopped]);
     } finally {
       signal.removeEventListener('abort', abort);
     }
@@ -243,8 +243,10 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const computerEnabled = computerControl && !toolsDisabled && desktopDispatch && approveAction &&
         sessionInfo?.desktopAllowed === true && interactivePhases.has(sessionInfo.phase);
       const peers = !toolsDisabled && ['worker', 'agent_chat'].includes(sessionInfo?.phase) && peerMessaging;
-      const chats = !toolsDisabled && (interactivePhases.has(sessionInfo?.phase) || sessionInfo?.phase === 'worker') && chatMessaging;
-      const workerLaunch = !toolsDisabled && sessionInfo?.agentId === 'lead' && ['direct', 'synthesis'].includes(sessionInfo.phase) && launchWorker;
+      const coordination = sessionInfo?.phase === 'coordination';
+      const chats = !toolsDisabled && (coordination || interactivePhases.has(sessionInfo?.phase) || sessionInfo?.phase === 'worker') && chatMessaging;
+      const workerLaunch = !toolsDisabled && sessionInfo?.agentId === 'lead' &&
+        (coordination || ['direct', 'synthesis'].includes(sessionInfo.phase)) && launchWorker;
       const ollama = catalog.local && provider === 'ollama' && !toolsDisabled &&
         (requestQuestion || peers || chats || workerLaunch || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
         ? await localModels?.modelCapabilities?.(provider, selected.id, runSignal) : undefined;
@@ -252,7 +254,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       if (computerEnabled && catalog.local && selected.supportsImageInput == null) {
         supportsDesktopImages = ollama?.images ?? await localModels?.supportsImageInput?.(provider, selected.id, runSignal) === true;
       }
-      const desktop = toolsDisabled ? search : withDesktopTools(search, {
+      const desktop = toolsDisabled || coordination ? search : withDesktopTools(search, {
         dispatch: desktopDispatch, approveAction, conversationId: sessionInfo?.conversationId, signal: runSignal, desktopTurnSignal,
         provider, model: selected.id, cwd,
         modelLabel: selected.label, sessionInfo, agentLabel: sessionInfo?.agentLabel, agentId: sessionInfo?.agentId, onEvent,

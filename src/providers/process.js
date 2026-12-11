@@ -57,6 +57,17 @@ async function standaloneCommand(provider) {
     if (windows && /Microsoft[\\/]WindowsApps$/i.test(folder)) continue;
     paths.push(path.join(folder, filename));
     if (windows) {
+      if (provider === 'codex' && ['x64', 'arm64'].includes(process.arch)) {
+        const npm = path.join(folder, 'node_modules', '@openai');
+        const platformPackage = 'codex-win32-' + process.arch;
+        const target = (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-pc-windows-msvc';
+        // npm can nest or hoist the official native package. Prefer the actual
+        // CLI over starting its JavaScript shim inside Electron.
+        for (const root of [path.join(npm, 'codex', 'node_modules', '@openai', platformPackage),
+          path.join(npm, platformPackage), path.join(npm, 'codex')]) {
+          paths.push(path.join(root, 'vendor', target, 'bin', filename));
+        }
+      }
       paths.push(path.join(folder, 'node_modules', provider === 'codex'
         ? '@openai/codex/bin/codex.js' : '@anthropic-ai/claude-code/cli.js'));
     }
@@ -69,7 +80,15 @@ async function locate(provider) {
   if (explicit) return findCommand([explicit]);
   if (provider === 'codex') {
     const bundled = await bundledCodexCommand();
-    if (bundled) return bundled;
+    if (bundled) {
+      if (!windows) return bundled;
+      try {
+        // Windows can expose Store application files to stat while refusing
+        // to launch them for this account. Avoid selecting that CLI repeatedly.
+        await capture(bundled, ['--version'], { signal: AbortSignal.timeout(4000) });
+        return bundled;
+      } catch { return await standaloneCommand(provider) || bundled; }
+    }
   }
   return standaloneCommand(provider);
 }

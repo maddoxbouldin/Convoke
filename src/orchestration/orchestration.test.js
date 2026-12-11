@@ -86,6 +86,115 @@ test('an active lead can launch and track a Claude worker after a steer', { time
   assert.equal(snapshots().findLast(agent => agent.id === worktreeId).status, 'completed');
 });
 
+test('lead follow-ups can start independent work and another worker before roster synthesis', { timeout: 5000 }, async () => {
+  const editorReady = Promise.withResolvers(), finishEditor = Promise.withResolvers();
+  const helperReady = Promise.withResolvers(), finishHelper = Promise.withResolvers();
+  const updateSeen = Promise.withResolvers();
+  const steers = new Map();
+  const { run, calls, events } = setup(async input => {
+    const { agentId, phase } = input.sessionInfo;
+    if (phase === 'worker') {
+      if (agentId === worker.id) {
+        editorReady.resolve();
+        await finishEditor.promise;
+        return { text: 'Wording checked.' };
+      }
+      helperReady.resolve();
+      await finishHelper.promise;
+      assert.equal(input.signal.aborted, false);
+      return { text: 'Figures checked.' };
+    }
+    if (phase === 'coordination') {
+      assert.match(input.prompt, /Review the wording/);
+      assert.equal(input.nativeSession, undefined);
+      assert.equal(input.sessionInfo.desktopAllowed, false);
+      if (!input.prompt.includes('Identify the sections.')) {
+        assert.match(input.prompt, /Ask another worker to check the figures/);
+        const receipt = await input.launchWorker({ ...other, label: 'Figures', instructions: 'Check the figures.' });
+        assert.equal(receipt.status, 'running');
+        return { text: 'Assigned the figures.' };
+      }
+      assert.match(input.prompt, /Assigned the figures/);
+      assert.equal(input.launchWorker, undefined);
+      assert.equal(await input.approveAction({ kind: 'command', title: 'List sections' }), true);
+      updateSeen.resolve();
+      return { text: 'There are four sections.' };
+    }
+    assert.equal(phase, 'synthesis');
+    for (const finding of ['Wording checked.', 'Figures checked.', 'There are four sections.']) {
+      assert.ok(input.nativeSession.instructions.includes(finding));
+    }
+    return { text: 'Both checks finished across four sections.' };
+  });
+  const completed = run({ workers: [worker], autoDelegate: false, accessMode: 'ask', desktopAllowed: true,
+    nativeSession: { id: 'existing', history: [] }, requestAction({ agent }) { return agent.id === 'lead'; },
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  try {
+    await editorReady.promise;
+    assert.equal(await steers.get('lead')({ text: 'Ask another worker to check the figures.' }), true);
+    await helperReady.promise;
+    assert.equal(await steers.get('lead')({ text: 'Identify the sections.' }), true);
+    await updateSeen.promise;
+    assert.ok(!calls.some(input => input.sessionInfo.phase === 'synthesis'));
+    assert.ok(calls.filter(input => input.sessionInfo.phase === 'worker').every(input => !input.signal.aborted));
+  } finally { finishEditor.resolve(); finishHelper.resolve(); }
+  assert.equal((await completed).text, 'Both checks finished across four sections.');
+  assert.deepEqual(calls.map(input => input.sessionInfo.phase), ['worker', 'coordination', 'worker', 'coordination', 'synthesis']);
+  assert.equal(events.filter(event => event.agent?.id === 'lead' && event.agent.status === 'completed').length, 1);
+});
+
+test('while a native lead awaits a worker tool, follow-ups go to the same turn without replaying its actions', { timeout: 5000 }, async () => {
+  const workerReady = Promise.withResolvers(), finishWorker = Promise.withResolvers();
+  const acting = Promise.withResolvers(), finishAction = Promise.withResolvers();
+  const steers = new Map();
+  const { run, calls, events } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      workerReady.resolve();
+      await finishWorker.promise;
+      assert.equal(input.signal.aborted, false);
+      return { text: 'Worker result.' };
+    }
+    if (input.sessionInfo.phase === 'coordination') {
+      assert.equal(input.nativeSession, undefined);
+      assert.match(input.prompt, /agent coordination/);
+      assert.match(input.prompt, /Progress from research/);
+      assert.match(input.prompt, /Check the outline/);
+      input.onEvent({ type: 'native_session', sessionId: 'unrelated' });
+      input.onEvent({ type: 'text_delta', text: 'Outline checked.' });
+      acting.resolve();
+      await finishAction.promise;
+      return { text: 'Outline checked.' };
+    }
+    assert.equal(input.nativeSession.id, 'original-session');
+    input.registerNativeSteer(() => assert.fail('The waiting lead cannot act on a native steer yet.'));
+    input.preventSteerRestart();
+    const tool = withWorkerLaunchTool(undefined, input.launchWorker, input.signal);
+    const report = JSON.parse(await tool.execute(workerLaunchToolName, { ...other, label: 'Reviewer', instructions: 'Review section A.' }));
+    assert.equal(report.status, 'completed');
+    assert.equal(report.text, 'Worker result.');
+    assert.deepEqual(report.leadFollowUps, [{ directions: [
+      { source: 'agent coordination', text: 'Progress from research.' }, 'Check the outline.',
+    ], progress: 'Outline checked.' }]);
+    return { text: 'Combined answer.' };
+  });
+  const completed = run({ autoDelegate: true, nativeSession: { id: 'original-session', history: [] },
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  try {
+    await workerReady.promise;
+    const accept = steers.get('lead');
+    assert.deepEqual(await Promise.all([accept({ text: 'Progress from research.', fromConvokeAgent: true }),
+      accept({ text: 'Check the outline.' })]), [true, true]);
+    await acting.promise;
+    finishWorker.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!events.some(event => event.agent?.id === 'lead' && event.agent.status === 'completed'));
+  } finally { finishWorker.resolve(); finishAction.resolve(); }
+  assert.equal((await completed).text, 'Combined answer.');
+  assert.deepEqual(calls.map(input => input.sessionInfo.phase), ['direct', 'worker', 'coordination']);
+  assert.ok(events.some(event => event.event?.type === 'assistant_commentary_delta' && event.event.text === 'Outline checked.'));
+  assert.ok(!events.some(event => event.type === 'text_delta' || event.event?.sessionId === 'unrelated'));
+});
+
 test('a running lead can launch every requested worker through the tracked tool', async () => {
   const assignments = Array.from({ length: 14 }, (_, index) => ({ ...other, label: `Worker ${index + 1}`,
     instructions: `Review section ${index + 1}.` }));

@@ -9,6 +9,7 @@ const { locate, environment, endProcess } = require('./process');
 const { locateGemini } = require('./gemini-connection');
 const { locateAntigravity, antigravityEnvironment } = require('./antigravity-connection');
 const { findOpenCode } = require('./opencode-connection');
+const { browserSignIn } = require('./codex');
 
 const login = {
   claude: ['auth', 'login'],
@@ -70,6 +71,23 @@ async function loginCommand(kind) {
 
 const pending = new Map();
 const terminals = new Set();
+let codexLogin;
+
+async function openCodexLogin(command, cwd, openExternal, cancelled) {
+  const timeout = AbortSignal.timeout(10 * 60_000);
+  const signal = AbortSignal.any([cancelled, timeout]);
+  try {
+    if (await browserSignIn(command, { cwd, signal, openExternal })) return { verify: true };
+    return { failed: true, message: 'ChatGPT sign-in was cancelled or declined. Select Log in to try again.' };
+  } catch (error) {
+    if (cancelled.aborted) return { failed: true, message: 'Codex sign-in was cancelled.' };
+    if (timeout.aborted) return { failed: true, message: 'Codex sign-in timed out. Select Log in to try again.' };
+    if (['EACCES', 'EPERM'].includes(error.code)) {
+      return { failed: true, message: 'Windows blocked Convoke from starting Codex. Try running codex login in your own terminal, then check the connection.' };
+    }
+    return { failed: true, message: 'Convoke could not start or finish browser sign-in. Try codex login in your terminal, then check the connection.' };
+  }
+}
 
 // Finder launches have no inherited terminal. Terminal.app opens a private
 // one-shot command file. Paths and arguments are quoted as individual literals.
@@ -105,9 +123,10 @@ async function openMacTerminal(command, args, cwd, overrides) {
   return { message: 'Complete sign-in in Terminal, then check the connection here.' };
 }
 
-async function start(kind, { dataDir, openExternal }) {
+async function start(kind, { dataDir, openExternal, codexSignal }) {
   const native = Object.hasOwn(login, kind);
   const command = native && ['win32', 'darwin'].includes(process.platform) ? await loginCommand(kind).catch(() => null) : null;
+  if (codexSignal?.aborted) return { failed: true, message: 'Codex sign-in was cancelled.' };
   if (!command) {
     await openExternal(destinations[kind]);
     const message = native ? 'Official setup opened. Complete CLI sign-in, then check the connection.'
@@ -118,6 +137,7 @@ async function start(kind, { dataDir, openExternal }) {
 
   const cwd = path.join(dataDir, 'provider-workspace');
   await fs.mkdir(cwd, { recursive: true });
+  if (codexSignal) return openCodexLogin(command, cwd, openExternal, codexSignal);
   const overrides = kind === 'antigravity-cli' ? await antigravityEnvironment(cwd) : {};
   if (process.platform === 'darwin') return openMacTerminal(command, login[kind], cwd, overrides);
   const env = environment(command);
@@ -167,12 +187,21 @@ async function start(kind, { dataDir, openExternal }) {
 
 function providerSetup(kind, options) {
   if (typeof kind !== 'string' || !Object.hasOwn(destinations, kind)) throw new Error('No official setup is available for this provider.');
-  if (!pending.has(kind)) pending.set(kind, start(kind, options).finally(() => pending.delete(kind)));
+  if (!pending.has(kind)) {
+    const controller = kind === 'codex' && process.platform === 'win32' ? new AbortController() : undefined;
+    if (controller) codexLogin = controller;
+    pending.set(kind, start(kind, { ...options, codexSignal: controller?.signal }).finally(() => {
+      if (controller) codexLogin = undefined;
+      pending.delete(kind);
+    }));
+  }
   return pending.get(kind);
 }
 
 function closeSetup() {
-  return Promise.allSettled([...terminals].map(endProcess));
+  const login = codexLogin && pending.get('codex');
+  codexLogin?.abort();
+  return Promise.allSettled([...terminals].map(endProcess).concat(login ? [login] : []));
 }
 
 module.exports = { providerSetup, setupLabel, closeSetup };

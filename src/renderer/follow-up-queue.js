@@ -32,6 +32,8 @@
     const list = element('ul', 'composer-queue-list');
     const resume = element('button', 'tool-button composer-queue-resume', 'Continue previous work');
     const rows = new Map();
+    const removing = new Set();
+    let snapshot = { messages: [] };
     let resuming = false;
     let canSteer = false;
     let editingId;
@@ -76,8 +78,7 @@
       const manual = Boolean(sender && onRetry && (message.deliveryStatus === 'manual' || message.deliveryStatus === 'unconfirmed'));
       const editing = message.id === editingId || message.editing === true;
       const blocked = Boolean(message.sending || editing || pending);
-      const statusText = editing ? 'Editing' : pending === 'remove' ? 'Removing…'
-        : pending === 'send' ? 'Sending…'
+      const statusText = editing ? 'Editing' : pending === 'send' ? 'Sending…'
         : sender ? (message.sending ? 'Steering…' : message.deliveryStatus === 'unconfirmed' ? 'Delivery unconfirmed' : 'Not delivered') : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
@@ -133,9 +134,13 @@
       item.append(preview, status, actions);
       const row = { message, item, label, author, status, send, steer, remove, more, menu, pending: null };
 
+      function canAct(button) {
+        return rows.get(row.message.id) === row && button.getAttribute('aria-disabled') !== 'true';
+      }
+
       function action(button, kind, run, trigger = button) {
         button.addEventListener('click', async () => {
-          if (trigger.getAttribute('aria-disabled') === 'true') return;
+          if (!canAct(trigger)) return;
           row.pending = kind;
           updateRow(row);
           try { await run(row.message); }
@@ -148,13 +153,34 @@
       }
       action(send, 'send', entry => onRetry(entry.id));
       action(steer, 'steer', entry => onSteer(entry.id));
-      action(remove, 'remove', entry => onRemove(entry.id));
       action(edit, 'edit', onEdit, more);
+      remove.addEventListener('click', async () => {
+        if (!canAct(remove)) return;
+        const id = row.message.id;
+        removing.add(id);
+        paint();
+        try {
+          await onRemove(id);
+          snapshot.messages = snapshot.messages.filter(message => message.id !== id);
+        } catch (error) {
+          onError(error);
+        } finally {
+          removing.delete(id);
+          paint();
+        }
+      });
       return row;
     }
 
     function render(messages = [], queuePaused, fallback, options = {}) {
       ({ canSteer = false, editingId } = options);
+      snapshot = { messages, queuePaused, fallback };
+      paint();
+    }
+
+    function paint() {
+      const { queuePaused, fallback } = snapshot;
+      const messages = removing.size ? snapshot.messages.filter(message => !removing.has(message.id)) : snapshot.messages;
       paused = queuePaused && messages.some(message => !window.convokeMessageActions.crossChatSender(message.participant)) ? queuePaused : undefined;
       const focused = document.activeElement;
       const detail = messages.length ? paused || fallback || '' : '';

@@ -81,6 +81,35 @@ async function connect(command, options, work) {
   }
 }
 
+async function browserSignIn(command, { cwd, signal, openExternal }) {
+  let loginId;
+  let finish;
+  const earlyCompletions = new Map();
+  const completion = new Promise(resolve => { finish = resolve; });
+  return connect(command, { cwd, signal, metadataOnly: true, onMessage(message) {
+    const result = message.params;
+    if (message.method !== 'account/login/completed' || typeof result?.loginId !== 'string') return;
+    if (loginId === undefined) earlyCompletions.set(result.loginId, result.success === true);
+    else if (result.loginId === loginId) finish(result.success === true);
+  } }, async call => {
+    const response = await call('account/login/start', { type: 'chatgpt' });
+    if (response?.type !== 'chatgpt' || typeof response.loginId !== 'string' || !response.loginId) {
+      throw new Error('Codex returned an invalid ChatGPT sign-in request.');
+    }
+    loginId = response.loginId;
+    if (earlyCompletions.has(loginId)) finish(earlyCompletions.get(loginId));
+    earlyCompletions.clear();
+    const url = new URL(response.authUrl);
+    if (url.protocol !== 'https:' || url.port || url.username || url.password ||
+        !['auth.openai.com', 'chatgpt.com'].includes(url.hostname)) {
+      throw new Error('Codex returned an unexpected sign-in destination.');
+    }
+    signal?.throwIfAborted();
+    await openExternal(url.href);
+    return completion;
+  });
+}
+
 async function discover(command, options) {
   return connect(command, options, async (call, account) => {
     if (account?.type !== 'chatgpt') return { authenticated: false, models: [], status: 'sign_in', message: loginMessage };
@@ -484,4 +513,4 @@ async function run(command, options) {
   }
 }
 
-module.exports = { discover, run, forkNative, restoreNativeTitles, normalizedUsage, accountUsage };
+module.exports = { discover, run, forkNative, restoreNativeTitles, normalizedUsage, accountUsage, browserSignIn };

@@ -67,18 +67,15 @@
   }
 
   function providerRows() {
-    const rows = state.providers ?? [];
+    // Usage can outlive a connection. Only discovery confirms a live provider.
+    const rows = (state.providers ?? []).filter(row =>
+      row.installed && row.authenticated === true && row.status === 'ready');
     const providers = new Map();
-    for (const [id, label] of Object.entries(names)) {
+    for (const id of Object.keys(names)) {
       const row = rows.find(provider => provider.id === id);
       if (row) providers.set(id, row);
-      else if (state.providerUsage?.some(usage => usage.id === id)) providers.set(id, { id, label });
     }
-    for (const row of rows) {
-      if (!providers.has(row.id) && (!window.convokePickers.isLocalProvider(row) || window.convokePickers.providerReady(row))) {
-        providers.set(row.id, row);
-      }
-    }
+    for (const row of rows) providers.set(row.id, row);
     return [...providers.values()];
   }
 
@@ -139,7 +136,7 @@
     const usage = state.providerUsage?.find(entry => entry.id === id);
     const balances = balancesFor(usage);
     const control = button('cvu-provider cvu-' + window.convokePickers.providerIcon(provider));
-    const mark = svg('svg', { class: 'cvu-mark', viewBox: '0 0 46 46', 'aria-hidden': 'true' });
+    const mark = svg('svg', { class: 'cvu-provider-icon', viewBox: '0 0 46 46', 'aria-hidden': 'true' });
     const values = create('span', 'cvu-values');
     const descriptions = [];
     for (const config of windows) {
@@ -603,6 +600,7 @@
     const rows = providerRows();
     const shown = rows.slice(0, 4);
     const signature = JSON.stringify([shown.map(provider => [provider.id, providerLabel(provider), window.convokePickers.providerIcon(provider)]), state.providerUsage]);
+    footerCards.hidden = !shown.length;
     footerAll.hidden = rows.length <= 4;
     if (signature === footerSignature) return;
     const focused = [...footerCards.children].indexOf(document.activeElement);

@@ -524,12 +524,9 @@ function registerIpc() {
     catch (error) { console.error('Could not remove unused attachments:', error); }
   }
   actions.removeQueuedMessage = async payload => {
-    const chat = workspace.getState().conversations.find(item => item.id === payload?.id);
-    const lane = !payload?.agentId || payload.agentId === 'lead' ? chat : chat?.agentChats?.find(item => item.id === payload.agentId);
-    const files = lane?.queuedMessages?.find(item => item.id === payload?.messageId)?.attachments || [];
-    const state = workspace.removeQueuedMessage(payload);
-    await removeUnusedAttachments(files.map(file => file.id));
-    return state;
+    const { update, attachmentIds } = await workspace.removeQueuedMessage(payload, { compact: true });
+    if (attachmentIds.length) void removeUnusedAttachments(attachmentIds).catch(error => console.error('Could not check queued attachments:', error));
+    return update;
   };
   actions.deleteConversation = async payload => {
     const deleting = workspace.getState().conversations.find(chat => chat.id === payload?.id);

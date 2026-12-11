@@ -89,6 +89,27 @@
     return next;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { apply, eventTailFor, sameSnapshotValue };
-  else window.convokeStreamUpdates = { apply, eventTailFor, sameSnapshotValue };
+  function applyQueues(conversations, updates) {
+    if (!updates?.length) return conversations;
+    const next = conversations.slice();
+    for (const { id, agentId, queuedMessages, queuePaused, emptyLane } of updates) {
+      const index = next.findIndex(chat => chat.id === id);
+      const chat = next[index];
+      if (!chat) return null;
+      const queue = { queuedMessages, queuePaused: queuePaused ?? undefined };
+      if (agentId === null) next[index] = { ...chat, ...queue };
+      else {
+        const laneIndex = chat.agentChats?.findIndex(lane => lane.id === agentId) ?? -1;
+        if (laneIndex < 0 && emptyLane?.id !== agentId) return null;
+        const agentChats = chat.agentChats?.slice() ?? [];
+        if (laneIndex < 0) agentChats.push({ ...emptyLane, ...queue });
+        else agentChats[laneIndex] = { ...agentChats[laneIndex], ...queue };
+        next[index] = { ...chat, agentChats };
+      }
+    }
+    return next;
+  }
+
+  if (typeof module === 'object' && module.exports) module.exports = { apply, applyQueues, eventTailFor, sameSnapshotValue };
+  else window.convokeStreamUpdates = { apply, applyQueues, eventTailFor, sameSnapshotValue };
 })();

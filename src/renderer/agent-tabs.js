@@ -183,6 +183,7 @@ window.convokeAgentTabs = (() => {
 
   function selectTab(id, focus = false) {
     if (!layout || !tabs.has(id)) return;
+    showTab(id);
     if (!layout.ids.includes(id)) {
       const index = layout.ids.indexOf(layout.selected);
       layout.ids[index < 0 ? 0 : index] = id;
@@ -195,6 +196,7 @@ window.convokeAgentTabs = (() => {
 
   function dockTab(id, target) {
     if (!layout || !tabs.has(id)) return;
+    showTab(id);
     const source = layout.ids.indexOf(id);
     if (source >= 0) {
       [layout.ids[source], layout.ids[target]] = [layout.ids[target], layout.ids[source]];
@@ -248,6 +250,46 @@ window.convokeAgentTabs = (() => {
     paint();
     if (id) announcement.textContent = tabs.get(id).label + ' pane closed.';
     tabElements.get(layout.selected)?.button.focus({ preventScroll: true });
+  }
+
+  function showTab(id) {
+    if (layout.closed.delete(id)) layout.order.push(id);
+  }
+
+  function tabActions(id) {
+    const owner = layout;
+    const index = owner.order.indexOf(id);
+    const closable = ids => ids.filter(other => other !== mainId);
+    const close = ids => () => {
+      if (layout !== owner) return;
+      const closing = new Set(ids.filter(other => layout.order.includes(other)));
+      if (!closing.size) return;
+      for (const other of closing) {
+        const tab = tabs.get(other);
+        if (tab?.tool) layout.tools.delete(tab.tool);
+        else layout.closed.add(other);
+      }
+      layout.ids = layout.ids.map(other => closing.has(other) ? null : other);
+      if (closing.has(layout.selected) && !closing.has(id)) {
+        if (!layout.ids.includes(id)) layout.ids[layout.ids.indexOf(null)] = id;
+        layout.selected = id;
+      }
+      rebuildTabs();
+      focusCurrentPane();
+      tabElements.get(layout.selected)?.button.focus({ preventScroll: true });
+      announcement.textContent = closing.size === 1 ? 'Tab closed.' : closing.size + ' tabs closed.';
+    };
+    const actions = [
+      ...(id === mainId ? [] : [['Close tab', [id]]]),
+      ['Close other tabs', closable(owner.order.filter(other => other !== id))],
+      ['Close tabs to the right', closable(owner.order.slice(index + 1))],
+    ].map(([label, ids]) => ({ label, disabled: !ids.length, run: close(ids) }));
+    if (owner.closed.size) actions.push({ label: 'Reopen closed tabs', run() {
+      if (layout !== owner) return;
+      layout.closed.clear();
+      rebuildTabs();
+    } });
+    return actions;
   }
 
   function focusCurrentPane() {
@@ -522,11 +564,11 @@ window.convokeAgentTabs = (() => {
       button.setPointerCapture(event.pointerId);
     });
     button.addEventListener('contextmenu', event => {
-      if (!context.onContextMenu || tabs.get(id)?.tool) return;
+      if (!context.onContextMenu) return;
       event.preventDefault();
       event.stopPropagation();
       endDrag();
-      context.onContextMenu(id, tabs.get(id)?.label, button, event);
+      context.onContextMenu(id, tabs.get(id)?.label, button, event, tabActions(id), Boolean(tabs.get(id)?.tool));
     });
     button.addEventListener('keydown', event => handleTabKey(event, id));
     return { button, icon, name, status, sign: '' };
@@ -555,7 +597,7 @@ window.convokeAgentTabs = (() => {
 
   function paintTabBar() {
     for (const [id, record] of tabElements) {
-      if (!tabs.has(id)) {
+      if (!tabs.has(id) || layout.closed.has(id)) {
         tabTrack = undefined;
         if (drag?.id === id) endDrag();
         record.button.remove();
@@ -1041,6 +1083,7 @@ window.convokeAgentTabs = (() => {
     let sentDraft;
     let clientMessageId;
     let finishAttachments;
+    let queueing = false;
     try {
       if (voice?.busy) {
         try { await voice.finish(); }
@@ -1053,6 +1096,7 @@ window.convokeAgentTabs = (() => {
       if (!text && !attachmentIds.length) return;
       const tab = tabs.get(record.id);
       const running = busyAgent(tab);
+      queueing = running && followUpMode === 'queue';
       clientMessageId = crypto.randomUUID();
       if (!running) {
         record.optimisticSend = {
@@ -1066,7 +1110,7 @@ window.convokeAgentTabs = (() => {
       record.history.reset();
       record.input.value = '';
       drafts.delete(record.key);
-      if (clientMessageId && tab) {
+      if (!queueing && tab) {
         if (record.optimisticSend) {
           if (record.messages.classList.contains('empty')) record.messages.replaceChildren();
           record.messages.classList.remove('empty');
@@ -1079,7 +1123,7 @@ window.convokeAgentTabs = (() => {
       finishAttachments(true);
       if (agentPanes.get(record.id) === record) {
         record.followUpReason = followUpResult?.reason;
-        refreshQueue(record);
+        if (!queueing) refreshQueue(record);
       }
     } catch (error) {
       finishAttachments?.(false);
@@ -1095,7 +1139,7 @@ window.convokeAgentTabs = (() => {
       if (clientMessageId) record.optimisticSteers.delete(clientMessageId);
       if (record.optimisticSend?.id === clientMessageId) record.optimisticSend = undefined;
       if (agentPanes.get(record.id) === record) {
-        if (clientMessageId && tabs.has(record.id)) paintAgentPane(record, tabs.get(record.id));
+        if (!queueing && clientMessageId && tabs.has(record.id)) paintAgentPane(record, tabs.get(record.id));
         else syncComposer(record);
       } else {
         const active = agentPanes.get(record.id);
@@ -1612,7 +1656,7 @@ window.convokeAgentTabs = (() => {
       clearToolDrop();
       stopTabSettling();
       if (!conversations.has(chatKey)) conversations.set(chatKey, {
-        ids: [mainId, null, null], selected: mainId, order: [], tools: new Set(), recoveredWorkers: new Map(),
+        ids: [mainId, null, null], selected: mainId, order: [], closed: new Set(), tools: new Set(), recoveredWorkers: new Map(),
       });
       layout = conversations.get(chatKey);
     }
@@ -1625,7 +1669,8 @@ window.convokeAgentTabs = (() => {
 
   function rebuildTabs() {
     tabs = buildTabs(context.conversation);
-    layout.order = [...new Set([...layout.order, ...tabs.keys()])].filter(id => tabs.has(id));
+    for (const id of layout.closed) if (!tabs.has(id)) layout.closed.delete(id);
+    layout.order = [...new Set([...layout.order, ...tabs.keys()])].filter(id => tabs.has(id) && !layout.closed.has(id));
     syncLayout();
     paint();
     paintWorkerMenu();

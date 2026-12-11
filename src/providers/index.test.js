@@ -308,6 +308,27 @@ test('Codex quota prioritizes an independent installation and reuses a signed-in
   assert.deepEqual(calls, [installed, bundled]);
 });
 
+test('Windows Codex falls back to the native npm binary when the bundled command cannot start', { skip: process.platform !== 'win32' }, async t => {
+  const { locate } = require('./process');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-codex-install-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.mock.method(os, 'homedir', () => dir);
+  const bundled = path.join(dir, 'blocked.cjs');
+  await fs.writeFile(bundled, 'process.exit(1);');
+  const openai = path.join(dir, 'npm', 'node_modules', '@openai');
+  const target = (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-pc-windows-msvc';
+  const binary = path.join(openai, 'codex', 'node_modules', '@openai', 'codex-win32-' + process.arch,
+    'vendor', target, 'bin', 'codex.exe');
+  await fs.mkdir(path.dirname(binary), { recursive: true });
+  await fs.writeFile(binary, '');
+  const shim = path.join(openai, 'codex', 'bin', 'codex.js');
+  await fs.mkdir(path.dirname(shim), { recursive: true });
+  await fs.writeFile(shim, '');
+  for (const [key, value] of Object.entries({ CONVOKE_CODEX_PATH: undefined, CODEX_APP_RUNTIME_CLI_PATH: bundled,
+    LOCALAPPDATA: dir, APPDATA: dir, PATH: '' })) setTestEnv(t, key, value);
+  assert.deepEqual(await locate('codex'), { file: binary, prefix: [] });
+});
+
 test('Codex sends live input through turn/steer with the active thread and expected turn ID', { timeout: 6000 }, async t => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-codex-steering-'));
   t.after(() => fs.rm(cwd, { recursive: true, force: true }));
@@ -851,7 +872,7 @@ test('chat tools validate IDs and message bodies and expose only delivery checks
   assert.equal(JSON.parse(log[3].result).status, 'queued');
   assert.equal(JSON.parse(log[5].result).reply, 'Ready.');
   for (const [phase, toolsDisabled, exposed] of [
-    ['worker', false, true], ['synthesis', false, true], ['agent_chat', false, true], ['planning', false, false],
+    ['worker', false, true], ['synthesis', false, true], ['coordination', false, true], ['agent_chat', false, true], ['planning', false, false],
     ['review', false, false], ['direct', true, false],
   ]) {
     await providers.run({ ...turn, toolsDisabled, sessionInfo: { phase } });
@@ -889,7 +910,8 @@ test('the Convoke worker tool delegates through the host only in an eligible lea
   assert.match(transcript[0].result, /Include a label/);
   assert.deepEqual(JSON.parse(transcript[1].result), result);
   for (const [phase, agentId, toolsDisabled, available, exposed] of [
-    ['synthesis', 'lead', false, true, true], ['direct', 'lead', false, false, false], ['direct', 'lead', true, true, false],
+    ['synthesis', 'lead', false, true, true], ['coordination', 'lead', false, true, true],
+    ['direct', 'lead', false, false, false], ['direct', 'lead', true, true, false],
     ['planning', 'lead', false, true, false], ['direct', 'worker', false, true, false], ['agent_chat', 'worker', false, true, false],
   ]) {
     await providers.run({ ...turn, toolsDisabled, launchWorker: available ? launchWorker : undefined, sessionInfo: { phase, agentId } });

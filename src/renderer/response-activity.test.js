@@ -5,6 +5,17 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 const { sameSnapshotValue } = require('./stream-updates');
+const { label: responseStatus } = require('./response-status');
+
+test('the lead shows follow-up work while a sub-agent is running', () => {
+  const run = { status: 'running', agents: [{ id: 'lead', role: 'lead', status: 'running' },
+    { id: 'worker', role: 'worker', status: 'running' }], events: [] };
+  assert.equal(responseStatus(run), 'Waiting for 1 sub-agent…');
+  run.events.push({ type: 'provider_call_started', agentId: 'lead', phase: 'coordination', callId: 'follow-up' });
+  assert.equal(responseStatus(run), 'Working on your follow-up…');
+  run.events.push({ type: 'provider_call_finished', agentId: 'lead', callId: 'follow-up', status: 'completed' });
+  assert.equal(responseStatus(run), 'Waiting for 1 sub-agent…');
+});
 
 function element(tagName) {
   const listeners = new Map();
@@ -17,6 +28,7 @@ function element(tagName) {
     addEventListener(type, callback) { listeners.set(type, callback); },
     dispatch(type) { return listeners.get(type)?.({ preventDefault() {} }); },
     expand() { this.open = true; listeners.get('toggle')?.(); },
+    prepend(...children) { this.children.unshift(...children); },
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
     focus() {},
@@ -112,39 +124,63 @@ test('records cross-chat delivery status and destination in the source turn', ()
   ]);
 });
 
-test('shows Send under a held agent message and preserves it when sending fails', async () => {
+function createQueue(options) {
   function queueElement(tagName) {
     const row = element(tagName);
     row.classList.toggle = () => {};
     row.matches = () => false;
-    row.contains = () => false;
+    row.contains = node => row === node || row.children.some(child => child.contains?.(node));
+    row.focus = () => { document.activeElement = row; };
+    row.closest = () => ({ querySelector: selector => selector === '.composer textarea' ? composer : null });
+    row.querySelector = selector => {
+      assert.equal(selector, 'button[aria-disabled="false"]:not([hidden])');
+      function find(node) {
+        if (node.tagName === 'button' && !node.hidden && node.getAttribute('aria-disabled') === 'false') return node;
+        return node.children?.map(find).find(Boolean);
+      }
+      return find(row);
+    };
     row.insertBefore = (child, next) => {
       child.parentNode = row;
       row.children.splice(next ? row.children.indexOf(next) : row.children.length, 0, child);
     };
-    row.remove = () => row.parentNode.children.splice(row.parentNode.children.indexOf(row), 1);
+    row.remove = () => {
+      row.parentNode.children.splice(row.parentNode.children.indexOf(row), 1);
+      row.parentNode = null;
+    };
+    row.moveBefore = (child, next) => {
+      child.remove();
+      row.insertBefore(child, next);
+    };
     return row;
   }
+  const document = { createElement: queueElement, createElementNS: queueElement };
+  const composer = queueElement('textarea');
   const queueWindow = { convokeMessageActions: {
     crossChatSender: participant => participant?.id === 'convoke-agent' ? participant.name : '',
   } };
-  vm.runInNewContext(fs.readFileSync(require.resolve('./follow-up-queue'), 'utf8'), {
-    window: queueWindow, document: { createElement: queueElement, createElementNS: queueElement },
-  });
+  vm.runInNewContext(fs.readFileSync(require.resolve('./follow-up-queue'), 'utf8'), { window: queueWindow, document });
+  const queue = queueWindow.convokeFollowUpQueue.create(options);
+  return { queue, document, composer, list: queue.box.children[1] };
+}
+
+const heldMessage = { id: 'retained', text: 'Review both changes.\nCheck the build.', deliveryStatus: 'manual',
+  participant: { id: 'convoke-agent', name: 'Research' } };
+
+test('shows Send under a held agent message and preserves it when sending fails', async () => {
   const receipt = Promise.withResolvers();
   const sent = [];
   const errors = [];
-  const queue = queueWindow.convokeFollowUpQueue.create({
+  const { queue, list } = createQueue({
     onRetry: id => { sent.push(id); return receipt.promise; },
+    onRemove: assert.fail,
     onError: error => errors.push(error.message),
   });
-  const message = { id: 'retained', text: 'Review both changes.\nCheck the build.', deliveryStatus: 'manual',
-    participant: { id: 'convoke-agent', name: 'Research' } };
+  const message = heldMessage;
   const older = { ...message, id: 'old', deliveryStatus: undefined };
   queue.render([message, older]);
-  const [, list] = queue.box.children;
   const [held, old] = list.children;
-  const [preview, status] = held.children;
+  const [preview, status, actions] = held.children;
   const [, description] = preview.children;
   const [, body, send] = description.children;
   assert.equal(held.dataset.messageId, message.id);
@@ -157,6 +193,7 @@ test('shows Send under a held agent message and preserves it when sending fails'
   assert.equal(send.getAttribute('aria-disabled'), 'true');
   assert.equal(status.textContent, 'Sending…');
   await send.dispatch('click');
+  await actions.children[1].dispatch('click');
   assert.deepEqual(sent, ['retained']);
   const failure = new Error('The provider is unavailable');
   receipt.reject(failure);
@@ -170,6 +207,62 @@ test('shows Send under a held agent message and preserves it when sending fails'
   assert.equal(send.hidden, false);
   queue.render([older]);
   assert.deepEqual(list.children, [old]);
+});
+
+test('dismisses a held agent message immediately and keeps it hidden through stale snapshots', async () => {
+  const receipt = Promise.withResolvers();
+  const removed = [];
+  const { queue, list, document } = createQueue({
+    onRemove: id => { removed.push(id); return receipt.promise; },
+    onRetry: assert.fail,
+    onError: assert.fail,
+  });
+  const next = { id: 'next', text: 'Share the results.' };
+  queue.render([heldMessage, next]);
+  const [held, remaining] = list.children;
+  const send = held.children[0].children[1].children[2];
+  const remove = held.children[2].children[1];
+  remove.focus();
+
+  const dismiss = remove.dispatch('click');
+  assert.deepEqual(removed, [heldMessage.id]);
+  assert.deepEqual(list.children, [remaining]);
+  assert.equal(document.activeElement, remaining.children[2].children[1]);
+  queue.render([structuredClone(heldMessage), next]);
+  assert.deepEqual(list.children, [remaining]);
+  await remove.dispatch('click');
+  await send.dispatch('click');
+  assert.deepEqual(removed, [heldMessage.id]);
+
+  receipt.resolve();
+  await dismiss;
+  assert.deepEqual(list.children, [remaining]);
+});
+
+test('restores the newest queue state after dismiss fails and leaves focus in the composer', async () => {
+  const receipt = Promise.withResolvers();
+  const errors = [];
+  const { queue, list, document, composer } = createQueue({
+    onRemove: () => receipt.promise,
+    onRetry: assert.fail,
+    onError: error => errors.push(error.message),
+  });
+  queue.render([heldMessage]);
+  const remove = list.children[0].children[2].children[1];
+  remove.focus();
+  const dismiss = remove.dispatch('click');
+  assert.equal(queue.box.hidden, true);
+  assert.equal(document.activeElement, composer);
+  queue.render([{ ...heldMessage, deliveryStatus: 'unconfirmed' }]);
+  assert.equal(queue.box.hidden, true);
+
+  receipt.reject(new Error('Could not save the queue'));
+  await dismiss;
+  assert.deepEqual(errors, ['Could not save the queue']);
+  assert.equal(queue.box.hidden, false);
+  assert.equal(document.activeElement, composer);
+  assert.equal(list.children[0].children[1].textContent, 'Delivery unconfirmed');
+  assert.equal(list.children[0].children[2].children[1].getAttribute('aria-disabled'), 'false');
 });
 
 test('keeps the custom answer and controls when a live question becomes an end-of-turn question', async () => {
@@ -240,4 +333,34 @@ test('shows provider-queued answers and disables all question controls', () => {
 
   update({ ...actions, lane: structuredClone(lane), archived: true });
   assert.equal(host.hidden, true);
+});
+
+test('provider footer uses live connections, never cached usage or placeholder providers', () => {
+  const footer = element('footer');
+  const context = {
+    window: { convokeUsageData: {}, addEventListener() {}, setInterval() {} },
+    document: { getElementById: () => footer, createElement: element, createElementNS: (_, tag) => element(tag) },
+  };
+  for (const script of ['./pickers', './usage']) {
+    vm.runInNewContext(fs.readFileSync(require.resolve(script), 'utf8'), context);
+  }
+  const render = providers => {
+    context.window.convokeUsage.render({ providers, providerUsage: [{ id: 'claude' }, { id: 'codex' }] });
+    return footer.children.find(item => item.className === 'cvu-footer-cards');
+  };
+  const ready = id => ({ id, installed: true, authenticated: true, status: 'ready' });
+  assert.equal(render([]).hidden, true);
+  const claude = ready('claude');
+  const codex = ready('codex');
+  const ag = { ...ready('ag'), kind: 'antigravity', label: 'Google Antigravity' };
+  const cards = render([ag, codex, claude]);
+  assert.equal(cards.hidden, false);
+  assert.deepEqual(cards.children.map(item => item.children[1].textContent), ['Claude', 'Codex', 'Google Antigravity']);
+  const iconClass = cards.children[2].children[0].getAttribute('class');
+  assert.ok(!cards.children[2].className.split(' ').includes(iconClass));
+  render([{ ...claude, authenticated: false }, { ...codex, status: 'stale' }, ag]);
+  assert.deepEqual(cards.children.map(item => item.children[1].textContent), ['Google Antigravity']);
+  render([{ ...ag, status: 'checking' }, { ...codex, installed: false }]);
+  assert.equal(cards.hidden, true);
+  assert.equal(cards.children.length, 0);
 });

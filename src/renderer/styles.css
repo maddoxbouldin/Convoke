@@ -135,7 +135,7 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .composer-queue-icon svg { width: 15px; height: 15px; }
 .composer-queue button[aria-disabled="true"] { opacity: .55; color: var(--muted); background: transparent; cursor: default; }
 .composer-queue button:focus-visible { outline-offset: -2px; }
-.composer-queue-popover.popover { position: fixed; inset: auto; margin: 0 0 4px; padding: 3px; width: max-content; position-area: block-start span-inline-start; justify-self: end; position-try-fallbacks: flip-block; }
+.composer-queue-popover.popover { position: fixed; inset: auto; margin: 4px 0; padding: 3px; width: max-content; position-area: block-end span-inline-start; justify-self: end; position-try-fallbacks: flip-block; }
 .composer-queue-popover .menu-choice { min-height: 28px; white-space: nowrap; }
 .composer-queue-edit { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 0 0 4px; padding-inline: 6px; color: var(--muted); font-size: 12px; }
 .composer-queue-edit .tool-button { min-height: 24px; }

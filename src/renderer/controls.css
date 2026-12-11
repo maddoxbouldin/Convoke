@@ -50,7 +50,7 @@
 .cvu-footer-action svg { width: 13px; height: 13px; }
 .cvu-provider { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; min-width: 0; gap: 2px; padding: 3px; background: transparent; color: var(--ink); border: 0; border-radius: 7px; --quota-color: var(--ink); }
 .cvu-provider:hover { background: var(--hover); }
-.cvu-mark { display: block; width: 35px; height: 35px; }
+.cvu-provider-icon { display: block; width: 35px; height: 35px; }
 .cvu-claude { --quota-color: #bc7858; }
 .cvu-codex { --quota-color: var(--ink); }
 .cvu-track { stroke: var(--border-strong); }
@@ -82,7 +82,7 @@
   .cvu-footer-action { padding-inline: 4px; white-space: normal; text-align: center; line-height: 1.15; }
   .cvu-provider { grid-template-columns: auto minmax(0, 1fr); align-items: center; justify-items: start; gap: 1px 6px; }
   .cvu-provider:focus-visible { outline-offset: -2px; }
-  .cvu-mark { grid-row: span 2; width: 26px; height: 26px; }
+  .cvu-provider-icon { grid-row: span 2; width: 26px; height: 26px; }
   .cvu-name, .cvu-balance-preview { text-align: start; }
   .cvu-values { justify-content: start; }
 }

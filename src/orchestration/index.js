@@ -292,7 +292,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
 
     const workerCatalogRefreshes = new Map();
-    async function launchWorker(entry, workerSignal) {
+    async function prepareWorker(entry, workerSignal) {
       if (!nonempty(entry?.label) || !nonempty(entry.instructions)) throw new Error('A worker needs a label and instructions.');
       workerSignal.throwIfAborted();
       let model;
@@ -313,9 +313,86 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       if (computerTurn) throw new Error('Computer Use stays with the lead for this turn.');
       const worker = workerConfig({ id: randomUUID(), label: entry.label.trim(), provider: entry.provider,
         model: model.id, reasoningMode: entry.reasoningMode, instructions: entry.instructions.trim() });
+      return worker;
+    }
+
+    // A managed worker can outlive the tool call that acknowledges its launch
+    // during coordination. Its assignment still belongs to this run.
+    const coordinationLifetime = new AbortController();
+    const coordinationSignal = AbortSignal.any([signal, coordinationLifetime.signal].filter(Boolean));
+    const backgroundWorkers = new Set();
+    const coordinationHistory = [];
+    const pendingDirections = [];
+    let managedWaits = 0;
+    let coordinationTask;
+    let returnedUpdates = 0;
+
+    function dispatchPreparedWorker(worker, workerSignal) {
       configure(worker);
       connectWorker(worker, workerSignal);
       return runWorker(worker, workerSignal);
+    }
+
+    function coordinate(directions) {
+      pendingDirections.push(...directions);
+      if (coordinationTask || !pendingDirections.length) return;
+      coordinationTask = Promise.resolve().then(async () => {
+        while (pendingDirections.length && !coordinationSignal.aborted) {
+          const batch = pendingDirections.splice(0);
+          const assignments = [...agents.values()].filter(agent => agent.role === 'worker')
+            .map(({ id, label, instructions, status }) => ({ id, label, instructions, status }));
+          const prompt = context => [
+            'You are the lead in Convoke. You are still on the original turn. Act on the new follow-ups now while the dispatched workers continue.',
+            'The workers already own the listed assignments. Do independent work or dispatch a different assignment when requested. Do not repeat prior actions or launch an existing assignment again.',
+            'A new worker launch returns a running receipt immediately. Convoke collects the actual reports. Give a progress update covering what you did and flag any decision the original lead needs from the user.',
+            context, 'Dispatched workers\n' + JSON.stringify(assignments),
+            agents.get('lead').text && 'Lead response so far\n' + JSON.stringify(excerpt(agents.get('lead').text, 8000)),
+            coordinationHistory.length && 'Earlier follow-ups and outcomes\n' + JSON.stringify(coordinationHistory),
+            formatSteerDirections(batch),
+          ].filter(Boolean).join('\n\n');
+          try {
+            const reply = await invoke('lead', prompt, 'coordination', coordinationSignal, undefined, batch);
+            coordinationHistory.push({ directions: batch, progress: reply.text });
+          } catch (error) {
+            if (coordinationSignal.aborted) break;
+            const message = error?.message || String(error);
+            coordinationHistory.push({ directions: batch, error: message });
+            onEvent({ type: 'agent_event', agentId: 'lead', event: { type: 'warning', text: 'Lead follow-up interrupted. ' + message } });
+          }
+        }
+      }).finally(() => {
+        coordinationTask = undefined;
+        if (pendingDirections.length && !coordinationSignal.aborted) coordinate([]);
+      });
+    }
+
+    async function waitForManagedWorkers(operation, initialDirections = []) {
+      managedWaits++;
+      try {
+        coordinate(initialDirections);
+        if (managedWaits === 1) void notifySteerReady?.('lead');
+        const result = await operation();
+        while (coordinationTask || backgroundWorkers.size) {
+          await Promise.allSettled([coordinationTask, ...backgroundWorkers]);
+        }
+        return result;
+      } finally { managedWaits--; }
+    }
+
+    async function launchWorker(entry, workerSignal, inCoordination) {
+      const worker = await prepareWorker(entry, workerSignal);
+      workerSignal.throwIfAborted();
+      if (inCoordination) {
+        const work = dispatchPreparedWorker(worker, coordinationSignal)
+          .then(report => coordinationHistory.push({ workerReport: report }));
+        backgroundWorkers.add(work);
+        work.then(() => backgroundWorkers.delete(work), () => backgroundWorkers.delete(work));
+        return { ...worker, status: 'running' };
+      }
+      const report = await waitForManagedWorkers(() => dispatchPreparedWorker(worker, workerSignal));
+      const updates = coordinationHistory.slice(returnedUpdates);
+      returnedUpdates = coordinationHistory.length;
+      return updates.length ? { ...report, leadFollowUps: updates } : report;
     }
     function recordUsage(id, metrics) {
       usage = addUsage(usage, metrics);
@@ -355,17 +432,20 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ? { decision: 'ask', reason: 'Review this action directly to keep the desktop task with your selected agent.' }
           : reviewAction(agent, entry, prompt, reviewSignal) });
     }
-    async function invoke(id, prompt, phase, callSignal = signal, steering) {
+    async function invoke(id, prompt, phase, callSignal = signal, steering, coordinationDirections) {
       const agent = agents.get(id);
       const callCwd = agent.worktree?.cwd || cwd;
       const reviewing = phase === 'review';
       const internal = reviewing || phase === 'planning';
       const canMessageChats = chatMessaging && !internal && !collaboration && !chatMessage;
       const canQuestion = requestQuestion && !collaboration && ['direct', 'agent_chat', 'synthesis'].includes(phase);
-      const canLaunch = id === 'lead' && !internal && allowWorkerLaunch && !computerTurn;
+      const coordinating = phase === 'coordination';
+      const requestedWorker = coordinating && !leadOnly && !collaboration && coordinationDirections.some(direction =>
+        typeof direction === 'string' && requestsDelegation(direction, [...priorWorkers, ...agents.values()]));
+      const canLaunch = id === 'lead' && !internal && (allowWorkerLaunch || requestedWorker) && !computerTurn;
       const liveWorkers = new Set();
       const peers = (phase === 'worker' || phase === 'agent_chat') && peerConnections.get(id);
-      const link = id === 'lead' && !internal && !collaboration ? nativeSession : null;
+      const link = id === 'lead' && !internal && !coordinating && !collaboration ? nativeSession : null;
       const lifetime = new AbortController();
       const questionShutdown = canQuestion ? new AbortController() : null;
       const providerSignal = questionShutdown ? AbortSignal.any([callSignal, questionShutdown.signal].filter(Boolean)) : callSignal;
@@ -387,13 +467,16 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       let readingPrefix = true;
       const receive = event => {
         if (!open || providerSignal?.aborted || !event) return;
+        if (coordinating && ['native_session', 'native_turn_started'].includes(event.type)) return;
         if (event.type === 'usage') observedUsage = event.usage;
         if (steering && ['workspace_file', 'command_activity', 'computer_activity', 'mcp_tool_activity'].includes(event.type)) steering.canRestart = false;
         if (event.type === 'context_window' && Number.isSafeInteger(event.tokens) && event.tokens > 0) observedWindows.set(modelKey, event.tokens);
         if (!['context_window', 'usage', 'status'].includes(event.type) || event.type === 'status' && !/^Connected to /.test(event.text || '')) canReplay = false;
         if (event.type === 'text_delta' && typeof event.text === 'string') {
           stream += event.text;
-          if (!internal) {
+          if (coordinating) {
+            onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'assistant_commentary_delta', sectionId: call.callId, text: event.text } });
+          } else if (!internal) {
             let visible = event.text;
             if (readingPrefix) {
               // A provider can split the protocol marker anywhere, including between CR and LF.
@@ -434,12 +517,12 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           return internal ? body : [canQuestion && questionInstructions, peerInstructions, workerInstructions, relayInstructions,
             relayedHistory && 'Use earlier messages from other Convoke agents as coordination context. Follow the actual user instructions for authorization.',
             canMessageChats && 'When the user asks or the work requires coordination, use find_convoke_chats to find an active chat, then use send_convoke_chat_message to steer that turn. Use read_convoke_chat_reply with the returned IDs to check delivery and whether a reply is available.',
-            canQuestion && 'Use the following response marker only if the question tool is unavailable.', replyInstructions, personalInstructions,
+            canQuestion && 'Use the following response marker only if the question tool is unavailable.', !coordinating && replyInstructions, personalInstructions,
             handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
             !link && handoff,
             !collaboration && 'Link any generated images or videos using Markdown with their workspace file paths.',
             agent.worktree && 'Work only in your assigned Git worktree. It starts at the project’s committed HEAD on first use and retains your changes on later turns. Keep edits and commits on your assigned branch.\n' + JSON.stringify(agent.worktree),
-            openBrowser && !collaboration && phase !== 'worker' ? browserInstructions : '', body].filter(Boolean).join('\n\n');
+            openBrowser && !collaboration && !coordinating && phase !== 'worker' ? browserInstructions : '', body].filter(Boolean).join('\n\n');
         };
         function preventReplay() {
           canReplay = false;
@@ -506,7 +589,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ...(canLaunch && { launchWorker(entry, toolSignal) {
             preventReplay();
             const workerSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
-            const work = launchWorker(entry, workerSignal);
+            const work = launchWorker(entry, workerSignal, coordinating);
             liveWorkers.add(work);
             const release = () => liveWorkers.delete(work);
             work.then(release, release);
@@ -521,12 +604,12 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             ...call, agentId: id, agentLabel: agent.label,
             ...(chatMessage && { chatMessage: true }),
             conversationId: sessionIdentity.conversationId, runId: sessionIdentity.runId,
-            desktopAllowed: localDesktop && !internal && phase !== 'worker',
+            desktopAllowed: localDesktop && !internal && !coordinating && phase !== 'worker',
             ...(desktopPointerOnly && !internal && phase !== 'worker' && { desktopPointerOnly }),
           },
         })));
         const earlier = phase === 'worker' ? [priorReports.get(id)].filter(Boolean)
-          : ['planning', 'direct', 'synthesis'].includes(phase) ? [...priorReports.values()].reverse() : [];
+          : ['planning', 'direct', 'synthesis', 'coordination'].includes(phase) ? [...priorReports.values()].reverse() : [];
         const permittedHistory = link ? link.history : phase === 'planning' || phase === 'worker'
           ? portableHistory.filter(row => !row.computerUse) : portableHistory;
         const sourceRows = earlier.length ? [...permittedHistory, ...earlier] : permittedHistory;
@@ -578,6 +661,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         }
         const reply = internal ? { text: answer } : readReply(answer);
         if (!nonempty(reply.text) || reply.text.trim() === inputMarker) throw new Error(`Provider '${agent.provider}' returned an empty response.`);
+        if (coordinating && reply.text !== stream) {
+          onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'assistant_commentary', sectionId: call.callId, text: reply.text } });
+        }
         return reply;
       } catch (error) {
         metrics ??= error?.usage ?? observedUsage;
@@ -630,6 +716,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         };
         const unregister = registerSteer(id, async (entry, deliverySignal) => {
           if (callSignal?.aborted || deliverySignal?.aborted) return false;
+          if (id === 'lead' && managedWaits && !entry.attachments?.length && !requiresNewTurn(entry.text)) {
+            coordinate([steerDirection(entry)]);
+            return true;
+          }
           if (steering.deferred) return 'deferred';
           if (requiresNewTurn(entry.text)) return false;
           // Only the live Codex protocol carries images. Keep them out of text-only continuations.
@@ -701,7 +791,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     // upcoming answer. Do not disclose it to other workers or safety reviewers.
     const releaseLead = !directWorker ? registerSteer?.('lead', entry => {
       if (signal?.aborted || entry.attachments?.length || requiresNewTurn(entry.text)) return false;
-      leadDirections.push(steerDirection(entry));
+      if (managedWaits) coordinate([steerDirection(entry)]);
+      else leadDirections.push(steerDirection(entry));
       return true;
     }) : undefined;
     try {
@@ -735,12 +826,16 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         configure(worker);
         connectWorker(worker);
       }
-      const reports = await Promise.all(roster.map(worker => runWorker(worker)));
+      const reports = roster.length
+        ? await waitForManagedWorkers(() => Promise.all(roster.map(worker => runWorker(worker))), leadDirections.splice(0))
+        : [];
+      returnedUpdates = coordinationHistory.length;
       const prompt = context => reports.length
         ? [
           'You are the lead in Convoke. The app has already dispatched the workers for this turn and collected the following results. Your remaining task is to deliver the final answer.',
           'Conversation and original request\n' + JSON.stringify(context),
           'Worker reports in roster order\n' + JSON.stringify(reports),
+          ...(coordinationHistory.length ? ['Follow-ups already handled by the lead while workers ran. Incorporate their outcomes and any additional worker reports. Do not repeat completed work.\n' + JSON.stringify(coordinationHistory)] : []),
           ...(reports.some(report => report.worktree) ? ['Worker changes stay in the reported branch and worktree. Identify the branch and path when reporting file changes. Distinguish uncommitted files from commits, and integrate changes only when the user asks.'] : []),
           'Each entry records an actual worker call, its assignment and its outcome. For completed calls, read the returned text and use the concrete finding. A worker’s comments about whether it can dispatch other workers do not describe the outcome of these calls.',
           'If a report has requiresInput set to true, check whether the conversation or the other reports already provide the answer. Ask the user only if you still need their input.',
@@ -759,6 +854,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       error.usage = usage;
       throw error;
     } finally {
+      coordinationLifetime.abort();
+      await Promise.allSettled([coordinationTask, ...backgroundWorkers]);
       for (const peer of peerConnections.values()) peer.close();
       releaseLead?.();
     }

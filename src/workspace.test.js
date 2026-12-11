@@ -222,6 +222,57 @@ test('desktop sends wait for an asynchronous save before invoking a provider and
   }
 });
 
+for (const fail of [false, true]) {
+  test(`desktop dismissal of a held agent message uses a queue-only update (${fail ? 'failed save' : 'saved'})`, async t => {
+    const dataDir = tempDir(t);
+    const store = createSessionStore(dataDir);
+    const save = store.save;
+    const saveCheckpoint = store.saveCheckpoint;
+    const writing = gate();
+    const updates = [];
+    const { workspace } = await open(dataDir, undefined, undefined, catalog, {
+      store, publishConversationUpdates: update => updates.push(structuredClone(update)),
+    });
+    const id = workspace.createConversation().activeConversationId;
+    const chat = workspace.exportData({ id }).conversation;
+    const held = { id: 'held', text: 'Please review the notes.', participant: { id: 'convoke-agent', name: 'Other agent' },
+      deliveryStatus: 'manual' };
+    chat.queuedMessages = [held];
+    chat.queuePaused = 'Check the queue.';
+    workspace.renameConversation({ id, title: 'Recipient' });
+    store.save = () => assert.fail('Desktop queue deletion must not save synchronously');
+    store.saveCheckpoint = async state => {
+      await writing.promise;
+      if (fail) throw new Error('Disk unavailable');
+      return saveCheckpoint(state);
+    };
+    try {
+      const deleting = workspace.removeQueuedMessage({ id, messageId: held.id }, { compact: true });
+      assert.deepEqual(chat.queuedMessages, []);
+      assert.equal(store.load().conversations[0].queuedMessages[0].id, held.id);
+      if (fail) chat.queuedMessages.push({ id: 'added', text: 'A later message' });
+      writing.release();
+      if (fail) {
+        await assert.rejects(deleting, /Disk unavailable/);
+        assert.deepEqual(chat.queuedMessages.map(message => message.id), ['held', 'added']);
+        assert.equal(chat.queuePaused, 'Check the queue.');
+      } else {
+        const { update, attachmentIds } = await deleting;
+        assert.deepEqual(attachmentIds, []);
+        assert.deepEqual(update.conversations, []);
+        assert.deepEqual(update.queues, [{ id, agentId: null, queuedMessages: [], queuePaused: null }]);
+        assert.deepEqual(store.load().conversations[0].queuedMessages, []);
+      }
+      assert.deepEqual(updates.at(-1).queues[0].queuedMessages, chat.queuedMessages);
+    } finally {
+      writing.release();
+      store.save = save;
+      store.saveCheckpoint = saveCheckpoint;
+      await workspace.close();
+    }
+  });
+}
+
 test('cross-chat messages wait for live steering and stay within the receiving turn', { timeout: 8000 }, async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);
@@ -1538,8 +1589,9 @@ test('a live correction restarts plain inference within the same run, preserving
   await workspace.close();
 });
 
-test('native acknowledgements target their worker while lead steering waits for synthesis; queued turns run FIFO', { timeout: 5000 }, async t => {
+test('the lead works on a steer while a sub-agent is still running, with follow-ups scoped to their lanes', { timeout: 5000 }, async t => {
   const workerReady = gate();
+  const leadWorking = gate();
   const finishWorker = gate();
   const nativeMessages = [];
   const { workspace, until, calls } = await open(tempDir(t), async input => {
@@ -1548,6 +1600,12 @@ test('native acknowledgements target their worker while lead steering waits for 
       workerReady.release();
       await finishWorker.promise;
       return { text: 'Scoped finding' };
+    }
+    if (input.sessionInfo.phase === 'coordination') {
+      assert.match(input.prompt, /Include a summary/);
+      assert.doesNotMatch(input.prompt, /Check spelling too/);
+      leadWorking.release();
+      return { text: 'Prepared the summary structure.' };
     }
     if (input.sessionInfo.phase === 'synthesis') {
       assert.match(input.prompt, /Include a summary/);
@@ -1569,16 +1627,21 @@ test('native acknowledgements target their worker while lead steering waits for 
   const lane = chat.agentChats[0];
   await until(() => lane.messages.some(message => message.text === 'Check spelling too') &&
     chat.messages.some(message => message.text === 'Include a summary'));
+  await leadWorking.promise;
   assert.deepEqual(nativeMessages, ['Check spelling too']);
-  assert.equal(calls.length, 1);
+  assert.equal(chat.runs[0].agents.find(agent => agent.id === worker.id).status, 'running');
+  assert.equal(chat.runs[0].status, 'running');
   finishWorker.release();
   await until(() => lane.runs.length === 2 && lane.runs[1].finishedAt);
   assert.deepEqual(lane.messages.map(message => message.text), ['Check spelling too', 'First queued', 'Done', 'Second queued', 'Done']);
   assert.equal(lane.messages[0].sourceRunId, chat.runs[0].id);
   assert.equal(chat.messages[1].text, 'Include a summary');
-  assert.match(calls[2].prompt, /First queued/);
-  assert.doesNotMatch(calls[2].prompt, /Second queued/);
-  assert.match(calls[3].prompt, /Second queued/);
+  const workerReplies = calls.filter(call => call.sessionInfo.phase === 'agent_chat');
+  assert.equal(workerReplies.length, 2);
+  assert.match(workerReplies[0].prompt, /First queued/);
+  assert.doesNotMatch(workerReplies[0].prompt, /Second queued/);
+  assert.match(workerReplies[1].prompt, /Second queued/);
+  assert.equal(calls.filter(call => call.sessionInfo.phase === 'synthesis').length, 1);
   assert.ok(calls.every(call => call.sessionInfo.phase !== 'review'));
   await workspace.close();
 });
@@ -3575,6 +3638,97 @@ test('stream updates publish only changed chats and follow the full-state revisi
     assert.equal(updates.at(-1).baseRevision, undefined);
     assert.equal(updates.at(-1).conversations.length, 3);
   } finally {
+    complete.release();
+    await workspace.close();
+  }
+});
+
+test('desktop queues save asynchronously and publish a compact update for the lead and a new agent lane', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const running = gate(), firstSave = gate(), allowSave = gate(), complete = gate();
+  const updates = [];
+  let commits = 0;
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, {
+    store: { ...store, save(state) { commits++; store.save(state); }, async saveCheckpoint(state) {
+      firstSave.release();
+      await allowSave.promise;
+      return store.saveCheckpoint(state);
+    } },
+    orchestrator: { async run({ onEvent }) {
+      onEvent({ type: 'agent_upsert', agent: { ...worker, role: 'worker', status: 'running' } });
+      running.release();
+      await complete.promise;
+      return { text: 'Finished' };
+    } },
+    publishConversationUpdates: update => updates.push(structuredClone(update)),
+    publishProviderState() {},
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, workers: [worker], autoDelegate: false });
+    workspace.sendMessage({ id, text: 'First turn' });
+    await running.promise;
+    workspace.selectConversation({ id }, { compact: true });
+    const baseline = structuredClone(workspace.getState().conversations);
+    const previousCommits = commits;
+    updates.length = 0;
+    const main = workspace.sendMessage({ id, text: 'For the lead', followUpMode: 'queue' }, null, null, { saveAsync: true });
+    const agent = workspace.sendAgentMessage({ id, agentId: worker.id, text: 'For the agent', followUpMode: 'queue' },
+      null, null, { saveAsync: true });
+    await firstSave.promise;
+    assert.equal(commits, previousCommits);
+    assert.ok(updates.every(update => !update.queues?.length));
+    allowSave.release();
+    for (const result of await Promise.all([main, agent])) assert.deepEqual(result, { followUpResult: { mode: 'queue' } });
+    const queued = updates.filter(update => update.queues?.length);
+    assert.ok(queued.every(update => update.conversations.length === 0));
+    const merged = queued.reduce((chats, update) => streamUpdates.applyQueues(chats, update.queues), baseline);
+    assert.deepEqual(merged[0].queuedMessages.map(entry => entry.text), ['For the lead']);
+    assert.deepEqual(merged[0].agentChats[0].queuedMessages.map(entry => entry.text), ['For the agent']);
+    assert.equal(merged[0].runs, baseline[0].runs);
+    assert.equal(store.load().conversations[0].agentChats[0].queuedMessages[0].text, 'For the agent');
+  } finally {
+    allowSave.release();
+    complete.release();
+    await workspace.close();
+  }
+});
+
+test('a finishing turn waits for a pending desktop queue save before starting the follow-up', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const started = gate(), complete = gate(), saving = gate(), allowSave = gate(), followUpStarted = gate();
+  const { workspace, calls } = await open(dataDir, async (_input, index) => {
+    if (index === 1) {
+      started.release();
+      await complete.promise;
+    } else followUpStarted.release();
+    return { text: 'Finished' };
+  }, undefined, catalog, {
+    store: { ...store, async saveCheckpoint(state) {
+      saving.release();
+      await allowSave.promise;
+      return store.saveCheckpoint(state);
+    } },
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id, lead, text: 'First turn' });
+    await started.promise;
+    const queue = workspace.sendMessage({ id, text: 'Next turn', followUpMode: 'queue' }, null, null, { saveAsync: true });
+    await saving.promise;
+    complete.release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(workspace.getState().conversations[0].runs[0].status, 'completed');
+    assert.equal(calls.length, 1);
+    allowSave.release();
+    await queue;
+    await followUpStarted.promise;
+    assert.equal(calls.length, 2);
+    assert.equal(workspace.getState().conversations[0].queuedMessages.length, 0);
+  } finally {
+    allowSave.release();
     complete.release();
     await workspace.close();
   }

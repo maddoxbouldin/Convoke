@@ -27,16 +27,15 @@
     if (approvals.some(item => item.status === 'pending')) return 'Waiting for your approval…';
     if (approvals.some(item => item.status === 'reviewing')) return 'Waiting for an action review…';
 
-    if (agentId === 'lead' || agent?.role === 'lead') {
-      const workers = run.agents?.filter(item => item.role === 'worker' && item.status === 'running').length ?? 0;
-      if (workers) return `Waiting for ${workers} sub-agent${workers === 1 ? '' : 's'}…`;
-    }
-
     const events = (run.events ?? []).filter(event => event.agentId === agentId || agentId === 'lead' && event.agentId == null);
     const start = events.findLastIndex(event => event.type === 'provider_call_started');
     const call = events[start];
     const next = events.slice(start + 1).filter(event => !call?.callId || !event.callId || event.callId === call.callId);
     const finished = next.findLast(event => event.type === 'provider_call_finished');
+    if ((agentId === 'lead' || agent?.role === 'lead') && (call?.phase !== 'coordination' || finished)) {
+      const workers = run.agents?.filter(item => item.role === 'worker' && item.status === 'running').length ?? 0;
+      if (workers) return `Waiting for ${workers} sub-agent${workers === 1 ? '' : 's'}…`;
+    }
     if (finished?.status === 'failed') return 'Handling a model error…';
     if (finished?.status === 'cancelled') return 'Stopping…';
     if (finished) return finishingLabels[call?.phase] ?? 'Finishing the response…';
@@ -84,6 +83,7 @@
     if (tools.size) return [...tools.values()].at(-1);
     if (modelActivity) return modelActivity;
     if (reconnectingWorkspace) return 'Reconnecting to your ChatGPT workspace…';
+    if (call?.phase === 'coordination') return 'Working on your follow-up…';
     if (call?.phase === 'synthesis') return 'Combining sub-agent reports…';
     if (!call) return 'Starting this turn…';
     return completedStep ? 'Preparing the next part…' : 'Preparing a reply…';

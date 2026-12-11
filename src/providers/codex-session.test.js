@@ -5,12 +5,50 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { run, restoreNativeTitles } = require('./codex');
+const { run, restoreNativeTitles, browserSignIn } = require('./codex');
 const { forkNativeThread } = require('./codex-session');
 const { createMcpService } = require('../mcp');
 const { createPreferences } = require('../preferences');
 
 const id = '01910000-0000-7000-8000-000000000001';
+
+test('Codex browser sign-in opens only the expected origin and waits for the matching login', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-codex-browser-login-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const cli = path.join(cwd, 'fixture.cjs');
+  const good = 'https://auth.openai.com/oauth/authorize?state=fixture';
+  const unrelated = 'https://auth.openai.com.example.invalid/oauth/authorize';
+  await fs.writeFile(cli, `
+    const fs = require('node:fs');
+    const send = object => console.log(JSON.stringify(object));
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const request = JSON.parse(line);
+      if (request.method === 'initialize') send({ id: request.id, result: {} });
+      if (request.method !== 'account/login/start') return;
+      if (request.params.type !== 'chatgpt') process.exit(1);
+      send({ method: 'account/login/completed', params: { loginId: 'unrelated', success: false } });
+      const url = fs.readFileSync('url', 'utf8');
+      send({ id: request.id, result: { type: 'chatgpt', loginId: 'fixture', authUrl: url } });
+      const watch = setInterval(() => {
+        if (!fs.existsSync('browser-opened')) return;
+        clearInterval(watch);
+        send({ method: 'account/login/completed', params: { loginId: 'fixture', success: true } });
+      }, 15);
+      process.stdin.on('end', () => clearInterval(watch));
+    });
+  `);
+  const command = { file: process.execPath, prefix: [cli], asNode: true };
+  const opened = [];
+  const openExternal = async url => {
+    opened.push(url);
+    await fs.writeFile(path.join(cwd, 'browser-opened'), '');
+  };
+  await fs.writeFile(path.join(cwd, 'url'), good);
+  assert.equal(await browserSignIn(command, { cwd, openExternal, signal: AbortSignal.timeout(5000) }), true);
+  await fs.writeFile(path.join(cwd, 'url'), unrelated);
+  await assert.rejects(browserSignIn(command, { cwd, openExternal, signal: AbortSignal.timeout(5000) }), /unexpected sign-in destination/);
+  assert.deepEqual(opened, [good]);
+});
 
 function server() {
   const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
