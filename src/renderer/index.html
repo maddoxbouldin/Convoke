@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data: convoke-media:; media-src 'self' convoke-media:; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Convoke</title>
   <script src="./startup.js"></script>
+  <script src="./window-chrome.js"></script>
   <link rel="stylesheet" href="./startup.css">
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./workspace.css">
@@ -157,7 +158,7 @@
         <button class="outline-button live-room-button" id="live-room-button" type="button" aria-haspopup="dialog" aria-controls="live-room-dialog" hidden><svg aria-hidden="true"><use href="#i-agents"></use></svg><span>Live room</span></button>
         <div class="notification-anchor">
           <button class="icon-button notification-button" id="notification-button" type="button" title="Notifications" aria-label="Notifications" aria-expanded="false" aria-controls="notification-popover">
-            <svg aria-hidden="true"><use href="#i-bell"></use></svg><span class="notification-dot" aria-hidden="true" hidden></span>
+            <svg aria-hidden="true"><use href="#i-bell"></use></svg><span class="notification-dot" aria-hidden="true" hidden></span><span class="notification-question-count" aria-hidden="true" hidden></span>
           </button>
           <section class="popover notification-popover" id="notification-popover" aria-labelledby="notification-heading" hidden>
             <h2 id="notification-heading">Notifications</h2>
@@ -394,7 +395,6 @@
   <script src="./message-actions.js" defer></script>
   <script src="./transcript-pagination.js" defer></script>
   <script src="./agent-tabs.js" defer></script>
-  <script src="./window-chrome.js" defer></script>
   <script src="./access-controls.js" defer></script>
   <script src="./local-models.js" defer></script>
   <script src="./appearance-palette.js" defer></script>

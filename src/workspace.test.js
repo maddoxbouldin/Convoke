@@ -3115,6 +3115,7 @@ test('waiting questions are explicit, scoped to their chat and clean across stre
     assert.equal(run.usage.totalTokens, 4);
     assert.equal(run.agents[0].status, 'waiting_for_input');
     assert.equal(chat.messages[1].requiresInput, true);
+    assert.deepEqual(chat.messages[1].question, { prompt: chat.messages[1].text });
     assert.equal(run.events.filter(event => event.type === 'text_delta').map(event => event.text).join(''), chat.messages[1].text);
     assert.doesNotMatch(JSON.stringify(run), /CONVOKE_NEEDS_INPUT/);
     assert.equal(run.events.at(-1).status, 'waiting_for_input');
@@ -4629,6 +4630,97 @@ test('an unanswered question saved by an interrupted turn is recovered as a comp
   assert.equal(calls.length, 1);
   assert.match(calls[0].prompt, /Which preview/);
   assert.equal(chat.queuedMessages[0].text, 'Check the logs too.');
+  await workspace.close();
+});
+
+test('a delegated worker can ask an open-ended question while the lead continues', { timeout: 5000 }, async t => {
+  const prompt = 'Which branch should I use?';
+  const asked = gate(), finish = gate();
+  const { workspace, finished } = await open(tempDir(t), async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      await input.requestQuestion({ prompt }, input.signal);
+      input.signal.throwIfAborted();
+    }
+    asked.release();
+    await finish.promise;
+    return { text: 'I reviewed the local branches.' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Review these branches', lead, workers: [worker], autoDelegate: false });
+  await asked.promise;
+  const chat = workspace.exportData({ id }).conversation;
+  const question = chat.runs[0].pendingQuestion;
+  try {
+    assert.equal(question.prompt, prompt);
+    assert.equal(question.askedByAgentId, worker.id);
+    assert.equal(chat.runs[0].status, 'running');
+  } finally { finish.release(); }
+  await finished(id);
+  assert.equal(chat.messages.at(-1).question.id, question.id);
+  await workspace.close();
+});
+
+test('a phone answer to a live free-text question retains phone permissions when queued', { timeout: 15000 }, async t => {
+  const asked = gate(), finish = gate();
+  const prompt = 'Which file should I review?';
+  const { workspace, until } = await open(tempDir(t), async (input, index) => {
+    if (index === 1) {
+      input.onEvent({ type: 'assistant_commentary', sectionId: 'update', text: prompt });
+      asked.release();
+      await finish.promise;
+      return { text: 'Ready for the file.' };
+    }
+    assert.equal(input.toolsDisabled, true);
+    return { text: 'Reviewed.' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Review my file.', lead, autoDelegate: false });
+  await asked.promise;
+  const chat = workspace.exportData({ id }).conversation;
+  const run = chat.runs[0];
+  try {
+    const access = { id, active: () => true, text: 'notes.txt', questionRunId: run.id };
+    assert.equal(run.pendingQuestion.prompt, prompt);
+    assert.throws(() => workspace.sendRemoteText({ ...access, questionId: 'expired' }), /no longer/);
+    const request = { ...access, questionId: run.pendingQuestion.id };
+    assert.equal(workspace.sendRemoteText(request).followUpResult.mode, 'queue');
+    assert.throws(() => workspace.sendRemoteText(request), /already queued/);
+    workspace.removeQueuedMessage({ id, messageId: chat.queuedMessages[0].id });
+    assert.equal(run.pendingQuestion.answerPending, undefined);
+    assert.equal(workspace.sendRemoteText(request).followUpResult.mode, 'queue');
+  } finally { finish.release(); }
+  await until(() => chat.runs.length === 2 && chat.runs[1].status === 'completed');
+  assert.equal(chat.messages.at(-2).participant.id, 'remote-phone');
+  assert.equal(chat.messages.at(-2).inReplyToQuestion, prompt);
+  await workspace.close();
+});
+
+test('two simultaneous worker questions keep separate choices and answers across turns', { timeout: 5000 }, async t => {
+  const second = { ...worker, id: 'reviewer', label: 'Reviewer' };
+  const { workspace, until, finished } = await open(tempDir(t), async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      const prompt = 'Which file should ' + input.sessionInfo.agentId + ' use?';
+      await input.requestQuestion({ prompt, options: ['Draft', 'Final'] }, input.signal);
+      input.signal.throwIfAborted();
+    }
+    return { text: 'Reviewed the available files.' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Review the files', lead, workers: [worker, second], autoDelegate: false });
+  await finished(id);
+  const chat = workspace.exportData({ id }).conversation;
+  const first = chat.messages.at(-1).question;
+  const [next] = chat.runs[0].queuedQuestions;
+  assert.notEqual(first.askedByAgentId, next.askedByAgentId);
+  workspace.updateSettings({ id, workers: [] });
+  workspace.answerQuestion({ id, runId: chat.runs[0].id, questionId: first.id, text: 'Draft' });
+  await until(() => chat.runs.length === 2 && chat.runs[1].finishedAt);
+  assert.equal(chat.messages.at(-2).inReplyToQuestion, first.prompt);
+  assert.deepEqual(chat.messages.at(-1).question, next);
+  workspace.answerQuestion({ id, runId: chat.runs[1].id, questionId: next.id, text: 'Final' });
+  await until(() => chat.runs.length === 3 && chat.runs[2].finishedAt);
+  assert.equal(chat.messages.at(-2).inReplyToQuestion, next.prompt);
+  assert.equal(chat.runs[2].status, 'completed');
   await workspace.close();
 });
 

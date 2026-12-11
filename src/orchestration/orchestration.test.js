@@ -439,6 +439,44 @@ test('answering a nonblocking question during independent work completes the sam
   assert.equal(calls.length, 1);
 });
 
+test('unmarked questions are recognized only for standalone user-directed requests', async () => {
+  const prompt = 'Which branch should I use?';
+  const { run } = setup(() => ({ text: 'The checkout has two branches.\n\n' + prompt }));
+  assert.deepEqual((await run()).question, { prompt });
+  for (const text of ['Would you like more details?', 'For example:\n\n' + prompt, '> ' + prompt, 'Why does this happen?']) {
+    assert.equal((await setup(() => ({ text })).run()).question, undefined);
+  }
+});
+
+test('the question tool accepts a free-text prompt without choices', async () => {
+  const prompt = 'Where is the design brief?';
+  const { run } = setup(async ({ requestQuestion, signal }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    await tools.execute(questionToolName, { question: prompt });
+  });
+  const result = await run({ requestQuestion: question => ({ ...question, id: 'brief' }) });
+  assert.equal(result.question.prompt, prompt);
+  assert.equal(result.requiresInput, true);
+});
+
+test('a playtest permission question with bullet choices appears during commentary and at turn end', async () => {
+  const prompt = 'Can I stop the playtest to apply and save the remaining edits?';
+  const options = ['Stop Play and save the map', 'Keep the playtest running'];
+  const text = 'Wreck Hunters switched to Play while I was finishing the map update. ' + prompt +
+    '\n\n- ' + options.join('\n- ');
+  let pending;
+  const { run } = setup(({ onEvent }) => {
+    onEvent({ type: 'assistant_commentary', sectionId: 'playtest', text });
+    assert.equal(pending.prompt, prompt);
+    assert.deepEqual(pending.options, options);
+    return { text: 'Checked the remaining edits.' };
+  });
+  const result = await run({ requestQuestion: question => pending = { ...question, id: 'playtest' }, getPendingQuestion: () => pending });
+  assert.equal(result.question.id, 'playtest');
+  const final = await setup(() => ({ text })).run();
+  assert.deepEqual(final.question, { prompt, options });
+});
+
 test('a pending nonblocking question preserves provider failures', async () => {
   const { run } = setup(async ({ requestQuestion, signal }) => {
     await requestQuestion({ prompt: 'Which draft?', options: ['First', 'Second'], blocking: false }, signal);

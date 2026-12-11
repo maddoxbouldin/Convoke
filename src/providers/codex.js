@@ -5,7 +5,7 @@ const path = require('node:path');
 const { realpath } = require('node:fs/promises');
 const { communicate } = require('./process');
 const { nativeIdPattern } = require('../native-conversations');
-const { questionToolName } = require('../user-question');
+const { questionFromReply, questionToolName } = require('../user-question');
 const { imageUrl } = require('../attachments');
 const { hasReference } = require('../renderer/markdown');
 const { screenshotResult } = require('./screenshot-result');
@@ -361,7 +361,7 @@ async function run(command, options) {
       const text = p.item.text || item.text;
       item.phase = p.item.phase ?? item.phase;
       if (item.phase === 'commentary') {
-        if (text !== item.text) onEvent({ type: 'assistant_commentary', sectionId: p.item.id, text });
+        if (text !== item.text || questionFromReply(text)) onEvent({ type: 'assistant_commentary', sectionId: p.item.id, text });
       } else if (text.startsWith(item.text) && text.length > item.text.length) {
         onEvent({ type: 'text_delta', sectionId: p.item.id, text: text.slice(item.text.length) });
       }

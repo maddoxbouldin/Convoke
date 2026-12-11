@@ -274,6 +274,40 @@ function createPreferences({ dataDir, normalizeMcpServers = values => values, re
     return saveSkill({ ...data, name: typeof data.name === 'string' ? data.name : fallback });
   }
 
+  function skillsInbox() {
+    const folder = path.join(dataDir, '.skills');
+    if (!fs.lstatSync(folder, { throwIfNoEntry: false })) fs.mkdirSync(folder);
+    const info = fs.lstatSync(folder);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('The .skills folder is unavailable.');
+    return folder;
+  }
+
+  async function importSkills(paths) {
+    const errors = [];
+    let imported = 0;
+    for (const source of new Set(paths)) {
+      try {
+        const info = fs.lstatSync(source);
+        if (info.isDirectory()) library.install(source, 'skill');
+        else if (info.isFile() && /\.(md|markdown)$/i.test(source)) importSkill(source);
+        else throw new Error('Choose a Markdown file or a skill folder without symbolic links.');
+        imported++;
+      } catch (error) {
+        errors.push({ name: path.basename(source), message: error.message });
+      }
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    return { entries: listSkills(), imported, errors };
+  }
+
+  function importDroppedSkills() {
+    const inbox = skillsInbox();
+    const paths = fs.readdirSync(inbox, { withFileTypes: true })
+      .filter(item => !item.name.startsWith('.') && (item.isDirectory() || /\.(md|markdown)$/i.test(item.name)))
+      .map(item => path.join(inbox, item.name));
+    return importSkills(paths);
+  }
+
   function readForAgent(load) {
     try { return load(); }
     catch (error) { reportError(error); return null; }
@@ -343,6 +377,7 @@ function createPreferences({ dataDir, normalizeMcpServers = values => values, re
   }
 
   return { get, update, getAgentInstructions, saveAgentInstructions, listSkills, saveSkill, removeSkill, importSkill, promptInstructions,
+    skillsInbox, importSkills, importDroppedSkills,
     readConvokeSkill, listConvokeExtensions,
     importSkillFolder(source) { library.install(source, 'skill'); return listSkills(); },
     importPlugin(source) { library.install(source, 'plugin'); return library.listPlugins(); },

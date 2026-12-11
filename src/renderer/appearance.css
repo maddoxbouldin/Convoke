@@ -5,6 +5,11 @@
   --default-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --ui: var(--custom-font, var(--default-ui));
 }
+:root[data-platform="darwin"] {
+  --default-ui: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, monospace;
+  -webkit-font-smoothing: antialiased;
+}
 :root[data-theme="dark"] {
   color-scheme: dark;
   --default-window: #111216;

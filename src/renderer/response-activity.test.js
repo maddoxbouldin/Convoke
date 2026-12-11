@@ -335,6 +335,31 @@ test('shows provider-queued answers and disables all question controls', () => {
   assert.equal(host.hidden, true);
 });
 
+test('shows and submits an open-ended question from a legacy waiting worker turn', () => {
+  const host = element('div');
+  const answer = [];
+  const lane = { agentId: 'worker', runs: [{ id: 'worker-turn', status: 'waiting_for_input' }], messages: [{
+    role: 'assistant', runId: 'worker-turn', requiresInput: true, text: 'I prepared the drafts.\n\nWhich folder should I use?\n\nI can continue after that.',
+  }] };
+  assert.equal(window.convokeAgentQuestion.unanswered(lane).question.prompt, 'Which folder should I use?');
+  window.convokeAgentQuestion.create(host)({ id: 'chat', lane, onAnswer: payload => answer.push({ ...payload }), onError: assert.fail });
+  const [prompt, form] = host.firstElementChild.children;
+  assert.equal(prompt.textContent, 'Which folder should I use?');
+  assert.equal(form.hidden, false);
+  form.firstElementChild.value = 'Drafts';
+  form.dispatch('submit');
+  assert.deepEqual(answer, [{ runId: 'worker-turn', questionId: undefined, text: 'Drafts' }]);
+});
+
+test('identifies the sub-agent asking a question through the main turn', () => {
+  const host = element('div');
+  const question = { id: 'question', prompt: 'Which map should I open?', askedByAgentId: 'worker' };
+  const lane = { runs: [{ ...run, id: 'lead-turn', pendingQuestion: question }] };
+  window.convokeAgentQuestion.create(host)({ id: 'chat', lane, describeAsker: id => id === 'worker' ? 'Researcher' : '',
+    onAnswer: assert.fail, onError: assert.fail });
+  assert.deepEqual(labels(host.firstElementChild), ['From Researcher', question.prompt, 'Send']);
+});
+
 test('provider footer uses live connections, never cached usage or placeholder providers', () => {
   const footer = element('footer');
   const context = {

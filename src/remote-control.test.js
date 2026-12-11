@@ -455,8 +455,8 @@ test('workspace pairing supports an empty library and revokes its own turns inde
 test('phone questions show choices and accept only an answer to the current turn', async t => {
   const answers = [];
   const { remote, conversations } = createFixture(t, { workspace: {
-    sendRemoteText({ id, text, questionRunId }) {
-      answers.push({ id, text, questionRunId });
+    sendRemoteText({ id, text, questionRunId, questionId }) {
+      answers.push({ id, text, questionRunId, questionId });
       conversations[0].runs.push({ id: 'next-run', status: 'running' });
       return { finished: Promise.resolve() };
     },
@@ -467,12 +467,21 @@ test('phone questions show choices and accept only an answer to the current turn
   const state = await remote.setEnabled({ id: 'first', enabled: true });
   const { origin, key } = credentials(state);
   const read = async () => (await (await api(origin, `${API}/first`, key)).json()).chat;
-  assert.deepEqual((await read()).question, { runId: 'question-run', prompt: 'Which scene?', options: ['Tower', 'Creek'], recommended: 1 });
+  assert.deepEqual((await read()).question, { runId: 'question-run', questionId: 'question-secret', prompt: 'Which scene?',
+    options: ['Tower', 'Creek'], recommended: 1 });
   assert.equal((await send(origin, 'first', key, { text: 'Tower', questionRunId: 'wrong-run' })).status, 409);
-  assert.equal((await send(origin, 'first', key, { text: 'Creek', questionRunId: 'question-run' })).status, 202);
+  assert.equal((await send(origin, 'first', key, { text: 'Creek', questionRunId: 'question-run', questionId: 'question-secret' })).status, 202);
   assert.equal((await send(origin, 'first', key, { text: 'Creek', questionRunId: 'question-run' })).status, 409);
   assert.equal((await read()).question, undefined);
-  assert.deepEqual(answers, [{ id: 'first', text: 'Creek', questionRunId: 'question-run' }]);
+  assert.deepEqual(answers, [{ id: 'first', text: 'Creek', questionRunId: 'question-run', questionId: 'question-secret' }]);
+  const running = conversations[0].runs.at(-1);
+  running.pendingQuestion = { id: 'live-question', prompt: 'What time is the showing?' };
+  assert.deepEqual((await read()).question, { runId: 'next-run', questionId: 'live-question', prompt: 'What time is the showing?' });
+  assert.equal((await read()).sidebarStatus, 'waiting_for_input');
+  assert.equal((await send(origin, 'first', key, { text: '4 pm', questionRunId: 'next-run', questionId: 'expired-question' })).status, 409);
+  running.pendingQuestion.answerPending = true;
+  assert.equal((await read()).question.answerPending, true);
+  assert.equal((await send(origin, 'first', key, { text: '4 pm', questionRunId: 'next-run', questionId: 'live-question' })).status, 409);
 });
 
 test('phone appearance is returned only on the authenticated chat list', async t => {

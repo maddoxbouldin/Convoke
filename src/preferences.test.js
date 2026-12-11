@@ -425,3 +425,27 @@ test('Git preferences apply to worktrees, squash merges, and protected pushes', 
   await assert.rejects(git.pushBranch(repo, { branch: 'main', remote: 'backup', expectedTip: start, forceLease: true }, prefs), /rejected|failed|stale/i);
   assert.equal(run(bare, 'rev-parse', 'refs/heads/main'), workCommit);
 });
+
+test('bulk skill picker and .skills inbox import independently, preserve supporting files and skip conflicts', async t => {
+  const dataDir = sandbox(t);
+  const prefs = createPreferences({ dataDir });
+  const inbox = prefs.skillsInbox();
+  assert.equal(path.basename(inbox), '.skills');
+  fixture(inbox, 'alpha/SKILL.md', 'Read guide.md');
+  fixture(inbox, 'alpha/guide.md', 'Kept');
+  fixture(inbox, 'beta/SKILL.md', 'Second');
+  fixture(inbox, 'third.md', 'Third');
+  fixture(inbox, 'invalid/other.md', 'Missing skill');
+  fixture(inbox, '.DS_Store', 'Ignore');
+  const result = await prefs.importDroppedSkills();
+  assert.equal(result.imported, 3);
+  assert.deepEqual(result.errors.map(item => item.name), ['invalid']);
+  assert.deepEqual(result.entries.map(item => item.id), ['alpha', 'beta', 'third']);
+  assert.equal(fs.readFileSync(path.join(path.dirname(result.entries[0].path), 'guide.md'), 'utf8'), 'Kept');
+  fixture(inbox, 'alpha/SKILL.md', 'Do not overwrite');
+  assert.equal((await prefs.importDroppedSkills()).imported, 0);
+  assert.match(prefs.readConvokeSkill('alpha'), /Read guide/);
+  const paths = ['four', 'five'].map(name => path.dirname(fixture(dataDir, name + '/SKILL.md', name)));
+  assert.equal((await prefs.importSkills(paths)).imported, 2);
+  assert.equal(createPreferences({ dataDir }).listSkills().length, 5);
+});

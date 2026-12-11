@@ -1,5 +1,5 @@
 const setConsoleDiagnosticDirectory = require('./console-pipes').guardConsolePipes();
-const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, clipboard, safeStorage, net, powerMonitor, powerSaveBlocker,
+const { app, BrowserWindow, Notification, Menu, dialog, ipcMain, session, shell, clipboard, safeStorage, net, powerMonitor, powerSaveBlocker,
   screen, desktopCapturer, globalShortcut, systemPreferences, nativeTheme, protocol } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -17,6 +17,7 @@ const { digest } = require('./native-conversations');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createComposerDrafts } = require('./composer-drafts');
+const { createQuestionNotifications } = require('./question-notifications');
 const { createWorkspace } = require('./workspace');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
@@ -413,14 +414,19 @@ function registerIpc() {
   actions.listSkills = () => preferences.listSkills();
   actions.saveSkill = payload => preferences.saveSkill(payload);
   actions.removeSkill = payload => preferences.removeSkill(payload);
+  actions.openSkillsFolder = async () => {
+    const error = await shell.openPath(preferences.skillsInbox());
+    if (error) throw new Error(error);
+  };
+  actions.importDroppedSkills = () => preferences.importDroppedSkills();
   actions.importSkill = async () => {
-    const choice = await dialog.showOpenDialog(window, { title: 'Import a Markdown skill', properties: ['openFile'],
+    const choice = await dialog.showOpenDialog(window, { title: 'Import Markdown skills', properties: ['openFile', 'multiSelections'],
       filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }] });
-    return choice.canceled ? null : preferences.importSkill(choice.filePaths[0]);
+    return choice.canceled ? null : preferences.importSkills(choice.filePaths);
   };
   actions.importSkillFolder = async () => {
-    const choice = await dialog.showOpenDialog(window, { title: 'Import a skill folder', properties: ['openDirectory'] });
-    return choice.canceled ? null : preferences.importSkillFolder(choice.filePaths[0]);
+    const choice = await dialog.showOpenDialog(window, { title: 'Import skill folders', properties: ['openDirectory', 'multiSelections', 'showHiddenFiles'] });
+    return choice.canceled ? null : preferences.importSkills(choice.filePaths);
   };
   actions.listPlugins = () => preferences.listPlugins();
   actions.importPlugin = async () => {
@@ -580,7 +586,7 @@ function registerIpc() {
     } finally { migratingConversationStorage = false; }
   };
   actions.workspaceInteractive = startBackgroundServices;
-  actions.getWindowState = () => ({ maximized: window.isMaximized() });
+  actions.getWindowState = () => ({ maximized: window.isMaximized(), fullscreen: window.isFullScreen() });
   actions.minimizeWindow = () => window.minimize();
   actions.toggleWindowMaximize = () => {
     if (window.isMaximized()) window.unmaximize();
@@ -795,6 +801,43 @@ function registerIpc() {
   }
 }
 
+function macMenu() {
+  const action = (label, command, accelerator) => ({
+    label, accelerator, click: () => emit('menu-command', command),
+  });
+  const separator = { type: 'separator' };
+  return Menu.buildFromTemplate([
+    { label: app.name, submenu: [
+      { role: 'about' }, separator, action('Settings…', 'settings', 'Cmd+,'), separator,
+      { role: 'services' }, separator, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
+      separator, { role: 'quit' },
+    ] },
+    { label: 'File', submenu: [
+      action('New Chat', 'new-chat', 'Cmd+N'), action('Create Project…', 'create-project', 'Cmd+Shift+N'),
+      separator, action('Export Chat as JSON…', 'export-chat'), action('Export All Conversations as JSON…', 'export-all-chats'),
+      separator, { role: 'close' },
+    ] },
+    { role: 'editMenu' },
+    { label: 'View', submenu: [
+      action('Toggle Sidebar', 'toggle-sidebar', 'Cmd+Shift+S'), action('Toggle Right Panel', 'toggle-right-panel'),
+      action('Search Chats…', 'search-chats', 'Cmd+Shift+F'), action('Archived Chats', 'archived-chats'),
+      separator, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, separator, { role: 'togglefullscreen' },
+    ] },
+    { role: 'windowMenu' },
+  ]);
+}
+
+const questionNotifications = createQuestionNotifications({
+  Notification,
+  open(target) {
+    if (!window || window.isDestroyed() || shutdown) return;
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+    emit('open-question', target);
+  },
+});
+
 function createWindow() {
   const appearance = effectiveAppearance();
   const location = new URL(rendererFileUrl);
@@ -807,7 +850,10 @@ function createWindow() {
   window = new BrowserWindow({
     title: 'Convoke',
     width: 1450, height: 940, minWidth: 780, minHeight: 570, show: false,
-    frame: false, backgroundColor: appearance.backgroundColor, icon,
+    ...(process.platform === 'darwin'
+      ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 16, y: 17 } }
+      : { frame: false, icon }),
+    backgroundColor: appearance.backgroundColor,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false,
@@ -817,8 +863,10 @@ function createWindow() {
   let rendererLoaded = false;
   let rendererRecoveryAttempted = false;
   const publishWindowState = () => {
-    if (window === owner && !owner.isDestroyed()) emit('window-state', { maximized: owner.isMaximized() });
+    if (window === owner && !owner.isDestroyed()) emit('window-state', { maximized: owner.isMaximized(), fullscreen: owner.isFullScreen() });
   };
+  owner.on('enter-full-screen', publishWindowState);
+  owner.on('leave-full-screen', publishWindowState);
   owner.on('maximize', publishWindowState);
   owner.on('unmaximize', publishWindowState);
   owner.on('restore', publishWindowState);
@@ -929,6 +977,7 @@ async function initializeWorkspace() {
   }), sessionRoot });
   const publishWorkspaceUpdate = state => {
     emit('state', state);
+    if (!shutdown) questionNotifications.update(state);
     liveRoom?.refreshSoon();
   };
   workspace = createWorkspace({
@@ -946,6 +995,7 @@ async function initializeWorkspace() {
     publishProviderState: state => emit('provider-state', state),
     reportError: error => console.error('Convoke data error', error),
   });
+  questionNotifications.update(workspace.getState(), true);
   powerMonitor.on('resume', workspace.scheduleUsageContinuations);
   liveRoom = createLiveRoomBridge({ workspace, providers, dataDir, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'),
     publish: state => emit('live-room-state', state), notifyError: message => emit('live-room-error', message),
@@ -1011,7 +1061,7 @@ if (!app.requestSingleInstanceLock()) {
     void attachmentStore.cleanup().catch(error => console.error('Could not remove unfinished attachment drafts:', error));
     session.defaultSession.protocol.handle(replyMediaScheme, replyMedia.serve);
     if (process.platform === 'win32' && app.isPackaged && !process.env.CONVOKE_DATA_DIR) app.setAsDefaultProtocolClient('convoke');
-    Menu.setApplicationMenu(null);
+    Menu.setApplicationMenu(process.platform === 'darwin' ? macMenu() : null);
     preferences = createPreferences({ dataDir, normalizeMcpServers });
     conversationStorage = createConversationStorage(dataDir);
     await conversationStorage.acquire();
@@ -1037,6 +1087,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
+    questionNotifications.close();
     dictation.cancelAll();
     speechOutput.stop();
     clearTimeout(quotaPoll);

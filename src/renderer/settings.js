@@ -1559,12 +1559,21 @@
     let editorVersion = 0;
     const view = managementList(host, 'Installed skills', 'Create skill', edit, () => edit());
     const add = view.top.firstElementChild;
-    const importButton = button('Import SKILL.md', () => void importFrom('importSkill', importButton, 'Opening file picker…'));
-    const importFolder = button('Import skill folder', () => void importFrom('importSkillFolder', importFolder, 'Opening folder picker…'));
+    const importButton = button('Import files', () => void importFrom('importSkill', importButton, 'Opening file picker…'));
+    const importFolder = button('Import folders', () => void importFrom('importSkillFolder', importFolder, 'Opening folder picker…'));
     importFolder.prepend(icon('folder-plus'));
     const retry = button('Reload skills', () => void load());
     retry.hidden = true;
     view.top.append(importButton, importFolder, retry);
+    const inbox = actions();
+    const open = button('Open .skills', () => void perform(open, view.notice, 'Opening folder…', async () => {
+      await request('openSkillsFolder');
+      message(view.notice);
+    }));
+    const bulk = button('Import all from .skills', () => void importFrom('importDroppedSkills', bulk, 'Importing skills…'));
+    inbox.append(open, bulk);
+    view.top.after(element('p', 'settings-muted',
+      'Drop folders containing SKILL.md or standalone Markdown files into .skills, then import all. Existing skills stay unchanged.'), inbox);
 
     function draw() {
       view.draw(entries, 'No skills installed.', item => ['$' + item.id, item.description,
@@ -1572,21 +1581,26 @@
     }
 
     async function importFrom(method, control, progress) {
-      importButton.disabled = importFolder.disabled = retry.disabled = true;
+      importButton.disabled = importFolder.disabled = bulk.disabled = retry.disabled = true;
       await perform(control, view.notice, progress, async () => {
         const result = await request(method);
         if (result) {
-          entries = result;
+          entries = result.entries;
           retry.hidden = true;
           draw();
         }
-        message(view.notice, result ? 'Skill imported.' : '');
+        if (!result) return message(view.notice);
+        const { imported, errors } = result;
+        const summary = imported || errors.length
+          ? `Imported ${imported} skill${imported === 1 ? '' : 's'}.`
+          : 'No skills found. Add skill folders or Markdown files to .skills first.';
+        message(view.notice, [summary, ...errors.map(item => item.name + ' — ' + item.message)].join(' '), !!errors.length);
       });
-      importButton.disabled = importFolder.disabled = retry.disabled = false;
+      importButton.disabled = importFolder.disabled = bulk.disabled = retry.disabled = false;
     }
 
     async function load() {
-      add.disabled = importButton.disabled = importFolder.disabled = true;
+      add.disabled = importButton.disabled = importFolder.disabled = bulk.disabled = true;
       retry.hidden = true;
       await perform(retry, view.notice, 'Loading skills…', async () => {
         try {
@@ -1598,7 +1612,7 @@
           throw error;
         }
       });
-      add.disabled = importButton.disabled = importFolder.disabled = false;
+      add.disabled = importButton.disabled = importFolder.disabled = bulk.disabled = false;
     }
 
     function edit(skill) {

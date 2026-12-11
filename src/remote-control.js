@@ -10,6 +10,7 @@ const { liveRoomAddresses } = require('./live-room');
 const { HOST_PATTERN, ROOM_PATH, checkRoute, waitForRoute } = require('./live-room-internet');
 const { startQuickTunnel, QuickTunnelError } = require('./quick-tunnel');
 const { label: responseStatus } = require('./renderer/response-status');
+const { questionForLane } = require('./renderer/agent-question');
 const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
 const { providerIdPattern } = require('./providers/session-paths');
 const { createPhoneArtifacts } = require('./phone-artifacts');
@@ -18,7 +19,7 @@ const { phoneTurn } = require('./phone-activity');
 const REMOTE_PATH = '/remote/';
 const API_PATH = REMOTE_PATH + 'api/chats';
 const TEXT_LIMIT = 20_000;
-const BODY_LIMIT = TEXT_LIMIT * 6 + 32;
+const BODY_LIMIT = TEXT_LIMIT * 6 + 512;
 const WAV_LIMIT = 16000 * 2 * 300 + 65536;
 const TRANSCRIPT_LIMIT = 512_000;
 const PENDING_TEXT_LIMIT = 16_000;
@@ -193,13 +194,14 @@ function transcript(messages, projectArtifacts) {
 }
 
 function publicQuestion(chat) {
-  const run = chat.runs?.at(-1);
-  if (run?.status !== 'waiting_for_input') return;
-  const question = chat.messages?.findLast(message => message.role === 'assistant' && message.runId === run.id)?.question;
-  if (!CHAT_ID.test(run.id ?? '') || !question?.options?.length) return;
-  const options = question.options.slice(0, 3).map(option => field(option, 500)).filter(Boolean);
-  if (options.length < 2) return;
-  return { runId: run.id, prompt: field(question.prompt, 1600), options, recommended: options[question.recommended] ? question.recommended : 0 };
+  const entry = questionForLane(chat);
+  if (!entry || !CHAT_ID.test(entry.runId)) return;
+  const { runId, question } = entry;
+  const options = (question.options ?? []).slice(0, 3).map(option => field(option, 500)).filter(Boolean);
+  return { runId, prompt: field(question.prompt, 1600),
+    ...(CHAT_ID.test(question.id ?? '') && { questionId: question.id }),
+    ...(options.length >= 2 && { options, recommended: options[question.recommended] ? question.recommended : 0 }),
+    ...(question.answerPending && { answerPending: true }) };
 }
 
 function publicReply(run) {
@@ -646,21 +648,27 @@ function createPhoneSession({
   }
 
   async function send(req, res, current, id) {
-    const body = await readMessage(req, res, ['text', 'followUpMode', 'questionRunId']);
+    const body = await readMessage(req, res, ['text', 'followUpMode', 'questionRunId', 'questionId']);
     if (!body) return;
     const followUpMode = body.followUpMode === undefined ? 'queue' : body.followUpMode;
     if (followUpMode !== 'queue' && followUpMode !== 'steer') return reject(res, 400, 'Choose Queue or Steer.');
     const chat = session === current && shares(id) && visibleConversations().find(chat => chat.id === id);
     if (!chat) return reject(res, 404, 'This conversation is unavailable.');
-    if (body.questionRunId !== undefined && (!CHAT_ID.test(body.questionRunId) || publicQuestion(chat)?.runId !== body.questionRunId)) {
-      return reject(res, 409, 'This question no longer needs an answer.');
+    if (body.questionRunId !== undefined || body.questionId !== undefined) {
+      const question = publicQuestion(chat);
+      const requiresId = question?.questionId && chat.runs?.at(-1)?.status === 'running';
+      if (!question || question.answerPending || question.runId !== body.questionRunId ||
+          ((requiresId || body.questionId !== undefined) && question.questionId !== body.questionId)) {
+        return reject(res, 409, 'This question no longer needs an answer.');
+      }
     }
     if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before sending again.', { 'Retry-After': '60' });
 
     const { turn, ...access } = phoneAccess(current, id);
     try {
       const result = workspace.sendRemoteText({ id, text: body.text, followUpMode,
-        ...(body.questionRunId && { questionRunId: body.questionRunId }), ...access });
+        ...(body.questionRunId && { questionRunId: body.questionRunId }),
+        ...(body.questionId && { questionId: body.questionId }), ...access });
       trackTurn(turn, result);
       respond(res, 202, followUpResponse(result));
     } catch (error) {

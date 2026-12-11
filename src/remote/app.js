@@ -1409,6 +1409,7 @@ function renderPhoneDictation(target, submitting) {
 function renderComposer() {
   const newDraft = composingNewChat ? newChatDraft : null;
   const busy = chat?.status === "running";
+  const answering = chat?.question && !chat.question.answerPending;
   const canSteer = busy && chat.canSteer === true;
   const submitting = newDraft ? newDraft.sending : sending.has(activeId);
   const requestingStop = stopping.has(activeId);
@@ -1430,7 +1431,7 @@ function renderComposer() {
   if (ui.composerStatus.textContent !== status) ui.composerStatus.textContent = status;
   ui.composerStatus.dataset.tone = notice ? "error" : "status";
   ui.composerStatus.hidden = !status;
-  ui.followUpMode.hidden = !busy;
+  ui.followUpMode.hidden = !busy || Boolean(answering);
   ui.followUpSelect.options[1].disabled = !canSteer;
   if (!canSteer) ui.followUpSelect.value = "queue";
   ui.followUpSelect.disabled = submitting;
@@ -1446,7 +1447,8 @@ function renderComposer() {
     if (showStop) ui.send.removeAttribute("aria-keyshortcuts");
     else ui.send.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
   }
-  const messageAction = busy && ui.followUpSelect.value === "steer" ? "Steer with message" : busy ? "Queue message" : "Send message";
+  const messageAction = answering ? "Send answer" : busy && ui.followUpSelect.value === "steer" ? "Steer with message"
+    : busy ? "Queue message" : "Send message";
   ui.send.setAttribute("aria-label", showStop ? "Stop current turn" : transcribingToSend ? "Transcribing and sending…" :
     dictating ? "Transcribe and send" : messageAction);
   renderQuestion(submitting);
@@ -1455,7 +1457,7 @@ function renderComposer() {
 }
 
 function renderQuestion(submitting) {
-  const question = chat?.status === "waiting_for_input" ? chat.question : undefined;
+  const question = chat?.question;
   const key = JSON.stringify([activeId, question, submitting]);
   if (renderedQuestion === key) return;
   renderedQuestion = key;
@@ -1466,7 +1468,7 @@ function renderQuestion(submitting) {
   ui.phoneQuestion.replaceChildren();
   if (!question) return;
   const heading = document.createElement("h2");
-  heading.textContent = "Needs your input";
+  heading.textContent = question.answerPending ? "Answer queued" : "Needs your input";
   ui.phoneQuestion.append(heading);
   if (question.prompt && !chat.messages?.at(-1)?.text.includes(question.prompt)) {
     const prompt = document.createElement("p");
@@ -1482,9 +1484,11 @@ function renderQuestion(submitting) {
     button.addEventListener("click", choose);
     ui.phoneQuestion.append(button);
   };
-  question.options.forEach((option, index) => addChoice(option,
-    () => void sendText(option, { questionRunId: question.runId }), index === question.recommended));
-  addChoice("Other", () => ui.message.focus({ preventScroll: true }));
+  if (!question.answerPending) {
+    question.options?.forEach((option, index) => addChoice(option,
+      () => void sendText(option, { questionRunId: question.runId, questionId: question.questionId }), index === question.recommended));
+    addChoice(question.options?.length ? "Other" : "Type an answer", () => ui.message.focus({ preventScroll: true }));
+  }
   if (questionChanged) ui.composerContext.scrollTop = 0;
   if (followLatest) showLatestMessage();
 }
@@ -1779,12 +1783,13 @@ async function sendMessage(event) {
     if (!recognized || attempt.revision !== selectionRevision || target !== dictationTarget()) return;
   }
   if (composingNewChat) return sendNewChat();
+  const question = chat?.question?.answerPending ? undefined : chat?.question;
   return sendText(drafts.get(activeId)?.trim(), {
-    clearDraft: true, questionRunId: chat?.status === "waiting_for_input" ? chat.question?.runId : undefined
+    clearDraft: true, questionRunId: question?.runId, questionId: question?.questionId,
   });
 }
 
-async function sendText(text, { clearDraft = false, questionRunId } = {}) {
+async function sendText(text, { clearDraft = false, questionRunId, questionId } = {}) {
   const id = activeId;
   if (connection !== "ready" || !id || !text || sending.has(id)) return;
   const currentRevision = revision;
@@ -1796,13 +1801,16 @@ async function sendText(text, { clearDraft = false, questionRunId } = {}) {
   renderComposer();
 
   try {
-    const response = await request(`${chatRoute(id)}/messages`, { method: "POST", body: { text, followUpMode, questionRunId } });
+    const response = await request(`${chatRoute(id)}/messages`, { method: "POST", body: { text, followUpMode, questionRunId, questionId } });
     if (revision !== currentRevision) return;
     if (response.status === 202 && response.data?.accepted) {
       sendRevision += 1;
       if (clearDraft && drafts.get(id) === draft) drafts.delete(id);
       const result = response.data.followUpResult;
       if (result?.mode === "queue" && result.reason) notices.set(id, result.reason);
+      if (questionRunId && chat?.id === id && chat.question?.runId === questionRunId && chat.question.questionId === questionId) {
+        chat = { ...chat, question: result?.mode === "queue" ? { ...chat.question, answerPending: true } : undefined };
+      }
       if (chat?.id === id && chat.status !== "running") {
         chat = { ...chat, status: "running", sidebarStatus: "running", activity: "Starting this turn…", canSteer: false, question: undefined };
         const row = chats.find(item => item.id === id);

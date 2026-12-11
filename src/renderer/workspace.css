@@ -19,6 +19,7 @@
 .notification-button { width: 34px; height: 34px; }
 .notification-button[aria-expanded="true"] { color: var(--ink); background: var(--hover); }
 .notification-dot { position: absolute; inset: 4px 4px auto auto; width: 8px; height: 8px; border-radius: 50%; background: light-dark(#2673d1, #65a7fa); }
+.notification-question-count { position: absolute; inset: 0 0 auto auto; min-width: 15px; padding: 0 3px; border-radius: 8px; color: light-dark(#fff, #261403); background: light-dark(#995117, #ffb471); font-size: 10px; font-weight: 700; line-height: 15px; text-align: center; }
 .notification-popover { z-index: 12; top: calc(100% + 8px); right: 0; width: min(320px, calc(100vw - 160px)); padding: 8px; box-shadow: none; }
 .notification-popover h2 { padding: 5px 7px; font-size: 13px; font-weight: 650; }
 .notification-list { max-height: min(325px, 50vh); overflow: auto; scrollbar-width: thin; list-style: none; margin: 0; padding: 2px 0 0; }
@@ -28,6 +29,8 @@
 .notification-row > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
 .notification-row > time { grid-column: 2; }
 .notification-row > time, .notification-empty { color: var(--muted); font-size: 11.5px; }
+.notification-question > svg { color: var(--orange); }
+.notification-question > .notification-question-prompt { grid-column: 2; color: var(--muted); font-size: 11.5px; font-weight: 400; }
 .notification-empty { padding: 7px; }
 .app > .sidebar { grid-area: 1 / 1 / -1 / 2; }
 .app > .main { grid-area: 1 / 2; }

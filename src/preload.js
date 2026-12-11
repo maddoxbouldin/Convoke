@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webFrame } = require('electron');
 
 const methods = [
   'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'deleteProject', 'setConversationPinned',
@@ -19,7 +19,7 @@ const methods = [
   'getComposerDrafts', 'saveComposerDraft',
   'getConversationStorage', 'chooseConversationStorageDirectory', 'listConversationMigration', 'migrateConversations',
   'conversationArchiveStatus', 'exportConversationArchive', 'importConversationArchive',
-  'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
+  'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'openSkillsFolder', 'importDroppedSkills', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
   'importSkillFolder', 'listPlugins', 'importPlugin', 'updatePlugin', 'removePlugin',
   'providerOptions', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
   'gitStatus', 'gitDiff', 'createWorktree', 'pullRequest', 'mergeBranch', 'pushBranch', 'toolsState',
@@ -42,6 +42,10 @@ function subscribe(channel, callback) {
   return () => ipcRenderer.removeListener(channel, listener);
 }
 
+api.platform = process.platform;
+api.getPageZoom = () => webFrame.getZoomFactor();
+api.onOpenQuestion = callback => subscribe('convoke:open-question', callback);
+api.onMenuCommand = callback => subscribe('convoke:menu-command', callback);
 api.onState = callback => subscribe('convoke:state', callback);
 api.onProviderState = callback => subscribe('convoke:provider-state', callback);
 api.onMcpServersChanged = callback => subscribe('convoke:mcp-servers-changed', callback);

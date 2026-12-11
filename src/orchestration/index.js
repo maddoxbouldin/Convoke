@@ -9,7 +9,7 @@ const { requestsComputerUse, requestsPointerOnly, isComputerAction } = require('
 const { requestsDelegation, requestsSolo } = require('./delegation-turn');
 const { createPeerMessaging } = require('./peer-messaging');
 const { validateModel, workerModels } = require('./model-selection');
-const { normalizeQuestion, questionToolName } = require('../user-question');
+const { normalizeQuestion, questionFromReply, questionToolName } = require('../user-question');
 const { steerDirection, formatSteerDirections } = require('../steer-directions');
 
 const usageFields = [
@@ -22,7 +22,7 @@ const browserInstructions = 'When the user needs to see a specific public web pa
   browserMarker + ' followed by a space and its absolute HTTP or HTTPS URL on the first line. ' +
   'Convoke requests any required approval and opens the page in a visible browser tab. Continue with your normal reply. ' +
   'Never use this marker for optional links or claim you inspected the opened page.';
-const questionInstructions = `As soon as you need a user decision with useful choices, call ${questionToolName} to display it, even during a progress update. ` +
+const questionInstructions = `As soon as you need information or a decision from the user, call ${questionToolName} to display the question, even during a progress update. Include options only when useful. ` +
   'Do not print the question or choices in commentary. Set blocking to false when you can continue independent work. ' +
   'Use the answer when it arrives. If you finish independent work before the user answers, summarize your progress and end the turn. ' +
   'Convoke keeps the same unanswered question available. Ask once. Set blocking to true when all remaining work already depends on the answer.';
@@ -40,22 +40,28 @@ function questionChoices(value) {
   catch { return null; }
 }
 
-function readReply(text, streaming = false) {
+function readReply(text, streaming = false, inferQuestion = true) {
+  text = text ?? '';
+  if (text.trimStart().startsWith(inputMarker)) text = text.trimStart();
   const newline = text.indexOf('\n');
   if (newline !== -1 || text.trimStart().startsWith(inputMarker + ' ')) {
     const first = (newline === -1 ? text : text.slice(0, newline)).trim();
     const body = newline === -1 ? '' : text.slice(newline + 1).trimStart();
-    if (first === inputMarker) return { text: body, requiresInput: true };
+    if (first === inputMarker) {
+      const question = !streaming && questionFromReply(body, true);
+      return { text: body, requiresInput: true, ...(question && { question }) };
+    }
     if (first.startsWith(inputMarker + ' ')) {
       const question = questionChoices(first.slice(inputMarker.length + 1));
       return { text: question && !streaming ? [body.trimEnd(), question.prompt].filter(Boolean).join('\n\n') : body,
-        requiresInput: true, ...(question?.options && { question }) };
+        requiresInput: true, ...(question && { question }) };
     }
     if (first.startsWith(browserMarker + ' ')) {
       return { text: body, browserUrl: first.slice(browserMarker.length).trim() };
     }
   }
-  return { text };
+  const question = !streaming && inferQuestion && questionFromReply(text);
+  return { text, ...(question && { requiresInput: true, question }) };
 }
 
 function addUsage(current, received) {
@@ -438,7 +444,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const reviewing = phase === 'review';
       const internal = reviewing || phase === 'planning';
       const canMessageChats = chatMessaging && !internal && !collaboration && !chatMessage;
-      const canQuestion = requestQuestion && !collaboration && ['direct', 'agent_chat', 'synthesis'].includes(phase);
+      const canQuestion = requestQuestion && !collaboration && ['direct', 'agent_chat', 'synthesis', 'worker'].includes(phase);
       const coordinating = phase === 'coordination';
       const requestedWorker = coordinating && !leadOnly && !collaboration && coordinationDirections.some(direction =>
         typeof direction === 'string' && requestsDelegation(direction, [...priorWorkers, ...agents.values()]));
@@ -465,10 +471,27 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       let submittedQuestion;
       let open = true;
       let readingPrefix = true;
+      function askQuestion(question, toolSignal) {
+        const questionSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
+        questionSignal.throwIfAborted();
+        canReplay = false;
+        if (steering) steering.canRestart = false;
+        // A delegated worker stops its own call, while the lead receives the
+        // question and any answer in the main chat and other workers continue.
+        const entry = phase === 'worker' ? { ...question, agentId: 'lead', askedByAgentId: id, blocking: false }
+          : { ...question, agentId: id };
+        submittedQuestion = requestQuestion(entry, questionSignal);
+        if (question.blocking !== false) questionShutdown.abort();
+      }
       const receive = event => {
         if (!open || providerSignal?.aborted || !event) return;
         if (coordinating && ['native_session', 'native_turn_started'].includes(event.type)) return;
         if (event.type === 'usage') observedUsage = event.usage;
+        if (event.type === 'assistant_commentary' && canQuestion && !submittedQuestion &&
+            (phase === 'worker' || !getPendingQuestion?.())) {
+          const question = questionFromReply(event.text);
+          if (question) askQuestion({ ...question, blocking: false });
+        }
         if (steering && ['workspace_file', 'command_activity', 'computer_activity', 'mcp_tool_activity'].includes(event.type)) steering.canRestart = false;
         if (event.type === 'context_window' && Number.isSafeInteger(event.tokens) && event.tokens > 0) observedWindows.set(modelKey, event.tokens);
         if (!['context_window', 'usage', 'status'].includes(event.type) || event.type === 'status' && !/^Connected to /.test(event.text || '')) canReplay = false;
@@ -579,13 +602,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
                 review: (entry, prompt, reviewSignal = sendSignal) => reviewAction(agent, entry, prompt, reviewSignal) });
             },
           } }),
-          ...(canQuestion && { requestQuestion(question, toolSignal) {
-            preventReplay();
-            const questionSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
-            questionSignal.throwIfAborted();
-            submittedQuestion = requestQuestion({ agentId: id, ...question }, questionSignal);
-            if (question.blocking !== false) questionShutdown.abort();
-          } }),
+          ...(canQuestion && { requestQuestion: askQuestion }),
           ...(canLaunch && { launchWorker(entry, toolSignal) {
             preventReplay();
             const workerSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
@@ -651,15 +668,15 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         }
         metrics ??= result?.usage;
         const answer = !questionShutdown?.signal.aborted && nonempty(result?.text) ? result.text : stream;
-        const pending = submittedQuestion && (getPendingQuestion ? getPendingQuestion() : submittedQuestion);
-        if (pending) {
+        const pending = submittedQuestion && (getPendingQuestion ? getPendingQuestion(submittedQuestion.id) : submittedQuestion);
+        if (pending && pending.id === submittedQuestion.id) {
           metrics ??= observedUsage;
           const reply = readReply(answer, true);
           const progress = reply.text.trim();
           const text = progress.endsWith(pending.prompt) ? progress : [progress, pending.prompt].filter(Boolean).join('\n\n');
           return { ...reply, text, requiresInput: true, question: pending, ...(!questionShutdown.signal.aborted && { pendingQuestion: true }) };
         }
-        const reply = internal ? { text: answer } : readReply(answer);
+        const reply = internal ? { text: answer } : readReply(answer, false, !coordinating && !submittedQuestion);
         if (!nonempty(reply.text) || reply.text.trim() === inputMarker) throw new Error(`Provider '${agent.provider}' returned an empty response.`);
         if (coordinating && reply.text !== stream) {
           onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'assistant_commentary', sectionId: call.callId, text: reply.text } });
@@ -839,6 +856,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ...(reports.some(report => report.worktree) ? ['Worker changes stay in the reported branch and worktree. Identify the branch and path when reporting file changes. Distinguish uncommitted files from commits, and integrate changes only when the user asks.'] : []),
           'Each entry records an actual worker call, its assignment and its outcome. For completed calls, read the returned text and use the concrete finding. A worker’s comments about whether it can dispatch other workers do not describe the outcome of these calls.',
           'If a report has requiresInput set to true, check whether the conversation or the other reports already provide the answer. Ask the user only if you still need their input.',
+          'A report with a question ID has already submitted that question to the user. Continue any independent work while waiting.',
           'Answer the original request now. If the user asked you to consult the team, provide the answers already obtained, attributed as requested. Reconcile discrepancies and identify missing deliverables only when the reports show a gap.',
         ].join('\n\n')
         : (chatMessage ? 'You are the lead in Convoke. Reply to the relayed message.' : 'You are the lead in Convoke. Respond directly to the current user request.') + '\n\n' + context;

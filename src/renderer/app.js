@@ -41,6 +41,7 @@ let projectFolder = '';
 let draggedChat = '';
 let started = false;
 let bootstrapping = true;
+let questionToOpen;
 let updateSequence = 0;
 let sidebarExpanded = loadPreference('sidebar', !window.matchMedia('(max-width: 720px)').matches);
 let rightPanelExpanded = loadPreference('right-panel', true);
@@ -511,9 +512,14 @@ function setSidebar(expanded, focusButton = false) {
   sidebarExpanded = expanded;
   if (!expanded) sidebarResize.cancel();
   app.classList.toggle('sidebar-collapsed', !expanded);
-  byId('show-sidebar').hidden = expanded;
+  const toggle = byId('show-sidebar');
+  const mac = api?.platform === 'darwin';
+  toggle.hidden = expanded && !mac;
+  toggle.setAttribute('aria-expanded', String(expanded));
+  toggle.title = expanded ? 'Hide sidebar' : 'Show sidebar';
+  toggle.setAttribute('aria-label', toggle.title);
   byId('sidebar').inert = !expanded;
-  if (focusButton) byId(expanded ? 'hide-sidebar' : 'show-sidebar').focus();
+  if (focusButton) byId(expanded && !mac ? 'hide-sidebar' : 'show-sidebar').focus();
 }
 
 function setRightPanel(expanded, focusButton = false) {
@@ -590,9 +596,9 @@ function closeMenu(focusButton = false) {
 }
 
 function renderNotifications() {
-  window.convokeNotifications.render(state.conversations, ({ id, agentId }) => {
+  window.convokeNotifications.render(state.conversations, item => {
     closeMenu();
-    report(selectChat(id, agentId));
+    report(item.prompt ? openQuestion(item) : selectChat(item.id, item.agentId));
   });
 }
 
@@ -1335,6 +1341,20 @@ async function selectChat(id, agentId = 'main') {
   if (!await selectSidebarConversation(id)) return;
   window.convokeAgentTabs.openAgent(agentId);
   if (window.matchMedia('(max-width: 720px)').matches) setSidebar(false);
+}
+
+async function openQuestion({ id, agentId = 'main', questionAgentId }) {
+  revealSidebarChat(id);
+  const chat = state.conversations.find(chat => chat.id === id);
+  const lanes = Array.isArray(chat?.agentChats) ? chat.agentChats : Object.values(chat?.agentChats ?? {});
+  const askingLane = questionAgentId && lanes.find(lane => (lane.agentId ?? lane.id) === questionAgentId);
+  const routedAgent = questionAgentId && !window.convokeAgentQuestion.questionForLane(askingLane) ? questionAgentId : agentId;
+  await selectChat(id, routedAgent);
+  if (state.activeConversationId !== id) return;
+  if (window.convokeAgentTabs.selectedAgent(id) !== routedAgent) window.convokeAgentTabs.openAgent(agentId);
+  const tab = byId('chat-tab-' + encodeURIComponent(window.convokeAgentTabs.selectedAgent(id)));
+  const panel = tab?.getAttribute('aria-controls');
+  byId(panel)?.querySelector('.agent-question')?.focus();
 }
 
 async function moveChat(id, projectId) {
@@ -2311,6 +2331,8 @@ function render() {
     id: chat?.id,
     lane: chat,
     archived: chat?.archived,
+    describeAsker: id => chat.settings?.workers?.find(worker => worker.id === id)?.label ||
+      chat.runs?.at(-1)?.agents?.find(agent => agent.id === id)?.label || 'sub-agent',
     onAnswer: payload => mutate('answerQuestion', { id: chat.id, ...payload }),
     onError: error => {
       if (currentConversation()?.id === chat?.id) showError(errorMessage(error));
@@ -2371,23 +2393,23 @@ window.convokeApplicationMenu(byId('application-menu'), {
   file: () => {
     const chat = currentConversation();
     return [
-      { label: 'New chat', run: () => report(newChat()) },
-      { label: 'Create project…', run: openProjectDialog },
-      { label: 'Export chat as JSON…', disabled: !chat || !api?.exportConversation,
+      { command: 'new-chat', label: 'New chat', run: () => report(newChat()) },
+      { command: 'create-project', label: 'Create project…', run: openProjectDialog },
+      { command: 'export-chat', label: 'Export chat as JSON…', disabled: !chat || !api?.exportConversation,
         run: () => report(mutate('exportConversation', { id: chat.id })) },
-      { label: 'Export all conversations as JSON…', disabled: !api?.exportAllConversations || window.convokeUsage.transferPending,
+      { command: 'export-all-chats', label: 'Export all conversations as JSON…', disabled: !api?.exportAllConversations || window.convokeUsage.transferPending,
         run: () => report(window.convokeUsage.exportAllConversations({ reportError: true })) },
-      { label: 'Settings', run: () => window.convokeSettings.open() },
+      { command: 'settings', label: 'Settings', run: () => window.convokeSettings.open() },
     ];
   },
   edit: () => [
     ['Undo', 'undo'], ['Redo', 'redo'], ['Cut', 'cut'], ['Copy', 'copy'], ['Paste', 'paste'], ['Select all', 'selectAll'],
   ].map(([label, command]) => ({ label, disabled: !api?.editWindow, run: () => report(mutate('editWindow', { command })) })),
   view: () => [
-    { label: sidebarExpanded ? 'Hide sidebar' : 'Show sidebar', run: () => setSidebar(!sidebarExpanded, true) },
-    { label: rightPanelExpanded ? 'Hide right panel' : 'Show right panel', run: () => setRightPanel(!rightPanelExpanded, true) },
-    { label: 'Search chats…', run: () => window.convokeLibrary.openSearch() },
-    { label: 'Archived chats', run: () => window.convokeLibrary.openArchive() },
+    { command: 'toggle-sidebar', label: sidebarExpanded ? 'Hide sidebar' : 'Show sidebar', run: () => setSidebar(!sidebarExpanded, true) },
+    { command: 'toggle-right-panel', label: rightPanelExpanded ? 'Hide right panel' : 'Show right panel', run: () => setRightPanel(!rightPanelExpanded, true) },
+    { command: 'search-chats', label: 'Search chats…', run: () => window.convokeLibrary.openSearch() },
+    { command: 'archived-chats', label: 'Archived chats', run: () => window.convokeLibrary.openArchive() },
   ],
 }, {
   createItem: (label, run, disabled) => menuChoice(label, null, run, { disabled }),
@@ -2404,7 +2426,7 @@ byId('search-chats').addEventListener('click', () => window.convokeLibrary.openS
 byId('archived-chats').addEventListener('click', () => window.convokeLibrary.openArchive());
 byId('new-project').addEventListener('click', openProjectDialog);
 byId('hide-sidebar').addEventListener('click', () => setSidebar(false, true));
-byId('show-sidebar').addEventListener('click', () => setSidebar(true, true));
+byId('show-sidebar').addEventListener('click', () => setSidebar(!sidebarExpanded, true));
 byId('toggle-right-panel').addEventListener('click', () => setRightPanel(!rightPanelExpanded, true));
 window.addEventListener('convoke:show-right-panel', () => {
   if (!rightPanelExpanded) setRightPanel(true);
@@ -2650,6 +2672,10 @@ const startupPreferences = window.convokeSettings.setup({
 
 if (api) {
   api.onProviderState?.(acceptProviderState);
+  api.onOpenQuestion?.(target => {
+    if (bootstrapping) questionToOpen = target;
+    else report(loadWorkspaceState(0, false).then(() => openQuestion(target)));
+  });
   api.onPhoneChatOpened?.(({ id }) => {
     if (state.activeConversationId === id) window.convokeSettings.close();
   });
@@ -2688,6 +2714,11 @@ void Promise.all([
   render();
   if (!api) showError('Convoke’s desktop connection is unavailable.');
   window.convokeStartup.finish();
+  if (questionToOpen) {
+    const target = questionToOpen;
+    questionToOpen = undefined;
+    report(loadWorkspaceState(0, false).then(() => openQuestion(target)));
+  }
   // Let the workspace paint before preparing optional visuals and menus.
   requestAnimationFrame(() => {
     setTimeout(() => {

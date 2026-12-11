@@ -1,9 +1,13 @@
 'use strict';
 
-(() => {
+if (window.convoke?.platform === 'darwin') document.documentElement.dataset.platform = 'darwin';
+
+window.addEventListener('DOMContentLoaded', () => {
   const api = window.convoke;
   if (!api?.getWindowState || !api.onWindowState || !api.minimizeWindow || !api.toggleWindowMaximize || !api.closeWindow) return;
 
+  const onMac = api.platform === 'darwin';
+  const root = document.documentElement;
   const controls = document.getElementById('window-controls');
   const minimize = document.getElementById('window-minimize');
   const maximize = document.getElementById('window-maximize');
@@ -11,7 +15,17 @@
   const maximizeIcon = maximize.querySelector('use');
   let receivedState = false;
 
-  function showState({ maximized = false } = {}) {
+  function fitNativeTitleBar() {
+    const zoom = api.getPageZoom?.() || 1;
+    root.style.setProperty('--mac-toolbar-height', `${48 / zoom}px`);
+    root.style.setProperty('--mac-traffic-light-space', `${90 / zoom}px`);
+  }
+
+  function showState({ maximized = false, fullscreen = false } = {}) {
+    if (onMac) {
+      root.toggleAttribute('data-fullscreen', fullscreen);
+      return;
+    }
     const label = maximized ? 'Restore window' : 'Maximize window';
     maximize.setAttribute('aria-label', label);
     maximize.title = label;
@@ -37,9 +51,15 @@
     if (!receivedState) showState(state);
   }).catch(error => console.warn('Window state:', error));
 
-  bind(minimize, api.minimizeWindow);
-  bind(maximize, api.toggleWindowMaximize);
-  bind(close, api.closeWindow);
+  if (onMac) {
+    fitNativeTitleBar();
+    window.addEventListener('resize', fitNativeTitleBar);
+  } else {
+    bind(minimize, api.minimizeWindow);
+    bind(maximize, api.toggleWindowMaximize);
+    bind(close, api.closeWindow);
+    controls.hidden = false;
+  }
   if (api.onComputerControlState && api.getComputerControlState && api.stopComputerControl) {
     const indicator = document.getElementById('window-computer-use');
     const label = document.getElementById('window-computer-status');
@@ -69,5 +89,4 @@
     bind(stop, api.stopComputerControl);
     window.addEventListener('beforeunload', unsubscribeComputer, { once: true });
   }
-  controls.hidden = false;
-})();
+}, { once: true });

@@ -114,3 +114,40 @@ body:has(.app.showing-settings) .window-workspace-actions { display: none; }
 @media (forced-colors: active) {
   .window-control:hover, .window-control:active { background: Highlight; color: HighlightText; }
 }
+
+:root[data-platform="darwin"] .window-chrome {
+  flex-basis: var(--mac-toolbar-height, 48px);
+  align-items: center;
+  gap: 8px;
+  padding-inline: var(--mac-traffic-light-space, 90px) 12px;
+  font: 500 13px/1.3 var(--default-ui);
+}
+:root[data-platform="darwin"]:not([data-startup]) .window-chrome {
+  background: color-mix(in srgb, var(--sidebar-surface) 78%, var(--window));
+}
+:root[data-platform="darwin"][data-fullscreen] .window-chrome { padding-inline-start: 12px; }
+:root[data-platform="darwin"] :is(.application-menu, .window-controls, #hide-sidebar) { display: none; }
+:root[data-platform="darwin"] .window-chrome .icon-button {
+  width: 32px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--dim);
+}
+:root[data-platform="darwin"] .window-chrome .icon-button:hover { color: var(--ink); }
+:root[data-platform="darwin"] .window-sidebar-toggle { margin-inline-end: 0; }
+:root[data-platform="darwin"] .window-workspace-actions { gap: 3px; padding-inline: 0; }
+:root[data-platform="darwin"] .window-workspace-actions .live-room-button {
+  min-height: 30px;
+  padding-inline: 8px;
+  border-color: transparent;
+  border-radius: 7px;
+  background: transparent;
+  font-weight: 500;
+}
+:root[data-platform="darwin"] .window-workspace-actions .live-room-button:hover { background: var(--hover); }
+:root[data-platform="darwin"] .window-workspace-actions .live-room-button[data-active="true"] {
+  background: var(--green-soft);
+}
+:root[data-platform="darwin"] .window-workspace-actions .live-room-button[data-active="true"]:hover {
+  background: color-mix(in srgb, var(--green-soft), var(--green) 12%);
+}

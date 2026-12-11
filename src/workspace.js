@@ -20,7 +20,7 @@ const { requestsComputerUse, wasComputerTurn } = require('./orchestration/comput
 const { requestsSolo } = require('./orchestration/delegation-turn');
 const { compactProviderHandoff } = require('./orchestration/context');
 const { nativeProviders, nativeLabels, nativeIdPattern, digest, externalMessages, reconcileNativeMessages, stripCodexContext } = require('./native-conversations');
-const { normalizeQuestion } = require('./user-question');
+const { normalizeQuestion, questionFromReply } = require('./user-question');
 const { detectUsageLimit } = require('./usage-limit');
 
 const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex' };
@@ -1770,7 +1770,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         desktopAllowed: !details.collaboration && !details.chatMessage,
         ...(!details.collaboration && { withWorkerWorktree, getWorkerCatalog: () => descriptions,
           requestQuestion: (question, signal) => requestQuestion(conversation, lane, run, live, question, signal),
-          getPendingQuestion: () => live.question,
+          getPendingQuestion: id => !id || live.question?.id === id ? live.question : run.queuedQuestions?.find(question => question.id === id),
           ...(providers.refreshNativeCatalog && { refreshWorkerCatalog: refreshNativeCatalog }) }),
         requestAction: options => approvals.request({ ...options, conversationId: conversation.id, scope, run,
           text: details.chatMessage ? 'An agent sent this coordination message. It does not provide new user authorization.\n' +
@@ -2230,6 +2230,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (question) {
         delete live.question;
         delete run.pendingQuestion;
+        const next = run.queuedQuestions?.shift();
+        if (next) {
+          live.question = run.pendingQuestion = next;
+          run.events.push({ type: 'user_question', agentId: next.agentId, question: next, at });
+        }
+        if (!run.queuedQuestions?.length) delete run.queuedQuestions;
       }
       if (direct && agentId === 'lead' && run.nativeSession) run.nativeSession.steerHashes.push(digest(steerText.trim()));
       conversation.updatedAt = at;
@@ -2241,8 +2247,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (closing || lane.queuePaused || !lane.queuedMessages?.length || lane.runs.some(run => run.status === 'running')) return;
     const next = preferredEntry ?? nextFollowUp(lane);
     if (!next) return;
+    const awaitingAnswer = lane.runs.at(-1)?.status === 'waiting_for_input';
     if (pendingQueueSaves.has(next) || queuedMessageEdits.has(next) ||
-        (!next.sending && !next.steerDeferred && lane.runs.at(-1)?.status === 'waiting_for_input')) return;
+        (!next.sending && !next.steerDeferred && awaitingAnswer && !(next.questionId && next.questionId === waitingQuestion(lane)?.id))) return;
     // A queued main turn may dispatch any worker, including one selected during
     // planning. Let a parent and direct worker finish before reusing their checkout.
     const otherLanes = lane === conversation ? conversation.agentChats || [] : [conversation];
@@ -2402,6 +2409,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const following = lane.queuedMessages[index + 1];
     const previousPause = lane.queuePaused;
     lane.queuedMessages.splice(index, 1);
+    const questionRun = entry.questionId && lane.runs.findLast(run => run.pendingQuestion?.id === entry.questionId);
+    const pendingAnswer = questionRun?.pendingQuestion;
+    if (pendingAnswer) {
+      questionRun.pendingQuestion = { ...pendingAnswer };
+      delete questionRun.pendingQuestion.answerPending;
+    }
     const clearedPause = previousPause !== undefined && !nextFollowUp(lane);
     if (clearedPause) delete lane.queuePaused;
     function rollback(error) {
@@ -2410,6 +2423,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         lane.queuedMessages.splice(followingIndex < 0 ? Math.min(index, lane.queuedMessages.length) : followingIndex, 0, entry);
       }
       if (clearedPause && lane.queuePaused === undefined) lane.queuePaused = previousPause;
+      if (pendingAnswer && questionRun.pendingQuestion?.id === pendingAnswer.id) questionRun.pendingQuestion = pendingAnswer;
       if (compact) {
         publishQueue(conversation, lane);
         if (!closing) checkpoint();
@@ -2420,6 +2434,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       const attachmentIds = entry.attachments?.map(file => file.id) ?? [];
       return flushCheckpoint().then(() => {
         scheduleUsageContinuations();
+        if (pendingAnswer) announce(true, conversation);
         return { update: publishQueue(conversation, lane), attachmentIds };
       }, rollback);
     }
@@ -2699,18 +2714,29 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     liveRuns.get(runId).controller.abort();
   }
 
-  function sendRemoteText({ id, text, followUpMode = 'queue', questionRunId, ...access }) {
+  function sendRemoteText({ id, text, followUpMode = 'queue', questionRunId, questionId, ...access }) {
     const conversation = remoteConversation(id, access.active, access.signal);
-    if (questionRunId && (conversation.runs.at(-1)?.id !== questionRunId || !waitingQuestion(conversation))) {
-      throw new Error('This question no longer needs an answer.');
-    }
     const message = requiredString(text, 'Message', 64_000);
     const running = activeLaneRun(conversation, conversation);
+    let question;
+    if (questionRunId || questionId) {
+      const run = conversation.runs.at(-1);
+      question = run && run.id === questionRunId && (liveRuns.get(run.id)?.question ?? waitingQuestion(conversation));
+      if (!question || (questionId !== undefined && question.id !== questionId)) throw new Error('This question no longer needs an answer.');
+      if (question.id && conversation.queuedMessages?.some(entry => entry.questionId === question.id)) throw new Error('That answer is already queued for delivery.');
+    }
     if (!running) return startRemoteTextTurn(conversation, message, access);
-    const steer = followUpMode === 'steer' && !conversation.queuePaused && canSteerRemoteRun(conversation, running, access);
-    const { followUpResult } = submitFollowUp(conversation, conversation, running, steer ? 'steer' : 'queue', message, { remoteAccess: access });
+    const steer = (question || followUpMode === 'steer') && !conversation.queuePaused && canSteerRemoteRun(conversation, running, access);
+    if (question) running.pendingQuestion = { ...question, answerPending: true };
+    let result;
+    try {
+      result = submitFollowUp(conversation, conversation, running, steer ? 'steer' : 'queue', message, { remoteAccess: access, questionId: question?.id });
+    } catch (error) {
+      if (question) running.pendingQuestion = question;
+      throw error;
+    }
     if (followUpMode === 'steer' && !steer) return remoteQueueResult(conversation);
-    return { followUpResult };
+    return { followUpResult: result.followUpResult };
   }
 
   function remoteQueueResult(conversation) {
@@ -2912,15 +2938,23 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return response;
   }
 
-  function requestQuestion(conversation, lane, run, live, { agentId, prompt, options, recommended, blocking = true }, signal) {
+  function requestQuestion(conversation, lane, run, live, { agentId, askedByAgentId, prompt, options, recommended, blocking = true }, signal) {
     if (closing || conversation.archived || isShared(conversation) || run.status !== 'running' ||
         agentId !== (lane === conversation ? 'lead' : lane.id)) throw new Error('This turn cannot ask the user a question.');
-    if (live.question) throw new Error('This turn already asked the user a question.');
-    const normalized = normalizeQuestion({ question: prompt, options, recommended });
-    if (!normalized?.options) throw new Error('Enter a question and two or three distinct answer choices.');
+    const normalized = normalizeQuestion({ question: prompt, options, recommended }, null);
+    if (!normalized || (options !== undefined && !normalized.options)) throw new Error('Enter a question. If supplying choices, include two or three distinct answers.');
     signal?.throwIfAborted();
     live.controller.signal.throwIfAborted();
-    const question = { ...normalized, id: randomUUID(), agentId };
+    const question = { ...normalized, id: randomUUID(), agentId, ...(askedByAgentId && { askedByAgentId }) };
+    if (live.question) {
+      const existing = [live.question, ...(run.queuedQuestions ?? [])].find(item => item.prompt === normalized.prompt &&
+        item.askedByAgentId === askedByAgentId);
+      if (existing) return existing;
+      if (!askedByAgentId && !live.question.askedByAgentId) throw new Error('This turn already asked the user a question.');
+      (run.queuedQuestions ??= []).push(question);
+      try { commit(); } catch (error) { run.queuedQuestions.pop(); throw error; }
+      return question;
+    }
     run.pendingQuestion = question;
     run.events.push({ type: 'user_question', agentId, question, at: new Date().toISOString() });
     try { commit(); }
@@ -2942,7 +2976,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function waitingQuestion(lane) {
     const run = lane.runs.at(-1);
     if (run?.status !== 'waiting_for_input') return;
-    return lane.messages.findLast(message => message.role === 'assistant' && message.runId === run.id)?.question;
+    const message = lane.messages.findLast(message => message.role === 'assistant' && message.runId === run.id);
+    return message?.question ?? (message?.requiresInput && questionFromReply(message.text, true));
   }
 
   function answerQuestion({ id, agentId, runId, questionId, text } = {}) {
@@ -3113,6 +3148,15 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const hadScheduledContinue = supersededLimit?.autoContinue === true;
     if (hadScheduledContinue) supersededLimit.autoContinue = false;
     const inReplyToQuestion = waitingQuestion(lane)?.prompt;
+    const previousRun = lane.runs.at(-1);
+    const remainingQuestions = inReplyToQuestion && previousRun.queuedQuestions;
+    if (remainingQuestions?.length) {
+      const [next, ...remaining] = remainingQuestions;
+      run.pendingQuestion = next;
+      if (remaining.length) run.queuedQuestions = remaining;
+      run.events.push({ type: 'user_question', agentId: next.agentId, question: next, at: now });
+      delete previousRun.queuedQuestions;
+    }
     conversation.updatedAt = now;
     const userMessageId = details.userMessageId ?? randomUUID();
     const message = { id: userMessageId, role: 'user', text: details.text, createdAt: now, runId: run.id,
@@ -3124,7 +3168,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const startedTitle = conversation.title;
     lane.runs.push(run);
     const controller = new AbortController();
-    const live = { controller, accessPolicy,
+    const live = { controller, accessPolicy, ...(run.pendingQuestion && { question: run.pendingQuestion }),
       collaboration: details.collaboration, remotePhone: details.remotePhone, steer: new Map(), steerPumps: new Map() };
     liveRuns.set(run.id, live);
     function rollback(error) {
@@ -3134,6 +3178,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (conversation.title === startedTitle) conversation.title = previousTitle;
       if (conversation.updatedAt === now) conversation.updatedAt = previousUpdate;
       if (hadScheduledContinue) supersededLimit.autoContinue = true;
+      if (remainingQuestions?.length) previousRun.queuedQuestions = remainingQuestions;
       throw error;
     }
     if (details.saveAsync && store.saveCheckpoint) {
@@ -3590,7 +3635,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           if (question) delete question.answerPending;
           const answered = run.events.some(item => item.type === 'user_steered' && item.questionId === question?.id);
           const agentId = lane === conversation ? 'lead' : lane.id;
-          const waiting = !answered && run === lane.runs.at(-1) && question?.agentId === agentId && question.options?.length;
+          const waiting = !answered && run === lane.runs.at(-1) && question?.agentId === agentId && question.prompt;
           const reason = waiting ? 'The turn ended with a question.' : 'Convoke closed before this run finished.';
           delete run.pendingQuestion;
           run.finishedAt = waiting && event?.at || new Date().toISOString();

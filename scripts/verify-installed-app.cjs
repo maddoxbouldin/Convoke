@@ -27,6 +27,16 @@ function checkWorkspace(webSocketUrl) {
             const composer = document.getElementById('prompt');
             const retry = document.getElementById('startup-retry');
             if (retry && !retry.hidden) return 'failed';
+            if (app && !app.inert && !document.documentElement.hasAttribute('data-startup')) {
+              const visible = id => document.getElementById(id)?.getClientRects().length > 0;
+              const isMac = ${process.platform === 'darwin'};
+              if (window.convoke?.platform !== '${process.platform}' ||
+                  typeof window.convoke.onOpenQuestion !== 'function' ||
+                  typeof window.convoke.importDroppedSkills !== 'function' ||
+                  !document.querySelector('.notification-question-count') ||
+                  (isMac && (!visible('show-sidebar') || visible('application-menu') || visible('window-controls'))) ||
+                  (!isMac && !visible('application-menu'))) return 'failed';
+            }
             return app && !app.inert && !document.documentElement.hasAttribute('data-startup') &&
               composer && !composer.disabled && composer.getClientRects().length ? 'ready' : 'loading';
           })()`,

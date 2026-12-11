@@ -92,11 +92,6 @@ window.convokeAgentTabs = (() => {
 
   function busyAgent(tab) { return Boolean(runningAgent(tab)); }
 
-  function needsAnswer(lane) {
-    const question = window.convokeAgentQuestion.pendingRun(lane)?.pendingQuestion;
-    return Boolean(question && !question.answerPending);
-  }
-
   function collectCodexWorkers(conversation) {
     const workers = new Map();
     const add = (worker, live = false) => {
@@ -120,7 +115,9 @@ window.convokeAgentTabs = (() => {
 
   function buildTabs(conversation) {
     const mainRun = activeRun(conversation) ?? conversation?.runs?.at(-1);
-    const mainStatus = needsAnswer(conversation) ? 'waiting_for_input' : mainRun?.status;
+    const unanswered = window.convokeAgentQuestion.unanswered;
+    const mainQuestion = conversation?.archived ? null : window.convokeAgentQuestion.questionForLane(conversation);
+    const mainStatus = mainQuestion && !mainQuestion.question.answerPending ? 'waiting_for_input' : mainRun?.status;
     const entries = new Map([[mainId, { id: mainId, label: 'Main', status: mainStatus }]]);
     const update = (id, data) => {
       if (!id || id === mainId || id === 'lead') return;
@@ -151,9 +148,18 @@ window.convokeAgentTabs = (() => {
       const report = tab?.reports?.at(-1);
       const lastDirect = lane.runs?.at(-1);
       const mainIsNewer = report && (!lastDirect || report.run.createdAt > lastDirect.createdAt);
-      const currentStatus = needsAnswer(lane) ? 'waiting_for_input'
+      const question = !conversation?.archived && unanswered(lane);
+      const currentStatus = question ? 'waiting_for_input'
         : running?.status ?? (working.has(tab?.status) || mainIsNewer ? tab.status : status ?? tab?.status);
-      update(id, { ...lane, lane, status: currentStatus });
+      update(id, { ...lane, lane, status: currentStatus, questionKey: question ? question.question.id ?? question.runId : undefined });
+    }
+    const askingWorker = mainQuestion?.question.askedByAgentId;
+    if (askingWorker && !window.convokeAgentQuestion.questionForLane(entries.get(askingWorker)?.lane)) {
+      const tab = entries.get(askingWorker);
+      update(askingWorker, {
+        label: tab?.label || 'Sub-agent', questionLane: conversation,
+        ...(!mainQuestion.question.answerPending && { status: 'waiting_for_input', questionKey: mainQuestion.question.id ?? mainQuestion.runId }),
+      });
     }
     for (const [id, tab] of layout.recoveredWorkers) entries.set(id, tab);
     for (const worker of collectCodexWorkers(conversation).values()) {
@@ -1410,9 +1416,9 @@ window.convokeAgentTabs = (() => {
     const answerQuestion = context.onAnswerQuestion;
     record.renderQuestion({
       id: chatKey,
-      lane,
+      lane: tab.questionLane ?? lane,
       archived: context.conversation?.archived,
-      onAnswer: answerQuestion && (payload => answerQuestion(tab.id, payload)),
+      onAnswer: answerQuestion && (payload => answerQuestion(tab.questionLane ? undefined : tab.id, payload)),
       onError: error => {
         if (agentPanes.get(tab.id) === record) showPaneError(record, error);
       },
@@ -1657,6 +1663,7 @@ window.convokeAgentTabs = (() => {
       stopTabSettling();
       if (!conversations.has(chatKey)) conversations.set(chatKey, {
         ids: [mainId, null, null], selected: mainId, order: [], closed: new Set(), tools: new Set(), recoveredWorkers: new Map(),
+        questions: new Map(),
       });
       layout = conversations.get(chatKey);
     }
@@ -1669,6 +1676,13 @@ window.convokeAgentTabs = (() => {
 
   function rebuildTabs() {
     tabs = buildTabs(context.conversation);
+    const questions = new Map();
+    for (const [id, { questionKey }] of tabs) {
+      if (!questionKey) continue;
+      questions.set(id, questionKey);
+      if (layout.questions.get(id) !== questionKey) showTab(id);
+    }
+    layout.questions = questions;
     for (const id of layout.closed) if (!tabs.has(id)) layout.closed.delete(id);
     layout.order = [...new Set([...layout.order, ...tabs.keys()])].filter(id => tabs.has(id) && !layout.closed.has(id));
     syncLayout();
