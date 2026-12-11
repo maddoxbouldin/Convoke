@@ -62,6 +62,11 @@ def archive_info(name, mode=0o644):
 def package(arch, checksums):
     filename = f"electron-v{VERSION}-darwin-{arch}.zip"
     runtime = download(BASE + filename, CACHE / (arch + ".zip"), "sha256", bytes.fromhex(checksums[filename]))
+    platform = f"darwin-{arch}"
+    helpers = {
+        f"App/node_modules/node-pty/prebuilds/{platform}/spawn-helper",
+        f"App/node_modules/@microsoft/copilot-sdk-{platform}/prebuilds/{platform}/copilot-runtime",
+    }
     deps = [(location, pkg) for location, pkg in LOCK.items() if location and not pkg.get("dev")
             and "darwin" in pkg.get("os", ["darwin"]) and arch in pkg.get("cpu", [arch])]
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -86,9 +91,9 @@ def package(arch, checksums):
                         parts = PurePosixPath(entry.name).parts
                         if len(parts) < 2 or '..' in parts or not entry.isfile():
                             raise ValueError(f"Unexpected dependency entry {entry.name} in {location}")
-                        name = "/".join(parts[1:])
-                        with source.extractfile(entry) as data, archive.open(archive_info(
-                            f"App/{location}/{name}", entry.mode & 0o777), "w") as dest:
+                        name = f"App/{location}/" + "/".join(parts[1:])
+                        mode = 0o755 if name in helpers else entry.mode & 0o777
+                        with source.extractfile(entry) as data, archive.open(archive_info(name, mode), "w") as dest:
                             shutil.copyfileobj(data, dest)
             files = [ROOT / "package.json", *sorted((ROOT / "src").rglob("*")), *sorted((ROOT / "assets").rglob("*"))]
             for file in files:
@@ -100,6 +105,8 @@ def package(arch, checksums):
             assert result.testzip() is None
             names = result.namelist()
             assert len(set(names)) == len(names)
+            for name in helpers:
+                assert (result.getinfo("Convoke/" + name).external_attr >> 16) & 0o111
             assert f"Convoke/App/node_modules/@microsoft/copilot-sdk-darwin-{arch}/package.json" in names
             assert f"Convoke/App/node_modules/@koromix/koffi-darwin-{arch}/package.json" in names
             assert stat.S_ISLNK(result.getinfo("Convoke/Runtime/Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/Current").external_attr >> 16)

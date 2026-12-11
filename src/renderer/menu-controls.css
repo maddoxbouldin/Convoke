@@ -88,6 +88,16 @@ dialog, .popover, .cva-series-tooltip, .cva-day-tooltip { box-shadow: none; }
 .model-selection-reason { flex: none; white-space: pre; }
 .tool-button .model-selection-reason { white-space: pre; }
 #composer-model .model-ultra, #agent-model-label .model-ultra { color: light-dark(#7948ad, #cfa3fa); }
+.cvp-mode.model-persistent, .model-selection-reason .model-persistent {
+  color: light-dark(#006c63, #71e2cc);
+}
+.model-persistent::before {
+  content: '∞' / '';
+  display: inline-block;
+  margin-inline-end: .24em;
+  font: 600 1.35em/0.8 var(--ui);
+  vertical-align: -.06em;
+}
 .add-attachment { flex: 0 0 32px; width: 32px; height: 32px; }
 .add-attachment:hover { background: var(--hover); }
 

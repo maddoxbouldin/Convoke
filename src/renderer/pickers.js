@@ -107,6 +107,12 @@
     return fallback && reasoningModes(model).some(mode => mode.id === fallback) ? fallback : '';
   }
 
+  function reasoningModeClass(provider, id, label) {
+    if (provider !== 'codex') return '';
+    const mode = (id && id !== 'default' ? id : label).toLowerCase();
+    return mode === 'ultra' || mode === 'persistent' ? 'model-' + mode : '';
+  }
+
   function featuredModels(providerId, options) {
     let featured = options.filter(model => model.featured === true);
     if (!featured.length && providerId === 'claude') {
@@ -219,7 +225,8 @@
       list.setAttribute('aria-label', label + ' reasoning');
       for (const mode of modes) {
         const choice = button('cvp-mode', mode.label);
-        if (providerId === 'codex' && mode.id.toLowerCase() === 'ultra') choice.classList.add('model-ultra');
+        const modeClass = reasoningModeClass(providerId, mode.id, mode.label);
+        if (modeClass) choice.classList.add(modeClass);
         choice.setAttribute('aria-pressed', String(selected && effectiveReasoningMode(options.selection, model) === mode.id));
         choice.addEventListener('click', () => pick(mode.id));
         list.append(choice);
@@ -434,5 +441,5 @@
     if (opening) scrollToSelection(host, local, options);
   }
 
-  window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, providerReady, modelOptions, displayModelLabel, providerIcon, providerGroups };
+  window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, reasoningModeClass, providerReady, modelOptions, displayModelLabel, providerIcon, providerGroups };
 })();

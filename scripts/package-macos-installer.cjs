@@ -8,6 +8,38 @@ const { version } = require('../package.json');
 const arch = process.arch;
 const platform = `darwin-${arch}`;
 
+// The ad hoc identity has no Apple Team ID. Each Electron process needs to
+// load the bundled framework while retaining the rest of hardened runtime.
+const libraryValidationException = 'com.apple.security.cs.disable-library-validation';
+
+function adHocSigningOptions(file) {
+  const options = { timestamp: 'none' };
+  const name = path.basename(file);
+  if (name !== 'Convoke.app' && !/^Convoke Helper(?: \([^)]+\))?\.app$/.test(name)) return options;
+
+  const entitlements = ['com.apple.security.cs.allow-jit', libraryValidationException];
+  if (name === 'Convoke.app' || name === 'Convoke Helper.app') {
+    entitlements.push('com.apple.security.device.audio-input');
+  }
+  if (name === 'Convoke Helper (Plugin).app') {
+    entitlements.push('com.apple.security.cs.allow-unsigned-executable-memory');
+  }
+  return { ...options, hardenedRuntime: true, entitlements };
+}
+
+function verifyAdHocSigning(app) {
+  const frameworks = path.join(app, 'Contents', 'Frameworks');
+  const helpers = fs.readdirSync(frameworks).filter(name => name.endsWith('.app'));
+  if (!helpers.includes('Convoke Helper.app')) throw new Error('Missing Convoke Helper.app');
+  for (const bundle of [app, ...helpers.map(name => path.join(frameworks, name))]) {
+    const plist = execFileSync('codesign', ['--display', '--entitlements', ':-', bundle]);
+    const entitlements = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'], { input: plist, encoding: 'utf8' }));
+    if (entitlements[libraryValidationException] !== true || entitlements['com.apple.security.cs.allow-jit'] !== true) {
+      throw new Error(`Missing Electron launch entitlements in ${bundle}`);
+    }
+  }
+}
+
 function makeIcon(directory) {
   const iconset = path.join(directory, 'Convoke.iconset');
   const icon = path.join(directory, 'Convoke.icns');
@@ -79,12 +111,13 @@ async function packageMac() {
         identityValidation: false,
         preAutoEntitlements: false,
         continueOnError: false,
-        optionsForFile: () => ({ timestamp: 'none' }),
+        optionsForFile: adHocSigningOptions,
         ignore: [file => file.includes('/Contents/Resources/app/') &&
           !/(?:\.(?:node|dylib)|\/(?:spawn-helper|copilot-runtime))$/.test(file)],
       },
     });
 
+    verifyAdHocSigning(path.join(bundle, 'Convoke.app'));
     const volume = path.join(temp, 'volume');
     fs.mkdirSync(volume);
     fs.renameSync(path.join(bundle, 'Convoke.app'), path.join(volume, 'Convoke.app'));

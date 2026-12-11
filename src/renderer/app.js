@@ -771,9 +771,10 @@ function renderSelectionLabel(target, selection, fallback) {
   const name = selection ? modelLabel(selection) : fallback;
   const reasoning = reasoningLabel(selection);
   if (!reasoning) { target.textContent = name; return; }
-  const ultra = selection.provider === 'codex' && (selection.reasoningMode === 'ultra' || reasoning.toLowerCase() === 'ultra');
-  target.replaceChildren(element('span', 'model-selection-name', name),
-    element('span', ultra ? 'model-selection-reason model-ultra' : 'model-selection-reason', ' · ' + reasoning));
+  const modeClass = window.convokePickers.reasoningModeClass(selection.provider, selection.reasoningMode, reasoning);
+  const reason = element('span', 'model-selection-reason', ' · ');
+  reason.append(element('span', modeClass, reasoning));
+  target.replaceChildren(element('span', 'model-selection-name', name), reason);
 }
 
 function createSpeedMenu(host) {
