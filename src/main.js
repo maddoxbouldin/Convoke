@@ -18,6 +18,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createComposerDrafts } = require('./composer-drafts');
 const { createQuestionNotifications } = require('./question-notifications');
+const { checkForRelease, releasePage } = require('./release-update');
 const { createWorkspace } = require('./workspace');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
@@ -327,6 +328,10 @@ function registerIpc() {
   ];
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
   actions.selectConversation = payload => workspace.selectConversation(payload, { compact: true });
+  actions.answerQuestion = async payload => {
+    const { followUpResult } = await workspace.answerQuestion(payload, { saveAsync: true });
+    return { followUpResult };
+  };
   actions.editMessage = payload => workspace.editMessage(payload, { saveAsync: true });
   actions.resolveActionApproval = payload => workspace.resolveActionApproval(payload, { returnState: false });
   for (const [suffix, method] of Object.entries({ State: 'state', Addresses: 'addresses', Host: 'host', Join: 'join',
@@ -530,9 +535,9 @@ function registerIpc() {
     catch (error) { console.error('Could not remove unused attachments:', error); }
   }
   actions.removeQueuedMessage = async payload => {
-    const { update, attachmentIds } = await workspace.removeQueuedMessage(payload, { compact: true });
+    const { attachmentIds } = await workspace.removeQueuedMessage(payload, { compact: true });
     if (attachmentIds.length) void removeUnusedAttachments(attachmentIds).catch(error => console.error('Could not check queued attachments:', error));
-    return update;
+    // The state subscription already delivered the queue delta.
   };
   actions.deleteConversation = async payload => {
     const deleting = workspace.getState().conversations.find(chat => chat.id === payload?.id);
@@ -637,6 +642,8 @@ function registerIpc() {
     }
     await shell.openExternal(link.href);
   };
+  actions.checkForRelease = () => checkForRelease(app.getVersion(), (url, options) => net.fetch(url, options));
+  actions.openReleasePage = ({ tag } = {}) => shell.openExternal(releasePage(tag));
   async function protectConversationFiles(filename) {
     if (!/^sessions\.json(?:\.(?:pending|checkpoint))?$/i.test(path.basename(filename))) return;
     const directory = await fs.promises.realpath(path.dirname(filename));
@@ -790,7 +797,8 @@ function registerIpc() {
     const archive = await readUsageArchive(answer.filePaths[0]);
     return { imported: true, ...workspace.importUsage(archive) };
   };
-  const startupActions = new Set(['getPreferences', 'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow']);
+  const startupActions = new Set(['getPreferences', 'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow',
+    'checkForRelease', 'openReleasePage']);
   for (const [method, action] of Object.entries(actions)) {
     ipcMain.handle('convoke:' + method, (event, payload) => {
       if (event.sender !== window?.webContents || event.senderFrame !== event.sender.mainFrame) {

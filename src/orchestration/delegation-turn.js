@@ -1,7 +1,7 @@
 'use strict';
 
 const agent = '(?:sub[- ]?agents?|agents?|workers?|the team|your team)';
-const qualifiers = '(?:(?:a|an|the|my|your|our|another|one|two|three|four|some|several|any|each|both|same|earlier|previous|configured|separate|independent|different|additional|few|\\d+)\\s+)*';
+const qualifiers = '(?:(?:a|an|the|my|your|our|another|one|two|three|four|five|six|seven|eight|nine|ten|some|several|any|each|both|fresh|new|extra|more|same|earlier|previous|configured|separate|independent|different|additional|few|\\d+)\\s+)*';
 const delegate = new RegExp('^(?:(?:spawn|start|launch|create|use|ask|have|consult|dispatch|bring in|involve|call in|reuse|resume|re-?run)\\s+' +
   qualifiers + agent + '\\b|delegate\\s+(?:this|it|the (?:task|work|request)|(?:a |one )?part|some of|to)\\b|' +
   '(?:split|divide|parallelize)\\b[^.!?]*?\\b(?:among|between|across|with)\\s+' + qualifiers + agent + '\\b)', 'i');
@@ -34,4 +34,19 @@ function requestsDelegation(text, priorWorkers) {
   });
 }
 
-module.exports = { requestsDelegation, requestsSolo };
+function requestsExtraWorker(text) {
+  return instructions(text).some(part => delegate.test(part) &&
+    /\b(?:another|additional|extra|new|fresh|more)\s+(?:sub[- ]?agents?|agents?|workers?)\b/i.test(part));
+}
+
+function requestedWorkerCount(text) {
+  const words = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+  for (const part of instructions(text)) {
+    if (!delegate.test(part)) continue;
+    const count = /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:new|additional|more|extra|fresh)\s+)?(?:sub[- ]?agents?|agents?|workers?)\b/i.exec(part)?.[1];
+    if (count) return Number(count) || words.indexOf(count.toLowerCase()) + 1;
+  }
+  return 0;
+}
+
+module.exports = { requestsDelegation, requestsSolo, requestsExtraWorker, requestedWorkerCount };

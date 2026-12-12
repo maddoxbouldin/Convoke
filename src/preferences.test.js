@@ -319,10 +319,23 @@ test('System permits a single override in the readable mode and legacy colors ca
   assert.throws(() => update({ foregroundColor: '#101010' }), /4\.5:1 contrast/);
 });
 
+test('provider layout defaults to compact and survives appearance edits and restarts', t => {
+  const dataDir = sandbox(t);
+  const preferences = createPreferences({ dataDir });
+  const update = values => preferences.update({ section: 'appearance', values }).appearance;
+  assert.equal(preferences.get().appearance.providerLayout, 'compact');
+  assert.equal(update({ providerLayout: 'expanded' }).providerLayout, 'expanded');
+  assert.equal(update({ theme: 'light' }).providerLayout, 'expanded');
+  assert.throws(() => update({ providerLayout: 'invalid' }), /provider layout/);
+  assert.equal(createPreferences({ dataDir }).get().appearance.providerLayout, 'expanded');
+  update({ providerLayout: 'compact' });
+  assert.equal(createPreferences({ dataDir }).get().appearance.providerLayout, 'compact');
+});
+
 test('appearance defaults to Dark with Drift and preserves saved choices', t => {
   const dataDir = sandbox(t);
   const stored = { backgroundColor: '#102030', foregroundColor: '#efffff', fontFamily: 'Cascadia Code' };
-  const migrated = { ...stored, theme: 'dark', themePreset: 'default', backgroundAnimation: 'drift', backgroundAnimationOpacity: 50 };
+  const migrated = { ...stored, providerLayout: 'compact', theme: 'dark', themePreset: 'default', backgroundAnimation: 'drift', backgroundAnimationOpacity: 50 };
   fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ appearance: stored }));
   const preferences = createPreferences({ dataDir });
   const update = values => preferences.update({ section: 'appearance', values }).appearance;
@@ -385,7 +398,7 @@ test('saved Ripples preferences fall back to Drift and preserve the rest of Appe
   }));
   const preferences = createPreferences({ dataDir, reportError: error => assert.fail(error.message) });
   assert.deepEqual(preferences.get().appearance, {
-    ...appearance, backgroundAnimation: 'drift', backgroundAnimationOpacity: 50,
+    ...appearance, providerLayout: 'compact', backgroundAnimation: 'drift', backgroundAnimationOpacity: 50,
     backgroundColor: '', foregroundColor: '', vantaBackgroundColor: '',
   });
   assert.throws(() => preferences.update({ section: 'appearance', values: { backgroundAnimation: 'ripples' } }), /background animation/);

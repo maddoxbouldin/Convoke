@@ -1,0 +1,79 @@
+.release-update {
+  width: min(434px, calc(100% - 32px));
+  border-radius: 16px;
+  -webkit-app-region: no-drag;
+}
+
+.release-update-content {
+  padding: clamp(18px, 5vw, 26px);
+}
+
+.release-update-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 20px;
+  font-size: 16px;
+  font-weight: 680;
+  letter-spacing: -.025em;
+}
+
+.release-update-brand svg {
+  width: 42px;
+  height: 42px;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
+  border-radius: 11px;
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.release-update h2 {
+  font-size: clamp(20px, 4vw, 24px);
+  font-weight: 680;
+  letter-spacing: -.035em;
+}
+
+#release-update-description {
+  margin-top: 6px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.release-update-choice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  margin-top: 16px;
+  min-height: 30px;
+  cursor: pointer;
+}
+
+.release-update-choice input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--ink);
+}
+
+.release-update-status {
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.release-update-status:not(:empty) {
+  margin-top: 9px;
+}
+
+.release-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.release-update-actions [aria-disabled="true"] {
+  cursor: default;
+  opacity: .65;
+}

@@ -9,7 +9,17 @@ const dragType = 'application/x-convoke-conversation';
 const app = byId('app');
 const prompt = byId('prompt');
 const showError = window.convokeComposerError(byId('error-banner'), prompt);
-const renderLeadQuestion = window.convokeAgentQuestion.create(byId('lead-question'));
+const leadAnswerComposer = window.convokeAgentQuestion.createComposer({
+  input: prompt,
+  canOpen: () => started && !leadQueueEdit && !sending && !transcribingToSend && !dictation?.busy && !prompt.readOnly,
+  onChange() {
+    leadHistory?.reset();
+    leadSlash?.dismiss();
+    closeMenu();
+    adjustPrompt();
+  },
+});
+const renderLeadQuestion = window.convokeAgentQuestion.create(byId('lead-question'), leadAnswerComposer);
 const transcript = byId('conversation-scroll');
 const projectMenu = byId('project-menu');
 const modelMenu = byId('model-menu');
@@ -53,6 +63,7 @@ let showSidebarAgents = false;
 let leadFollowUpReason;
 let leadQueueEdit;
 const optimisticLeadSteers = new Map();
+const optimisticLeadAnswers = new Map();
 let optimisticLeadMessage;
 const codexHistoryReads = new Map();
 
@@ -369,7 +380,10 @@ function acceptState(snapshot, sequence = null, deferRender = false) {
     providerUsage: state.providerUsage, providerStateRevision: state.providerStateRevision,
     providerDiscoveryPending: state.providerDiscoveryPending,
   };
-  if (snapshot.activeConversationId !== previous && leadQueueEdit) report(cancelLeadQueueEdit(false));
+  if (snapshot.activeConversationId !== previous) {
+    leadAnswerComposer.close();
+    if (leadQueueEdit) report(cancelLeadQueueEdit(false));
+  }
   state = { ...snapshot, ...fields };
   if (activeDictation) {
     const [ownerId] = JSON.parse(activeDictation.key);
@@ -456,6 +470,16 @@ function acceptConversationUpdates(update) {
     return;
   }
   updateSequence++;
+  // Removing a regular lead queue row doesn't affect the transcript or sidebar.
+  // Avoid walking every historical message and rebuilding navigation on click.
+  if (update.queues?.length && !update.streamUpdates?.length && !update.conversations.length && !reads.size &&
+      update.activeConversationId === state.activeConversationId &&
+      update.queues.every(item => item.removedId && item.agentId === null && !item.answeringRunId)) {
+    state = { ...state, conversations, revision: update.revision, pendingApprovals: update.pendingApprovals,
+      hasActiveAccessTurns: update.hasActiveAccessTurns };
+    if (update.queues.some(item => item.id === state.activeConversationId)) refreshLeadQueue();
+    return;
+  }
   const deferRender = Boolean((update.streamUpdates?.length || update.queues?.length) && !update.conversations.length && !reads.size);
   acceptState({ ...state, conversations: added.concat(conversations), revision: update.revision,
     activeConversationId: Object.hasOwn(update, 'activeConversationId') ? update.activeConversationId : state.activeConversationId,
@@ -486,13 +510,14 @@ function adjustPrompt() {
   const running = Boolean(activeRun());
   const awaitingReply = chat?.runs?.at(-1)?.status === 'waiting_for_input';
   const edit = leadQueueEdit;
+  const answering = leadAnswerComposer.active;
   prompt.readOnly = archived || historyPending || Boolean(edit?.pending);
-  leadAttachments?.enabled(!edit && !archived && !historyPending && !sending && started);
+  leadAttachments?.enabled(!answering && !edit && !archived && !historyPending && !sending && started);
   byId('composer').classList.toggle('composer-queue-editing', Boolean(edit));
   leadQueueEditBar.hidden = !edit || edit.pending === 'starting';
   leadQueueEditCancel.disabled = Boolean(edit?.pending);
   prompt.placeholder = archived ? 'Restore this chat to reply'
-    : edit ? 'Edit queued message…'
+    : answering ? 'Type your answer…' : edit ? 'Edit queued message…'
     : awaitingReply ? 'Reply to the question…'
     : running ? followUpBehavior === 'queue' ? 'Queue a follow-up…' : 'Steer the lead agent…' : 'Message the lead agent…';
   const sendBusy = transcribingToSend || sending || edit?.pending === 'saving';
@@ -500,6 +525,14 @@ function adjustPrompt() {
   const sendLabel = pendingLabel || (edit ? (sendBusy ? 'Saving queued message…' : 'Save queued message') : composerSendLabel(running));
   const attachments = edit ? edit.hasAttachments : leadAttachments?.ids().length;
   const hasDraft = Boolean(prompt.value.trim() || attachments || dictation?.busy);
+  if (answering) {
+    prompt.setAttribute('aria-label', 'Answer');
+    updateComposerAction(byId('send'), { stopTurn: false, label: 'Send answer', busy: false,
+      disabled: !started || archived || historyPending || !prompt.value.trim() });
+    byId('dictate').disabled = true;
+    return;
+  }
+  prompt.removeAttribute('aria-label');
   const stopTurn = running && !archived && !edit && !hasDraft && !sendBusy && !leadAttachments?.busy;
   updateComposerAction(byId('send'), { stopTurn, label: sendLabel, busy: sendBusy,
     disabled: !started || historyPending || (!stopTurn && (archived || !hasDraft || Boolean(edit?.pending) || leadAttachments?.busy ||
@@ -1609,8 +1642,30 @@ function paintLeadFollowUps(chat = currentConversation()) {
   refreshLeadQueue(steering);
   const optimistic = optimisticLeadMessage?.chatId === (chat?.id ?? null) &&
     !chat?.messages?.some(message => message.id === optimisticLeadMessage.message.id) ? optimisticLeadMessage.message : null;
-  app.classList.toggle('empty-chat', !hasPendingCodexHistory(chat) && !(chat?.messages?.length || optimistic));
-  renderTranscript(chat, steering, optimistic);
+  const answer = optimisticLeadAnswers.get(chat?.id);
+  const optimisticAnswer = answer && !chat?.messages?.some(message => message.id === answer.id) ? answer : null;
+  app.classList.toggle('empty-chat', !hasPendingCodexHistory(chat) && !(chat?.messages?.length || optimistic || optimisticAnswer));
+  renderTranscript(chat, steering, optimistic, optimisticAnswer);
+}
+
+async function submitLeadAnswer(id, payload) {
+  const chat = currentConversation();
+  if (chat?.id !== id || !id || chat.archived || hasPendingCodexHistory(chat)) return;
+  const run = chat.runs?.at(-1);
+  const entry = { id: crypto.randomUUID(), chatId: id, text: payload.text };
+  const steering = run?.id === payload.runId && run.status === 'running';
+  if (steering) optimisticLeadSteers.set(entry.id, entry);
+  else optimisticLeadAnswers.set(id, entry);
+  showError('');
+  paintLeadFollowUps(chat);
+  transcript.scrollTop = transcript.scrollHeight;
+  try {
+    return await api.answerQuestion({ id, ...payload, clientMessageId: entry.id });
+  } finally {
+    if (steering) optimisticLeadSteers.delete(entry.id);
+    else if (optimisticLeadAnswers.get(id) === entry) optimisticLeadAnswers.delete(id);
+    if (state.activeConversationId === id) paintLeadFollowUps();
+  }
 }
 
 function restoreLeadDraft(edit, focus) {
@@ -1629,7 +1684,7 @@ function restoreLeadDraft(edit, focus) {
 
 async function beginLeadQueueEdit(message) {
   const chat = currentConversation();
-  if (!chat || chat.archived || leadQueueEdit || sending || transcribingToSend || leadAttachments?.busy) return;
+  if (!chat || chat.archived || leadAnswerComposer.active || leadQueueEdit || sending || transcribingToSend || leadAttachments?.busy) return;
   leadHistory.reset();
   leadSlash.dismiss();
   const edit = leadQueueEdit = {
@@ -1717,6 +1772,7 @@ async function steerLeadQueueMessage(messageId) {
 }
 
 async function sendMessage(followUpMode = followUpBehavior) {
+  if (leadAnswerComposer.active) return leadAnswerComposer.submit();
   if (hasPendingCodexHistory(currentConversation())) return;
   if (leadQueueEdit) return saveLeadQueueEdit(leadQueueEdit);
   if (!started || currentConversation()?.archived || sending || transcribingToSend || leadAttachments?.busy || dictation?.state === 'requesting') return;
@@ -2011,13 +2067,13 @@ function renderTranscriptThrough({ messageId, runId }) {
   }
 }
 
-function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
+function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, optimisticAnswer) {
   const chatId = chat?.id ?? '';
   const historyError = codexHistoryReads.get(chatId)?.error;
   const catalog = state.providerRevision ?? state.providers;
   const pendingSteers = JSON.stringify([...pending]);
   const historyPending = hasPendingCodexHistory(chat);
-  const inputs = [chatId, chat?.messages, chat?.runs, chat?.archived, catalog, historyPending, historyError, optimistic, pendingSteers];
+  const inputs = [chatId, chat?.messages, chat?.runs, chat?.archived, catalog, historyPending, historyError, optimistic, optimisticAnswer, pendingSteers];
   if (transcriptInput && inputs.every((value, index) => value === transcriptInput[index])) return;
   transcriptInput = inputs;
   const previousHistory = transcriptHistory;
@@ -2051,7 +2107,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
   const sameChat = target.dataset.chatId === chatId && !hasHistoryStatus;
   if (!sameChat) historyPager.cancel();
   const messages = chat?.messages ?? [];
-  if (!messages.length && !optimistic) {
+  if (!messages.length && !optimistic && !optimisticAnswer) {
     historyPager.cancel();
     observeLiveTranscript(undefined);
     if (sameChat && target.classList.contains('empty')) return;
@@ -2174,9 +2230,10 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic) {
     const key = 'steering/' + entry.id;
     addRow(key, entry, () => window.convokeFollowUpQueue.steeringMessage(entry, [chatId, 'main', key].join('/')));
   }
-  if (optimistic) {
-    addRow('sending/' + optimistic.id, optimistic, () => window.convokeMessageActions.user({
-      message: optimistic, key: [chatId, 'main', optimistic.id].join('/'), deliveryStatus: 'Sending…',
+  for (const message of [optimisticAnswer, optimistic]) {
+    if (!message) continue;
+    addRow('sending/' + message.id, message, () => window.convokeMessageActions.user({
+      message, key: [chatId, 'main', message.id].join('/'), deliveryStatus: 'Sending…',
     }));
   }
   const tail = Math.max(0, definitions.length - transcriptPageSize);
@@ -2333,7 +2390,7 @@ function render() {
     archived: chat?.archived,
     describeAsker: id => chat.settings?.workers?.find(worker => worker.id === id)?.label ||
       chat.runs?.at(-1)?.agents?.find(agent => agent.id === id)?.label || 'sub-agent',
-    onAnswer: payload => mutate('answerQuestion', { id: chat.id, ...payload }),
+    onAnswer: payload => submitLeadAnswer(chat.id, payload),
     onError: error => {
       if (currentConversation()?.id === chat?.id) showError(errorMessage(error));
     },
@@ -2346,13 +2403,15 @@ function render() {
     onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft) => mutate('sendAgentMessage',
       { id: chat?.id, agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft }),
     onResumeQueue: agentId => mutate('resumeQueue', { id: chat?.id, agentId }),
-    onRemoveQueued: (agentId, messageId) => mutate('removeQueuedMessage', { id: chat?.id, agentId, messageId }),
+    onRemoveQueued: (agentId, messageId) => api.removeQueuedMessage({ id: chat?.id, agentId, messageId }),
     onRetryAgentMessage: (agentId, messageId) => mutate('retryAgentMessage', { id: chat?.id, agentId, messageId }),
     onBeginQueueEdit: (agentId, messageId) => mutate('beginQueuedMessageEdit', { id: chat?.id, agentId, messageId }),
     onCancelQueueEdit: (agentId, messageId) => mutate('cancelQueuedMessageEdit', { id: chat?.id, agentId, messageId }),
     onEditQueue: (agentId, messageId, text) => mutate('editQueuedMessage', { id: chat?.id, agentId, messageId, text }),
     onSteerQueue: (agentId, messageId) => mutate('steerQueuedMessage', { id: chat?.id, agentId, messageId }),
-    onAnswerQuestion: (agentId, payload) => mutate('answerQuestion', { id: chat?.id, agentId, ...payload }),
+    onAnswerQuestion: (agentId, payload) => agentId
+      ? api.answerQuestion({ id: chat.id, agentId, ...payload })
+      : submitLeadAnswer(chat.id, payload),
     onToggleUsageLimit: (agentId, runId, enabled) => mutate('setUsageLimitAutoContinue', { id: chat?.id, agentId, runId, enabled }),
     onContinueUsageLimit: (agentId, runId) => mutate('continueUsageLimitedTurn', { id: chat?.id, agentId, runId }),
     getFollowUpMode: () => followUpBehavior,
@@ -2363,6 +2422,7 @@ function render() {
     onSelectVersion: (agentId, messageId, version) => mutate('selectMessageVersion', { id: chat?.id, agentId, messageId, version }),
     onMainVisibility: visible => {
       if (visible) return;
+      leadAnswerComposer.close();
       if (leadQueueEdit) report(cancelLeadQueueEdit(false));
       leadSlash?.reset();
     },
@@ -2460,7 +2520,7 @@ for (const dialogButton of document.querySelectorAll('[data-close]')) {
 
 const leadQueue = window.convokeFollowUpQueue.create({
   onResume: () => mutate('resumeQueue', { id: currentConversation()?.id }),
-  onRemove: messageId => mutate('removeQueuedMessage', { id: currentConversation()?.id, messageId }),
+  onRemove: messageId => api.removeQueuedMessage({ id: currentConversation()?.id, messageId }),
   onRetry: messageId => mutate('retryAgentMessage', { id: currentConversation()?.id, messageId }),
   onEdit: beginLeadQueueEdit,
   onSteer: steerLeadQueueMessage,
@@ -2488,7 +2548,7 @@ byId('send').addEventListener('click', event => {
 
 leadSlash = window.convokeSlashCommands.attach({
   input: prompt, form: byId('composer'), commands: () => slashCommands(),
-  enabled: () => !leadQueueEdit,
+  enabled: () => !leadAnswerComposer.active && !leadQueueEdit,
   onOpen: () => { closeMenu(); closeChatContext(); },
   onError: error => showError(errorMessage(error)),
 });
@@ -2498,7 +2558,7 @@ function saveLeadDraft(conversationId, text) {
 }
 
 prompt.addEventListener('input', () => {
-  if (!leadQueueEdit) saveLeadDraft(state.activeConversationId ?? null, prompt.value);
+  if (!leadAnswerComposer.active && !leadQueueEdit) saveLeadDraft(state.activeConversationId ?? null, prompt.value);
   adjustPrompt();
 });
 leadAttachments = window.convokeAttachments.attach({
@@ -2507,6 +2567,7 @@ leadAttachments = window.convokeAttachments.attach({
   button: byId('add-attachment'), key: leadAttachmentKey,
   onChange: adjustPrompt, onError: error => showError(errorMessage(error)) });
 prompt.addEventListener('keydown', event => {
+  if (leadAnswerComposer.handleKey(event, key => matchesShortcut('send', key))) return;
   if (leadQueueEdit && event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     report(cancelLeadQueueEdit());
@@ -2520,7 +2581,7 @@ prompt.addEventListener('keydown', event => {
 });
 leadHistory = window.convokeComposerHistory.attach({
   input: prompt,
-  enabled: () => !leadQueueEdit,
+  enabled: () => !leadAnswerComposer.active && !leadQueueEdit,
   messages: () => (currentConversation()?.messages ?? [])
     .filter(message => message.role === 'user' && (!message.participant || ['host', 'remote-phone'].includes(message.participant.id)))
     .map(message => message.text),

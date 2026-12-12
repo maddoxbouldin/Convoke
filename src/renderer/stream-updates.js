@@ -92,11 +92,18 @@
   function applyQueues(conversations, updates) {
     if (!updates?.length) return conversations;
     const next = conversations.slice();
-    for (const { id, agentId, queuedMessages, queuePaused, emptyLane } of updates) {
+    for (const { id, agentId, queuedMessages, queuePaused, emptyLane, answeringRunId } of updates) {
       const index = next.findIndex(chat => chat.id === id);
       const chat = next[index];
       if (!chat) return null;
       const queue = { queuedMessages, queuePaused: queuePaused ?? undefined };
+      if (answeringRunId) {
+        const lane = agentId === null ? chat : chat.agentChats?.find(item => item.id === agentId);
+        const run = lane?.runs.at(-1);
+        if (run?.id !== answeringRunId || !run.pendingQuestion) return null;
+        queue.runs = lane.runs.slice();
+        queue.runs[queue.runs.length - 1] = { ...run, pendingQuestion: { ...run.pendingQuestion, answerPending: true } };
+      }
       if (agentId === null) next[index] = { ...chat, ...queue };
       else {
         const laneIndex = chat.agentChats?.findIndex(lane => lane.id === agentId) ?? -1;

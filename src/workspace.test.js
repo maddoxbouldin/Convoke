@@ -249,6 +249,9 @@ for (const fail of [false, true]) {
     try {
       const deleting = workspace.removeQueuedMessage({ id, messageId: held.id }, { compact: true });
       assert.deepEqual(chat.queuedMessages, []);
+      // The UI can dismiss the row and navigate before the slow disk returns.
+      assert.equal(updates.at(-1).queues[0].removedId, held.id);
+      assert.deepEqual(updates.at(-1).queues[0].queuedMessages, []);
       assert.equal(store.load().conversations[0].queuedMessages[0].id, held.id);
       if (fail) chat.queuedMessages.push({ id: 'added', text: 'A later message' });
       writing.release();
@@ -260,7 +263,7 @@ for (const fail of [false, true]) {
         const { update, attachmentIds } = await deleting;
         assert.deepEqual(attachmentIds, []);
         assert.deepEqual(update.conversations, []);
-        assert.deepEqual(update.queues, [{ id, agentId: null, queuedMessages: [], queuePaused: null }]);
+        assert.deepEqual(update.queues, [{ id, removedId: held.id, agentId: null, queuedMessages: [], queuePaused: null }]);
         assert.deepEqual(store.load().conversations[0].queuedMessages, []);
       }
       assert.deepEqual(updates.at(-1).queues[0].queuedMessages, chat.queuedMessages);
@@ -4419,6 +4422,50 @@ test('structured questions wait after completed work, accept one answer, and kee
   assert.match(calls[1].prompt, /I'll stop it myself/);
   assert.match(calls[2].prompt, /Review the notes afterwards/);
   await workspace.close();
+});
+
+test('desktop question answers use compact updates while the provider is still waiting', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const updates = [];
+  const asked = gate(), received = gate(), acknowledge = gate(), finish = gate();
+  const { workspace } = await open(dataDir, async input => {
+    input.registerNativeSteer(entry => { received.release(entry); return acknowledge.promise; });
+    await input.requestQuestion({ prompt: 'Which color?', options: ['Blue', 'Red'], blocking: false }, input.signal);
+    asked.release();
+    await finish.promise;
+    return { text: 'Done.' };
+  }, undefined, catalog, { store, publishConversationUpdates: update => updates.push(structuredClone(update)) });
+  const save = store.save;
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id, text: 'Pick a color.', lead, autoDelegate: false });
+    await asked.promise;
+    const chat = workspace.exportData({ id }).conversation;
+    const run = chat.runs.at(-1);
+    const before = structuredClone(chat);
+    store.save = () => assert.fail('Unexpected synchronous save');
+    const clientMessageId = 'a133bd4a-2c7e-4968-84f8-c01e67a1aadc';
+    const result = workspace.answerQuestion({ id, runId: run.id, questionId: run.pendingQuestion.id,
+      text: 'Purple', clientMessageId }, { saveAsync: true });
+    assert.deepEqual(result, { followUpResult: { mode: 'steering' } });
+    const update = updates.at(-1);
+    assert.deepEqual(update.conversations, []);
+    const [patched] = streamUpdates.applyQueues([before], update.queues);
+    assert.equal(patched.runs.at(-1).pendingQuestion.answerPending, true);
+    assert.equal(patched.queuedMessages[0].id, clientMessageId);
+    assert.equal((await received.promise).id, clientMessageId);
+    workspace.selectConversation({ id: null }, { compact: true });
+    assert.equal(workspace.getState().activeConversationId, null);
+    acknowledge.release(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(chat.messages.at(-1).id, clientMessageId);
+  } finally {
+    store.save = save;
+    acknowledge.release(true);
+    finish.release();
+    await workspace.close();
+  }
 });
 
 for (const finishBeforeAcknowledgment of [false, true]) {

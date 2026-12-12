@@ -12,7 +12,7 @@ const { createImportLibrary } = require('./plugin-import');
 const openAiDictationIds = openAiModels.map(model => model.id);
 
 const defaults = {
-  appearance: { theme: 'dark', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
+  appearance: { providerLayout: 'compact', theme: 'dark', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
     vantaEnabled: true, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
     vantaColor: '', vantaBackgroundColor: '' },
   personalization: { replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer', dictationModel: 'auto',
@@ -75,7 +75,8 @@ function normalize(section, values, current, normalizeMcpServers) {
       if (!Number.isInteger(backgroundAnimationOpacity) || backgroundAnimationOpacity < 0 || backgroundAnimationOpacity > 100) {
         throw new Error('Choose an animation opacity from 0% to 100%.');
       }
-      return { theme: option(theme, ['system', 'light', 'dark'], 'color mode'),
+      return { providerLayout: option(result.providerLayout, ['compact', 'expanded'], 'provider layout'),
+        theme: option(theme, ['system', 'light', 'dark'], 'color mode'),
         themePreset: option(themePreset, Object.keys(palette.presets), 'theme preset'), backgroundColor, foregroundColor, fontFamily,
         vantaEnabled, backgroundAnimation: option(backgroundAnimation, Object.keys(palette.animationStyles), 'background animation'),
         backgroundAnimationOpacity, vantaColor, vantaBackgroundColor };

@@ -953,6 +953,26 @@
     });
     visual.append(row('Color mode', 'System follows your device’s appearance.', picker),
       row('Theme preset', 'Custom colors take priority when they meet the contrast requirement.', presetControl));
+    const layout = element('div', 'settings-segmented');
+    layout.setAttribute('role', 'group');
+    layout.setAttribute('aria-label', 'Providers layout');
+    const layoutStatus = status();
+    function showLayout() {
+      const current = preferences.appearance?.providerLayout ?? 'compact';
+      for (const item of layout.children) item.setAttribute('aria-pressed', String(item.dataset.layout === current));
+    }
+    for (const label of ['Compact', 'Expanded']) {
+      const providerLayout = label.toLowerCase();
+      const choice = button(label, async () => {
+        await savePreferences('appearance', { providerLayout }, layoutStatus);
+        showLayout();
+      }, 'settings-segment');
+      choice.dataset.layout = providerLayout;
+      layout.append(choice);
+    }
+    showLayout();
+    const sidebar = group(host, 'Sidebar');
+    sidebar.append(row('Providers layout', 'Show connected providers in compact rows or expanded cards.', layout), layoutStatus);
     const refreshPalette = appearancePalette(host, getMode);
     const refreshVanta = appearanceVanta(host, getMode);
     refreshColors = () => {

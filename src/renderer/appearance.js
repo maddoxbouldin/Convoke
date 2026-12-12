@@ -19,6 +19,7 @@ window.convokeAppearance = (() => {
     const theme = preferences.theme ?? 'dark';
     const mode = theme === 'system' ? (system.matches ? 'dark' : 'light') : theme;
     root.dataset.theme = mode;
+    root.dataset.providerLayout = preferences.providerLayout ?? 'compact';
     const base = palette.presetFor(preferences, mode);
     const colors = palette.forMode(preferences, mode);
     const { backgroundColor, foregroundColor } = colors.readable ? colors : base;

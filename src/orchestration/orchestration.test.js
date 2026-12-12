@@ -56,7 +56,7 @@ test('an active lead can launch and track a Claude worker after a steer', { time
     assert.match(input.nativeSession.instructions, /launch_convoke_worker/);
     input.registerNativeSteer(({ text }) => { retryRequested.resolve(text); return true; });
     leadStarted.resolve();
-    assert.equal(await retryRequested.promise, 'Use Opus 5.5 for the visuals.');
+    assert.equal(await retryRequested.promise, 'Ask a worker to use Opus 5.5 for the visuals.');
     const assignment = { label: 'Visual review', provider: 'claude', instructions: 'Review the visual direction.' };
     await assert.rejects(input.launchWorker({ ...assignment, model: 'opus-5.5' }), /Sign in/);
     const report = await input.launchWorker({ ...assignment, model: 'claude-opus-5-5' });
@@ -72,7 +72,7 @@ test('an active lead can launch and track a Claude worker after a steer', { time
   });
   try {
     await leadStarted.promise;
-    assert.equal(await steers.get('lead')({ id: 'retry', text: 'Use Opus 5.5 for the visuals.' }), true);
+    assert.equal(await steers.get('lead')({ id: 'retry', text: 'Ask a worker to use Opus 5.5 for the visuals.' }), true);
     const id = await workerStarted.promise;
     const entries = snapshots().filter(agent => agent.id === id);
     assert.deepEqual(entries.map(agent => agent.status), ['queued', 'running', 'running']);
@@ -177,7 +177,7 @@ test('while a native lead awaits a worker tool, follow-ups go to the same turn w
     ], progress: 'Outline checked.' }]);
     return { text: 'Combined answer.' };
   });
-  const completed = run({ autoDelegate: true, nativeSession: { id: 'original-session', history: [] },
+  const completed = run({ autoDelegate: true, priorWorkers: [worker], nativeSession: { id: 'original-session', history: [] },
     registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
   try {
     await workerReady.promise;
@@ -200,6 +200,7 @@ test('a running lead can launch every requested worker through the tracked tool'
     instructions: `Review section ${index + 1}.` }));
   const { run, snapshots } = setup(async ({ sessionInfo, launchWorker, signal }) => {
     if (sessionInfo.phase === 'worker') return { text: 'Review finished.' };
+    if (sessionInfo.phase === 'planning') return { text: JSON.stringify({ agents: [] }) };
     const workerTool = withWorkerLaunchTool(undefined, launchWorker, signal);
     const reports = await Promise.all(assignments.map(async assignment =>
       JSON.parse(await workerTool.execute(workerLaunchToolName, assignment))));
@@ -208,7 +209,7 @@ test('a running lead can launch every requested worker through the tracked tool'
     assert.equal(new Set(reports.map(report => report.id)).size, assignments.length);
     return { text: 'All workers finished.' };
   });
-  assert.equal((await run({ autoDelegate: true })).text, 'All workers finished.');
+  assert.equal((await run({ autoDelegate: true, text: 'Ask 14 workers to review the draft.' })).text, 'All workers finished.');
   const completed = snapshots().filter(agent => agent.role === 'worker' && agent.status === 'completed');
   assert.deepEqual(completed.map(agent => agent.label), assignments.map(assignment => assignment.label));
 });
@@ -221,13 +222,14 @@ test('stopping a worker tool call cancels its tracked agent without stopping the
       started.resolve();
       return new Promise((resolve, reject) => input.signal.addEventListener('abort', () => reject(input.signal.reason), { once: true }));
     }
+    if (input.sessionInfo.phase === 'planning') return { text: JSON.stringify({ agents: [] }) };
     const pending = input.launchWorker({ label: 'Helper', provider: 'two', model: 'small', instructions: 'Check the title.' }, cancel.signal);
     await started.promise;
     cancel.abort();
     await assert.rejects(pending, { name: 'AbortError' });
     return { text: 'The worker was stopped.' };
   });
-  assert.equal((await run({autoDelegate:true})).text, 'The worker was stopped.');
+  assert.equal((await run({ autoDelegate: true, text: 'Ask one worker to check the title.' })).text, 'The worker was stopped.');
   assert.equal(snapshots().findLast(agent => agent.role === 'worker').status, 'cancelled');
   assert.equal(snapshots().findLast(agent => agent.role === 'lead').status, 'completed');
 });
@@ -766,6 +768,57 @@ test('a plan can customize and add workers, preserve manual work, overlap execut
   assert.deepEqual(result.usage, {
     inputTokens: 20, totalTokens: 59, cacheCreationInputTokens: 5, reportedCostUsd: 0.75, reasoningTokens: 1,
   });
+});
+
+test('a normal desktop turn cannot create an unsolicited worker chat', async () => {
+  const { run, snapshots } = setup(async input => {
+    await assert.rejects(input.launchWorker({ ...other, label: 'Helper', instructions: 'Check.' }), /No compatible worker/);
+    return { text: 'Done.' };
+  });
+  await run({ autoDelegate: true });
+  assert.equal(snapshots().some(agent => agent.role === 'worker'), false);
+});
+
+test('idless plans reuse configured and historical chats, reserving named and explicit matches first', async () => {
+  const team = ['Editor', 'Proof', 'Design'].map(label => ({ ...worker, id: label.toLowerCase(), label }));
+  const agents = ['General', 'Editor', 'Layout', 'Unexpected'].map(label => ({ ...other, label, instructions: label }));
+  agents[2].id = 'design';
+  for (const source of ['workers', 'priorWorkers']) {
+    const { run, snapshots } = setup(({ sessionInfo }) => ({
+      text: sessionInfo.phase === 'planning' ? JSON.stringify({ agents }) : 'Done.',
+    }));
+    await run({ [source]: team, text: 'Ask three agents to check the draft.', autoDelegate: true });
+    const done = snapshots().filter(item => item.role === 'worker' && item.status === 'completed');
+    assert.deepEqual(done.map(item => item.id).sort(), ['design', 'editor', 'proof']);
+    assert.match(done.find(item => item.id === 'proof').instructions, /General/);
+  }
+});
+
+test('concurrent tool launches reuse distinct prior chats and cannot silently grow the team', async () => {
+  const priorWorkers = ['Editor', 'Proof', 'Design'].map(label => ({ ...worker, id: label.toLowerCase(), label }));
+  const { run } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Done.' };
+    const mcp = withWorkerLaunchTool({}, input.launchWorker, input.signal);
+    const launch = args => mcp.execute(workerLaunchToolName, { ...other, label: 'Review', instructions: 'Check.', ...args });
+    const reports = await Promise.all([launch({ id: 'design' }), launch({}), launch({})]);
+    assert.deepEqual(reports.map(report => JSON.parse(report).id).sort(), ['design', 'editor', 'proof']);
+    await assert.rejects(launch({}), /No compatible worker/);
+    await assert.rejects(launch({ id: 'editor' }), /already assigned/);
+    return { text: 'Done.' };
+  });
+  await run({ priorWorkers, autoDelegate: true });
+});
+
+test('asking for four agents with three available creates just one chat', async () => {
+  const team = ['Editor', 'Proof', 'Design'].map(label => ({ ...worker, id: label.toLowerCase(), label }));
+  const agents = Array.from({ length: 5 }, (_, i) => ({ ...other, label: 'Task ' + i, instructions: 'Review.' }));
+  const { run, snapshots } = setup(({ sessionInfo }) => ({
+    text: sessionInfo.phase === 'planning' ? JSON.stringify({ agents }) : 'Done.',
+  }));
+  await run({ priorWorkers: team, text: 'Ask four agents to review.', autoDelegate: true });
+  const done = snapshots().filter(item => item.role === 'worker' && item.status === 'completed');
+  assert.equal(done.length, 4);
+  assert.ok(team.every(worker => done.some(item => item.id === worker.id)));
 });
 
 test('planning keeps all requested new and previously dispatched workers', async () => {

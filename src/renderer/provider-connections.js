@@ -89,7 +89,12 @@
         const label = element('span', 'cvpc-option-text');
         label.append(element('strong', '', option.label), element('small', '', authLabel(option)));
         choice.append(icon(window.convokePickers.providerIcon({ kind: option.kind, local: authMode(option) === 'local' })), label);
-        if (connections(option).some(window.convokePickers.providerReady)) choice.append(icon('check'));
+        if (connections(option).some(window.convokePickers.providerReady)) {
+          const ready = icon('check');
+          ready.classList.add('cvpc-ready');
+          label.append(element('span', 'sr-only', 'Connected'));
+          choice.append(ready);
+        }
         choice.setAttribute('aria-pressed', String(selected?.kind === option.kind));
         choice.dataset.kind = option.kind;
         choice.disabled = busy;
@@ -246,28 +251,28 @@
 
   function drawDetails() {
     details.replaceChildren();
+    details.parentElement.scrollTop = 0;
     setStatus('');
     if (!selected) {
       details.append(element('p', 'cvpc-note', loading ? 'Loading providers…' : 'Choose a provider to see its connection options.'));
       return;
     }
     const option = selected;
+    const mode = authMode(option);
     const form = element('form', 'cvpc-form');
-    const title = element('h3', 'cvpc-provider-name');
-    title.append(icon(window.convokePickers.providerIcon({ kind: option.kind })), document.createTextNode(option.label));
-    form.append(title, element('p', 'cvpc-auth-label', authLabel(option)));
+    const header = element('div', 'cvpc-provider-header');
+    const mark = element('span', 'cvpc-provider-icon');
+    mark.append(icon(window.convokePickers.providerIcon({ kind: option.kind, local: mode === 'local' })));
+    const title = element('div');
+    title.append(element('h3', '', option.label), element('p', 'cvpc-auth-label', authLabel(option)));
+    header.append(mark, title);
+    form.append(header);
     if (option.description) form.append(element('p', 'cvpc-note', option.description));
     form.append(connectionRows(option));
     if (option.available === false || option.supported === false) {
-      form.append(element('p', 'cvpc-note', option.message || 'This connection method is unavailable.'));
+      const message = option.message || 'This connection method is unavailable.';
+      if (message !== option.description) form.append(element('p', 'cvpc-note', message));
     } else {
-      if (option.setupLabel) {
-        const setup = button('primary-button', option.setupLabel);
-        setup.dataset.setupKind = option.kind;
-        setup.disabled = signingIn.has(option.kind);
-        setup.addEventListener('click', () => void beginSetup(option, setup));
-        form.append(setup);
-      }
       const fields = element('div', 'fields');
       if (option.needsKey || option.optionalKey) appendField(fields, 'apiKey', option.keyLabel || 'API key', {
         type: 'password', required: option.needsKey === true,
@@ -275,9 +280,19 @@
       if (option.needsUrl) appendField(fields, 'baseUrl', option.urlLabel || 'Endpoint URL', { value: option.defaultUrl || '' });
       if (option.needsModel) appendField(fields, 'model', option.modelLabel || 'Model ID', { placeholder: option.modelPlaceholder || '' });
       if (fields.childElementCount) form.append(fields);
-      const action = button(option.setupLabel ? 'outline-button cvpc-verify' : 'primary-button', ['cli', 'local', 'subscription'].includes(authMode(option)) ? 'Check connection' : 'Connect');
+      const actions = element('div', 'cvpc-actions');
+      const setupFirst = option.setupLabel && !fields.childElementCount;
+      if (option.setupLabel) {
+        const setup = button(setupFirst ? 'primary-button' : 'outline-button', option.setupLabel);
+        setup.dataset.setupKind = option.kind;
+        setup.disabled = signingIn.has(option.kind);
+        setup.addEventListener('click', () => void beginSetup(option, setup));
+        actions.append(setup);
+      }
+      const action = button(setupFirst ? 'outline-button' : 'primary-button', ['cli', 'local', 'subscription'].includes(mode) ? 'Check connection' : 'Connect');
       action.type = 'submit';
-      form.append(action);
+      actions.append(action);
+      form.append(actions);
     }
     form.addEventListener('submit', event => {
       event.preventDefault();
@@ -293,7 +308,7 @@
     const heading = element('div', 'cvpc-heading');
     const title = element('h2', '', 'Add provider');
     title.id = 'provider-connections-heading';
-    close = button('icon-button');
+    close = button('icon-button compact');
     close.title = 'Close';
     close.setAttribute('aria-label', 'Close');
     close.append(icon('close'));
@@ -301,14 +316,19 @@
     heading.append(title, close);
     const main = element('div', 'cvpc-main');
     const catalogPanel = element('div', 'cvpc-catalog');
+    const searchBox = element('div', 'cvpc-search-box');
     search = element('input', 'cvpc-search');
     search.type = 'search';
     search.placeholder = 'Search providers';
     search.setAttribute('aria-label', 'Search providers');
     search.autocomplete = 'off';
-    search.addEventListener('input', drawList);
+    search.addEventListener('input', () => {
+      drawList();
+      list.scrollTop = 0;
+    });
     list = element('div', 'cvpc-options');
-    catalogPanel.append(search, list);
+    searchBox.append(icon('search'), search);
+    catalogPanel.append(searchBox, list);
     const configuration = element('div', 'cvpc-configuration');
     details = element('div');
     status = element('p', 'cvpc-status');

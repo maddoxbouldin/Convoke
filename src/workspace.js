@@ -163,6 +163,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let closing = false;
   const liveRuns = new Map();
   const pendingQueueSaves = new WeakSet();
+  const backgroundSteers = new WeakSet();
   const queuedMessageEdits = new WeakSet();
   const remoteQueueAccess = new WeakMap();
   const agentDeliveries = new WeakMap();
@@ -248,9 +249,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const update = full ? getState() : { baseRevision, revision, activeConversationId: saved.activeConversationId,
       conversations: [...pendingConversations].map(conversationWithEdits), reads: [...pendingChatReads.values()],
       ...(streamUpdates.length && { streamUpdates }),
-      ...(pendingQueues.size && { queues: [...pendingQueues].filter(([, chat]) => !pendingConversations.has(chat))
-        .map(([lane, chat]) => ({ id: chat.id, agentId: lane === chat ? null : lane.id,
+      ...(pendingQueues.size && { queues: [...pendingQueues].filter(([, { conversation }]) => !pendingConversations.has(conversation))
+        .map(([lane, { conversation: chat, removedId }]) => ({ id: chat.id, ...(removedId && { removedId }), agentId: lane === chat ? null : lane.id,
           queuedMessages: queueWithEdits(lane).queuedMessages.slice(), queuePaused: lane.queuePaused ?? null,
+          ...(lane.runs.at(-1)?.pendingQuestion?.answerPending && { answeringRunId: lane.runs.at(-1).id }),
           // Queuing during a delegated turn can create the agent's first direct chat.
           ...(lane !== chat && !lane.messages.length && !lane.runs.length && { emptyLane: {
             id: lane.id, label: lane.label, provider: lane.provider, model: lane.model,
@@ -287,9 +289,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return publishSoon(immediately);
   }
 
-  function publishQueue(conversation, lane) {
+  function publishQueue(conversation, lane, removedId) {
     if (!publishConversationUpdates) return announce(true, conversation);
-    pendingQueues.set(lane, conversation);
+    pendingQueues.set(lane, { conversation, removedId });
     return publishSoon(true);
   }
 
@@ -1616,7 +1618,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function announceRecordedEvent(conversation, lane, run, agent, event, merged, textFrom, immediately) {
     // Worker launches and status changes can arrive in the same batch as their provider calls.
     const upsert = event.type === 'agent_upsert';
-    const streamOnly = upsert || event.type === 'text_delta' || event.type === 'agent_event';
+    const streamOnly = upsert || event.type === 'text_delta' || event.type === 'agent_event' || event.type === 'user_steer_pending';
     if (!lane || !streamOnly || !publishConversationUpdates || publishFullState || pendingConversations.has(conversation)) {
       return announce(immediately, conversation);
     }
@@ -1985,7 +1987,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       });
     }
     try {
-      if (mode === 'steer') return requestSteer(conversation, lane, run, entry);
+      if (mode === 'steer') return requestSteer(conversation, lane, run, entry, saveAsync);
       change(conversation);
     } catch (error) {
       discardEntry();
@@ -2056,7 +2058,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return pending ?? (!runId ? firstQueued : undefined);
   }
 
-  function requestSteer(conversation, lane, run, entry) {
+  function requestSteer(conversation, lane, run, entry, saveAsync = false) {
     const previousRun = entry.afterRunId;
     const { steerDeferred, steeringAt } = entry;
     const previousStatus = entry.deliveryStatus;
@@ -2084,7 +2086,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     entry.steeringAt = new Date().toISOString();
     if (run) entry.afterRunId = run.id;
-    try { change(conversation); }
+    try {
+      if (saveAsync && store.saveCheckpoint) {
+        backgroundSteers.add(entry);
+        // Keep the pending answer visible even when the provider is busy.
+        publishQueue(conversation, lane);
+        checkpoint();
+      } else change(conversation);
+    }
     catch (error) {
       if (previousStatus) {
         endAgentDelivery(entry);
@@ -2098,7 +2107,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     if (run) void scheduleSteers(conversation, run, lane === conversation ? 'lead' : lane.id);
     else drainQueue(conversation, lane);
-    return followUpResult(deferAttachment ? 'queue' : 'steering');
+    const mode = deferAttachment ? 'queue' : 'steering';
+    return saveAsync ? { followUpResult: { mode } } : followUpResult(mode);
   }
 
   function scheduleSteers(conversation, run, agentId) {
@@ -2154,7 +2164,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const steeredAt = new Date().toISOString();
     const boundary = { type: 'user_steer_pending', agentId, messageId: id, at: steeredAt };
     run.events.push(boundary);
-    announce(false, conversation);
+    const runLane = lane.runs.includes(run) ? lane : conversation;
+    announceRecordedEvent(conversation, runLane, run, null, boundary, false, undefined, false);
     let delivered;
     // Claude acknowledges stream input at a tool boundary, which may follow a long command or approval.
     const waitForToolBoundary = agentId === 'lead' && run.model?.provider === 'claude' && Boolean(run.nativeSession);
@@ -2201,12 +2212,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         delete entry.steeringRunId;
         entry.steerDeferred = true;
       }
-      change(conversation);
+      saveSteerResult();
       return true;
     }
     if (!delivered) {
       run.events.splice(run.events.indexOf(boundary), 1);
-      if (lane.queuePaused) change(conversation);
+      if (lane.queuePaused) saveSteerResult();
       else announce(false, conversation);
       return false;
     }
@@ -2239,7 +2250,19 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       }
       if (direct && agentId === 'lead' && run.nativeSession) run.nativeSession.steerHashes.push(digest(steerText.trim()));
       conversation.updatedAt = at;
-      change(conversation);
+      saveSteerResult();
+    }
+
+    function saveSteerResult() {
+      if (!backgroundSteers.has(entry)) return change(conversation);
+      announce(true, conversation);
+      scheduleUsageContinuations();
+      // The provider may already have accepted this message. Never replay it
+      // on a disk error. Retry persistence with the latest state instead.
+      void flushCheckpoint().catch(error => {
+        reportError(error);
+        if (!closing) checkpoint();
+      });
     }
   }
 
@@ -2425,17 +2448,20 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (clearedPause && lane.queuePaused === undefined) lane.queuePaused = previousPause;
       if (pendingAnswer && questionRun.pendingQuestion?.id === pendingAnswer.id) questionRun.pendingQuestion = pendingAnswer;
       if (compact) {
-        publishQueue(conversation, lane);
+        if (pendingAnswer) announce(true, conversation);
+        else publishQueue(conversation, lane);
         if (!closing) checkpoint();
       }
       throw error;
     }
     if (compact) {
       const attachmentIds = entry.attachments?.map(file => file.id) ?? [];
+      // Publish before the write so navigation and subsequent queue actions see
+      // the deletion immediately. A failed write publishes the restored queue.
+      const update = pendingAnswer ? announce(true, conversation) : publishQueue(conversation, lane, entry.id);
       return flushCheckpoint().then(() => {
         scheduleUsageContinuations();
-        if (pendingAnswer) announce(true, conversation);
-        return { update: publishQueue(conversation, lane), attachmentIds };
+        return { update, attachmentIds };
       }, rollback);
     }
     try { return change(); }
@@ -2980,7 +3006,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return message?.question ?? (message?.requiresInput && questionFromReply(message.text, true));
   }
 
-  function answerQuestion({ id, agentId, runId, questionId, text } = {}) {
+  function answerQuestion({ id, agentId, runId, questionId, text, clientMessageId } = {}, { saveAsync = false } = {}) {
     const conversation = conversationFor(id);
     const lane = queueLane(conversation, agentId);
     const run = lane.runs.at(-1);
@@ -2995,10 +3021,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (live) {
       if (previous !== -1) throw new Error('That answer is already queued for delivery.');
       run.pendingQuestion = { ...question, answerPending: true };
-      try { return submitFollowUp(conversation, lane, run, 'steer', answer, { questionId: question.id }); }
+      try { return submitFollowUp(conversation, lane, run, 'steer', answer, { questionId: question.id, clientMessageId, saveAsync }); }
       catch (error) { run.pendingQuestion = question; throw error; }
     }
-    const send = () => lane === conversation ? sendMessage({ id, text: answer }) : sendAgentMessage({ id, agentId, text: answer });
+    const options = { saveAsync, checkSignIn: false };
+    const send = () => lane === conversation
+      ? sendMessage({ id, text: answer, clientMessageId }, null, null, options)
+      : sendAgentMessage({ id, agentId, text: answer, clientMessageId }, null, null, options);
     if (previous === -1) return send();
     const [queued] = lane.queuedMessages.splice(previous, 1);
     function restore(error) {

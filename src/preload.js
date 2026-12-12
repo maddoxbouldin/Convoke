@@ -15,6 +15,7 @@ const methods = [
   'getComputerControlState', 'stopComputerControl',
   'archiveConversation', 'deleteConversation', 'resolveActionApproval',
   'siteIcon',
+  'checkForRelease', 'openReleasePage',
   'beginAttachment', 'appendAttachment', 'finishAttachment', 'stageSelection', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia',
   'getComposerDrafts', 'saveComposerDraft',
   'getConversationStorage', 'chooseConversationStorageDirectory', 'listConversationMigration', 'migrateConversations',

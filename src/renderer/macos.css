@@ -1,0 +1,108 @@
+/* Keep the user's palette and custom font. macOS uses a quieter chrome and
+   a single accent for selection, keyboard focus and default actions. */
+:root[data-platform="darwin"] {
+  --mac-accent: light-dark(#0066d6, #0a64ce);
+  --mac-link: light-dark(#005fc7, #70b6ff);
+  --mac-selection: color-mix(in srgb, var(--mac-link) 16%, transparent);
+  --mac-control-shadow: 0 1px 2px light-dark(#00000012, #0003), inset 0 1px #ffffff10;
+  --mac-floating-shadow: 0 10px 32px light-dark(#10182724, #0006), 0 2px 6px #0001;
+  accent-color: var(--mac-accent);
+
+  &:not([data-custom-palette]) {
+    --sidebar: light-dark(#f1f2f5, #202124);
+    --surface: light-dark(#fff, #2c2d30);
+    --panel: light-dark(#f4f5f7, #242529);
+    --hover: light-dark(#e9ebef, #34363a);
+    --active: light-dark(#dfe2e8, #42444a);
+    --border: light-dark(#dfe1e6, #37393e);
+    --border-strong: light-dark(#ced1d8, #494c52);
+    --muted: light-dark(#646873, #acafb8);
+    --dim: light-dark(#464954, #cdced4);
+  }
+  &[data-custom-palette] {
+    --mac-link: var(--ink);
+    --mac-selection: var(--active);
+  }
+
+  /* Navigation and tool panes */
+  .window-chrome { border-bottom-color: var(--border); }
+  .sidebar { --sidebar-padding: 11px; }
+  .sidebar-heading { padding-inline-start: 8px; font-size: 17px; font-weight: 650; letter-spacing: -.025em; }
+  .new-chat { min-height: 32px; font-weight: 550; }
+  .new-chat > svg, .sidebar-row.active .row-main > svg, .workspace-panel-actions .icon-button { color: var(--mac-link); }
+  .sidebar-row { min-height: 30px; border-radius: 7px; }
+  .sidebar-row.active, .sidebar-settings-button[aria-pressed="true"] { background: var(--mac-selection); }
+  .sidebar-row.active .row-label { font-weight: 580; }
+  .row-label { font-size: 13px; }
+  .sidebar-agent-row .row-label { font-size: 12px; }
+  .sidebar-section-heading h2, .workspace-panel-heading h2, .cvu-footer-heading h2 {
+    color: var(--muted); font-size: 11.5px; font-weight: 620; letter-spacing: .01em;
+  }
+  .breadcrumbs .current-title { font-size: 13px; font-weight: 620; }
+  .chat-tab-bar, .workspace-panel > .workbench-tabs { box-shadow: inset 0 -1px var(--border); }
+  .chat-tab, .workbench-tab { border-radius: 7px; font-weight: 520; }
+  .chat-tab:hover, .workbench-tab:hover { background: var(--hover); }
+  .chat-tab.selected, .workbench-tab[aria-selected="true"] {
+    color: var(--ink); background: var(--surface); border-color: var(--border); box-shadow: var(--mac-control-shadow);
+  }
+  .workbench-tab[aria-selected="true"] svg { color: var(--mac-link); }
+  .tab-underline { visibility: hidden; }
+  .workspace-agent[open], .markdown pre { border-radius: 10px; }
+  .workbench-input, .settings-input, .fields :is(input, textarea, select) { border-radius: 7px; }
+
+  /* Conversation */
+  .welcome-title, .agent-conversation-empty h2 { font-weight: 610; letter-spacing: -.032em; }
+  .message-heading { font-size: 12px; }
+  .message-heading strong { font-weight: 600; }
+  .user-bubble { background: color-mix(in srgb, var(--mac-link) 8%, var(--panel)); border-radius: 16px 16px 5px 16px; }
+  .composer {
+    border-radius: 18px;
+    border-color: var(--border);
+    box-shadow: 0 2px 9px #0000000d, var(--mac-control-shadow);
+  }
+  .composer:focus-within { border-color: color-mix(in srgb, var(--mac-link) 50%, var(--border)); }
+  .composer textarea { font-size: 14px; line-height: 1.5; }
+  .send-button { border-radius: 50%; }
+  .agent-question, .composer-queue { border-radius: 12px; }
+  .agent-question { box-shadow: var(--mac-control-shadow); }
+  .agent-question-prompt { font-weight: 540; }
+  .notification-question-prompt { font-size: 12px; }
+
+  /* Controls, menus and sheets */
+  .outline-button, .primary-button { border-radius: 8px; font-weight: 550; }
+  .outline-button:not(:disabled), .primary-button:not(:disabled) { box-shadow: var(--mac-control-shadow); }
+  .popover, .cva-series-tooltip, .cva-day-tooltip, select::picker(select) {
+    box-shadow: var(--mac-floating-shadow); border-radius: 12px; border-color: var(--border-strong);
+  }
+  .menu-choice { min-height: 29px; font-size: 13px; }
+  .menu-choice:not(:disabled):hover, .cvp-provider-toggle:hover, .cvp-model-line:hover { background: var(--mac-selection); }
+  .cvp-model-line.selected, .notification-question { background: var(--mac-selection); }
+  dialog { border-radius: 16px; box-shadow: var(--mac-floating-shadow); }
+  dialog::backdrop { background: light-dark(#10182733, #0005); }
+  .dialog-form { padding: 20px; }
+  .dialog-form h2 { font-size: 17px; letter-spacing: -.016em; }
+  .dialog-icon { color: var(--mac-link); background: var(--mac-selection); border-color: transparent; }
+
+  /* Preferences */
+  .settings-tab { min-height: 32px; font-weight: 500; }
+  .settings-tab > svg { color: var(--mac-link); }
+  .settings-tab[aria-selected="true"] { background: var(--mac-selection); font-weight: 600; }
+  .settings-page-heading h2 { font-size: clamp(21px, 3cqw, 26px); letter-spacing: -.025em; }
+  .settings-group { border-radius: 12px; box-shadow: 0 1px 2px #00000008; }
+  .settings-group-heading h3 { font-size: 14px; font-weight: 620; }
+  .settings-row-description strong { font-weight: 540; }
+  .settings-segmented { background: var(--hover); border-color: transparent; }
+  .settings-segment { min-height: 25px; font-weight: 520; color: var(--ink); }
+  .settings-segment[aria-pressed="true"] { background: var(--surface); border-color: var(--border); box-shadow: var(--mac-control-shadow); }
+  @media (forced-colors: none) {
+    .settings-switch:checked { border-color: var(--mac-accent); background: var(--mac-accent); }
+    .settings-switch::before { background: white; box-shadow: 0 1px 3px #0003; }
+    .primary-button:not(:disabled), .send-button:not(.stop-button):not(:disabled) {
+      background: var(--mac-accent); color: white; border-color: transparent;
+      &:hover { background: color-mix(in srgb, var(--mac-accent) 88%, black); }
+    }
+    :is(button, select, input, summary, [role="tab"], textarea:not(.composer textarea)):focus-visible {
+      outline: 2px solid var(--mac-link); outline-offset: 1px;
+    }
+  }
+}

@@ -41,11 +41,12 @@ const window = {
   convokeStreamingText: { forTurn: () => (_key, markup) => markup },
   convokeMessageActions: { user: ({ message }) => Object.assign(element(), { textContent: message.text }) },
 };
+const questionDocument = { createElement: element, body: {} };
 vm.runInNewContext(fs.readFileSync(require.resolve('./response-activity'), 'utf8'), {
   window, document: { createElement: element, createElementNS: element },
 });
 vm.runInNewContext(fs.readFileSync(require.resolve('./agent-question'), 'utf8'), {
-  window, document: { createElement: element, body: {} },
+  window, document: questionDocument,
 });
 
 function labels(node) {
@@ -358,6 +359,72 @@ test('identifies the sub-agent asking a question through the main turn', () => {
   window.convokeAgentQuestion.create(host)({ id: 'chat', lane, describeAsker: id => id === 'worker' ? 'Researcher' : '',
     onAnswer: assert.fail, onError: assert.fail });
   assert.deepEqual(labels(host.firstElementChild), ['From Researcher', question.prompt, 'Send']);
+});
+
+test('uses the normal composer for Other and restores its draft on cancel, chat switch, and submit', async () => {
+  const form = element('form');
+  const input = element('textarea');
+  const attributes = new Map();
+  const classes = new Set();
+  let banner;
+  form.classList = { add: name => classes.add(name), remove: name => classes.delete(name) };
+  Object.assign(input, { form, value: 'Existing draft', selectionStart: 1, selectionEnd: 4, selectionDirection: 'backward',
+    scrollTop: 8, scrollLeft: 0,
+    setSelectionRange(start, end, direction) { Object.assign(this, { selectionStart: start, selectionEnd: end, selectionDirection: direction }); },
+    before(node) { banner = node; },
+    setAttribute: (name, value) => attributes.set(name, value),
+    getAttribute: name => attributes.get(name) ?? null,
+    removeAttribute: name => attributes.delete(name),
+    focus() { questionDocument.activeElement = this; },
+  });
+  const host = element('div');
+  const composer = window.convokeAgentQuestion.createComposer({ input, canOpen: () => true, onChange() {} });
+  const update = window.convokeAgentQuestion.create(host, composer);
+  const question = { id: 'composer-question', prompt: 'Where should I save it?', options: ['Home'] };
+  const lane = { runs: [{ ...run, id: 'composer-run', pendingQuestion: question }] };
+  const answers = [];
+  const receipt = Promise.withResolvers();
+  const actions = { onAnswer: payload => { answers.push({ ...payload }); return receipt.promise; }, onError: assert.fail };
+  const open = () => host.firstElementChild.children[1].children[1].dispatch('click');
+  const key = name => {
+    const event = { key: name, preventDefault() { this.defaultPrevented = true; } };
+    composer.handleKey(event, candidate => candidate.key === 'Enter');
+    return event.defaultPrevented;
+  };
+  const checkDraft = () => {
+    assert.equal(composer.active, false);
+    assert.equal(input.value, 'Existing draft');
+    assert.deepEqual([input.selectionStart, input.selectionEnd, input.selectionDirection], [1, 4, 'backward']);
+    assert.equal(input.scrollTop, 8);
+    assert.equal(banner.hidden, true);
+    assert.equal(classes.has('composer-answering'), false);
+  };
+
+  update({ ...actions, id: 'chat', lane });
+  open();
+  assert.equal(questionDocument.activeElement, input);
+  assert.equal(banner.firstElementChild.textContent, 'Answering a question');
+  assert.equal(classes.has('composer-answering'), true);
+  assert.equal(input.value, '');
+  input.value = 'Discard this answer';
+  assert.equal(key('Escape'), true);
+  checkDraft();
+
+  open();
+  input.value = 'Do not copy to the next chat';
+  update({ ...actions, id: 'another-chat' });
+  checkDraft();
+
+  update({ ...actions, id: 'chat', lane });
+  open();
+  input.value = '  On the desktop  ';
+  assert.equal(key('Enter'), true);
+  checkDraft();
+  assert.deepEqual(answers, [{ runId: 'composer-run', questionId: 'composer-question', text: 'On the desktop' }]);
+  assert.equal(host.firstElementChild.children[2].textContent, 'Sending answer…');
+  receipt.resolve();
+  await receipt.promise;
+  delete questionDocument.activeElement;
 });
 
 test('provider footer uses live connections, never cached usage or placeholder providers', () => {
