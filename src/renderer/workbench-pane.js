@@ -1392,16 +1392,19 @@ window.convokeWorkbench = (() => {
     toggle.setAttribute('role', 'switch');
     const toggleLabel = node('label', 'workbench-remote-toggle');
     toggleLabel.append(node('span', '', 'Enable this chat’s phone link'), toggle);
-    toggle.addEventListener('change', () => void updateRemoteControl(toggle.checked));
+    toggle.addEventListener('change', () => void updateRemoteControl(toggle.checked, approvals.checked));
     const approvals = node('input', 'settings-switch');
     approvals.type = 'checkbox';
+    approvals.checked = true;
     approvals.setAttribute('role', 'switch');
     const approvalsLabel = node('label', 'workbench-remote-toggle');
     approvalsLabel.append(node('span', '', 'Allow desktop actions from this chat link'), approvals);
     const approvalsNote = node('p', 'workbench-remote-detail', 'Anyone with the link can start turns that use this chat’s project files and tools under its current permissions. They can also steer or stop turns, approve actions, and change turn permissions.');
     approvalsNote.id = 'workbench-remote-approvals-note';
     approvals.setAttribute('aria-describedby', approvalsNote.id);
-    approvals.addEventListener('change', () => void updateRemoteControl(true, approvals.checked));
+    approvals.addEventListener('change', () => {
+      if (toggle.checked) void updateRemoteControl(true, approvals.checked);
+    });
 
     const workspaceControls = node('div', 'workbench-remote-controls');
     const workspaceActions = node('input', 'settings-switch');
@@ -1487,6 +1490,7 @@ window.convokeWorkbench = (() => {
     const id = chat?.id ?? null;
     const archived = chat?.archived === true;
     if (view.id === id && view.archived === archived) return;
+    view.approvals.checked = true;
     Object.assign(view, {
       id, archived, state: null, readError: null, actionError: null, draftMode: 'internet', draftAddress: '',
       workspaceUpdate: null, workspaceActionError: null,
@@ -1511,9 +1515,9 @@ window.convokeWorkbench = (() => {
     view.controls.hidden = !usable || !state;
     view.toggle.checked = currentUpdate?.enabled ?? enabled;
     view.toggle.disabled = !usable || !state || (busy ? !currentUpdate?.enabled : Boolean(newerChange));
-    view.approvalsLabel.hidden = view.approvalsNote.hidden = !enabled;
-    view.approvals.checked = currentUpdate?.phoneApprovals ?? (state?.phoneApprovals === true);
-    view.approvals.disabled = !editable || !enabled;
+    view.approvalsLabel.hidden = view.approvalsNote.hidden = false;
+    if (enabled || currentUpdate) view.approvals.checked = currentUpdate?.phoneApprovals ?? (state?.phoneApprovals === true);
+    view.approvals.disabled = !usable || !state || busy || Boolean(newerChange);
 
     const newerWorkspaceChange = view.workspaceChange?.revision > (state?.workspaceRevision ?? -1) ? view.workspaceChange : null;
     const workspaceLinkEnabled = state?.workspaceLinkEnabled === true && newerWorkspaceChange?.status !== 'off';

@@ -238,7 +238,9 @@
     mode.setAttribute('aria-label', 'Connection');
     const address = select([], '');
     address.setAttribute('aria-label', 'Local network address');
-    const toggleRow = row('Allow phone access', 'Anyone with the workspace phone link can open active chats and send text-only turns by default. To allow desktop actions for a chat, use its Remote Control panel. Turn this off to disconnect the link.', toggle);
+    const toggleRow = row('Allow phone access', 'Anyone with the link can open active chats, send files and start conversations. Turn this off to disconnect the link.', toggle);
+    const desktop = switchControl(true, 'Use desktop permissions');
+    const desktopRow = row('Use desktop permissions', 'Anyone with the link can use project tools, approve actions and change turn permissions in existing and new chats. Restrict individual chats in Remote Control. Turn off the link to change this default.', desktop);
     const connectionRow = row('Connection', '', mode);
     const connectionNote = element('p', 'settings-muted');
     connectionRow.firstElementChild.append(connectionNote);
@@ -266,7 +268,7 @@
     linkRow.classList.add('settings-remote-link');
     details.append(element('h4', '', 'Pair your phone'), pairNote, linkRow, copied);
     pairing.append(qr, details);
-    panel.append(toggleRow, connectionRow, addressRow, progress, errorLine, retry, pairing);
+    panel.append(toggleRow, desktopRow, connectionRow, addressRow, progress, errorLine, retry, pairing);
 
     const startupStages = {
       listening: 'Opening the phone connection…',
@@ -289,6 +291,8 @@
       const enabled = pending?.enabled ?? snapshot?.enabled === true;
       const editable = Boolean(snapshot && !pending && !newerChange && phase.status !== 'starting');
       toggle.checked = enabled;
+      if (snapshot?.enabled) desktop.checked = snapshot.workspaceDesktopDefault === true;
+      desktop.disabled = !editable || enabled;
       toggle.disabled = !snapshot || Boolean(pending && !pending.enabled);
       mode.disabled = address.disabled = !editable;
       const addresses = snapshot?.addresses ?? [];
@@ -351,7 +355,7 @@
       if (!snapshot || (pending && (enabled || !pending.enabled))) return;
       draftMode = previousOperation?.mode ?? mode.value;
       draftAddress = previousOperation?.address ?? address.value;
-      const operation = { enabled, mode: draftMode, ...(draftMode === 'lan' && draftAddress && { address: draftAddress }) };
+      const operation = { enabled, useDesktopPermissions: desktop.checked, mode: draftMode, ...(draftMode === 'lan' && draftAddress && { address: draftAddress }) };
       pending = operation;
       actionFailure = null;
       ++readSequence;

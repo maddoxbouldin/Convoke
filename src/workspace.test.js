@@ -4003,6 +4003,35 @@ test('phone messages use the chosen lead in text-only mode and revocation stops 
   await workspace.close();
 });
 
+test('remote attachments reach the provider on both immediate and queued turns with desktop permissions', async t => {
+  const dataDir = tempDir(t);
+  const first = gate(), finish = gate();
+  const { workspace, calls, until } = await open(dataDir, async (input, index) => {
+    if (index === 1) { first.release(); await finish.promise; }
+    return { text: 'Reviewed.' };
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, autoDelegate: false });
+    workspace.updateAccessSettings({ accessMode: 'ask' });
+    const access = { id, active: () => true, desktopSignal: new AbortController().signal, allowDesktopActions: () => true };
+    const file = { id: 'photo', name: 'photo.png', mime: 'image/png', size: 10 };
+    const turn = workspace.sendRemoteText({ ...access, text: '', attachments: [file] });
+    await first.promise;
+    const next = { ...file, id: 'other' };
+    workspace.sendRemoteText({ ...access, text: 'Compare', attachments: [next] });
+    finish.release();
+    await turn.finished;
+    await until(() => calls.length === 2 && workspace.getState().conversations[0].runs[1]?.finishedAt);
+    for (const [i, expected] of [file, next].entries()) {
+      assert.ok(calls[i].attachments.some(item => item.id === expected.id && item.current));
+      assert.equal(calls[i].accessMode, 'ask');
+      assert.equal(calls[i].toolsDisabled, false);
+      assert.equal(calls[i].sessionInfo.desktopAllowed, true);
+    }
+  } finally { finish.release(); await workspace.close(); }
+});
+
 test('phone desktop-action grants restore project tools and isolate and revoke a privileged turn', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const folder = path.join(dataDir, 'Studio project');

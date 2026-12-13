@@ -58,6 +58,57 @@ function send(origin, id, key, body) {
   });
 }
 
+test('phone uploads persist desktop attachments and inherit the selected link permissions', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-phone-upload-'));
+  const attachmentStore = createAttachmentStore(root);
+  t.after(async () => { await attachmentStore.close(); await fs.rm(root, { recursive: true, force: true }); });
+  const received = [];
+  const record = payload => { received.push(payload); return {}; };
+  const { remote, conversations } = createFixture(t, {
+    remote: { attachmentStore, openConversation() {} },
+    workspace: {
+      sendRemoteText: record, sendRemoteAgentText: record, canSendRemoteAgentText: () => true,
+      createRemoteChat({ accessFor, ...body }) {
+        const id = 'created';
+        conversations.push({ id, title: 'New', messages: [], runs: [] });
+        record({ ...body, ...accessFor(id) });
+        return { id };
+      },
+    },
+  });
+  const { origin, key } = credentials(await remote.setWorkspaceEnabled({ enabled: true, useDesktopPermissions: true }));
+  const file = { name: 'notes.txt', base64: Buffer.from('From phone').toString('base64') };
+  const body = { text: '', attachments: [file, { ...file, name: 'other.txt' }] };
+  for (const invalid of [{ ...file, id: 'desktop-file' }, { ...file, name: '../x' }, { ...file, base64: '====' }]) {
+    assert.equal((await send(origin, 'first', key, { text: 'bad', attachments: [invalid] })).status, 400);
+  }
+  assert.equal((await send(origin, 'first', key, { text: '', attachments: Array(5).fill(file) })).status, 400);
+  assert.equal((await send(origin, 'first', key, body)).status, 202);
+  const post = (route, payload) => api(origin, API + route, key, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  assert.equal((await post('/first/agents/worker/messages', body)).status, 202);
+  const draft = { ...body, projectId: null, clientMessageId: 'retry' };
+  assert.equal((await post('', draft)).status, 201);
+  assert.equal((await post('', draft)).status, 201);
+  assert.equal((await post('', { ...draft, attachments: [file] })).status, 409);
+  assert.equal(received.length, 3);
+  for (const item of received) {
+    assert.equal(item.allowDesktopActions(), true);
+    assert.equal(item.desktopSignal.aborted, false);
+    assert.deepEqual(item.attachments.map(file => file.name), ['notes.txt', 'other.txt']);
+    const data = await attachmentStore.forProvider(item.attachments);
+    assert.equal(data.textFiles[0].content, 'From phone');
+  }
+  remote.setWorkspaceChatActions({ id: 'first', enabled: false });
+  assert.equal(received[0].desktopSignal.aborted, true);
+  assert.equal((await send(origin, 'first', key, body)).status, 202);
+  assert.equal(received.at(-1).allowDesktopActions(), false);
+  assert.equal(received[2].allowDesktopActions(), true);
+  await remote.setWorkspaceEnabled({ enabled: false });
+  assert.equal(received[2].desktopSignal.aborted, true);
+});
+
 function useHost(url, headers, method = 'GET', body) {
   return new Promise((resolve, reject) => {
     if (body) headers = { ...headers, 'Content-Length': Buffer.byteLength(body) };

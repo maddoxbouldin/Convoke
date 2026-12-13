@@ -91,7 +91,7 @@
     return bytes;
   }
 
-  function createSegments(onChunk) {
+  function createSegments(onChunk, minimumFrames = 0) {
     let frames = 0;
     let pending = [];
     let overlap = 0;
@@ -99,12 +99,14 @@
     function emit(forced) {
       if (frames <= overlap) return;
       // Replayed context cannot make an otherwise silent remainder worth transcribing.
-      if (overlap && !pending.slice(1).some(samples => samples.some(sample => Math.abs(sample) > silentPeak))) {
+      if (!pending.slice(overlap ? 1 : 0).some(samples => samples.some(sample => Math.abs(sample) > silentPeak))) {
         pending = [];
         frames = overlap = quiet = 0;
         return;
       }
-      const chunk = new Int16Array(frames);
+      // A stop just after a pause can leave only milliseconds of audio.
+      // Preserve every sample and pad short clips with silence for the recognizer.
+      const chunk = new Int16Array(Math.max(frames, minimumFrames));
       let offset = 0;
       for (const samples of pending) {
         chunk.set(samples, offset);
@@ -236,6 +238,11 @@
     let timeout;
     try {
       await Promise.race([context.suspend(), new Promise(resolve => { timeout = setTimeout(resolve, 100); })]);
+    } catch {
+      // Capture has already flushed. Failure to park the graph for reuse
+      // must not interrupt recognition of the remaining buffered audio.
+      releaseAudio(session);
+      return;
     } finally { clearTimeout(timeout); }
     check(session);
     if (!standbyGraph && context.state === 'suspended') {
@@ -254,7 +261,7 @@
     refreshViews(session.key);
     if (error && error.name !== 'AbortError') {
       session.failure = session.text ?
-        new Error('Part of your dictation was saved in your draft. The remaining audio could not be transcribed.', { cause: error }) : error;
+        new Error('Part of your dictation was saved in your draft. A recording segment failed. Check the end of your draft.', { cause: error }) : error;
       if (session.text) session.onTranscript(session.text, session.key);
       session.onError(session.failure, session.key);
     }
@@ -342,7 +349,7 @@
   }
 
   function start(session) {
-    session.segments = createSegments((wav, overlap) => queueChunk(session, wav, overlap));
+    session.segments = createSegments((wav, overlap) => queueChunk(session, wav, overlap), rate / 4);
     session.interruption = new Promise((_, reject) => { session.interrupt = reject; });
     active = session;
     session.interruption.catch(error => end(session, error));

@@ -24,6 +24,11 @@
     return entry && !entry.question.answerPending ? entry : null;
   }
 
+  function composerReply(lane, text) {
+    const entry = text && unanswered(lane);
+    if (entry) return { runId: entry.runId, questionId: entry.question.id };
+  }
+
   function button(label, className, type = 'button') {
     const node = document.createElement('button');
     node.type = type;
@@ -238,7 +243,7 @@
   function create(host, composer) {
     let current;
     return function update({ id, lane, archived, describeAsker, onAnswer, onError }) {
-      const entry = archived || !onAnswer ? null : questionForLane(lane);
+      const entry = archived || !onAnswer ? null : composer ? unanswered(lane) : questionForLane(lane);
       if (!entry) {
         if (current) {
           current.dispose();
@@ -261,5 +266,5 @@
   }
 
   if (typeof module === 'object' && module.exports) module.exports = { questionForLane, unanswered };
-  else window.convokeAgentQuestion = { create, createComposer, questionForLane, unanswered };
+  else window.convokeAgentQuestion = { create, createComposer, composerReply, questionForLane, unanswered };
 })();

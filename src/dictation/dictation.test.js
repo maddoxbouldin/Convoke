@@ -114,7 +114,7 @@ test('dictation inserts at the current caret or replaces the selection without l
 const rendererScript = readFileSync(require.resolve('../renderer/dictation'), 'utf8');
 const composerKey = (conversationId, agentId = null) => JSON.stringify([conversationId, agentId]);
 
-function rendererDictation(t, { onOpen, onAudioGraph } = {}) {
+function rendererDictation(t, { onOpen, onAudioGraph, onSuspend } = {}) {
   const events = [];
   const captures = [];
   let opens = 0;
@@ -122,7 +122,7 @@ function rendererDictation(t, { onOpen, onAudioGraph } = {}) {
   class AudioContext {
     constructor() { onAudioGraph?.(); }
     audioWorklet = { addModule: async () => {} };
-    async suspend() { this.state = 'suspended'; }
+    async suspend() { onSuspend?.(this.state); this.state = 'suspended'; }
     async resume() { this.state = 'running'; }
     async close() { this.state = 'closed'; }
     createMediaStreamSource() {
@@ -619,4 +619,39 @@ test('overlapping dictations serialize native work and scheduled chunks can be c
   firstChild.resolve();
   assert.deepEqual(await next, { text: 'Next chunk' });
   assert.equal(calls, 2);
+});
+
+test('a silent tail after a natural pause and a failed graph suspend do not flag a partial draft', async t => {
+  const mic = rendererDictation(t, { onSuspend(state) { if (state === 'running') throw new Error('Already closed'); } });
+  const received = [];
+  const { view } = mic.attach({
+    async transcribe() { received.push('chunk'); return { text: 'Every word.' }; },
+    onTranscript: text => received.push(text), onError: assert.fail,
+  });
+  await view.toggle();
+  mic.sample(5 * 16000);
+  mic.sample(3200, 0);
+  mic.sample(120, 0);
+  assert.equal(await view.finish(), 'Every word.');
+  assert.deepEqual(received, ['chunk', 'Every word.']);
+});
+
+test('tiny audible tails are padded without dropping the last word', async t => {
+  const mic = rendererDictation(t);
+  const durations = [];
+  const { view } = mic.attach({
+    async transcribe({ wav }) {
+      const audio = readWav(wav);
+      durations.push(audio.seconds);
+      if (audio.seconds < 0.1) throw new Error('Too short');
+      return { text: durations.length === 1 ? 'The last' : 'word.' };
+    },
+    onTranscript() {}, onError: assert.fail,
+  });
+  await view.toggle();
+  mic.sample(5 * 16000);
+  mic.sample(3200, 0);
+  mic.sample(400, 9);
+  assert.equal(await view.finish(), 'The last word.');
+  assert.deepEqual(durations, [5.2, 0.25]);
 });

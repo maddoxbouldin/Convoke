@@ -4,6 +4,7 @@ const ui = Object.fromEntries([
   "open-chats", "close-chats", "chat-drawer", "chat-title", "connection", "workspace",
   "conversation", "messages", "conversation-empty", "empty-title", "empty-description",
   "composer-area", "composer-context", "composer-status", "composer", "message", "send", "shield",
+  "attach-files", "attachment-input", "attachment-previews", "attachment-status",
   "phone-dictate", "dictation-status", "dictation-message", "dictation-wave", "dictation-actions", "retry-dictation", "discard-dictation",
   "shield-title", "shield-description", "retry", "chat-list", "chat-navigation", "drawer-nav", "workspace-chats", "workspace-chats-nav",
   "workspace-chat-status", "new-chat", "composer-project", "new-chat-project", "open-security", "close-security",
@@ -14,6 +15,7 @@ const ui = Object.fromEntries([
   "open-agents", "close-agents", "agents-count", "agents-dialog", "agents-title", "agents-back", "agents-grip",
   "agents-content", "agents-list", "agent-detail", "agent-detail-status", "agent-assignment",
   "agent-messages", "agent-composer", "agent-composer-status", "agent-message", "send-agent-message",
+  "attach-agent-files", "agent-attachment-input", "agent-attachment-previews", "agent-attachment-status",
   "workspace-actions", "composer-tools", "follow-up-mode", "follow-up-select", "follow-up-queue", "follow-up-list", "follow-up-heading", "phone-question",
   "queued-message-dialog", "queued-message-form", "queued-message-title", "queued-message-edit", "queued-message-confirm",
   "queued-message-error", "queued-message-cancel", "queued-message-apply"
@@ -49,6 +51,12 @@ const stopping = new Map();
 const workerDrafts = new Map();
 const workerSending = new Map();
 const workerNotices = new Map();
+const attachmentDrafts = new Map();
+const emptyAttachments = Object.freeze([]);
+const phoneAttachmentLimit = 4;
+const phoneAttachmentBytes = 10 * 1024 * 1024;
+const attachmentLimitMessage = "Attach up to 4 files, with a combined limit of 10 MiB.";
+let attachmentRevision = 0;
 
 let token = "";
 let activeId = "";
@@ -196,7 +204,7 @@ function renderPhonePermissions() {
   const title = chat ? "Computer access" : "Phone access";
   const icon = approvalPending ? "shield-alert" : mode?.icon || (chat ? "shield" : "phone");
   const alert = approvalPending || (desktopActions && access.accessMode === "full");
-  const toolsLabel = desktopActions ? "Workspace and tools" : "Text only";
+  const toolsLabel = desktopActions ? "Workspace and tools" : "Chat only";
   const label = approvalPending ? `${title}, approval needed` : [title, chat && toolsLabel, mode?.label].filter(Boolean).join(" · ");
   for (const control of [ui.openSecurity, ui.securityMark]) {
     control.classList.toggle("security-alert", alert);
@@ -382,6 +390,7 @@ function disconnect(next) {
     saveSession(tokenStorage, "");
     saveSession(activeStorage, "");
     drafts.clear();
+    resetPhoneAttachments();
     notices.clear();
     workerDrafts.clear();
     workerSending.clear();
@@ -411,6 +420,7 @@ function applyLink() {
     appearance = null;
     renderAppearance();
     drafts.clear();
+    resetPhoneAttachments();
     notices.clear();
     workerDrafts.clear();
     workerSending.clear();
@@ -429,7 +439,7 @@ function applyLink() {
 
 async function request(path, { method = "GET", body, historyVersion, agentId, agentHistoryVersion, runId } = {}) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 7000);
+  const timeout = setTimeout(() => controller.abort(), body?.attachments?.length ? 90_000 : 7000);
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (historyVersion) headers["X-Convoke-History"] = historyVersion;
@@ -445,7 +455,7 @@ async function request(path, { method = "GET", body, historyVersion, agentId, ag
     });
     if (response.headers.get("x-convoke-phone") !== "1") throw new Error("Convoke could not be reached");
     if (!response.ok) {
-    const data = (response.status === 400 || response.status === 503) && response.headers.get("content-type")?.startsWith("application/json")
+      const data = [400, 413, 503].includes(response.status) && response.headers.get("content-type")?.startsWith("application/json")
         ? await response.json().catch(() => null)
         : null;
       return { status: response.status, data };
@@ -534,6 +544,9 @@ async function loadChats(currentRevision) {
     for (const id of drafts.keys()) {
       if (!available.has(id)) drafts.delete(id);
     }
+    for (const target of attachmentDrafts.keys()) {
+      if (typeof target === "string" && !available.has(target.split("/", 2)[1])) attachmentDrafts.delete(target);
+    }
     for (const id of notices.keys()) {
       if (!available.has(id)) notices.delete(id);
     }
@@ -562,6 +575,7 @@ async function loadChats(currentRevision) {
     if (result.status === 404) {
       chats = chats.filter(item => item.id !== id);
       drafts.delete(id);
+      attachmentDrafts.delete(`lead/${id}`);
       notices.delete(id);
       selectChat(workspaceScope ? "" : chats[0]?.id || "");
       renderDrawer();
@@ -605,6 +619,156 @@ function svgIcon(id) {
   use.setAttribute("href", id);
   svg.append(use);
   return svg;
+}
+
+function leadAttachmentTarget() {
+  return composingNewChat ? newChatDraft : activeId && `lead/${activeId}`;
+}
+
+function agentAttachmentTarget() {
+  return activeId && selectedAgentId && `agent/${workerKey()}`;
+}
+
+function attachmentFiles(target) {
+  return attachmentDrafts.get(target)?.files ?? emptyAttachments;
+}
+
+const leadAttachmentUI = { button: ui.attachFiles, input: ui.attachmentInput, list: ui.attachmentPreviews,
+  status: ui.attachmentStatus, editor: ui.message, target: leadAttachmentTarget, render: renderComposer };
+const agentAttachmentUI = { button: ui.attachAgentFiles, input: ui.agentAttachmentInput, list: ui.agentAttachmentPreviews,
+  status: ui.agentAttachmentStatus, editor: ui.agentMessage, target: agentAttachmentTarget, render: renderAgents };
+
+function resetPhoneAttachments() {
+  attachmentDrafts.clear();
+  for (const controls of [leadAttachmentUI, agentAttachmentUI]) {
+    controls.renderedFiles = emptyAttachments;
+    controls.list.replaceChildren();
+    controls.list.hidden = true;
+    controls.status.textContent = "";
+    controls.status.hidden = true;
+    controls.input.value = "";
+  }
+}
+
+function readPhoneAttachment(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+      const base64 = reader.result.slice(reader.result.indexOf(",") + 1);
+      const imageType = /^(image\/(?:png|jpe?g|gif|webp|bmp|avif))$/i.test(file.type) ? file.type : "";
+      resolve({ name: file.name, size: file.size, base64, imageType });
+    });
+    reader.addEventListener("error", reject);
+    reader.addEventListener("abort", reject);
+    reader.readAsDataURL(file);
+  });
+}
+
+function bindAttachmentPicker(controls) {
+  const { button, input, target, render } = controls;
+  let selection;
+  button.addEventListener("click", () => {
+    const key = target();
+    if (!key || button.disabled) return;
+    if (!attachmentDrafts.has(key)) attachmentDrafts.set(key, { files: emptyAttachments });
+    selection = { key, state: attachmentDrafts.get(key) };
+    input.click();
+  });
+  input.addEventListener("change", async () => {
+    const files = Array.from(input.files);
+    input.value = "";
+    const picked = selection;
+    selection = undefined;
+    if (!picked || !files.length || attachmentDrafts.get(picked.key) !== picked.state) return;
+    const { state } = picked;
+    const totalBytes = [...state.files, ...files].reduce((sum, file) => sum + file.size, 0);
+    if (state.files.length + files.length > phoneAttachmentLimit || totalBytes > phoneAttachmentBytes) {
+      state.error = attachmentLimitMessage;
+      render();
+      return;
+    }
+    if (files.some(file => !file.size)) {
+      state.error = "Empty files cannot be attached.";
+      render();
+      return;
+    }
+    state.error = "";
+    state.reading = true;
+    render();
+    try {
+      const added = await Promise.all(files.map(readPhoneAttachment));
+      if (attachmentDrafts.get(picked.key) === state) {
+        state.files = [...state.files, ...added];
+        state.version = ++attachmentRevision;
+      }
+    } catch {
+      state.error = "Could not read the selected files. Choose them again.";
+    } finally {
+      state.reading = false;
+      if (attachmentDrafts.get(picked.key) === state) render();
+    }
+  });
+  input.addEventListener("cancel", () => { selection = undefined; });
+}
+
+function renderAttachments(controls, { canPick, locked, needsAnswerText }) {
+  const { button, list, status, editor, target, render } = controls;
+  const key = target();
+  const state = attachmentDrafts.get(key);
+  const files = state?.files ?? emptyAttachments;
+  const reading = Boolean(state?.reading);
+  const full = files.length >= phoneAttachmentLimit || files.reduce((sum, file) => sum + file.size, 0) >= phoneAttachmentBytes;
+  button.disabled = !canPick || locked || reading || full;
+  button.title = full ? attachmentLimitMessage : "Attach files";
+  const message = state?.error || (reading ? "Preparing attachments…" :
+    needsAnswerText && files.length ? "Type an answer to send these files with it." : "");
+  if (status.textContent !== message) status.textContent = message;
+  status.hidden = !message;
+  status.dataset.tone = state?.error ? "error" : "status";
+  list.hidden = !files.length;
+  if (controls.renderedFiles === files && controls.locked === Boolean(locked || reading)) return;
+  controls.renderedFiles = files;
+  controls.locked = Boolean(locked || reading);
+  list.replaceChildren(...files.map(file => {
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    const remove = document.createElement("button");
+    let preview = svgIcon("#i-file");
+    item.className = "attachment-preview";
+    label.textContent = label.title = file.name;
+    remove.type = "button";
+    remove.className = "icon-button";
+    remove.setAttribute("aria-label", `Remove ${file.name}`);
+    remove.disabled = controls.locked;
+    remove.append(svgIcon("#i-close"));
+    remove.addEventListener("click", () => {
+      if (target() !== key || attachmentDrafts.get(key) !== state) return;
+      const index = state.files.indexOf(file);
+      state.files = state.files.filter(entry => entry !== file);
+      state.version = ++attachmentRevision;
+      state.error = "";
+      render();
+      const next = list.children[Math.min(index, state.files.length - 1)]?.querySelector("button");
+      (next ?? (button.disabled ? editor : button)).focus({ preventScroll: true });
+    });
+    if (file.imageType) {
+      preview = document.createElement("img");
+      preview.alt = "";
+      preview.src = `data:${file.imageType};base64,${file.base64}`;
+      preview.addEventListener("error", () => preview.replaceWith(svgIcon("#i-file")), { once: true });
+    }
+    item.append(preview, label, remove);
+    return item;
+  }));
+}
+
+function attachmentBody(files) {
+  return files.length ? { attachments: files.map(({ name, base64 }) => ({ name, base64 })) } : {};
+}
+
+function attachmentSendError(response) {
+  if (response?.status === 413) return response.data?.error || attachmentLimitMessage;
+  if (response?.status === 400) return response.data?.error || "Check the selected files and try again.";
 }
 
 const chatStatusLabels = { running: "Working", waiting_for_input: "Needs your input", unread: "Unread", completed: "Complete", failed: "Failed" };
@@ -824,17 +988,20 @@ function workerKey(agentId = selectedAgentId) {
 function renderAgentComposer(data) {
   const key = workerKey();
   const draft = workerDrafts.get(key) || "";
+  const attachments = attachmentDrafts.get(agentAttachmentTarget());
+  const hasDraft = Boolean(draft.trim() || attachments?.files.length || attachments?.reading);
   const pending = workerSending.has(key);
   const canSend = data?.canSend === true;
   const notice = workerNotices.get(key);
-  const message = notice?.text || (pending ? "Sending…" : !canSend && draft ? "This sub-agent cannot accept a message right now." : "");
-  ui.agentComposer.hidden = !canSend && !pending && !draft && !notice;
+  const message = notice?.text || (pending ? "Sending…" : !canSend && hasDraft ? "This sub-agent cannot accept a message right now." : "");
+  ui.agentComposer.hidden = !canSend && !pending && !hasDraft && !notice;
   if (ui.agentComposerStatus.textContent !== message) ui.agentComposerStatus.textContent = message;
   ui.agentComposerStatus.hidden = !message;
   ui.agentComposerStatus.dataset.tone = notice?.tone || "status";
   if (ui.agentMessage.value !== draft) ui.agentMessage.value = draft;
   ui.agentMessage.readOnly = pending;
-  ui.sendAgentMessage.disabled = !canSend || pending || !draft.trim();
+  renderAttachments(agentAttachmentUI, { canPick: canSend && connection === "ready", locked: pending });
+  ui.sendAgentMessage.disabled = !canSend || pending || attachments?.reading || !hasDraft;
 }
 
 function renderAgentMessages(agentId, messages) {
@@ -867,27 +1034,30 @@ async function sendAgentMessage(event) {
   const agentId = selectedAgentId;
   const key = workerKey();
   const draft = workerDrafts.get(key);
-  if (connection !== "ready" || ui.sendAgentMessage.disabled || !id || !agentId || !draft?.trim()) return;
+  const target = agentAttachmentTarget();
+  const files = attachmentFiles(target);
+  if (connection !== "ready" || ui.sendAgentMessage.disabled || !id || !agentId) return;
   const currentRevision = revision;
   const ticket = Symbol();
   workerSending.set(key, ticket);
   workerNotices.delete(key);
   renderAgents();
   const response = await request(`${chatRoute(id)}/agents/${encodeURIComponent(agentId)}/messages`, {
-    method: "POST", body: { text: draft.trim() }
+    method: "POST", body: { text: draft?.trim() || "", ...attachmentBody(files) }
   }).catch(() => null);
   if (workerSending.get(key) === ticket) workerSending.delete(key);
   if (currentRevision !== revision) return;
   if (response?.status === 202 && response.data?.accepted) {
     sendRevision += 1;
     if (workerDrafts.get(key) === draft) workerDrafts.delete(key);
+    if (files.length && attachmentFiles(target) === files) attachmentDrafts.delete(target);
     if (response.data.followUpResult?.mode === "queue") workerNotices.set(key, { text: "Message queued." });
   } else if (response?.status === 401) {
     disconnect("expired");
     return;
   } else {
-    const text = response?.status === 409 ? "This sub-agent cannot accept messages right now."
-      : "Could not confirm the send. Check the messages before trying again.";
+    const text = (files.length && attachmentSendError(response)) || (response?.status === 409 ? "This sub-agent cannot accept messages right now."
+      : "Could not confirm the send. Check the messages before trying again.");
     workerNotices.set(key, { tone: "error", text });
   }
   renderAgents();
@@ -1028,10 +1198,17 @@ function messageBody(message) {
     body.textContent = message.text;
   }
   const remaining = artifacts.filter(artifact => !used.has(artifact.id));
-  if (remaining.length) {
+  const names = Array.isArray(message.fileNames) ? message.fileNames : [];
+  if (remaining.length || names.length) {
     const files = document.createElement("div");
     files.className = "reply-file-list";
     files.append(...remaining.map(artifact => replyFile(artifact)));
+    for (const fileName of names) {
+      const file = document.createElement("span");
+      file.className = "message-file-name";
+      file.append(svgIcon("#i-file"), fileName);
+      files.append(file);
+    }
     body.append(files);
   }
   return body;
@@ -1221,6 +1398,7 @@ function samePhoneMessage(previous, message) {
       previous.text !== message.text || previous.status !== message.status) return false;
   if (previous.turn !== message.turn && JSON.stringify(previous.turn) !== JSON.stringify(message.turn)) return false;
   if (previous.steers !== message.steers && JSON.stringify(previous.steers) !== JSON.stringify(message.steers)) return false;
+  if (previous.fileNames !== message.fileNames && JSON.stringify(previous.fileNames) !== JSON.stringify(message.fileNames)) return false;
   return previous.artifacts === message.artifacts || JSON.stringify(previous.artifacts) === JSON.stringify(message.artifacts);
 }
 
@@ -1263,8 +1441,8 @@ function queueActionButton(entry, kind, label, icon) {
 
 function renderQueue(canSteer) {
   const paused = chat?.queuePaused === true;
-  const entries = Array.isArray(chat?.queue) ? chat.queue.map(({ id, text, steering: active, version }) => ({
-    id, text, version, steering: active || steering.has(id)
+  const entries = Array.isArray(chat?.queue) ? chat.queue.map(({ id, text, fileNames, steering: active, version }) => ({
+    id, text, version, fileNames, steering: active || steering.has(id)
   })) : [];
   const key = JSON.stringify([activeId, canSteer, paused, entries]);
   if (renderedQueue === key) return;
@@ -1276,9 +1454,18 @@ function renderQueue(canSteer) {
   ui.followUpHeading.textContent = paused ? "Queue paused" : "Queued messages";
   ui.followUpList.replaceChildren(...entries.map(entry => {
     const row = document.createElement("li");
+    const description = document.createElement("div");
     const text = document.createElement("span");
+    description.className = "follow-up-description";
     text.className = "follow-up-text";
     text.textContent = text.title = entry.text;
+    if (entry.text) description.append(text);
+    if (entry.fileNames?.length) {
+      const files = document.createElement("span");
+      files.className = "follow-up-files";
+      files.textContent = entry.fileNames.join(" · ");
+      description.append(files);
+    }
     const actions = document.createElement("div");
     actions.className = "follow-up-actions";
     const steer = queueActionButton(entry, "steer", entry.steering ? "Steering queued message" : "Steer with this queued message");
@@ -1288,7 +1475,7 @@ function renderQueue(canSteer) {
     if (focused.queuedMessageId === entry.id) {
       restoreFocus = [...actions.children].find(action => action.dataset.queueAction === focused.queueAction && !action.disabled);
     }
-    row.append(text, actions);
+    row.append(description, actions);
     return row;
   }));
   ui.followUpQueue.hidden = entries.length === 0;
@@ -1419,12 +1606,14 @@ function renderComposer() {
   placeSecurity(Boolean(chat || newDraft));
   renderProjectPicker(newDraft);
   const draft = newDraft ? newDraft.text : drafts.get(activeId) || "";
-  const hasMessage = Boolean(draft.trim());
+  const attachments = attachmentDrafts.get(leadAttachmentTarget());
+  const hasMessage = Boolean(draft.trim() || (!answering && attachments?.files.length));
+  const readingAttachments = Boolean(attachments?.reading);
   const voiceTarget = dictationTarget();
   const voiceState = voiceTarget && voiceTarget === phoneVoice.owner?.target ? phoneVoice.state : "idle";
   const dictating = voiceState === "recording";
   const transcribingToSend = Boolean(voiceTarget && dictationSend?.target === voiceTarget);
-  const showStop = busy && !hasMessage && voiceState === "idle" && !transcribingToSend &&
+  const showStop = busy && !hasMessage && !readingAttachments && voiceState === "idle" && !transcribingToSend &&
     (requestingStop || (chat.canStop === true && Boolean(chat.stopRunId)));
   if (ui.message.value !== draft) ui.message.value = draft;
   ui.message.readOnly = Boolean(newDraft?.sending);
@@ -1436,8 +1625,13 @@ function renderComposer() {
   if (!canSteer) ui.followUpSelect.value = "queue";
   ui.followUpSelect.disabled = submitting;
   const projectAvailable = !newDraft?.projectId || projects.some(project => project.id === newDraft.projectId);
+  renderAttachments(leadAttachmentUI, {
+    canPick: connection === "ready" && Boolean(chat || newDraft),
+    locked: submitting || requestingStop || transcribingToSend,
+    needsAnswerText: answering && !draft.trim()
+  });
   renderPhoneDictation(voiceTarget, submitting);
-  ui.send.disabled = (!chat && !newDraft) || submitting || requestingStop || !projectAvailable || transcribingToSend ||
+  ui.send.disabled = (!chat && !newDraft) || submitting || requestingStop || !projectAvailable || transcribingToSend || readingAttachments ||
     (!showStop && !dictating && (voiceState !== "idle" || !hasMessage));
   ui.send.setAttribute("aria-busy", String(transcribingToSend));
   const action = showStop ? "stop" : "send";
@@ -1707,19 +1901,24 @@ function startNewChat() {
 async function sendNewChat() {
   const draft = newChatDraft;
   const currentRevision = revision;
-  if (!draft || draft.sending || !draft.text.trim()) return;
+  if (!draft || draft.sending) return;
+  const attachments = attachmentDrafts.get(draft);
+  const files = attachmentFiles(draft);
   const text = draft.text.trim();
+  if (attachments?.reading || (!text && !files.length)) return;
   const projectId = draft.projectId || null;
-  if (draft.attempt?.projectId !== projectId || draft.attempt?.text !== text || draft.attempt?.selection !== draft.selection) {
+  if (draft.attempt?.projectId !== projectId || draft.attempt?.text !== text || draft.attempt?.selection !== draft.selection ||
+      draft.attemptAttachmentVersion !== attachments?.version) {
     const clientMessageId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
     draft.attempt = { projectId, text, clientMessageId, ...(draft.selection && { selection: draft.selection }) };
+    draft.attemptAttachmentVersion = attachments?.version;
   }
   draft.sending = true;
   draft.error = "";
   renderNavigation();
   renderComposer();
 
-  const response = await request("/chats", { method: "POST", body: draft.attempt }).catch(() => null);
+  const response = await request("/chats", { method: "POST", body: { ...draft.attempt, ...attachmentBody(files) } }).catch(() => null);
   if (newChatDraft !== draft) return;
   draft.sending = false;
   if (revision !== currentRevision) {
@@ -1733,6 +1932,7 @@ async function sendNewChat() {
   const created = response?.data?.chat;
   if (response?.status === 201 && typeof created?.id === "string" && created.id) {
     sendRevision += 1;
+    attachmentDrafts.delete(draft);
     newChatDraft = null;
     if (!chats.some(item => item.id === created.id)) chats.unshift(created);
     selectChat(created.id);
@@ -1757,7 +1957,7 @@ async function sendNewChat() {
   } else if (response?.status === 429) {
     draft.error = "Too many requests. Wait a moment and try again.";
   } else {
-    draft.error = "Could not start the chat. Try sending again.";
+    draft.error = (files.length && attachmentSendError(response)) || "Could not start the chat. Try sending again.";
   }
   renderNavigation();
   renderComposer();
@@ -1784,14 +1984,16 @@ async function sendMessage(event) {
   }
   if (composingNewChat) return sendNewChat();
   const question = chat?.question?.answerPending ? undefined : chat?.question;
-  return sendText(drafts.get(activeId)?.trim(), {
+  return sendText(drafts.get(activeId)?.trim() || "", {
     clearDraft: true, questionRunId: question?.runId, questionId: question?.questionId,
+    files: attachmentFiles(leadAttachmentTarget()),
   });
 }
 
-async function sendText(text, { clearDraft = false, questionRunId, questionId } = {}) {
+async function sendText(text, { clearDraft = false, questionRunId, questionId, files = emptyAttachments } = {}) {
   const id = activeId;
-  if (connection !== "ready" || !id || !text || sending.has(id)) return;
+  const target = `lead/${id}`;
+  if (connection !== "ready" || !id || (!text && !files.length) || sending.has(id)) return;
   const currentRevision = revision;
   const draft = drafts.get(id);
   const followUpMode = chat?.status === "running" ? ui.followUpSelect.value : undefined;
@@ -1801,11 +2003,14 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId } 
   renderComposer();
 
   try {
-    const response = await request(`${chatRoute(id)}/messages`, { method: "POST", body: { text, followUpMode, questionRunId, questionId } });
+    const response = await request(`${chatRoute(id)}/messages`, {
+      method: "POST", body: { text, followUpMode, questionRunId, questionId, ...attachmentBody(files) }
+    });
     if (revision !== currentRevision) return;
     if (response.status === 202 && response.data?.accepted) {
       sendRevision += 1;
       if (clearDraft && drafts.get(id) === draft) drafts.delete(id);
+      if (files.length && attachmentFiles(target) === files) attachmentDrafts.delete(target);
       const result = response.data.followUpResult;
       if (result?.mode === "queue" && result.reason) notices.set(id, result.reason);
       if (questionRunId && chat?.id === id && chat.question?.runId === questionRunId && chat.question.questionId === questionId) {
@@ -1823,6 +2028,7 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId } 
     } else if (response.status === 404) {
       sendRevision += 1;
       drafts.delete(id);
+      attachmentDrafts.delete(target);
       if (activeId === id) {
         chats = chats.filter(item => item.id !== id);
         selectChat(workspaceScope ? "" : chats[0]?.id || "");
@@ -1832,8 +2038,8 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId } 
       notices.set(id, questionRunId ? "This question no longer needs an answer." : "Convoke could not send your message. Try again.");
     } else if (response.status === 429) {
       notices.set(id, "Too many requests. Wait a moment and try again.");
-    } else if (response.status === 400) {
-      notices.set(id, "Enter a message with up to 20,000 characters.");
+    } else if (response.status === 400 || response.status === 413) {
+      notices.set(id, (files.length && attachmentSendError(response)) || "Enter a message with up to 20,000 characters.");
     } else if (response.status === 503 && response.data?.error === "The chat’s model is unavailable. Check the provider on your desktop.") {
       notices.set(id, "The chat’s model is unavailable. Check its provider in Convoke on your computer.");
     } else {
@@ -2133,6 +2339,7 @@ ui.agentMessage.addEventListener("input", () => {
   renderAgentComposer(chat?.agent);
 });
 ui.agentComposer.addEventListener("submit", sendAgentMessage);
+bindAttachmentPicker(agentAttachmentUI);
 
 function openPhoneSecurity() {
   if (!token || ui.securityDialog.open) return;
@@ -2219,6 +2426,7 @@ ui.queuedMessageDialog.addEventListener("close", () => { queuedMessageAction = u
 ui.queuedMessageDialog.addEventListener("click", event => { if (event.target === ui.queuedMessageDialog) ui.queuedMessageDialog.close(); });
 ui.queuedMessageEdit.addEventListener("blur", fitKeyboard);
 ui.composer.addEventListener("submit", sendMessage);
+bindAttachmentPicker(leadAttachmentUI);
 ui.retry.addEventListener("click", () => {
   setConnection("loading");
   refresh();

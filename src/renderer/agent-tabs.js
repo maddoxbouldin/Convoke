@@ -1139,6 +1139,11 @@ window.convokeAgentTabs = (() => {
       if (!text && !attachmentIds.length) return;
       const tab = tabs.get(record.id);
       const running = busyAgent(tab);
+      const reply = window.convokeAgentQuestion.composerReply(tab?.questionLane ?? tab?.lane, text);
+      if (reply) {
+        reply.routed = Boolean(tab.questionLane);
+        followUpMode = 'steer';
+      }
       queueing = running && followUpMode === 'queue';
       clientMessageId = crypto.randomUUID();
       if (!running) {
@@ -1162,7 +1167,7 @@ window.convokeAgentTabs = (() => {
         } else paintAgentPane(record, tab);
         record.transcript.scrollTop = record.transcript.scrollHeight;
       }
-      const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode, clientMessageId, sentDraft.text);
+      const { followUpResult } = await send(record.id, text, attachmentIds, followUpMode, clientMessageId, sentDraft.text, reply);
       finishAttachments(true);
       if (agentPanes.get(record.id) === record) {
         record.followUpReason = followUpResult?.reason;

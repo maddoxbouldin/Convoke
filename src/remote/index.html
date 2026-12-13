@@ -48,6 +48,7 @@
     <symbol id="i-agents" viewBox="0 0 24 24"><path d="M15.5 20v-2a3.5 3.5 0 0 0-3.5-3.5H6A3.5 3.5 0 0 0 2.5 18v2m19 0v-2a3.5 3.5 0 0 0-2.5-3.3M16.5 4.2a3.5 3.5 0 0 1 0 6.6"/><circle cx="9" cy="7.5" r="3.5"/></symbol>
     <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h8l4 4v13H6Zm8 0v4h4M9 12h6m-6 4h6"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m9 13.5 5.5-5.5a2.12 2.12 0 0 1 3 3l-7.25 7.25a3.89 3.89 0 0 1-5.5-5.5L12.5 5a5.3 5.3 0 0 1 7.5 7.5l-7 7"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
@@ -116,10 +117,16 @@
               <button class="outline-button" id="discard-dictation" type="button">Discard recording</button>
             </div>
           </div>
+          <p class="attachment-status" id="attachment-status" role="status" hidden></p>
+          <ul class="attachment-previews" id="attachment-previews" aria-label="Attached files" hidden></ul>
           <label class="screen-reader-only" for="message">Message</label>
           <textarea id="message" rows="2" placeholder="Message the lead agent…" enterkeyhint="enter" maxlength="20000"></textarea>
           <div class="composer-toolbar">
             <div class="composer-tools" id="composer-tools">
+              <input id="attachment-input" type="file" multiple hidden>
+              <button class="icon-button" id="attach-files" type="button" aria-label="Attach files" title="Attach files" disabled>
+                <svg aria-hidden="true"><use href="#i-paperclip"></use></svg>
+              </button>
               <label class="composer-project" id="composer-project" hidden>
                 <span class="screen-reader-only">Project</span>
                 <svg aria-hidden="true"><use href="#i-folder"></use></svg>
@@ -252,7 +259,13 @@
     </div>
     <form class="agent-composer" id="agent-composer" hidden>
       <p class="agent-composer-status" id="agent-composer-status" role="status" hidden></p>
+      <p class="attachment-status" id="agent-attachment-status" role="status" hidden></p>
+      <ul class="attachment-previews" id="agent-attachment-previews" aria-label="Attached files" hidden></ul>
       <div>
+        <input id="agent-attachment-input" type="file" multiple hidden>
+        <button class="icon-button" id="attach-agent-files" type="button" aria-label="Attach files to sub-agent message" title="Attach files" disabled>
+          <svg aria-hidden="true"><use href="#i-paperclip"></use></svg>
+        </button>
         <label class="screen-reader-only" for="agent-message">Message sub-agent</label>
         <textarea id="agent-message" rows="2" maxlength="20000" placeholder="Message this sub-agent…"></textarea>
         <button class="send-button" id="send-agent-message" type="submit" aria-label="Send sub-agent message" disabled>

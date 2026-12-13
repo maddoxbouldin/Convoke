@@ -2297,9 +2297,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const patch = { id: conversation.id, text: next.text, attachments: next.attachments, clientMessageId: next.id };
     try {
       if (lane === conversation && next.participant?.id === REMOTE_PHONE.id) {
-        startRemoteTextTurn(conversation, next.text, remoteAccess, { userMessageId: next.id });
+        startRemoteTextTurn(conversation, next.text, remoteAccess, { userMessageId: next.id, attachments: next.attachments });
       } else if (next.participant?.id === REMOTE_PHONE.id) {
-        startRemoteAgentTextTurn(conversation, lane.id, next.text, remoteAccess, next.id);
+        startRemoteAgentTextTurn(conversation, lane.id, next.text, remoteAccess, next.id, next.attachments);
       } else if (lane === conversation) sendMessage(patch);
       else sendAgentMessage({ ...patch, agentId: lane.id });
     } catch (error) {
@@ -2740,9 +2740,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     liveRuns.get(runId).controller.abort();
   }
 
-  function sendRemoteText({ id, text, followUpMode = 'queue', questionRunId, questionId, ...access }) {
+  function sendRemoteText({ id, text, attachments = [], followUpMode = 'queue', questionRunId, questionId, ...access }) {
     const conversation = remoteConversation(id, access.active, access.signal);
-    const message = requiredString(text, 'Message', 64_000);
+    const message = attachments.length && !text?.trim() ? '' : requiredString(text, 'Message', 64_000);
     const running = activeLaneRun(conversation, conversation);
     let question;
     if (questionRunId || questionId) {
@@ -2751,12 +2751,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (!question || (questionId !== undefined && question.id !== questionId)) throw new Error('This question no longer needs an answer.');
       if (question.id && conversation.queuedMessages?.some(entry => entry.questionId === question.id)) throw new Error('That answer is already queued for delivery.');
     }
-    if (!running) return startRemoteTextTurn(conversation, message, access);
+    if (!running) return startRemoteTextTurn(conversation, message, access, { attachments });
     const steer = (question || followUpMode === 'steer') && !conversation.queuePaused && canSteerRemoteRun(conversation, running, access);
     if (question) running.pendingQuestion = { ...question, answerPending: true };
     let result;
     try {
-      result = submitFollowUp(conversation, conversation, running, steer ? 'steer' : 'queue', message, { remoteAccess: access, questionId: question?.id });
+      result = submitFollowUp(conversation, conversation, running, steer ? 'steer' : 'queue', message, { attachments, remoteAccess: access, questionId: question?.id });
     } catch (error) {
       if (question) running.pendingQuestion = question;
       throw error;
@@ -2772,7 +2772,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function remoteQueuedMessage({ id, messageId, ...access }) {
     remoteConversation(id, access.active, access.signal);
     const { conversation, lane, entry } = queuedMessageFor({ id, messageId });
-    if (entry.participant?.id !== REMOTE_PHONE.id || entry.attachments?.length || queuedMessageEdits.has(entry) || entry.steerDeferred) {
+    if (entry.participant?.id !== REMOTE_PHONE.id || queuedMessageEdits.has(entry) || entry.steerDeferred) {
       throw new Error('This queued message is unavailable.');
     }
     return { conversation, lane, entry };
@@ -2801,9 +2801,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return { followUpResult };
   }
 
-  function createRemoteChat({ projectId, text, selection, accessFor }) {
+  function createRemoteChat({ projectId, text, attachments = [], selection, accessFor }) {
     if (closing) throw new Error('Convoke is closing.');
-    const message = requiredString(text, 'Message', 64_000);
+    const message = attachments.length && !text?.trim() ? '' : requiredString(text, 'Message', 64_000);
     const conversation = makeConversation(projectId);
     const previous = saved.activeConversationId;
     saved.conversations.unshift(conversation);
@@ -2811,7 +2811,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     try {
       const access = accessFor(conversation.id);
       remoteConversation(conversation.id, access.active, access.signal);
-      return { id: conversation.id, ...startRemoteTextTurn(conversation, message, access, { newConversation: true, selection }) };
+      return { id: conversation.id, ...startRemoteTextTurn(conversation, message, access, { newConversation: true, selection, attachments }) };
     } catch (error) {
       saved.conversations.shift();
       saved.activeConversationId = previous;
@@ -2824,7 +2824,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       access.allowDesktopActions?.() && !isShared(conversation));
   }
 
-  function startRemoteTextTurn(conversation, text, access, { userMessageId, newConversation, selection } = {}) {
+  function startRemoteTextTurn(conversation, text, access, { userMessageId, newConversation, selection, attachments = [] } = {}) {
     let lead;
     try {
       lead = readySelection(selection ?? conversation.settings.lead);
@@ -2843,7 +2843,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const prepared = desktop ? prepareLeadTurn(conversation, text, conversation.settings, lead, false, null)
       : { workers: [], cwd: path.join(dataDir, 'provider-workspace') };
     startTurn(conversation, conversation, {
-      text, lead, ...prepared, collaboration: !desktop, remotePhone: true,
+      text, attachments, lead, ...prepared, collaboration: !desktop, remotePhone: true,
       participant: REMOTE_PHONE, userMessageId, newConversation,
       autoDelegate: desktop && conversation.settings.autoDelegate,
     });
@@ -2892,15 +2892,15 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return Boolean(conversation && !conversation.archived && !closing && !isShared(conversation) && workerFor(conversation, agentId));
   }
 
-  function sendRemoteAgentText({ id, agentId, text, ...access }) {
+  function sendRemoteAgentText({ id, agentId, text, attachments = [], ...access }) {
     const conversation = remoteConversation(id, access.active, access.signal);
-    const message = requiredString(text, 'Message', 64_000);
-    return startRemoteAgentTextTurn(conversation, agentId, message, access);
+    const message = attachments.length && !text?.trim() ? '' : requiredString(text, 'Message', 64_000);
+    return startRemoteAgentTextTurn(conversation, agentId, message, access, undefined, attachments);
   }
 
-  function startRemoteAgentTextTurn(conversation, agentId, message, access, clientMessageId) {
+  function startRemoteAgentTextTurn(conversation, agentId, message, access, clientMessageId, attachments = []) {
     const desktop = phoneDesktopAllowed(conversation, access);
-    const result = sendAgentMessage({ id: conversation.id, agentId, text: message, followUpMode: 'queue', clientMessageId }, null, access ?? {});
+    const result = sendAgentMessage({ id: conversation.id, agentId, text: message, attachments, followUpMode: 'queue', clientMessageId }, null, access ?? {});
     if (result.followUpResult) return { followUpResult: result.followUpResult };
     return trackRemoteTurn(conversation.agentChats.find(chat => chat.id === agentId), access, desktop);
   }
@@ -3006,7 +3006,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return message?.question ?? (message?.requiresInput && questionFromReply(message.text, true));
   }
 
-  function answerQuestion({ id, agentId, runId, questionId, text, clientMessageId } = {}, { saveAsync = false } = {}) {
+  function answerQuestion({ id, agentId, runId, questionId, text, clientMessageId } = {}, { saveAsync = false, attachments = [] } = {}) {
     const conversation = conversationFor(id);
     const lane = queueLane(conversation, agentId);
     const run = lane.runs.at(-1);
@@ -3021,13 +3021,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (live) {
       if (previous !== -1) throw new Error('That answer is already queued for delivery.');
       run.pendingQuestion = { ...question, answerPending: true };
-      try { return submitFollowUp(conversation, lane, run, 'steer', answer, { questionId: question.id, clientMessageId, saveAsync }); }
+      try { return submitFollowUp(conversation, lane, run, 'steer', answer, { questionId: question.id, clientMessageId, attachments, saveAsync }); }
       catch (error) { run.pendingQuestion = question; throw error; }
     }
     const options = { saveAsync, checkSignIn: false };
     const send = () => lane === conversation
-      ? sendMessage({ id, text: answer, clientMessageId }, null, null, options)
-      : sendAgentMessage({ id, agentId, text: answer, clientMessageId }, null, null, options);
+      ? sendMessage({ id, text: answer, clientMessageId, attachments }, null, null, options)
+      : sendAgentMessage({ id, agentId, text: answer, clientMessageId, attachments }, null, null, options);
     if (previous === -1) return send();
     const [queued] = lane.queuedMessages.splice(previous, 1);
     function restore(error) {

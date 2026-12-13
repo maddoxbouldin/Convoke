@@ -249,6 +249,7 @@
     plot.setAttribute('aria-valuemax', String(last - first));
     let selected = last;
     let shownDay;
+    let hasDetails = false;
     let keyboard = false;
 
     function move(day, show, clientX) {
@@ -265,19 +266,27 @@
         let combinedPartial = false;
         for (const model of details.series) {
           const { value, count, partial } = model.at(day);
-          const text = value == null ? unavailable : metricText(metric, value) + (partial ? ' · partial' : '');
+          combinedPartial ||= partial;
+          if (!(value > 0)) continue;
+          const text = metricText(metric, value) + (partial ? ' · partial' : '');
           const daily = model.daily.get(day);
           const dailyTokens = daily && !daily.counted ? -1 : daily?.tokens ?? 0;
           modelRows.push({ model, text, dailyTokens });
-          if (value != null) combined = (combined ?? 0) + value;
+          combined = (combined ?? 0) + value;
           combinedCount += count;
-          combinedPartial ||= partial;
-          if (value != null && model.visible) {
+          if (model.visible) {
             const marker = create('span', 'cva-series-marker');
             marker.style.top = `${100 * y(value) / height}%`;
             marker.style.setProperty('--series-hue', model.hue);
             markers.push(marker);
           }
+        }
+        hasDetails = modelRows.length > 0;
+        shownDay = day;
+        plot.setAttribute('aria-valuenow', String(day - first));
+        if (!hasDetails) {
+          plot.setAttribute('aria-valuetext', date + '. No positive ' + metricLabel.toLowerCase() + ' reported.');
+          return hide();
         }
         const summaries = [];
         modelRows.sort((a, b) => b.dailyTokens - a.dailyTokens);
@@ -304,11 +313,9 @@
           costs.length ? providerList : create('p', 'cva-caption', 'No cost reported'), combinedList);
         tooltip.scrollTop = 0;
         guide.replaceChildren(...markers);
-        plot.setAttribute('aria-valuenow', String(day - first));
         plot.setAttribute('aria-valuetext', `${date}. ${modelCaption}. ${summaries.join('; ')}. ${costCaption}. ${costs.join('; ') || 'No cost reported'}. ${combinedLabel}, ${combinedText}.`);
-        shownDay = day;
       }
-      if (!show) return;
+      if (!show || !hasDetails) return hide();
       guide.hidden = false;
       tooltip.hidden = false;
       guide.style.left = `${position * 100}%`;

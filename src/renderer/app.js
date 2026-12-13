@@ -1811,6 +1811,8 @@ async function sendMessage(followUpMode = followUpBehavior) {
 
   const originalDraft = prompt.value;
   const originalProject = currentProjectId();
+  const reply = window.convokeAgentQuestion.composerReply(currentConversation(), text);
+  if (reply) followUpMode = 'steer';
   const running = activeRun();
   const queueing = running && followUpMode === 'queue';
   const clientMessageId = crypto.randomUUID();
@@ -1841,7 +1843,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
     }
     if (!queueing && state.activeConversationId === draftKey) transcript.scrollTop = transcript.scrollHeight;
     const workers = (settings.workers ?? []).map(worker => resolveSavedModel(worker) ?? worker);
-    const { followUpResult } = await mutate('sendMessage', { id: draftKey, projectId: originalProject, text, attachmentIds, lead, workers,
+    const { followUpResult } = await mutate('sendMessage', { id: draftKey, projectId: originalProject, text, reply, attachmentIds, lead, workers,
       autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: originalDraft });
     finishAttachments?.(true);
     if ((state.activeConversationId ?? null) === draftKey) {
@@ -2400,8 +2402,8 @@ function render() {
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider,
     openSource: viewExternal, makeChatLink,
     readCodexWorker: api.readCodexWorker && (workerId => api.readCodexWorker({ id: chat?.id, workerId })),
-    onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft) => mutate('sendAgentMessage',
-      { id: chat?.id, agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft }),
+    onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft, reply) => mutate('sendAgentMessage',
+      { id: chat?.id, agentId, text, reply, attachmentIds, followUpMode, clientMessageId, composerDraft }),
     onResumeQueue: agentId => mutate('resumeQueue', { id: chat?.id, agentId }),
     onRemoveQueued: (agentId, messageId) => api.removeQueuedMessage({ id: chat?.id, agentId, messageId }),
     onRetryAgentMessage: (agentId, messageId) => mutate('retryAgentMessage', { id: chat?.id, agentId, messageId }),

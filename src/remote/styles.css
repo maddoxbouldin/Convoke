@@ -274,6 +274,17 @@ svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke:
 .composer-toolbar, .composer-tools, .composer-submit { display: flex; min-width: 0; align-items: center; gap: 5px; }
 .composer-toolbar { justify-content: space-between; }
 .composer-submit { margin-inline-start: auto; }
+.attachment-status { margin: 0 6px 5px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.attachment-status[data-tone="error"] { color: var(--red); }
+.attachment-previews { display: flex; max-height: 92px; flex-wrap: wrap; gap: 4px; margin: 0 0 6px; padding: 0; overflow-y: auto; list-style: none; }
+.attachment-preview { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: 6px; padding-inline-start: 7px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.attachment-preview > :is(img, svg), .message-file-name > svg { width: 20px; height: 20px; flex: none; }
+.attachment-preview > img { border-radius: 3px; object-fit: cover; }
+.attachment-preview > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.attachment-preview .icon-button { width: 36px; height: 40px; }
+.attachment-preview .icon-button svg { width: 15px; height: 15px; }
+.message-file-name { display: flex; align-items: center; gap: 5px; overflow-wrap: anywhere; font-size: 13px; }
+.message-file-name > svg { color: var(--muted); }
 .follow-up-mode { position: relative; flex: none; }
 .follow-up-mode select {
   width: 75px;
@@ -314,7 +325,9 @@ svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke:
 }
 .follow-up-queue li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline-start: 3px; }
 .follow-up-queue li + li { border-block-start: 1px solid var(--border); }
-.follow-up-queue .follow-up-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.follow-up-description { min-width: 0; padding-block: 4px; }
+.follow-up-queue .follow-up-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.follow-up-files { display: block; color: var(--muted); overflow-wrap: anywhere; font-size: 12px; }
 .follow-up-actions { display: flex; align-items: center; gap: 1px; flex: none; }
 .follow-up-queue button { min-width: 56px; min-height: 40px; flex: none; padding-inline: 6px; border: 0; border-radius: 7px; color: var(--dim); background: transparent; font-size: 12px; font-weight: 650; }
 .follow-up-queue .follow-up-icon { display: grid; min-width: 37px; padding: 0; place-items: center; }

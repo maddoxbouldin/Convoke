@@ -456,3 +456,17 @@ test('provider footer uses live connections, never cached usage or placeholder p
   assert.equal(cards.hidden, true);
   assert.equal(cards.children.length, 0);
 });
+
+test('ordinary composer replies target only the current unanswered question', () => {
+  const { composerReply, create } = window.convokeAgentQuestion;
+  const lane = { runs: [{ id: 'turn', status: 'running', pendingQuestion: { id: 'q', prompt: 'Continue?' } }] };
+  assert.deepEqual({ ...composerReply(lane, 'Go ahead') }, { runId: 'turn', questionId: 'q' });
+  assert.equal(composerReply(lane, ''), undefined);
+  lane.runs[0].pendingQuestion.answerPending = true;
+  assert.equal(composerReply(lane, 'More'), undefined);
+  const host = element('div');
+  create(host, {})({ id: 'chat', lane, onAnswer: assert.fail });
+  assert.equal(host.hidden, true);
+  lane.runs.push({ id: 'next', status: 'running' });
+  assert.equal(composerReply(lane, 'More'), undefined);
+});

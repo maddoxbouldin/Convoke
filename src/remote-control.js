@@ -20,6 +20,8 @@ const REMOTE_PATH = '/remote/';
 const API_PATH = REMOTE_PATH + 'api/chats';
 const TEXT_LIMIT = 20_000;
 const BODY_LIMIT = TEXT_LIMIT * 6 + 512;
+const FILE_LIMIT = 10 * 1024 * 1024;
+const UPLOAD_LIMIT = BODY_LIMIT + Math.ceil(FILE_LIMIT / 3) * 4 + 8192;
 const WAV_LIMIT = 16000 * 2 * 300 + 65536;
 const TRANSCRIPT_LIMIT = 512_000;
 const PENDING_TEXT_LIMIT = 16_000;
@@ -149,6 +151,13 @@ function publicProjects(snapshot) {
     .map(project => ({ id: project.id, name: field(project.name, 240) || 'Project' }));
 }
 
+function phoneFileNames(message, includeImages = false) {
+  if (message.participant?.id !== 'remote-phone') return {};
+  const fileNames = (message.attachments ?? []).filter(file => typeof file?.name === 'string' &&
+    (includeImages || !file.mime?.startsWith('image/'))).map(file => file.name.split(/[\\/]/).at(-1).slice(0, 255));
+  return fileNames.length ? { fileNames } : {};
+}
+
 function publicQueue(chat) {
   let remaining = TRANSCRIPT_LIMIT;
   const queue = [];
@@ -156,7 +165,7 @@ function publicQueue(chat) {
     if (entry.participant?.id !== 'remote-phone' || !CHAT_ID.test(entry.id ?? '') || typeof entry.text !== 'string') continue;
     if (queue.length >= MESSAGE_LIMIT || entry.text.length > remaining) break;
     const text = field(entry.text, TEXT_LIMIT);
-    queue.push({ id: entry.id, text, steering: Boolean(entry.sending || entry.steerDeferred), version: entry.editRevision ?? 0 });
+    queue.push({ id: entry.id, text, ...phoneFileNames(entry, true), steering: Boolean(entry.sending || entry.steerDeferred), version: entry.editRevision ?? 0 });
     remaining -= text.length;
   }
   return queue;
@@ -183,9 +192,10 @@ function transcript(messages, projectArtifacts) {
     if (result.length && message.text.length > remaining) break;
     const text = message.text.slice(0, remaining);
     const artifacts = projectArtifacts?.(message, i, text);
-    if (!text && !artifacts?.length) continue;
+    const files = phoneFileNames(message, !artifacts?.length);
+    if (!text && !artifacts?.length && !files.fileNames) continue;
     remaining -= text.length;
-    result.push({ id: field(message.id, 160) || String(i), role: message.role, text, createdAt: time(message.createdAt),
+    result.push({ id: field(message.id, 160) || String(i), role: message.role, text, ...files, createdAt: time(message.createdAt),
       ...(CHAT_ID.test(message.runId ?? '') && { runId: message.runId }),
       ...(message.role === 'user' && message.followUpMode === 'steer' && { followUpMode: 'steer' }),
       ...(artifacts?.length && { artifacts }) });
@@ -433,12 +443,18 @@ function stopServer(server) {
 }
 
 function createPhoneSession({
-  scope, workspace, tunnelCacheDir, onChange, openConversation, openPhoneFile, openPhoneImage, transcribePhoneAudio, networkAddresses = phoneAddresses,
+  scope, workspace, attachmentStore, tunnelCacheDir, onChange, openConversation, openPhoneFile, openPhoneImage, transcribePhoneAudio, networkAddresses = phoneAddresses,
   startTunnel = startQuickTunnel, verifyTunnel = waitForRoute, probeTunnel = checkRoute,
   relayCheckInterval = RELAY_CHECK_INTERVAL, reconnectDelays = RELAY_RECONNECT_DELAYS, getAppearance = () => undefined
 }) {
   const enabled = new Set();
   let workspaceEnabled = false;
+  let workspaceDesktopDefault = false;
+  const restrictedChats = new Set();
+
+  function hasActions(id) {
+    return phoneApprovalChats.has(id) || Boolean(id && workspaceEnabled && workspaceDesktopDefault && !restrictedChats.has(id));
+  }
   const phoneApprovalChats = new Map();
   const turns = new Map();
   let session;
@@ -475,7 +491,8 @@ function createPhoneSession({
       if (permitted && scope === 'chat') fragment.set('chat', id);
       url = session.origin.origin + REMOTE_PATH + '#' + fragment;
     }
-    return { scope, id, enabled: permitted, phoneApprovals: permitted && phoneApprovalChats.has(id), enabledCount,
+    return { scope, id, enabled: permitted, phoneApprovals: permitted && hasActions(id), enabledCount,
+      ...(scope === 'workspace' && { workspaceDesktopDefault }),
       mode, status, stage: stage(), url, error, address, addresses, lanHelp, revision,
       ...(session?.linkRenewed && { linkRenewed: true }) };
   }
@@ -539,12 +556,16 @@ function createPhoneSession({
     if (typeof granted !== 'boolean' || typeof id !== 'string' || !CHAT_ID.test(id) || !allowed(id)) {
       throw new Error('Choose an active saved chat and whether to allow desktop actions.');
     }
-    if (setPhoneApproval(id, granted)) notify();
+    const changed = hasActions(id) !== granted;
+    if (granted) restrictedChats.delete(id);
+    else restrictedChats.add(id);
+    setPhoneApproval(id, granted);
+    if (changed) notify();
     return workspaceChatActionsState(id);
   }
 
   function workspaceChatActionsState(id) {
-    return { workspaceLinkEnabled: workspaceEnabled, workspaceDesktopActions: workspaceEnabled && phoneApprovalChats.has(id),
+    return { workspaceLinkEnabled: workspaceEnabled, workspaceDesktopActions: workspaceEnabled && hasActions(id),
       workspaceRevision: revision };
   }
 
@@ -607,12 +628,15 @@ function createPhoneSession({
       turns.set(id, turn);
     }
     const signal = turn.controller.signal;
+    // Bind each send to a revocable grant, including a chat created on the phone.
+    if (hasActions(id) && !phoneApprovalChats.has(id)) setPhoneApproval(id, true);
     const grant = phoneApprovalChats.get(id);
     const active = () => session === current && !signal.aborted && allowed(id);
     return { turn, signal, active, desktopSignal: grant?.signal,
       allowDesktopActions: () => Boolean(grant && !grant.signal.aborted && phoneApprovalChats.get(id) === grant && active()) };
   }
 
+  let pendingUploads = 0;
   async function readMessage(req, res, fields) {
     const contentType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (contentType !== 'application/json' || req.headers['content-encoding']) {
@@ -620,17 +644,59 @@ function createPhoneSession({
       return reject(res, 415, 'Send the message as JSON.', { Connection: 'close' });
     }
     let body;
+    const large = !req.headers['content-length'] || Number(req.headers['content-length']) > BODY_LIMIT;
+    if (large && pendingUploads >= 2) {
+      req.resume();
+      return reject(res, 429, 'Wait for the current uploads to finish.', { Connection: 'close' });
+    }
+    if (large) pendingUploads++;
     try {
-      body = JSON.parse(await readBody(req));
+      const bytes = await readRequestBytes(req, attachmentStore ? UPLOAD_LIMIT : BODY_LIMIT);
+      body = JSON.parse(bytes.toString('utf8'));
+      if (bytes.length > BODY_LIMIT && !body?.attachments?.length) return reject(res, 413, 'The request is too large.');
     } catch (error) {
       return reject(res, error.status || 400, error.status ? error.message : 'Enter a valid message.', { Connection: 'close' });
+    } finally { if (large) pendingUploads--; }
+    if (body?.attachments !== undefined) {
+      const files = body.attachments;
+      if (!attachmentStore || !Array.isArray(files) || !files.length || files.length > 4) return reject(res, 400, 'Attach up to four files to a message.');
+      let remaining = FILE_LIMIT;
+      for (const file of files) {
+        if (!file || Object.keys(file).length !== 2 || typeof file.name !== 'string' || !file.name.trim() ||
+            file.name.length > 255 || /[\\/\x00-\x1f\x7f]/.test(file.name) || typeof file.base64 !== 'string' ||
+            !file.base64.length || file.base64.length % 4) return reject(res, 400, 'Invalid attachment.');
+        const bytes = Buffer.from(file.base64, 'base64');
+        if ((remaining -= bytes.length) < 0) return reject(res, 413, 'Attachments must total 10 MB or less.');
+        if (bytes.toString('base64') !== file.base64) return reject(res, 400, 'Invalid attachment data.');
+        file.bytes = bytes;
+        delete file.base64;
+      }
+      fields.push('attachments');
     }
     if (!body || Object.keys(body).some(key => !fields.includes(key)) || typeof body.text !== 'string' ||
-        !body.text.trim() || body.text.length > TEXT_LIMIT) {
+        (!body.text.trim() && !body.attachments) || body.text.length > TEXT_LIMIT) {
       return reject(res, 400, 'Enter a message between 1 and 20,000 characters.');
     }
     body.text = body.text.trim();
     return body;
+  }
+
+  async function deliver(body, current, dispatch) {
+    if (!body.attachments) return dispatch({});
+    // Accept bytes only. Desktop IDs, paths and media types never come from the phone.
+    const ids = [];
+    try {
+      for (const file of body.attachments) ids.push((await attachmentStore.stage(file)).id);
+      const attachments = await attachmentStore.persist(ids);
+      if (session !== current) throw new Error('Link closed.');
+      const result = dispatch({ attachments });
+      attachmentStore.sent(ids);
+      return result;
+    } catch (error) {
+      attachmentStore.sendFailed(ids);
+      await Promise.allSettled(ids.map(id => attachmentStore.discard({ id })));
+      throw error;
+    }
   }
 
   function trackTurn(turn, result) {
@@ -666,9 +732,9 @@ function createPhoneSession({
 
     const { turn, ...access } = phoneAccess(current, id);
     try {
-      const result = workspace.sendRemoteText({ id, text: body.text, followUpMode,
+      const result = await deliver(body, current, files => workspace.sendRemoteText({ ...files, id, text: body.text, followUpMode,
         ...(body.questionRunId && { questionRunId: body.questionRunId }),
-        ...(body.questionId && { questionId: body.questionId }), ...access });
+        ...(body.questionId && { questionId: body.questionId }), ...access }));
       trackTurn(turn, result);
       respond(res, 202, followUpResponse(result));
     } catch (error) {
@@ -687,7 +753,7 @@ function createPhoneSession({
     const activeWorkers = turn.activeWorkers ??= new Set();
     if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before sending again.', { 'Retry-After': '60' });
     try {
-      const result = workspace.sendRemoteAgentText({ id, agentId, text: body.text, ...access });
+      const result = await deliver(body, current, files => workspace.sendRemoteAgentText({ ...files, id, agentId, text: body.text, ...access }));
       if (result.finished) {
         activeWorkers.add(agentId);
         const done = () => activeWorkers.delete(agentId);
@@ -711,7 +777,9 @@ function createPhoneSession({
       return reject(res, 400, 'Use a valid message ID.');
     }
     const requested = body.selection;
-    const fingerprint = clientMessageId && createHash('sha256').update(JSON.stringify([projectId, text, requested])).digest('hex');
+    const hash = createHash('sha256').update(JSON.stringify([projectId, text, requested]));
+    for (const file of body.attachments ?? []) hash.update(JSON.stringify([file.name, file.bytes.length])).update(file.bytes);
+    const fingerprint = clientMessageId && hash.digest('hex');
     const previous = current.createdChats.get(clientMessageId);
     if (previous) {
       if (previous.fingerprint !== fingerprint) return reject(res, 409, 'This message ID was already used for another request.');
@@ -729,11 +797,14 @@ function createPhoneSession({
 
     let createdId;
     try {
-      const result = workspace.createRemoteChat({ projectId, text, ...(selection && { selection }), accessFor(id) {
-        createdId = id;
-        const { turn, ...access } = phoneAccess(current, id);
-        return access;
-      } });
+      const result = await deliver(body, current, files => {
+        if (!workspaceEnabled || current.createdChats.has(clientMessageId)) throw new Error('Chat creation changed.');
+        return workspace.createRemoteChat({ ...files, projectId, text, ...(selection && { selection }), accessFor(id) {
+          createdId = id;
+          const { turn, ...access } = phoneAccess(current, id);
+          return access;
+        } });
+      });
       trackTurn(turns.get(result.id), result);
       if (clientMessageId) {
         if (current.createdChats.size >= CREATE_RETRY_LIMIT) current.createdChats.delete(current.createdChats.keys().next().value);
@@ -745,6 +816,7 @@ function createPhoneSession({
       respond(res, 201, { chat: summary(chat) });
     } catch (error) {
       if (createdId && !allowed(createdId)) {
+        revokePhoneApproval(createdId);
         turns.get(createdId)?.controller.abort();
         turns.delete(createdId);
       }
@@ -804,7 +876,7 @@ function createPhoneSession({
 
   function phonePermissions(id, snapshot) {
     const { accessMode = 'ask', runId } = workspace.remoteTurnAccess?.(id) ?? {};
-    const granted = phoneApprovalChats.has(id);
+    const granted = hasActions(id);
     const approvals = granted ? (snapshot.pendingApprovals ?? []).filter(item => item.conversationId === id).map(item => ({
       id: field(item.id, 96), title: field(item.title, 180), agent: field(item.agentLabel, 100),
       details: field(item.command || item.details, 10_000), justification: field(item.justification, 500),
@@ -821,7 +893,7 @@ function createPhoneSession({
     let body;
     try { body = JSON.parse(await readBody(req)); }
     catch (error) { return reject(res, error.status || 400, 'Invalid permission request.', { Connection: 'close' }); }
-    if (session !== current || !allowed(id) || !phoneApprovalChats.has(id)) {
+    if (session !== current || !allowed(id) || !hasActions(id)) {
       return reject(res, 403, 'Turn on “Allow desktop actions” for this chat on the desktop.');
     }
     if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60' });
@@ -997,7 +1069,7 @@ function createPhoneSession({
       const activity = publicActivity(run, state.status);
       const queue = publicQueue(chat);
       const question = publicQuestion(chat);
-      const controls = run && workspace.remoteLeadControls?.({ id, active: () => true, allowDesktopActions: () => phoneApprovalChats.has(id) });
+      const controls = run && workspace.remoteLeadControls?.({ id, active: () => true, allowDesktopActions: () => hasActions(id) });
       return respond(res, 200, { chat: {
         ...state, ...transcript,
         ...(turn && { turn }),
@@ -1009,7 +1081,7 @@ function createPhoneSession({
           readTranscript(lane, req.headers['x-convoke-agent-history'], snapshot.providers, agentId).transcript),
         model: publicModel(run?.model ?? chat.settings?.lead, snapshot.providers),
         ...(workspace.setRemoteLeadModel && { canChangeModel: true }),
-        ...((workspace.remoteTurnAccess || phoneApprovalChats.has(id)) && { permissions: phonePermissions(id, snapshot) }),
+        ...((workspace.remoteTurnAccess || hasActions(id)) && { permissions: phonePermissions(id, snapshot) }),
         ...(activity && { activity }),
         ...(question && { question }),
         ...(pendingUpdate && { pendingUpdate }),
@@ -1159,7 +1231,7 @@ function createPhoneSession({
         await barrier;
         signal.throwIfAborted();
         const server = http.createServer({
-          maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 10000,
+          maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 90000,
           keepAliveTimeout: 1000, connectionsCheckingInterval: 1000
         }, (req, res) => {
           void handle(req, res, current).catch(() => {
@@ -1201,16 +1273,21 @@ function createPhoneSession({
     return current.ready;
   }
 
-  async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals } = {}) {
+  async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals, useDesktopPermissions } = {}) {
     if (closing) throw new Error('Convoke is closing.');
     if (typeof requested !== 'boolean') throw new Error('Choose whether to enable phone access.');
     if (scope === 'chat' && (typeof id !== 'string' || !CHAT_ID.test(id))) throw new Error('Choose a saved conversation.');
     if (scope === 'workspace' && (id !== undefined || phoneApprovals !== undefined)) throw new Error('Choose workspace phone access.');
     if (phoneApprovals !== undefined && typeof phoneApprovals !== 'boolean') throw new Error('Choose whether to allow desktop actions.');
+    if (useDesktopPermissions !== undefined && (scope !== 'workspace' || typeof useDesktopPermissions !== 'boolean')) {
+      throw new Error('Choose workspace desktop permissions.');
+    }
     if (!requested) {
       if (scope === 'workspace') {
         if (workspaceEnabled) {
           workspaceEnabled = false;
+          workspaceDesktopDefault = false;
+          restrictedChats.clear();
           for (const id of phoneApprovalChats.keys()) revokePhoneApproval(id);
           status = 'off';
           error = '';
@@ -1233,7 +1310,10 @@ function createPhoneSession({
 
     const added = !shares(id);
     const permissionChanged = typeof phoneApprovals === 'boolean' && setPhoneApproval(id, phoneApprovals);
-    if (scope === 'workspace') workspaceEnabled = true;
+    if (scope === 'workspace') {
+      if (!workspaceEnabled) workspaceDesktopDefault = useDesktopPermissions === true;
+      workspaceEnabled = true;
+    }
     else enabled.add(id);
     if (!session || mode !== nextMode || address !== nextAddress) {
       await start(nextMode, nextAddress);
