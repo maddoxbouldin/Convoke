@@ -15,6 +15,4 @@
 .composer-answering { border-color: var(--accent, var(--border-strong)); }
 .composer-answer-mode { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; padding-inline: 6px; color: var(--ink); font-size: 12px; font-weight: 600; }
 .composer-answer-mode .tool-button { min-height: 24px; }
-.composer-answering :is(.composer-project-row, .composer-attachments, .composer-tools, .composer-submit > :not(.send-button)) { display: none; }
-.composer-answering .composer-toolbar { justify-content: flex-end; }
 .composer-queue:has(~ .composer-answering) { display: none; }

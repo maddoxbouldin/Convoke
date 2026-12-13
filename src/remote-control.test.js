@@ -69,14 +69,25 @@ test('phone streams large files intact and discards unfinished uploads', async t
   });
   const { origin, key } = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
   const source = await fs.readFile(path.join(__dirname, 'remote/app.js'), 'utf8');
+  let lostAck = false;
   const request = require('node:vm').runInNewContext(
     source.slice(source.indexOf('async function request('), source.indexOf('function selectChat(')) + '\nrequest',
-    { token: key, fetch: (url, options) => fetch(origin + url, options), Blob, AbortController, setTimeout, clearTimeout }
+    { token: key, fetch: async (url, options) => {
+      const response = await fetch(origin + url, options);
+      if (!lostAck && url.endsWith('/0/1048576')) {
+        await response.text();
+        lostAck = true;
+        throw new Error('Connection lost after chunk was saved');
+      }
+      return response;
+    }, Uint8Array, AbortController, setTimeout, clearTimeout }
   );
   const data = Buffer.alloc(17 * 1024 * 1024 + 13, 0);
   data.write('tail', data.length - 4);
-  const attachments = [new File([data], 'large.bin'), new File(['note'], 'note.txt')];
-  const result = await request('/chats/first/messages', { method: 'POST', body: { text: '', attachments } });
+  const attachments = [new File([data], 'large.mp4', { type: 'video/mp4' }), new File(['note'], 'note.txt')];
+  const result = await request('/chats/first/messages', { method: 'POST', body: { text: 'Watch this', attachments } });
+  assert.equal(lostAck, true);
+  assert.equal(received[0]?.text, 'Watch this');
   assert.equal(result.status, 202, JSON.stringify(result.data));
   const [large, note] = received[0].attachments;
   assert.equal(note.name, 'note.txt');

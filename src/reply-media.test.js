@@ -26,6 +26,37 @@ test('reply media recognizes the exact assistant Markdown reference including es
   }
 });
 
+test('progress previews require an exact public commentary link in the requested agent and section', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const project = path.join(dataDir, 'project');
+  const reference = 'WreckHunters/GarageOwner/GarageOwner.png';
+  const file = path.join(project, reference);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, Buffer.from('89504e470d0a1a0a', 'hex'));
+  const store = createSessionStore(dataDir);
+  const saved = store.load();
+  const events = [];
+  saved.projects.push({ id: 'project', folder: project });
+  saved.conversations.push({ id: 'chat', projectId: 'project', messages: [], runs: [{
+    id: 'run', agents: [{ id: 'lead', role: 'lead', text: 'Done' }, { id: 'worker', role: 'worker' }], events,
+  }] });
+  const workspace = createWorkspace({ store, dataDir, savedState: saved });
+  const media = createReplyMedia({ directory: workspace.replyMediaDirectory });
+  const scope = { id: 'chat', runId: 'run', agentId: 'lead', reference };
+  const first = { type: 'assistant_commentary_delta', agentId: 'lead', callId: 'call', sectionId: 'first',
+    text: '[Here’s the garage marker preview](' };
+  const last = { ...first, text: reference + ').' };
+  const text = first.text + last.text;
+  events.push({ ...first, type: 'reasoning_delta', text }, { ...first, phase: 'planning', text },
+    { ...first, phase: 'review', text }, first, { ...last, sectionId: 'other' }, { ...last, callId: 'other' });
+  assert.equal(await media.resolve(scope), null);
+  events.push(last);
+  assert.equal((await media.resolve(scope))?.mime, 'image/png');
+  assert.equal(await media.resolve({ ...scope, agentId: 'worker' }), null);
+  events.push({ ...first, type: 'assistant_commentary', text: 'Corrected update' });
+  assert.equal(await media.resolve(scope), null);
+});
+
 test('reply media is restricted to the recorded run and agent workspace', async t => {
   const dataDir = await temporaryDirectory(t);
   const project = path.join(dataDir, 'project');

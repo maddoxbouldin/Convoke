@@ -100,7 +100,8 @@
       function populate() {
         if (populated) return;
         populated = true;
-        const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, makeChatLink, makeSteerMessage, formatMarkup });
+        const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, makeChatLink, makeSteerMessage,
+          formatMarkup, formatAnswer: record.formatAnswer });
         if (work) body.append(...work.childNodes);
         else body.append(element('p', 'response-work-empty', 'No activity details were recorded.'));
       }

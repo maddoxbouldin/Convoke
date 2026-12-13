@@ -668,6 +668,73 @@ test('a timed-out agent write is never replayed and a late positive receipt remo
   }
 });
 
+test('reasoning changes send only settings, coalesce saves and survive an immediate close', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const patches = [];
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, {
+    store, publishConversationUpdates: update => patches.push(update),
+  });
+  const id = workspace.createConversation().activeConversationId;
+  const chat = workspace.getState().conversations.find(item => item.id === id);
+  chat.messages.push({ id: 'old', role: 'user', text: 'x'.repeat(1_000_000) });
+  const saveCheckpoint = store.saveCheckpoint;
+  let writes = 0;
+  store.save = () => assert.fail('unexpected synchronous save');
+  store.saveCheckpoint = state => { writes++; return saveCheckpoint(state); };
+  const before = workspace.getState().revision;
+  for (const reasoningMode of ['low', 'medium', 'high']) {
+    const result = workspace.updateSettings({ id, lead: { ...lead, reasoningMode } }, { compact: true });
+    assert.equal(result, patches.at(-1));
+    assert.deepEqual(result.conversations, []);
+    assert.equal(result.chatChange.id, id);
+    assert.equal(result.chatChange.leadOnly, true);
+    assert.equal(result.chatChange.fields.settings.lead.reasoningMode, reasoningMode);
+    assert.ok(JSON.stringify(result).length < 2000);
+  }
+  assert.equal(patches.at(-1).revision, before + 3);
+  assert.equal(writes, 0);
+  assert.throws(() => workspace.updateSettings({ id, lead: { ...lead, reasoningMode: 'bad mode' } }, { compact: true }), /reasoning mode/);
+  assert.equal(chat.settings.lead.reasoningMode, 'high');
+  await workspace.close();
+  assert.equal(writes, 1);
+  assert.equal(store.load().conversations.find(item => item.id === id).settings.lead.reasoningMode, 'high');
+});
+
+test('compact sidebar and queue edits preserve history without a synchronous workspace write', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, {
+    store, publishConversationUpdates() {},
+  });
+  const id = workspace.createConversation().activeConversationId;
+  const chat = workspace.getState().conversations.find(item => item.id === id);
+  chat.messages.push({ role: 'user', text: 'x'.repeat(1_000_000) });
+  chat.queuedMessages = [{ id: 'queued', text: 'Draft' }];
+  chat.queuePaused = 'Paused';
+  const options = { compact: true };
+  const request = { id, messageId: 'queued' };
+  store.save = () => assert.fail('unexpected synchronous save');
+  assert.deepEqual(workspace.renameConversation({ id, title: 'Changed' }, options).chatChange.fields,
+    { title: 'Changed', titleEdited: true });
+  assert.deepEqual(workspace.setConversationPinned({ id, pinned: true }, options).chatChange.fields, { pinned: true });
+  assert.deepEqual(workspace.markConversationUnread({ id }, options).chatChange.fields, { markedUnread: true });
+  const begin = workspace.beginQueuedMessageEdit(request, options);
+  assert.deepEqual(begin.conversations, []);
+  assert.equal(begin.queues[0].queuedMessages[0].editing, true);
+  const cancelled = workspace.cancelQueuedMessageEdit(request, options);
+  assert.equal(cancelled.queues[0].queuedMessages[0].editing, undefined);
+  workspace.beginQueuedMessageEdit(request, options);
+  const result = workspace.editQueuedMessage({ ...request, text: 'Updated' }, options);
+  assert.equal(result.queues[0].queuedMessages[0].text, 'Updated');
+  assert.deepEqual(result.conversations, []);
+  await workspace.close();
+  const saved = store.load().conversations.find(item => item.id === id);
+  assert.equal(saved.title, 'Changed');
+  assert.equal(saved.queuedMessages[0].text, 'Updated');
+  assert.equal(saved.messages[0].text.length, 1_000_000);
+});
+
 test('a failed settings save keeps the previous lead model', async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);

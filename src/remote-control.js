@@ -681,21 +681,32 @@ function createPhoneSession({
   async function appendUpload(req, res, current, key, index, offset) {
     const batch = current.uploads.get(key);
     const file = batch?.files[index];
-    if (!file || batch.busy || file.offset !== offset || offset >= file.size) {
+    const replay = file?.lastOffset === offset;
+    if (!file || batch.busy || (!replay && file.offset !== offset) || offset >= file.size) {
       return reject(res, 409, 'Upload expired or out of order.', { Connection: 'close' });
     }
     batch.busy = true;
     try {
       const length = Math.min(CHUNK_BYTES, file.size - offset);
       const bytes = await readRequestBytes(req, length);
-      if (bytes.length !== length || current.uploads.get(key) !== batch) throw new Error();
+      if (bytes.length !== length || current.uploads.get(key) !== batch) {
+        return reject(res, 409, 'Incomplete chunk.');
+      }
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      // A lost acknowledgement must not append the same bytes twice.
+      if (replay) return digest === file.lastDigest
+        ? respond(res, 200, { offset: file.offset })
+        : reject(res, 409, 'Chunk contents changed.');
       await attachmentStore.append({ id: file.id, bytes });
+      file.lastOffset = offset;
+      file.lastDigest = digest;
       file.hash.update(bytes);
       file.offset += bytes.length;
       if (file.offset === file.size) file.digest = file.hash.digest('hex');
       if (current.uploads.get(key) === batch) refreshUpload(current, key, batch);
       respond(res, 200, { offset: file.offset });
     } catch (error) {
+      if (!req.complete && !error.status) return;
       await dropUpload(current, key);
       reject(res, error.status || 400, 'Could not save the attachment. Check available disk space and retry.');
     } finally { batch.busy = false; }

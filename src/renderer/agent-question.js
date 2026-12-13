@@ -37,7 +37,8 @@
     return node;
   }
 
-  function createComposer({ input, canOpen, onChange }) {
+  function createComposer({ input, canOpen, canSubmit = () => true, getDictation = () => undefined,
+    getAttachments = () => undefined, onChange, onStatusChange = onChange }) {
     const banner = document.createElement('div');
     const status = document.createElement('span');
     const cancel = button('Cancel', 'tool-button');
@@ -56,6 +57,7 @@
     function close(editor, focus = false) {
       if (!active || (editor && active.editor !== editor)) return;
       const { draft, selection, scroll, description } = active;
+      getDictation()?.cancel();
       active.editor.button.setAttribute('aria-expanded', 'false');
       active = undefined;
       input.value = draft;
@@ -77,7 +79,7 @@
       if (!canOpen()) return;
       close();
       const selection = [input.selectionStart, input.selectionEnd, input.selectionDirection];
-      active = { editor, draft: input.value, selection, scroll: [input.scrollTop, input.scrollLeft],
+      active = { editor, dictationId: ++nextId, draft: input.value, selection, scroll: [input.scrollTop, input.scrollLeft],
         description: input.getAttribute('aria-describedby') };
       editor.button.setAttribute('aria-expanded', 'true');
       input.setAttribute('aria-describedby', editor.promptId);
@@ -90,19 +92,53 @@
     }
 
     function cancelAnswer() {
-      active?.editor.discard();
+      if (!active) return;
+      const { editor } = active;
+      editor.discard();
       close(undefined, true);
+      getAttachments()?.discard(editor);
+    }
+
+    async function submit() {
+      const answer = active;
+      const voice = getDictation();
+      if (!answer || answer.transcribing || !canSubmit() || voice?.state === 'requesting') return;
+      if (voice?.busy) {
+        answer.transcribing = true;
+        onStatusChange();
+        try { await voice.finish(); }
+        catch { return; } // The dictation controller displays capture errors.
+        finally {
+          answer.transcribing = false;
+          if (active === answer) onStatusChange();
+        }
+      }
+      if (active !== answer || !canSubmit() || !input.value.trim()) return;
+      const controller = getAttachments();
+      const attachments = controller?.visible() ?? [];
+      const finish = controller?.beginSend(attachments.map(file => file.id));
+      let sent;
+      try { sent = await answer.editor.submit(input.value, input, attachments); }
+      finally {
+        finish?.(sent);
+        onStatusChange();
+      }
     }
 
     cancel.addEventListener('click', cancelAnswer);
     return {
       input,
       get active() { return Boolean(active); },
+      get attachmentKey() { return active?.editor; },
+      get dictationId() { return active?.dictationId; },
+      get transcribing() { return active?.transcribing === true; },
       open,
       close,
-      submit() {
-        if (active) active.editor.submit(input.value, input);
+      dispose(editor) {
+        close(editor);
+        getAttachments()?.discard(editor);
       },
+      submit,
       handleKey(event, matchesSend) {
         if (!active) return false;
         if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return true;
@@ -111,7 +147,7 @@
           cancelAnswer();
         } else if (matchesSend(event)) {
           event.preventDefault();
-          active.editor.submit(input.value, input);
+          void submit();
         }
         return true;
       },
@@ -181,7 +217,7 @@
       status.hidden = !label;
     }
 
-    async function submit(value, focusTarget) {
+    async function submit(value, focusTarget, attachments = []) {
       const text = value.trim();
       if (submissions.has(key) || submitted || answerPending || !text) return;
       if (composer && focusTarget === input) retryText = value;
@@ -191,7 +227,7 @@
       refresh();
       if (composer && focused) input.focus({ preventScroll: true });
       try {
-        await answer(text);
+        await answer(text, attachments);
         retryText = '';
         submitted = true;
       } catch (error) {
@@ -201,6 +237,7 @@
         for (const repaint of pendingViews) repaint();
         if (!submitted && !answerPending && focusTarget.isConnected && document.activeElement === document.body) focusTarget.focus();
       }
+      return submitted;
     }
 
     other.addEventListener('click', () => {
@@ -227,7 +264,7 @@
       section,
       dispose() {
         submissions.get(key)?.delete(refresh);
-        composer?.close(editor);
+        composer?.dispose(editor);
       },
       update(question, onAnswer, reportError) {
         answer = onAnswer;
@@ -260,7 +297,8 @@
         current = { key, ...view(question, question.askedByAgentId && describeAsker?.(question.askedByAgentId), key, composer) };
         host.replaceChildren(current.section);
       }
-      current.update(question, text => onAnswer({ runId, questionId: question.id, text }), onError);
+      current.update(question, (text, attachments) => onAnswer({ runId, questionId: question.id, text,
+        ...(attachments.length ? { attachments } : {}) }), onError);
       host.hidden = false;
     };
   }

@@ -62,6 +62,16 @@ const run = { status: 'running', createdAt: startedAt, agents: [{ id: 'lead', st
 const steer = { id: 'steer', role: 'user', text: 'Check the other folder too.', createdAt: steeredAt };
 const formatMarkup = text => Object.assign(element(), { textContent: text });
 
+test('live and archived progress use the reply media renderer for ordinary image links', () => {
+  const text = '[Here’s the garage marker preview](WreckHunters/GarageOwner/GarageOwner.png).';
+  const update = { type: 'assistant_commentary_delta', agentId: 'lead', sectionId: 'update', text };
+  const options = { run: { ...run, events: [update] }, key: 'preview', agentId: 'lead', steers: [],
+    formatMarkup, formatAnswer: value => formatMarkup('preview: ' + value) };
+  const live = window.convokeResponseActivity.render({ ...options, live: true });
+  const archived = window.convokeResponseActivity.history({ ...options, text: 'Done' });
+  for (const view of [live.activity, archived.body]) assert.deepEqual(labels(view), ['preview: ' + text]);
+});
+
 test('keeps the same transcript rows through equivalent workspace snapshots and detects changed activity', () => {
   const initial = { ...run, events: [{ ...command, lastLine: 'Finished\n'.repeat(2000), files: [{ path: 'app.js', added: 3 }] }] };
   const snapshot = structuredClone(initial);
@@ -361,7 +371,7 @@ test('identifies the sub-agent asking a question through the main turn', () => {
   assert.deepEqual(labels(host.firstElementChild), ['From Researcher', question.prompt, 'Send']);
 });
 
-test('uses the normal composer for Other and restores its draft on cancel, chat switch, and submit', async () => {
+function questionComposerInput() {
   const form = element('form');
   const input = element('textarea');
   const attributes = new Map();
@@ -377,6 +387,12 @@ test('uses the normal composer for Other and restores its draft on cancel, chat 
     removeAttribute: name => attributes.delete(name),
     focus() { questionDocument.activeElement = this; },
   });
+  return { input, classes, get banner() { return banner; } };
+}
+
+test('uses the normal composer for Other and restores its draft on cancel, chat switch, and submit', async () => {
+  const fixture = questionComposerInput();
+  const { input, classes } = fixture;
   const host = element('div');
   const composer = window.convokeAgentQuestion.createComposer({ input, canOpen: () => true, onChange() {} });
   const update = window.convokeAgentQuestion.create(host, composer);
@@ -385,6 +401,7 @@ test('uses the normal composer for Other and restores its draft on cancel, chat 
   const answers = [];
   const receipt = Promise.withResolvers();
   const actions = { onAnswer: payload => { answers.push({ ...payload }); return receipt.promise; }, onError: assert.fail };
+  const { banner } = fixture;
   const open = () => host.firstElementChild.children[1].children[1].dispatch('click');
   const key = name => {
     const event = { key: name, preventDefault() { this.defaultPrevented = true; } };
@@ -424,6 +441,80 @@ test('uses the normal composer for Other and restores its draft on cancel, chat 
   assert.equal(host.firstElementChild.children[2].textContent, 'Sending answer…');
   receipt.resolve();
   await receipt.promise;
+  delete questionDocument.activeElement;
+});
+
+test('finishes dictation in the answer composer before sending its text and attachments', async () => {
+  const { input } = questionComposerInput();
+  const host = element('div');
+  const answers = [];
+  const uploads = [];
+  const files = new Map([[undefined, [{ id: 'regular-file' }]]]);
+  const answerFiles = [{ id: 'answer-file' }];
+  const receipt = Promise.withResolvers();
+  let capturing = true;
+  const voice = {
+    get busy() { return capturing; },
+    get state() { return capturing ? 'recording' : 'idle'; },
+    async finish() {
+      await receipt.promise;
+      if (capturing) input.value = 'Use the attached plan';
+      capturing = false;
+    },
+    cancel() { capturing = false; },
+  };
+  const attachments = {
+    visible: () => files.get(composer.attachmentKey) ?? [],
+    beginSend(ids) {
+      uploads.push([...ids]);
+      return sent => uploads.push(sent);
+    },
+    discard: key => files.delete(key),
+  };
+  const composer = window.convokeAgentQuestion.createComposer({ input, canOpen: () => true, onChange() {},
+    getDictation: () => voice, getAttachments: () => attachments });
+  const update = window.convokeAgentQuestion.create(host, composer);
+  const question = { id: 'dictated-question', prompt: 'Which plan?', options: ['First'] };
+  const lane = { runs: [{ ...run, id: 'dictated-run', pendingQuestion: question }] };
+  update({ id: 'chat', lane, onAnswer: payload => answers.push({ ...payload }), onError: assert.fail });
+  host.firstElementChild.children[1].children[1].dispatch('click');
+  assert.deepEqual(attachments.visible(), []);
+  files.set(composer.attachmentKey, answerFiles);
+
+  const sending = composer.submit();
+  assert.equal(composer.transcribing, true);
+  assert.deepEqual(answers, []);
+  receipt.resolve();
+  await sending;
+
+  assert.deepEqual(answers, [{ runId: 'dictated-run', questionId: 'dictated-question', text: 'Use the attached plan', attachments: answerFiles }]);
+  assert.deepEqual(uploads, [['answer-file'], true]);
+  assert.equal(input.value, 'Existing draft');
+  assert.deepEqual(attachments.visible(), [{ id: 'regular-file' }]);
+  delete questionDocument.activeElement;
+});
+
+test('cancels answer dictation when leaving a question and discards its attachments', async () => {
+  const { input } = questionComposerInput();
+  const host = element('div');
+  const receipt = Promise.withResolvers();
+  const discarded = [];
+  let cancelled = false;
+  const voice = { busy: true, state: 'transcribing', finish: () => receipt.promise, cancel() { cancelled = true; } };
+  const composer = window.convokeAgentQuestion.createComposer({ input, canOpen: () => true, onChange() {},
+    getDictation: () => voice, getAttachments: () => ({ discard: key => discarded.push(key) }) });
+  const update = window.convokeAgentQuestion.create(host, composer);
+  const question = { id: 'cancelled-question', prompt: 'Where?', options: ['Home'] };
+  update({ id: 'chat', lane: { runs: [{ ...run, id: 'cancelled-run', pendingQuestion: question }] }, onAnswer: assert.fail, onError: assert.fail });
+  host.firstElementChild.children[1].children[1].dispatch('click');
+  const originalKey = composer.attachmentKey;
+  const sending = composer.submit();
+  update({ id: 'next-chat' });
+  assert.equal(cancelled, true);
+  assert.deepEqual(discarded, [originalKey]);
+  receipt.resolve();
+  await sending;
+  assert.equal(input.value, 'Existing draft');
   delete questionDocument.activeElement;
 });
 

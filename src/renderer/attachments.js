@@ -187,7 +187,7 @@ window.convokeAttachments = (() => {
     review.hidden = true;
     let enabled = true;
     let visible;
-    let importing = false;
+    let importing;
     let signature;
     let visibleKey;
     let reviewing = false;
@@ -195,10 +195,11 @@ window.convokeAttachments = (() => {
     function items(draftKey = key()) { return drafts.get(draftKey) ?? []; }
     function sendPending() { return outgoing.has(key()); }
     function visibleItems(draftKey = key()) {
-      const pending = outgoing.get(draftKey);
+      const pending = outgoing.get(draftKey)?.ids;
       return pending ? items(draftKey).filter(file => !pending.has(file.id)) : items(draftKey);
     }
     function remove(entries, selected) {
+      if (!entries.length) return;
       const ids = new Set(entries.map(entry => entry.id));
       const remaining = items(selected).filter(file => !ids.has(file.id));
       if (remaining.length) drafts.set(selected, remaining);
@@ -257,28 +258,31 @@ window.convokeAttachments = (() => {
       }
       button.disabled = !enabled || importing || sendPending();
       if (button.disabled && activeDropTarget === dropTarget) markDropTarget(null);
-      button.setAttribute('aria-busy', String(importing));
-      for (const control of host.querySelectorAll('.attachment-remove, .attachment-selection-clear')) control.disabled = !enabled || importing;
+      button.setAttribute('aria-busy', String(Boolean(importing)));
+      for (const control of host.querySelectorAll('.attachment-remove, .attachment-selection-clear')) control.disabled = !enabled || Boolean(importing);
     }
 
     async function addToDraft(entries, load) {
       if (!enabled || importing || sendPending()) return false;
-      const usedKey = key();
-      importing = true;
+      const job = importing = { key: key() };
       update();
       onChange();
       try {
         for (const value of entries) {
           const entry = await load(value);
-          drafts.set(usedKey, [...items(usedKey), entry]);
+          if (job.discarded) {
+            await window.convoke.discardAttachment({ id: entry.id }).catch(() => {});
+            return false;
+          }
+          drafts.set(job.key, [...items(job.key), entry]);
         }
         return true;
       } catch (error) {
-        onError(error);
+        if (!job.discarded) onError(error);
         return false;
       }
       finally {
-        importing = false;
+        importing = undefined;
         update();
         onChange();
       }
@@ -314,19 +318,27 @@ window.convokeAttachments = (() => {
     function beginSend(ids) {
       if (!ids.length) return () => {};
       const selected = key();
-      const pending = new Set(ids);
+      const pending = { ids: new Set(ids) };
       outgoing.set(selected, pending);
       update();
       return delivered => {
         if (outgoing.get(selected) !== pending) return;
         outgoing.delete(selected);
         if (delivered) {
-          const remaining = items(selected).filter(item => !pending.has(item.id));
+          const remaining = items(selected).filter(item => !pending.ids.has(item.id));
           if (remaining.length) drafts.set(selected, remaining);
           else drafts.delete(selected);
         }
+        if (pending.discarded) remove(items(selected), selected);
         update();
       };
+    }
+
+    function discard(selected) {
+      if (importing?.key === selected) importing.discarded = true;
+      const pending = outgoing.get(selected);
+      if (pending) pending.discarded = true;
+      else remove(items(selected), selected);
     }
 
     if (input.form) composers.set(input.form, { canAddSelection, addSelection });
@@ -361,7 +373,7 @@ window.convokeAttachments = (() => {
       void add(files);
     });
     update();
-    return { update, beginSend, visible: () => [...visibleItems()], ids: () => visibleItems().map(entry => entry.id), get busy() { return importing || sendPending(); },
+    return { update, beginSend, discard, visible: () => [...visibleItems()], ids: () => visibleItems().map(entry => entry.id), get busy() { return Boolean(importing) || sendPending(); },
       enabled(value) { enabled = value; update(); } };
   }
 

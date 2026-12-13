@@ -786,11 +786,16 @@ window.convokeAgentTabs = (() => {
     record.answerComposer = window.convokeAgentQuestion.createComposer({
       input,
       canOpen: () => !context.conversation?.archived && !record.queueEdit && !record.pending && !record.dictation?.busy && !input.readOnly,
+      canSubmit: () => !context.conversation?.archived && !record.pending && !input.readOnly && !record.attachments.busy,
+      getDictation: () => record.dictation,
+      getAttachments: () => record.attachments,
       onChange() {
         record.history?.reset();
         record.slash?.dismiss();
+        record.dictation?.refresh();
         syncComposer(record);
       },
+      onStatusChange: () => syncComposer(record),
     });
     record.renderQuestion = window.convokeAgentQuestion.create(questionHost, record.answerComposer);
     if (dictationErrors.has(key)) {
@@ -807,12 +812,13 @@ window.convokeAgentTabs = (() => {
       onError: error => showPaneError(record, error),
     });
     form.before(record.queue.box);
-    record.attachments = window.convokeAttachments.attach({ input, dropTarget: section, button: addAttachment, key: () => key,
+    record.attachments = window.convokeAttachments.attach({ input, dropTarget: section, button: addAttachment,
+      key: () => record.answerComposer.attachmentKey ?? key,
       onChange: () => syncComposer(record), onError: error => showPaneError(record, error) });
     record.attachmentDraft = form.querySelector('.composer-attachments');
     record.slash = window.convokeSlashCommands.attach({
       input, form, commands: () => context.slashCommands(id),
-      enabled: () => !record.answerComposer.active && !record.queueEdit,
+      enabled: () => !record.queueEdit,
       onOpen: () => context.onSlashOpen(),
       onError: error => showPaneError(record, error),
     });
@@ -848,7 +854,7 @@ window.convokeAgentTabs = (() => {
     });
     record.history = window.convokeComposerHistory.attach({
       input,
-      enabled: () => !record.answerComposer.active && !record.queueEdit,
+      enabled: () => !record.queueEdit,
       messages: () => {
         const lane = tabs.get(id)?.lane;
         if (!lane) return [];
@@ -889,19 +895,20 @@ window.convokeAgentTabs = (() => {
       : awaitingReply ? 'Reply to the question…'
       : busy ? queue ? 'Queue a follow-up…' : 'Steer ' + label + '…' : 'Message ' + label + '…';
     record.input.setAttribute('aria-label', answering ? 'Answer' : edit ? 'Edit queued message' : awaitingReply ? 'Reply to ' + label + '’s question' : 'Message ' + label);
-    record.attachments.enabled(!answering && !edit && !archived && !record.pending);
+    record.attachments.enabled(!edit && !archived && !record.pending);
     record.attachmentDraft.hidden = Boolean(edit);
     record.addAttachment.hidden = Boolean(edit);
+    record.mic.disabled = Boolean(edit?.claiming || edit?.saving) || archived || record.pending || record.dictation?.state === 'transcribing';
     if (answering) {
-      record.mic.disabled = true;
-      context.updateComposerAction(record.send, { stopTurn: false, label: 'Send answer', busy: false,
-        disabled: archived || !record.input.value.trim() });
+      const busy = record.answerComposer.transcribing;
+      context.updateComposerAction(record.send, { stopTurn: false, label: busy ? 'Transcribing and sending…' : 'Send answer', busy,
+        disabled: archived || record.pending || busy || record.attachments.busy || record.dictation?.state === 'requesting' ||
+          (!record.input.value.trim() && !record.dictation?.busy) });
       return;
     }
     const sendDisabled = edit
       ? archived || edit.claiming || edit.saving || !hasDraft || record.dictation?.state === 'requesting' || !context.onEditQueue
       : archived || !hasDraft || record.attachments.busy || record.pending || record.dictation?.state === 'requesting' || !context.onSend;
-    record.mic.disabled = Boolean(edit?.claiming || edit?.saving) || archived || record.pending || record.dictation?.state === 'transcribing';
     const pendingLabel = record.dictation?.busy ? 'Transcribing and sending…' : 'Sending…';
     const readyLabel = edit ? (edit.saving ? 'Saving queued message…' : 'Save queued message') : context.composerSendLabel(busy);
     const stopTurn = Boolean(run && !archived && !edit && !hasDraft && !record.pending && !record.attachments.busy);
@@ -910,10 +917,15 @@ window.convokeAgentTabs = (() => {
       disabled: stopTurn ? record.cancelling || !context.onCancel : sendDisabled });
   }
 
+  function composerDictationKey(record) {
+    return record.queueEdit?.dictationKey ?? (record.answerComposer.active
+      ? JSON.stringify([record.conversationId, record.id, 'answer', record.answerComposer.dictationId]) : record.key);
+  }
+
   function enableDictation(record) {
     if (record.dictation || !window.convokeDictation) return;
     record.dictation = window.convokeDictation.attach({
-      key: () => record.queueEdit?.dictationKey ?? record.key,
+      key: () => composerDictationKey(record),
       input: record.input,
       button: record.mic,
       onState(next) {
@@ -922,14 +934,14 @@ window.convokeAgentTabs = (() => {
       },
       onError: (error, key) => {
         const pane = agentPanes.get(record.id);
-        if (pane?.queueEdit?.dictationKey === key || pane?.key === key) showPaneError(pane, error);
+        if (pane && (composerDictationKey(pane) === key || pane.key === key)) showPaneError(pane, error);
         else if (error && key === record.key) dictationErrors.set(key, error);
         else dictationErrors.delete(key);
       },
       onTranscript: (text, key) => {
         const pane = agentPanes.get(record.id);
         if (key !== record.key) {
-          if (pane?.queueEdit?.dictationKey === key) window.convokeDictation.insertTranscript(pane.input, text);
+          if (pane && composerDictationKey(pane) === key) window.convokeDictation.insertTranscript(pane.input, text);
           return;
         }
         if (pane?.key === key) {
@@ -1097,7 +1109,8 @@ window.convokeAgentTabs = (() => {
     if (tab.questionLane) return answer(undefined, payload);
     const run = tab.lane?.runs?.at(-1);
     const steering = run?.id === payload.runId && run.status === 'running';
-    const entry = { id: crypto.randomUUID(), role: 'user', text: payload.text, createdAt: new Date().toISOString() };
+    const entry = { id: crypto.randomUUID(), role: 'user', text: payload.text, createdAt: new Date().toISOString(),
+      attachments: payload.attachments, attachmentCount: payload.attachments?.length };
     if (steering) record.optimisticSteers.set(entry.id, entry);
     else record.optimisticAnswer = entry;
     showPaneError(record, null);
@@ -1251,7 +1264,9 @@ window.convokeAgentTabs = (() => {
       if (statusIcon) prompt.prepend(statusIcon);
       article.append(prompt);
     }
-    const workRecord = { run, agentId: tab.id, report: Boolean(reportAgent), text, steers };
+    const turn = { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id };
+    const formatAnswer = tab.recovered ? context.formatMarkup : text => context.formatReplyMarkup(text, turn);
+    const workRecord = { run, agentId: tab.id, report: Boolean(reportAgent), text, steers, formatAnswer };
     if (run && (status === 'running' || status === 'planning')) {
       article.append(window.convokeConversationWork.renderLive(workRecord));
     } else if (run && finished.has(status)) {
@@ -1261,8 +1276,7 @@ window.convokeAgentTabs = (() => {
 
     const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
       text, steers, openSource: context.openSource, makeChatLink: context.makeChatLink, formatMarkup: context.formatMarkup,
-      formatAnswer: text => tab.recovered ? context.formatMarkup(text) : context.formatReplyMarkup(text,
-        { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id }) });
+      formatAnswer });
     heading.before(...leadingSteers);
     if (activity) article.append(activity);
     const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id), { live: working.has(status) });

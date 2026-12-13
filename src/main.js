@@ -327,12 +327,17 @@ function registerIpc() {
     'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   ];
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
-  actions.selectConversation = payload => workspace.selectConversation(payload, { compact: true });
+  for (const method of ['updateSettings', 'selectConversation', 'markConversationUnread', 'setConversationPinned',
+    'moveConversation', 'renameConversation', 'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage',
+    'resumeQueue', 'steerQueuedMessage', 'selectMessageVersion']) {
+    actions[method] = payload => workspace[method](payload, { compact: true });
+  }
+  actions.cancelRun = payload => { workspace.cancelRun(payload); };
   actions.answerQuestion = async payload => {
     const { followUpResult } = await workspace.answerQuestion(payload, { saveAsync: true });
     return { followUpResult };
   };
-  actions.editMessage = payload => workspace.editMessage(payload, { saveAsync: true });
+  actions.editMessage = async payload => { await workspace.editMessage(payload, { saveAsync: true }); };
   actions.resolveActionApproval = payload => workspace.resolveActionApproval(payload, { returnState: false });
   for (const [suffix, method] of Object.entries({ State: 'state', Addresses: 'addresses', Host: 'host', Join: 'join',
     Leave: 'leave', Send: 'send', Contribute: 'contribute', RequestWorker: 'requestWorker' })) {

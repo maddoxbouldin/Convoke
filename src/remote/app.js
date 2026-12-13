@@ -440,22 +440,38 @@ async function request(path, options = {}) {
   const files = options.body?.attachments;
   if (!files?.length) return fetchRemote(path, options);
   const link = token;
+  const failed = error => ({ status: 400, data: { error: "Message not sent. " + error } });
   const start = await fetchRemote("/chats/uploads", {
     method: "POST", body: files.map(({ name, size }) => ({ name, size }))
-  });
-  if (start.status !== 201) return start;
+  }).catch(() => null);
+  if (!start) return failed("Could not start the upload. Check your connection and try again.");
+  if (start.status !== 201) return start.status === 401 || start.status === 429 ? start
+    : failed(start.data?.error || "Could not start the upload. Refresh Remote and try again.");
   const { key, chunkBytes } = start.data;
   const route = "/chats/uploads/" + key;
   try {
     for (const [index, file] of files.entries()) {
       for (let offset = 0; offset < file.size; offset += chunkBytes) {
-        if (token !== link) throw new Error("Remote link changed.");
-        const part = file.slice(offset, offset + chunkBytes);
-        const response = await fetchRemote(route + "/" + index + "/" + offset, { method: "POST", body: part });
-        if (response.status !== 200) return response;
+        // Materialize only this chunk. Mobile browsers may lose access to the
+        // original video or fail to transmit a file-backed Blob directly.
+        let part;
+        try { part = new Uint8Array(await file.slice(offset, offset + chunkBytes).arrayBuffer()); }
+        catch { return failed("Could not read " + file.name + ". Download the file locally and select it again."); }
+        const url = route + "/" + index + "/" + offset;
+        for (let attempt = 0; ; attempt++) {
+          if (token !== link) return failed("Remote link changed.");
+          const response = await fetchRemote(url, { method: "POST", body: part }).catch(() => null);
+          if (response?.status === 200 && response.data?.offset === offset + part.length) break;
+          if (response?.status === 401) return response;
+          if (attempt >= 2 || [400, 413].includes(response?.status)) {
+            return failed(response?.data?.error || "Upload interrupted for " + file.name + ". Try sending again.");
+          }
+          await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+        }
       }
     }
-    if (token !== link) throw new Error("Remote link changed.");
+    if (token !== link) return failed("Remote link changed.");
+    // Only chunks are safe to replay. Never retry the actual message here.
     const body = { ...options.body, attachments: undefined, upload: key };
     return await fetchRemote(path, { ...options, body });
   } finally {
@@ -465,9 +481,9 @@ async function request(path, options = {}) {
 
 async function fetchRemote(path, { method = "GET", body, historyVersion, agentId, agentHistoryVersion, runId } = {}) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), body instanceof Blob || body?.upload ? 90_000 : 7000);
+  const timeout = setTimeout(() => controller.abort(), body instanceof Uint8Array || body?.upload ? 90_000 : 7000);
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
-  if (body !== undefined) headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
+  if (body !== undefined) headers["Content-Type"] = body instanceof Uint8Array ? "application/octet-stream" : "application/json";
   if (historyVersion) headers["X-Convoke-History"] = historyVersion;
   if (agentId) headers["X-Convoke-Agent"] = agentId;
   if (agentHistoryVersion) headers["X-Convoke-Agent-History"] = agentHistoryVersion;
@@ -477,7 +493,7 @@ async function fetchRemote(path, { method = "GET", body, historyVersion, agentId
     const response = await fetch(`/remote/api${path}`, {
       method, headers, signal: controller.signal, cache: "no-store", credentials: "omit",
       redirect: "error", referrerPolicy: "no-referrer",
-      body: body instanceof Blob ? body : JSON.stringify(body)
+      body: body instanceof Uint8Array ? body : JSON.stringify(body)
     });
     if (response.headers.get("x-convoke-phone") !== "1") throw new Error("Convoke could not be reached");
     if (!response.ok) {

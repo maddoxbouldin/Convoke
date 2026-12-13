@@ -893,7 +893,7 @@ window.convokeResponseActivity = (() => {
       }
       if (row.type !== 'reply' && row.type !== 'commentary') continue;
       flushActivity(index);
-      const markup = reveal(row.key, formatMarkup(row.text));
+      const markup = reveal(row.key, options.formatAnswer(row.text));
       if (row.type === 'commentary') markup.classList.add('response-commentary');
       box.append(markup);
       start = index + 1;
@@ -916,7 +916,7 @@ window.convokeResponseActivity = (() => {
       const { rows } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
-        drawRows(box, rows, { run, key, live, formatMarkup, openSource, makeChatLink, makeSteerMessage, reveal });
+        drawRows(box, rows, { run, key, live, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal });
         // Keep the response heading next to the assistant's first visible activity.
         while (box.firstElementChild?.classList.contains('response-steer-message')) {
           leadingSteers.push(box.firstElementChild);
@@ -935,12 +935,12 @@ window.convokeResponseActivity = (() => {
     return { hasWork: archiveRows(rows, finalText(rows, text)).length > 0, elapsed };
   }
 
-  function history({ run, agentId, key, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup }) {
+  function history({ run, agentId, key, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup }) {
     const { rows, elapsed } = timeline(run, agentId, steers);
     const work = archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
-    drawRows(body, work, { run, key, live: false, formatMarkup, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });
+    drawRows(body, work, { run, key, live: false, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });
     return { body, elapsed };
   }
 
