@@ -20,8 +20,8 @@ const REMOTE_PATH = '/remote/';
 const API_PATH = REMOTE_PATH + 'api/chats';
 const TEXT_LIMIT = 20_000;
 const BODY_LIMIT = TEXT_LIMIT * 6 + 512;
-const FILE_LIMIT = 10 * 1024 * 1024;
-const UPLOAD_LIMIT = BODY_LIMIT + Math.ceil(FILE_LIMIT / 3) * 4 + 8192;
+const CHUNK_BYTES = 1024 * 1024;
+const INLINE_LIMIT = 14 * CHUNK_BYTES; // Older pages send inline JSON instead of chunks.
 const WAV_LIMIT = 16000 * 2 * 300 + 65536;
 const TRANSCRIPT_LIMIT = 512_000;
 const PENDING_TEXT_LIMIT = 16_000;
@@ -66,7 +66,7 @@ for (const provider of ['anthropic', 'codex', 'gemini', 'openai', 'ollama', 'lms
 }
 const HEADERS = {
   'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -520,6 +520,7 @@ function createPhoneSession({
     }
     turns.clear();
     const shutdown = Promise.allSettled([
+      ...Array.from(previous.uploads.keys(), key => dropUpload(previous, key)),
       stopServer(previous.server),
       closeRelay(previous.relay),
       previous.recovery,
@@ -636,6 +637,70 @@ function createPhoneSession({
       allowDesktopActions: () => Boolean(grant && !grant.signal.aborted && phoneApprovalChats.get(id) === grant && active()) };
   }
 
+  async function dropUpload(current, key) {
+    const batch = current.uploads.get(key);
+    if (!batch) return;
+    current.uploads.delete(key);
+    clearTimeout(batch.timer);
+    await Promise.allSettled(batch.files.map(file => attachmentStore.discard(file)));
+  }
+
+  function refreshUpload(current, key, batch) {
+    clearTimeout(batch.timer);
+    batch.timer = setTimeout(() => void dropUpload(current, key), 10 * 60_000);
+    batch.timer.unref();
+  }
+
+  async function startUpload(req, res, current) {
+    let files;
+    try { files = JSON.parse(await readBody(req)); } catch { /* invalid metadata */ }
+    if (!Array.isArray(files) || !files.length || files.length > 4 || files.some(file =>
+      typeof file?.name !== 'string' || !file.name.trim() || file.name.length > 255 ||
+      /[\\/\x00-\x1f\x7f]/.test(file.name) || !Number.isSafeInteger(file.size) || file.size <= 0)) {
+      return reject(res, 400, 'Invalid attachment metadata.');
+    }
+    if (session !== current || current.uploads.size >= 4) return reject(res, 429, 'Wait for other uploads to finish.');
+    const key = randomBytes(24).toString('hex');
+    const batch = { files: [], busy: true };
+    current.uploads.set(key, batch);
+    try {
+      for (const { name, size } of files) {
+        const draft = await attachmentStore.begin({ name });
+        if (session !== current) return attachmentStore.discard(draft);
+        batch.files.push({ id: draft.id, name, size, offset: 0, hash: createHash('sha256') });
+      }
+      batch.busy = false;
+      refreshUpload(current, key, batch);
+      respond(res, 201, { key, chunkBytes: CHUNK_BYTES });
+    } catch (error) {
+      await dropUpload(current, key);
+      throw error;
+    }
+  }
+
+  async function appendUpload(req, res, current, key, index, offset) {
+    const batch = current.uploads.get(key);
+    const file = batch?.files[index];
+    if (!file || batch.busy || file.offset !== offset || offset >= file.size) {
+      return reject(res, 409, 'Upload expired or out of order.', { Connection: 'close' });
+    }
+    batch.busy = true;
+    try {
+      const length = Math.min(CHUNK_BYTES, file.size - offset);
+      const bytes = await readRequestBytes(req, length);
+      if (bytes.length !== length || current.uploads.get(key) !== batch) throw new Error();
+      await attachmentStore.append({ id: file.id, bytes });
+      file.hash.update(bytes);
+      file.offset += bytes.length;
+      if (file.offset === file.size) file.digest = file.hash.digest('hex');
+      if (current.uploads.get(key) === batch) refreshUpload(current, key, batch);
+      respond(res, 200, { offset: file.offset });
+    } catch (error) {
+      await dropUpload(current, key);
+      reject(res, error.status || 400, 'Could not save the attachment. Check available disk space and retry.');
+    } finally { batch.busy = false; }
+  }
+
   let pendingUploads = 0;
   async function readMessage(req, res, fields) {
     const contentType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
@@ -651,22 +716,27 @@ function createPhoneSession({
     }
     if (large) pendingUploads++;
     try {
-      const bytes = await readRequestBytes(req, attachmentStore ? UPLOAD_LIMIT : BODY_LIMIT);
+      const bytes = await readRequestBytes(req, attachmentStore ? INLINE_LIMIT : BODY_LIMIT);
       body = JSON.parse(bytes.toString('utf8'));
       if (bytes.length > BODY_LIMIT && !body?.attachments?.length) return reject(res, 413, 'The request is too large.');
     } catch (error) {
       return reject(res, error.status || 400, error.status ? error.message : 'Enter a valid message.', { Connection: 'close' });
     } finally { if (large) pendingUploads--; }
-    if (body?.attachments !== undefined) {
+    if (body?.upload !== undefined) {
+      const batch = typeof body.upload === 'string' && session?.uploads.get(body.upload);
+      if (!batch || batch.busy || body.attachments !== undefined || batch.files.some(file => !file.digest)) {
+        return reject(res, 400, 'Upload incomplete or expired. Try sending again.');
+      }
+      body.attachments = batch.files;
+      fields.push('upload', 'attachments');
+    } else if (body?.attachments !== undefined) {
       const files = body.attachments;
       if (!attachmentStore || !Array.isArray(files) || !files.length || files.length > 4) return reject(res, 400, 'Attach up to four files to a message.');
-      let remaining = FILE_LIMIT;
       for (const file of files) {
         if (!file || Object.keys(file).length !== 2 || typeof file.name !== 'string' || !file.name.trim() ||
             file.name.length > 255 || /[\\/\x00-\x1f\x7f]/.test(file.name) || typeof file.base64 !== 'string' ||
             !file.base64.length || file.base64.length % 4) return reject(res, 400, 'Invalid attachment.');
         const bytes = Buffer.from(file.base64, 'base64');
-        if ((remaining -= bytes.length) < 0) return reject(res, 413, 'Attachments must total 10 MB or less.');
         if (bytes.toString('base64') !== file.base64) return reject(res, 400, 'Invalid attachment data.');
         file.bytes = bytes;
         delete file.base64;
@@ -683,10 +753,19 @@ function createPhoneSession({
 
   async function deliver(body, current, dispatch) {
     if (!body.attachments) return dispatch({});
-    // Accept bytes only. Desktop IDs, paths and media types never come from the phone.
+    // Only claim drafts from this link, once. Never accept desktop IDs from the phone.
     const ids = [];
     try {
-      for (const file of body.attachments) ids.push((await attachmentStore.stage(file)).id);
+      if (body.upload) {
+        const batch = current.uploads.get(body.upload);
+        if (batch?.files !== body.attachments) throw new Error('Upload expired.');
+        current.uploads.delete(body.upload);
+        clearTimeout(batch.timer);
+        ids.push(...batch.files.map(file => file.id));
+        for (const file of batch.files) await attachmentStore.finish(file);
+      } else {
+        for (const file of body.attachments) ids.push((await attachmentStore.stage(file)).id);
+      }
       const attachments = await attachmentStore.persist(ids);
       if (session !== current) throw new Error('Link closed.');
       const result = dispatch({ attachments });
@@ -778,7 +857,9 @@ function createPhoneSession({
     }
     const requested = body.selection;
     const hash = createHash('sha256').update(JSON.stringify([projectId, text, requested]));
-    for (const file of body.attachments ?? []) hash.update(JSON.stringify([file.name, file.bytes.length])).update(file.bytes);
+    for (const file of body.attachments ?? []) {
+      hash.update(JSON.stringify([file.name, file.digest ?? createHash('sha256').update(file.bytes).digest('hex')]));
+    }
     const fingerprint = clientMessageId && hash.digest('hex');
     const previous = current.createdChats.get(clientMessageId);
     if (previous) {
@@ -1034,8 +1115,21 @@ function createPhoneSession({
     if (!accepts(req, current.secret)) {
       return reject(res, 401, 'This link is no longer active.', { 'WWW-Authenticate': 'Bearer', Connection: 'close' });
     }
+    // Keep sequential file writes independent of the chat polling quota.
+    const chunk = /^\/remote\/api\/chats\/uploads\/([a-f0-9]{48})\/([0-3])\/(\d+)$/.exec(route);
+    if (chunk && req.method === 'POST' && current.uploads.has(chunk[1])) {
+      return appendUpload(req, res, current, chunk[1], Number(chunk[2]), Number(chunk[3]));
+    }
     if (!allowRequest(current.reads, READ_RATE)) {
       return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60', Connection: 'close' });
+    }
+    if (attachmentStore && route === API_PATH + '/uploads' && req.method === 'POST') {
+      return startUpload(req, res, current);
+    }
+    const cancel = /^\/remote\/api\/chats\/uploads\/([a-f0-9]{48})$/.exec(route);
+    if (cancel && req.method === 'DELETE') {
+      await dropUpload(current, cancel[1]);
+      return respond(res, 200, {});
     }
     if (route === API_PATH && req.method === 'GET') {
       const snapshot = workspace.getState();
@@ -1221,7 +1315,7 @@ function createPhoneSession({
     error = '';
     const current = {
       mode, controller: new AbortController(), secret: Buffer.from(randomBytes(32).toString('base64url')),
-      readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: [], opens: [], createdChats: new Map(),
+      readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: [], opens: [], createdChats: new Map(), uploads: new Map(),
       artifacts: createPhoneArtifacts({ openPhoneFile, openPhoneImage }), assetReads: [], transcriptVersions: new WeakMap()
     };
     const { signal } = current.controller;

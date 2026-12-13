@@ -10,7 +10,6 @@ const { hasReference, portableFileExtensions } = require('./renderer/markdown');
 
 const scheme = 'convoke-media';
 const attachmentId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const previewImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const starts = (bytes, prefix) => bytes.subarray(0, prefix.length).equals(prefix);
 const formats = {
   '.png': ['image/png', bytes => starts(bytes, Buffer.from('89504e470d0a1a0a', 'hex'))],
@@ -23,6 +22,15 @@ const formats = {
 };
 formats['.jpeg'] = formats['.jpg'];
 formats['.m4v'] = formats['.mp4'];
+const rasterFormats = ['.png', '.jpg', '.gif', '.webp'].map(extension => formats[extension]);
+const previewImageTypes = new Set(rasterFormats.map(([mime]) => mime));
+
+function acceptedFormats(format) {
+  if (!format) return [];
+  // Some image exporters save a supported raster format under the wrong extension.
+  return rasterFormats.includes(format) ? rasterFormats : [format];
+}
+
 function localPath(reference, anyPlatform = false) {
   if (typeof reference !== 'string' || !reference || reference.length > 4096 || /[\x00-\x1f]/.test(reference)) return null;
   try {
@@ -70,7 +78,7 @@ function createReplyMedia({ directory, openAttachment }) {
     return typeof result === 'string' ? requested && { root: result, requested } : result;
   }
 
-  async function open(root, requested, format, forPhone = false) {
+  async function open(root, requested, allowedFormats, forPhone = false) {
     const file = await scopedPath(root, requested);
     if (forPhone) {
       const relative = path.relative(await fs.realpath(root), file);
@@ -88,11 +96,13 @@ function createReplyMedia({ directory, openAttachment }) {
       const sameDevice = checked.dev === stat.dev || (process.platform === 'win32' && checked.dev === 0n);
       const sameFile = current === file && stat.isFile() && Number.isSafeInteger(size) &&
         checked.ino === stat.ino && sameDevice && (!forPhone || stat.nlink === 1n);
-      if (sameFile && !format) return { file, handle, size };
+      if (sameFile && !allowedFormats.length) return { file, handle, size };
       if (sameFile && size > 0) {
         const header = Buffer.alloc(16);
         const { bytesRead } = await handle.read(header, 0, header.length, 0);
-        if (format[1](header.subarray(0, bytesRead))) return { file, handle, size };
+        const signature = header.subarray(0, bytesRead);
+        const format = allowedFormats.find(([, matches]) => matches(signature));
+        if (format) return { file, handle, size, format };
       }
       await handle.close();
       return null;
@@ -108,8 +118,10 @@ function createReplyMedia({ directory, openAttachment }) {
     const destination = await location(reference, turn);
     if (!destination) return null;
     const format = formats[path.extname(info.name).toLowerCase()];
-    const media = await open(destination.root, destination.requested, format, true);
-    return media && { ...media, mime: format?.[0] ?? 'application/octet-stream' };
+    const media = await open(destination.root, destination.requested, acceptedFormats(format), true);
+    if (!media) return null;
+    const { file, handle, size } = media;
+    return { file, handle, size, mime: media.format?.[0] ?? 'application/octet-stream' };
   }
 
   async function resolve({ reference, ...turn } = {}) {
@@ -122,13 +134,13 @@ function createReplyMedia({ directory, openAttachment }) {
       const destination = await location(reference, turn, true);
       if (!destination) return null;
       const { root, requested } = destination;
-      const media = await open(root, requested, format);
+      const media = await open(root, requested, acceptedFormats(format));
       if (!media) return null;
       await media.handle.close();
       const token = randomUUID();
-      links.set(token, { root, requested, format });
+      links.set(token, { root, requested, format: media.format });
       if (links.size > 1024) links.delete(links.keys().next().value);
-      return { url: `${scheme}://file/${token}`, mime: format[0], name };
+      return { url: `${scheme}://file/${token}`, mime: media.format[0], name };
     } catch { return null; }
   }
 
@@ -158,7 +170,7 @@ function createReplyMedia({ directory, openAttachment }) {
       }
       const token = url.pathname.slice(1);
       const entry = url.hostname === 'file' ? links.get(token) : undefined;
-      if (entry) media = await open(entry.root, entry.requested, entry.format);
+      if (entry) media = await open(entry.root, entry.requested, [entry.format]);
       else if (url.hostname === 'attachment') media = await openAttachmentPreview(token);
       if (!media) return new Response(null, { status: 404 });
       const range = request.headers.get('range');

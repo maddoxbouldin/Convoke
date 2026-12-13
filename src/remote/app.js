@@ -54,8 +54,7 @@ const workerNotices = new Map();
 const attachmentDrafts = new Map();
 const emptyAttachments = Object.freeze([]);
 const phoneAttachmentLimit = 4;
-const phoneAttachmentBytes = 10 * 1024 * 1024;
-const attachmentLimitMessage = "Attach up to 4 files, with a combined limit of 10 MiB.";
+const attachmentLimitMessage = "Attach up to 4 files.";
 let attachmentRevision = 0;
 
 let token = "";
@@ -437,11 +436,38 @@ function applyLink() {
   setConnection("loading");
 }
 
-async function request(path, { method = "GET", body, historyVersion, agentId, agentHistoryVersion, runId } = {}) {
+async function request(path, options = {}) {
+  const files = options.body?.attachments;
+  if (!files?.length) return fetchRemote(path, options);
+  const link = token;
+  const start = await fetchRemote("/chats/uploads", {
+    method: "POST", body: files.map(({ name, size }) => ({ name, size }))
+  });
+  if (start.status !== 201) return start;
+  const { key, chunkBytes } = start.data;
+  const route = "/chats/uploads/" + key;
+  try {
+    for (const [index, file] of files.entries()) {
+      for (let offset = 0; offset < file.size; offset += chunkBytes) {
+        if (token !== link) throw new Error("Remote link changed.");
+        const part = file.slice(offset, offset + chunkBytes);
+        const response = await fetchRemote(route + "/" + index + "/" + offset, { method: "POST", body: part });
+        if (response.status !== 200) return response;
+      }
+    }
+    if (token !== link) throw new Error("Remote link changed.");
+    const body = { ...options.body, attachments: undefined, upload: key };
+    return await fetchRemote(path, { ...options, body });
+  } finally {
+    if (token === link) void fetchRemote(route, { method: "DELETE" }).catch(() => {});
+  }
+}
+
+async function fetchRemote(path, { method = "GET", body, historyVersion, agentId, agentHistoryVersion, runId } = {}) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), body?.attachments?.length ? 90_000 : 7000);
+  const timeout = setTimeout(() => controller.abort(), body instanceof Blob || body?.upload ? 90_000 : 7000);
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (body !== undefined) headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
   if (historyVersion) headers["X-Convoke-History"] = historyVersion;
   if (agentId) headers["X-Convoke-Agent"] = agentId;
   if (agentHistoryVersion) headers["X-Convoke-Agent-History"] = agentHistoryVersion;
@@ -451,7 +477,7 @@ async function request(path, { method = "GET", body, historyVersion, agentId, ag
     const response = await fetch(`/remote/api${path}`, {
       method, headers, signal: controller.signal, cache: "no-store", credentials: "omit",
       redirect: "error", referrerPolicy: "no-referrer",
-      body: body === undefined ? undefined : JSON.stringify(body)
+      body: body instanceof Blob ? body : JSON.stringify(body)
     });
     if (response.headers.get("x-convoke-phone") !== "1") throw new Error("Convoke could not be reached");
     if (!response.ok) {
@@ -650,20 +676,6 @@ function resetPhoneAttachments() {
   }
 }
 
-function readPhoneAttachment(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.addEventListener("load", () => {
-      const base64 = reader.result.slice(reader.result.indexOf(",") + 1);
-      const imageType = /^(image\/(?:png|jpe?g|gif|webp|bmp|avif))$/i.test(file.type) ? file.type : "";
-      resolve({ name: file.name, size: file.size, base64, imageType });
-    });
-    reader.addEventListener("error", reject);
-    reader.addEventListener("abort", reject);
-    reader.readAsDataURL(file);
-  });
-}
-
 function bindAttachmentPicker(controls) {
   const { button, input, target, render } = controls;
   let selection;
@@ -674,15 +686,14 @@ function bindAttachmentPicker(controls) {
     selection = { key, state: attachmentDrafts.get(key) };
     input.click();
   });
-  input.addEventListener("change", async () => {
+  input.addEventListener("change", () => {
     const files = Array.from(input.files);
     input.value = "";
     const picked = selection;
     selection = undefined;
     if (!picked || !files.length || attachmentDrafts.get(picked.key) !== picked.state) return;
     const { state } = picked;
-    const totalBytes = [...state.files, ...files].reduce((sum, file) => sum + file.size, 0);
-    if (state.files.length + files.length > phoneAttachmentLimit || totalBytes > phoneAttachmentBytes) {
+    if (state.files.length + files.length > phoneAttachmentLimit) {
       state.error = attachmentLimitMessage;
       render();
       return;
@@ -693,20 +704,9 @@ function bindAttachmentPicker(controls) {
       return;
     }
     state.error = "";
-    state.reading = true;
+    state.files = [...state.files, ...files];
+    state.version = ++attachmentRevision;
     render();
-    try {
-      const added = await Promise.all(files.map(readPhoneAttachment));
-      if (attachmentDrafts.get(picked.key) === state) {
-        state.files = [...state.files, ...added];
-        state.version = ++attachmentRevision;
-      }
-    } catch {
-      state.error = "Could not read the selected files. Choose them again.";
-    } finally {
-      state.reading = false;
-      if (attachmentDrafts.get(picked.key) === state) render();
-    }
   });
   input.addEventListener("cancel", () => { selection = undefined; });
 }
@@ -716,19 +716,17 @@ function renderAttachments(controls, { canPick, locked, needsAnswerText }) {
   const key = target();
   const state = attachmentDrafts.get(key);
   const files = state?.files ?? emptyAttachments;
-  const reading = Boolean(state?.reading);
-  const full = files.length >= phoneAttachmentLimit || files.reduce((sum, file) => sum + file.size, 0) >= phoneAttachmentBytes;
-  button.disabled = !canPick || locked || reading || full;
+  const full = files.length >= phoneAttachmentLimit;
+  button.disabled = !canPick || locked || full;
   button.title = full ? attachmentLimitMessage : "Attach files";
-  const message = state?.error || (reading ? "Preparing attachments…" :
-    needsAnswerText && files.length ? "Type an answer to send these files with it." : "");
+  const message = state?.error || (needsAnswerText && files.length ? "Type an answer to send these files with it." : "");
   if (status.textContent !== message) status.textContent = message;
   status.hidden = !message;
   status.dataset.tone = state?.error ? "error" : "status";
   list.hidden = !files.length;
-  if (controls.renderedFiles === files && controls.locked === Boolean(locked || reading)) return;
+  if (controls.renderedFiles === files && controls.locked === Boolean(locked)) return;
   controls.renderedFiles = files;
-  controls.locked = Boolean(locked || reading);
+  controls.locked = Boolean(locked);
   list.replaceChildren(...files.map(file => {
     const item = document.createElement("li");
     const label = document.createElement("span");
@@ -751,10 +749,12 @@ function renderAttachments(controls, { canPick, locked, needsAnswerText }) {
       const next = list.children[Math.min(index, state.files.length - 1)]?.querySelector("button");
       (next ?? (button.disabled ? editor : button)).focus({ preventScroll: true });
     });
-    if (file.imageType) {
+    if (/^image\/(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file.type)) {
       preview = document.createElement("img");
       preview.alt = "";
-      preview.src = `data:${file.imageType};base64,${file.base64}`;
+      const url = URL.createObjectURL(file);
+      preview.onload = preview.onerror = () => URL.revokeObjectURL(url);
+      preview.src = url;
       preview.addEventListener("error", () => preview.replaceWith(svgIcon("#i-file")), { once: true });
     }
     item.append(preview, label, remove);
@@ -763,11 +763,11 @@ function renderAttachments(controls, { canPick, locked, needsAnswerText }) {
 }
 
 function attachmentBody(files) {
-  return files.length ? { attachments: files.map(({ name, base64 }) => ({ name, base64 })) } : {};
+  return files.length ? { attachments: files } : {};
 }
 
 function attachmentSendError(response) {
-  if (response?.status === 413) return response.data?.error || attachmentLimitMessage;
+  if (response?.status === 413) return response.data?.error || "Upload failed. Try sending the files again.";
   if (response?.status === 400) return response.data?.error || "Check the selected files and try again.";
 }
 
@@ -989,7 +989,7 @@ function renderAgentComposer(data) {
   const key = workerKey();
   const draft = workerDrafts.get(key) || "";
   const attachments = attachmentDrafts.get(agentAttachmentTarget());
-  const hasDraft = Boolean(draft.trim() || attachments?.files.length || attachments?.reading);
+  const hasDraft = Boolean(draft.trim() || attachments?.files.length);
   const pending = workerSending.has(key);
   const canSend = data?.canSend === true;
   const notice = workerNotices.get(key);
@@ -1001,7 +1001,7 @@ function renderAgentComposer(data) {
   if (ui.agentMessage.value !== draft) ui.agentMessage.value = draft;
   ui.agentMessage.readOnly = pending;
   renderAttachments(agentAttachmentUI, { canPick: canSend && connection === "ready", locked: pending });
-  ui.sendAgentMessage.disabled = !canSend || pending || attachments?.reading || !hasDraft;
+  ui.sendAgentMessage.disabled = !canSend || pending || !hasDraft;
 }
 
 function renderAgentMessages(agentId, messages) {
@@ -1608,12 +1608,11 @@ function renderComposer() {
   const draft = newDraft ? newDraft.text : drafts.get(activeId) || "";
   const attachments = attachmentDrafts.get(leadAttachmentTarget());
   const hasMessage = Boolean(draft.trim() || (!answering && attachments?.files.length));
-  const readingAttachments = Boolean(attachments?.reading);
   const voiceTarget = dictationTarget();
   const voiceState = voiceTarget && voiceTarget === phoneVoice.owner?.target ? phoneVoice.state : "idle";
   const dictating = voiceState === "recording";
   const transcribingToSend = Boolean(voiceTarget && dictationSend?.target === voiceTarget);
-  const showStop = busy && !hasMessage && !readingAttachments && voiceState === "idle" && !transcribingToSend &&
+  const showStop = busy && !hasMessage && voiceState === "idle" && !transcribingToSend &&
     (requestingStop || (chat.canStop === true && Boolean(chat.stopRunId)));
   if (ui.message.value !== draft) ui.message.value = draft;
   ui.message.readOnly = Boolean(newDraft?.sending);
@@ -1631,7 +1630,7 @@ function renderComposer() {
     needsAnswerText: answering && !draft.trim()
   });
   renderPhoneDictation(voiceTarget, submitting);
-  ui.send.disabled = (!chat && !newDraft) || submitting || requestingStop || !projectAvailable || transcribingToSend || readingAttachments ||
+  ui.send.disabled = (!chat && !newDraft) || submitting || requestingStop || !projectAvailable || transcribingToSend ||
     (!showStop && !dictating && (voiceState !== "idle" || !hasMessage));
   ui.send.setAttribute("aria-busy", String(transcribingToSend));
   const action = showStop ? "stop" : "send";
@@ -1905,7 +1904,7 @@ async function sendNewChat() {
   const attachments = attachmentDrafts.get(draft);
   const files = attachmentFiles(draft);
   const text = draft.text.trim();
-  if (attachments?.reading || (!text && !files.length)) return;
+  if ((!text && !files.length)) return;
   const projectId = draft.projectId || null;
   if (draft.attempt?.projectId !== projectId || draft.attempt?.text !== text || draft.attempt?.selection !== draft.selection ||
       draft.attemptAttachmentVersion !== attachments?.version) {

@@ -58,6 +58,43 @@ function send(origin, id, key, body) {
   });
 }
 
+test('phone streams large files intact and discards unfinished uploads', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-stream-'));
+  const attachmentStore = createAttachmentStore(root);
+  t.after(async () => { await attachmentStore.close(); await fs.rm(root, { recursive: true, force: true }); });
+  const received = [];
+  const { remote } = createFixture(t, {
+    remote: { attachmentStore },
+    workspace: { sendRemoteText(payload) { received.push(payload); return {}; } }
+  });
+  const { origin, key } = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  const source = await fs.readFile(path.join(__dirname, 'remote/app.js'), 'utf8');
+  const request = require('node:vm').runInNewContext(
+    source.slice(source.indexOf('async function request('), source.indexOf('function selectChat(')) + '\nrequest',
+    { token: key, fetch: (url, options) => fetch(origin + url, options), Blob, AbortController, setTimeout, clearTimeout }
+  );
+  const data = Buffer.alloc(17 * 1024 * 1024 + 13, 0);
+  data.write('tail', data.length - 4);
+  const attachments = [new File([data], 'large.bin'), new File(['note'], 'note.txt')];
+  const result = await request('/chats/first/messages', { method: 'POST', body: { text: '', attachments } });
+  assert.equal(result.status, 202, JSON.stringify(result.data));
+  const [large, note] = received[0].attachments;
+  assert.equal(note.name, 'note.txt');
+  assert.deepEqual(await fs.readFile(path.join(root, 'Attachments', large.id + '.blob')), data);
+
+  const start = await api(origin, API + '/uploads', key, {
+    method: 'POST', body: JSON.stringify([{ name: 'partial', size: 2 ** 34 }])
+  });
+  const { key: upload } = await start.json();
+  assert.equal((await send(origin, 'first', key, { text: '', upload })).status, 400);
+  const route = API + '/uploads/' + upload;
+  assert.equal((await api(origin, route + '/0/1', key, { method: 'POST' })).status, 409);
+  assert.equal((await api(origin, route + '/0/0', key, { method: 'POST', body: Buffer.alloc(1024 * 1024) })).status, 200);
+  assert.equal((await api(origin, route, key, { method: 'DELETE' })).status, 200);
+  assert.deepEqual(await fs.readdir(path.join(root, 'Attachments', '.drafts')), []);
+  assert.equal(received.length, 1);
+});
+
 test('phone uploads persist desktop attachments and inherit the selected link permissions', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-phone-upload-'));
   const attachmentStore = createAttachmentStore(root);

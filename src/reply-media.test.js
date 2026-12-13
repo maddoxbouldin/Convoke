@@ -122,6 +122,36 @@ test('Codex generation previews only exact output references recorded for the re
   await workspace.close();
 });
 
+test('reply previews serve JPEG content saved with a PNG filename', async t => {
+  const directory = await temporaryDirectory(t);
+  const reference = 'WreckHunters/vfx/WashFeedback/WashSweep.png';
+  const file = path.join(directory, reference);
+  const jpeg = Buffer.from('ffd8ffe000104a464946000101000001', 'hex');
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, jpeg);
+
+  const media = createReplyMedia({ directory: () => directory });
+  const preview = await media.resolve({ reference });
+  assert.equal(preview?.mime, 'image/jpeg');
+  assert.equal(preview.name, 'WashSweep.png');
+  const response = await media.serve(new Request(preview.url));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), jpeg);
+  const phone = await media.openPhoneFile({ reference });
+  assert.equal(phone?.mime, 'image/jpeg');
+  try {
+    assert.deepEqual(await phone.handle.readFile(), jpeg);
+  } finally {
+    await phone.handle.close();
+  }
+
+  await fs.writeFile(file, '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  assert.equal((await media.serve(new Request(preview.url))).status, 404);
+  assert.equal(await media.resolve({ reference }), null);
+  assert.equal(await media.openPhoneFile({ reference }), null);
+});
+
 test('reply media supports protected byte-range GET and HEAD requests', async t => {
   const directory = await temporaryDirectory(t);
   const video = Buffer.from('00000014667479706d703432000000006d703432', 'hex');
