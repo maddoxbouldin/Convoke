@@ -112,6 +112,15 @@ function createReplyMedia({ directory, openAttachment }) {
     }
   }
 
+  // Revealing an item locally needs no preview or remote download permission.
+  async function desktopItem({ reference, ...turn }) {
+    const destination = await location(reference, turn, true);
+    if (!destination) return null;
+    const file = await scopedPath(destination.root, destination.requested);
+    const stat = await fs.stat(file);
+    return stat.isFile() || stat.isDirectory() ? file : null;
+  }
+
   async function openPhoneFile({ reference, ...turn }) {
     const info = phoneReference(reference);
     if (!info || info.kind === 'folder') return null;
@@ -190,7 +199,7 @@ function createReplyMedia({ directory, openAttachment }) {
     finally { await media?.handle.close().catch(() => {}); }
   }
 
-  return { resolve, resolveAttachment, serve, openPhoneFile };
+  return { resolve, resolveAttachment, serve, openPhoneFile, desktopItem };
 }
 
 module.exports = { createReplyMedia, containsReplyMediaReference: hasReference, scheme, phoneReference, byteRange };

@@ -13,6 +13,19 @@ const { createTranscriber } = require('./index');
 const { ensureRuntime, listLocalModels, downloadLocalModel, localModelIds } = require('./runtime');
 const { readWav } = require('./wav');
 
+test('microphone waveform tracks 50 ms levels in order and bounds its history', () => {
+  const { appendLevels } = require('../renderer/dictation');
+  const levels = [];
+  const samples = new Int16Array(1600);
+  samples.fill(4000, 800);
+  appendLevels(levels, samples);
+  assert.deepEqual(levels, [0, 1]);
+  appendLevels(levels, new Int16Array(800 * 512).fill(-500));
+  assert.equal(levels.length, 512);
+  assert.ok(levels.every(value => value > 0 && value < 1));
+});
+
+
 function collect() {
   const chunks = [];
   const segments = createSegments((wav, overlap) => chunks.push({ ...readWav(wav), overlap }));

@@ -15,23 +15,18 @@ window.convokeReplyMedia = {
     const images = [];
     const markup = markdown.render(source, openExternal, 0, (reference, label, localLink) => {
       const local = !/^[a-z][a-z0-9+.-]*:/i.test(reference) || /^(?:[a-z]:[\\/]|file:\/\/)/i.test(reference);
-      if (!local) return null;
-      const name = reference.split(/[\\/]/).at(-1);
-      const extension = /\.[a-z0-9]+$/i.exec(name)?.[0].toLowerCase();
-      const previewable = /\.(?:png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(reference);
-      if (!previewable) {
-        const file = localLink ?? (markdown.portableFileExtensions.has(extension) ? markdown.localLink(reference, label || name) : null);
-        attachReplyFileContext(file, turn);
-        return file;
-      }
-      attachReplyFileContext(localLink, turn);
+      if (!local || !reference || /^(?:#|\?|[\\/]{2})/.test(reference)) return null;
+      const name = reference.split(/[\\/]/).filter(Boolean).at(-1);
+      const file = localLink ?? markdown.localLink(reference, label || name || reference);
+      attachReplyFileContext(file, turn);
+      if (!/\.(?:png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(reference)) return file;
 
       const video = /\.(?:mp4|m4v|webm|mov)$/i.test(reference);
       const frame = document.createElement('span');
       frame.className = 'reply-media';
       const caption = document.createElement('span');
       caption.className = 'reply-media-caption';
-      caption.append(localLink ?? (label || reference.split(/[\\/]/).at(-1)));
+      caption.append(file);
       frame.append(caption);
 
       const media = window.convoke.replyMedia({ ...turn, reference });

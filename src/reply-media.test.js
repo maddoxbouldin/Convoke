@@ -316,3 +316,19 @@ test('desktop previews can open images left in the same chat’s former managed 
   assert.equal(await media.openPhoneFile({ ...query(image), previewPath: image }).catch(() => null), null);
   await workspace.close();
 });
+
+test('desktop links reveal arbitrary files without granting remote downloads', async t => {
+  const root = await temporaryDirectory(t);
+  const media = createReplyMedia({ directory: () => root });
+  const folder = 'WreckHunters/Chase';
+  await fs.mkdir(path.join(root, folder), { recursive: true });
+  for (const name of ['Gallery.html', 'mesh.new-format', 'README', '.env', 'broken.png']) {
+    const reference = folder + '/' + name;
+    const target = path.join(root, reference);
+    await fs.writeFile(target, 'file');
+    assert.equal(await media.desktopItem({ reference }), await fs.realpath(target));
+    assert.equal(await media.resolve({ reference }), null);
+    assert.equal(await media.openPhoneFile({ reference }), null);
+  }
+  await assert.rejects(media.desktopItem({ reference: '../private.txt' }), /outside/);
+});

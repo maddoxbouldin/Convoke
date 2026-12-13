@@ -322,6 +322,8 @@
       if (session !== active || session.samples >= recordingLimit) return;
       const samples = data.subarray(0, recordingLimit - session.samples);
       session.samples += samples.length;
+      appendLevels(session.levels, samples);
+      for (const view of views) if (view.getKey() === session.key) view.strip?.paint();
       session.segments.add(samples);
       if (session.samples >= recordingLimit) void finish(session).catch(() => {});
     };
@@ -408,7 +410,7 @@
   }
 
   function request(key, handlers) {
-    const session = { key, ...handlers, state: 'requesting', samples: 0, text: '', processing: Promise.resolve() };
+    const session = { key, ...handlers, state: 'requesting', levels: [], samples: 0, text: '', processing: Promise.resolve() };
     if (queued) cancel(queued.key);
     if (!active) return start(session);
     // Keep the original draft owner through transcription before letting a different composer open the mic.
@@ -423,6 +425,93 @@
     });
     refreshViews(key);
     return session.ready;
+  }
+
+  // The worklet delivers 100 ms of mono PCM at a time. Keep only levels,
+  // never a separate recording, and move the newest pair in from the right.
+  function appendLevels(levels, samples) {
+    const step = rate / 20;
+    for (let start = 0; start < samples.length; start += step) {
+      const end = Math.min(samples.length, start + step);
+      let energy = 0;
+      for (let i = start; i < end; i++) energy += samples[i] ** 2;
+      const rms = Math.sqrt(energy / (end - start));
+      levels.push(Math.min(1, Math.sqrt(Math.max(0, rms - 70) / 3800)));
+    }
+    if (levels.length > 512) levels.splice(0, levels.length - 512);
+  }
+
+  function recordingStrip(input, button, getKey) {
+    const toolbar = button.closest?.('.composer-toolbar');
+    if (!toolbar) return;
+    const form = input.form;
+    const cancelButton = document.createElement('button');
+    cancelButton.type = 'button';
+    cancelButton.className = 'dictation-cancel';
+    cancelButton.title = 'Cancel dictation';
+    cancelButton.setAttribute('aria-label', cancelButton.title);
+    const ns = 'http://www.w3.org/2000/svg';
+    const icon = document.createElementNS(ns, 'svg');
+    const use = document.createElementNS(ns, 'use');
+    use.setAttribute('href', '#i-close');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.append(use);
+    cancelButton.append(icon);
+    const canvas = document.createElement('canvas');
+    canvas.className = 'dictation-wave';
+    canvas.setAttribute('aria-hidden', 'true');
+    toolbar.prepend(cancelButton, canvas);
+    const ctx = canvas.getContext('2d');
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+    let current, frame, startedAt;
+    function draw(now) {
+      if (!current) return;
+      const width = canvas.clientWidth, height = canvas.clientHeight;
+      if (!width || !height) return;
+      const ratio = window.devicePixelRatio || 1;
+      const w = Math.round(width * ratio), h = Math.round(height * ratio);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      const progress = reduced.matches ? 1 : Math.min(1, (now - startedAt) / 100);
+      const levels = current.levels;
+      ctx.fillStyle = getComputedStyle(canvas).color;
+      for (let i = 0, x = width - 3 + (1 - progress) * 12; x >= 0; i++, x -= 6) {
+        const amplitude = levels.at(-1 - i) ?? 0;
+        const size = 2.5 + amplitude * (height - 5);
+        ctx.beginPath();
+        ctx.roundRect(x - 1.25, (height - size) / 2, 2.5, size, 1.25);
+        ctx.fill();
+      }
+      if (progress < 1) frame = requestAnimationFrame(draw);
+    }
+    function paint() {
+      cancelAnimationFrame(frame);
+      startedAt = performance.now();
+      frame = requestAnimationFrame(draw);
+    }
+    const resize = new ResizeObserver(() => { if (current) paint(); });
+    resize.observe(canvas);
+    cancelButton.addEventListener('click', () => {
+      cancel(getKey());
+      input.focus({ preventScroll: true });
+    });
+    function show(session) {
+      if (current === session) return;
+      current = session;
+      form.classList.toggle('dictating', Boolean(session));
+      cancelAnimationFrame(frame);
+      if (session) paint();
+    }
+    return { show, paint, dispose() {
+      show(undefined);
+      resize.disconnect();
+      cancelButton.remove();
+      canvas.remove();
+    } };
   }
 
   function attach({ key = Symbol('dictation composer'), input, button, icon,
@@ -442,7 +531,9 @@
     button.type = 'button';
     button.classList.add('dictation-button');
 
+    const strip = recordingStrip(input, button, getKey);
     function refresh() {
+      if (!disposed) strip?.show(sessionFor(getKey()));
       const next = getState();
       if (disposed || paintedState === next) return;
       paintedState = next;
@@ -470,7 +561,7 @@
     }
 
     const click = () => toggle().catch(() => {});
-    const view = { getKey, refresh };
+    const view = { getKey, refresh, strip };
     views.add(view);
     button.addEventListener('click', click);
     refresh();
@@ -484,12 +575,13 @@
       dispose() {
         disposed = true;
         button.removeEventListener('click', click);
+        strip?.dispose();
         views.delete(view);
       },
     };
   }
 
-  if (typeof module === 'object') module.exports = { createSegments, makeWav, joinTranscript, mergeTranscript, insertTranscript };
+  if (typeof module === 'object') module.exports = { appendLevels, createSegments, makeWav, joinTranscript, mergeTranscript, insertTranscript };
   else {
     window.convokeDictation = { attach, cancel, finish: finishKey, insertTranscript, mergeTranscript, subscribe };
     window.addEventListener('pagehide', () => {

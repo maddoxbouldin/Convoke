@@ -635,10 +635,9 @@ function registerIpc() {
   };
   actions.openLocalLink = async ({ reference, ...turn } = {}) => {
     if (turn.id) {
-      const file = await replyMedia.openPhoneFile({ ...turn, reference }).catch(() => null);
+      const file = await replyMedia.desktopItem({ ...turn, reference }).catch(() => null);
       if (file) {
-        await file.handle.close();
-        shell.showItemInFolder(file.file);
+        shell.showItemInFolder(file);
         return;
       }
     }

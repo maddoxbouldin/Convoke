@@ -40,3 +40,55 @@
 .window-dictation-status svg { width: 14px; height: 14px; flex: none; }
 .window-dictation-status[data-state="recording"] svg { color: var(--red); }
 .window-dictation-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dictation-wave, .dictation-cancel { display: none; }
+.composer.dictating .composer-tools,
+.composer.dictating .composer-submit > :not(.dictation-button, .send-button) { display: none; }
+.composer.dictating .composer-toolbar { gap: 12px; }
+.composer.dictating .composer-submit { flex: none; gap: 9px; }
+.composer.dictating .dictation-wave {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  width: 0;
+  height: 31px;
+  color: color-mix(in srgb, var(--ink) 42%, transparent);
+  mask-image: linear-gradient(to right, transparent, #0009 16%, #000 75%, #000 98%, transparent);
+}
+.composer.dictating :is(.dictation-cancel, .dictation-button) {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  padding: 0;
+  width: 33px;
+  height: 33px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  color: var(--ink);
+  background: transparent;
+}
+.composer.dictating :is(.dictation-cancel, .dictation-button):hover { background: var(--hover); }
+.dictation-cancel svg { width: 19px; height: 19px; }
+.composer.dictating .dictation-button svg { width: 14px; height: 14px; }
+.composer.dictating .send-button { border-radius: 50%; width: 33px; height: 33px; }
+.composer.dictating { border-radius: 24px; }
+.composer.dictating .composer-project-row,
+.composer.dictating textarea:placeholder-shown {
+  height: 0;
+  min-height: 0;
+  margin-block: 0;
+  padding-block: 0;
+  overflow: clip;
+  opacity: 0;
+  visibility: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .composer { transition: border-radius 200ms ease; }
+  .composer .composer-project-row, .composer textarea:placeholder-shown {
+    interpolate-size: allow-keywords;
+    transition: height 210ms ease, min-height 210ms ease, margin-block 210ms ease,
+      padding-block 210ms ease, opacity 130ms ease, visibility 210ms;
+  }
+  .composer.dictating .dictation-wave { animation: dictation-appear 180ms ease both; }
+}
+@keyframes dictation-appear { from { opacity: 0; } to { opacity: 1; } }
