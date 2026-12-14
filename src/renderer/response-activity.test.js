@@ -172,8 +172,39 @@ function createQueue(options) {
   } };
   vm.runInNewContext(fs.readFileSync(require.resolve('./follow-up-queue'), 'utf8'), { window: queueWindow, document });
   const queue = queueWindow.convokeFollowUpQueue.create(options);
-  return { queue, document, composer, list: queue.box.children[1] };
+  return { queue, document, composer, list: queue.box.children[1], followUps: queueWindow.convokeFollowUpQueue };
 }
+
+test('queued sends appear before persistence, stay in their own chat, and reconcile by ID', () => {
+  const { queue, list, followUps } = createQueue({});
+  const old = { id: 'older', text: 'Before' };
+  const lane = { queuedMessages: [old], messages: [] };
+  const pending = followUps.pendingIds(lane, new Map());
+  const finish = followUps.stage('chat', 'next', 'After', 0);
+  const paint = key => queue.render(followUps.visibleMessages(key, lane, pending));
+  paint('chat');
+  assert.equal(list.children.length, 2);
+  const row = list.children[1];
+  assert.equal(row.children[1].textContent, 'Saving…');
+  assert.equal(row.children[2].children[1].getAttribute('aria-disabled'), 'true');
+  assert.equal(followUps.visibleMessages('other', lane, pending).length, 1);
+  lane.queuedMessages.push({ id: 'next', text: 'After' });
+  paint('chat');
+  assert.equal(list.children.length, 2);
+  finish();
+  paint('chat');
+  assert.equal(list.children[1], row);
+  assert.equal(row.children[1].hidden, true);
+  const cancel = followUps.stage('chat', 'failed', '', 2);
+  paint('chat');
+  assert.equal(list.children.length, 3);
+  lane.messages.push({ id: 'failed' });
+  paint('chat');
+  assert.equal(list.children.length, 2);
+  cancel();
+  paint('chat');
+  assert.equal(list.children.length, 2);
+});
 
 const heldMessage = { id: 'retained', text: 'Review both changes.\nCheck the build.', deliveryStatus: 'manual',
   participant: { id: 'convoke-agent', name: 'Research' } };

@@ -2378,6 +2378,26 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return { conversation, lane, entry };
   }
 
+  function reorderQueuedMessage({ targetId, ...request }, { compact = false } = {}) {
+    const { conversation, lane, entry } = queuedMessageFor(request);
+    const { entry: target } = queuedMessageFor({ ...request, messageId: targetId });
+    const queue = lane.queuedMessages;
+    const from = queue.indexOf(entry);
+    const to = queue.indexOf(target);
+    if (queue.slice(Math.min(from, to), Math.max(from, to) + 1).some(item => queuedMessageEdits.has(item))) {
+      throw new Error('Finish editing before moving messages across this row.');
+    }
+    // Keep the original objects and any associated phone access or delivery state.
+    queue.splice(from, 1);
+    queue.splice(to, 0, entry);
+    try { return saveQueueChange(conversation, lane, compact); }
+    catch (error) {
+      queue.splice(to, 1);
+      queue.splice(from, 0, entry);
+      throw error;
+    }
+  }
+
   function beginQueuedMessageEdit(request, { compact = false } = {}) {
     const { conversation, lane, entry } = queuedMessageFor(request);
     if (entry.participant?.id === CONVOKE_AGENT) throw new Error('Messages from other agents cannot be edited.');
@@ -3772,7 +3792,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     listCodexSideConversations, readCodexSideConversation, listRecoveredClaudeWorkers, readRecoveredClaudeWorker,
     listCodexWorkers, readCodexWorker,
     renameConversation, renameProject, deleteProject, setConversationPinned, updateSettings, updateAccessSettings, sendMessage, sendAgentMessage,
-    forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
+    forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, reorderQueuedMessage, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
     editQueuedMessage, steerQueuedMessage, retryAgentMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,
     canChangeConversationStorage, migrateConversationStorage, setUsageLimitAutoContinue, continueUsageLimitedTurn, scheduleUsageContinuations,
     conversationArchiveStatus, stopConversationArchiveRuns,

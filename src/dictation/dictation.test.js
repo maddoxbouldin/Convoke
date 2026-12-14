@@ -668,3 +668,40 @@ test('tiny audible tails are padded without dropping the last word', async t => 
   assert.equal(await view.finish(), 'The last word.');
   assert.deepEqual(durations, [5.2, 0.25]);
 });
+
+test('dictation preserves the initial caret across focus changes and avoids splitting contractions', async t => {
+  const dictation = rendererDictation(t);
+  const value = "I don't want to lose this.";
+  const input = {
+    value, selectionStart: value.length, selectionEnd: value.length,
+    setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
+    dispatchEvent() {},
+  };
+  const { view } = dictation.attach({ input, transcribe: async () => ({ text: 'Continue.' }) });
+  await view.toggle();
+  dictation.sample();
+  input.selectionStart = input.selectionEnd = 5;
+  await view.finish();
+  assert.equal(input.value, value + ' Continue.');
+  assert.equal(mergeTranscript(value, 5, 5, 'Continue.', { value, start: 5, end: 5 }).value, input.value);
+  assert.equal(mergeTranscript('New draft', 9, 9, 'Continue.', { value, start: 0, end: 5 }).value, 'New draft Continue.');
+  assert.equal(mergeTranscript(value, 0, 0, 'do', { value, start: 2, end: 7 }).value, 'I do want to lose this.');
+});
+
+test('a second mic click cancels during permission and before the first audio block', async t => {
+  const permission = Promise.withResolvers();
+  const requested = Promise.withResolvers();
+  const dictation = rendererDictation(t, { onOpen() { requested.resolve(); return permission.promise; } });
+  const { view, button } = dictation.attach({ transcribe: () => assert.fail('cancelled') });
+  const start = view.toggle();
+  await requested.promise;
+  button.dispatchEvent(new Event('click'));
+  await assert.rejects(start, { name: 'AbortError' });
+  assert.equal(view.state, 'idle');
+  permission.resolve();
+  await view.toggle();
+  assert.match(button.title, /Cancel/);
+  button.dispatchEvent(new Event('click'));
+  assert.equal(view.state, 'idle');
+  assert.deepEqual(dictation.events, ['open', 'stop', 'open', 'stop']);
+});

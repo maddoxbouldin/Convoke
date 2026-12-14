@@ -805,6 +805,7 @@ window.convokeAgentTabs = (() => {
     record.work = window.convokeConversationWork.create();
     record.queue = window.convokeFollowUpQueue.create({
       onResume: () => context.onResumeQueue(id),
+      onReorder: (messageId, targetId) => context.onReorderQueued(id, messageId, targetId),
       onRemove: messageId => context.onRemoveQueued(id, messageId),
       onRetry: messageId => context.onRetryAgentMessage(id, messageId),
       onEdit: entry => beginQueueEdit(record, entry),
@@ -938,23 +939,23 @@ window.convokeAgentTabs = (() => {
         else if (error && key === record.key) dictationErrors.set(key, error);
         else dictationErrors.delete(key);
       },
-      onTranscript: (text, key) => {
+      onTranscript: (text, key, anchor) => {
         const pane = agentPanes.get(record.id);
         if (key !== record.key) {
-          if (pane && composerDictationKey(pane) === key) window.convokeDictation.insertTranscript(pane.input, text);
+          if (pane && composerDictationKey(pane) === key) window.convokeDictation.insertTranscript(pane.input, text, anchor);
           return;
         }
         if (pane?.key === key) {
           const edit = pane.queueEdit;
-          if (!edit) return window.convokeDictation.insertTranscript(pane.input, text);
+          if (!edit) return window.convokeDictation.insertTranscript(pane.input, text, anchor);
           const { draft } = edit;
-          const { value, selectionStart } = window.convokeDictation.mergeTranscript(draft.text, draft.start, draft.end, text);
+          const { value, selectionStart } = window.convokeDictation.mergeTranscript(draft.text, draft.start, draft.end, text, anchor);
           edit.draft = { ...draft, text: value, start: selectionStart, end: selectionStart, direction: 'none' };
           saveDraft(record, edit.draft);
           return;
         }
         const draft = drafts.get(key) ?? { text: '', start: 0, end: 0, scrollTop: 0, scrollLeft: 0 };
-        const { value, selectionStart } = window.convokeDictation.mergeTranscript(draft.text, draft.start, draft.end, text);
+        const { value, selectionStart } = window.convokeDictation.mergeTranscript(draft.text, draft.start, draft.end, text, anchor);
         saveDraft(record, { ...draft, text: value, start: selectionStart, end: selectionStart, direction: 'none' });
       },
     });
@@ -976,8 +977,8 @@ window.convokeAgentTabs = (() => {
     const tab = tabs.get(record.id);
     const lane = tab?.lane;
     if (!lane?.queuedMessages?.length) record.followUpReason = undefined;
-    const { pending } = steering ?? agentSteering(record, lane);
-    record.queue.render(lane?.queuedMessages?.filter(entry => !pending.has(entry.id)), lane?.queuePaused, record.followUpReason, {
+    const pending = steering?.pending ?? window.convokeFollowUpQueue.pendingIds(lane, record.optimisticSteers);
+    record.queue.render(window.convokeFollowUpQueue.visibleMessages(record.key, lane, pending), lane?.queuePaused, record.followUpReason, {
       canSteer: Boolean(context.onSteerQueue && busyAgent(tab) && !lane?.queuePaused && !context.conversation?.archived),
       editingId: record.queueClaim?.id,
     });
@@ -1140,6 +1141,7 @@ window.convokeAgentTabs = (() => {
     let clientMessageId;
     let finishAttachments;
     let queueing = false;
+    let unstage;
     try {
       if (voice?.busy) {
         try { await voice.finish(); }
@@ -1171,7 +1173,10 @@ window.convokeAgentTabs = (() => {
       record.history.reset();
       record.input.value = '';
       drafts.delete(record.key);
-      if (!queueing && tab) {
+      if (queueing) {
+        unstage = window.convokeFollowUpQueue.stage(record.key, clientMessageId, text, attachmentIds.length, tab?.lane);
+        refreshQueue(record);
+      } else if (tab) {
         if (record.optimisticSend) {
           if (record.messages.classList.contains('empty')) record.messages.replaceChildren();
           record.messages.classList.remove('empty');
@@ -1197,6 +1202,11 @@ window.convokeAgentTabs = (() => {
       showPaneError(composer, error);
     } finally {
       record.pending = false;
+      if (unstage) {
+        unstage();
+        const pane = agentPanes.get(record.id);
+        if (pane?.key === record.key) refreshQueue(pane);
+      }
       if (clientMessageId) record.optimisticSteers.delete(clientMessageId);
       if (record.optimisticSend?.id === clientMessageId) record.optimisticSend = undefined;
       if (agentPanes.get(record.id) === record) {

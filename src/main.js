@@ -320,7 +320,7 @@ function registerIpc() {
     'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'deleteProject', 'setConversationPinned',
     'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'resolveActionApproval',
     'selectMessageVersion',
-    'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'resumeQueue', 'removeQueuedMessage',
+    'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'reorderQueuedMessage', 'resumeQueue', 'removeQueuedMessage',
     'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
     'listCodexWorkers', 'readCodexWorker',
     'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'retryAgentMessage', 'answerQuestion',
@@ -329,7 +329,7 @@ function registerIpc() {
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
   for (const method of ['updateSettings', 'selectConversation', 'markConversationUnread', 'setConversationPinned',
     'moveConversation', 'renameConversation', 'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage',
-    'resumeQueue', 'steerQueuedMessage', 'selectMessageVersion']) {
+    'reorderQueuedMessage', 'resumeQueue', 'steerQueuedMessage', 'selectMessageVersion']) {
     actions[method] = payload => workspace[method](payload, { compact: true });
   }
   actions.cancelRun = payload => { workspace.cancelRun(payload); };

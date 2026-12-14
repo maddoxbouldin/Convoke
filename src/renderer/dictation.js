@@ -10,7 +10,7 @@
   const silentPeak = 8;
   const labels = {
     idle: 'Start dictation',
-    requesting: 'Starting microphone…',
+    requesting: 'Cancel dictation startup',
     recording: 'Stop recording and transcribe',
     transcribing: 'Finishing transcription…',
   };
@@ -173,17 +173,25 @@
     return leadingSpace + text + trailingSpace;
   }
 
-  function mergeTranscript(value, start, end, text) {
+  function transcriptRange(value, start, end, anchor) {
+    // Focus changes can move the caret while speech is being processed.
+    // If the user edited the draft, use its current range instead of stale offsets.
+    if (anchor && anchor.value === value) ({ start, end } = anchor);
+    if (anchor && start === end && start > 0 && /[\p{L}\p{N}]/u.test(value[start - 1]) &&
+        /[\p{L}\p{N}’']/u.test(value[start] ?? '')) start = end = value.length;
+    return { start, end };
+  }
+
+  function mergeTranscript(value, start, end, text, anchor) {
     if (!text) return { value, selectionStart: start };
+    ({ start, end } = transcriptRange(value, start, end, anchor));
     const insertion = formatTranscript(value, start, end, text);
     return { value: value.slice(0, start) + insertion + value.slice(end), selectionStart: start + insertion.length };
   }
 
-  function insertTranscript(input, text) {
+  function insertTranscript(input, text, anchor) {
     if (!text) return;
-    // The textarea keeps its selection after blur. Read it at completion so edits made during capture are preserved.
-    const start = input.selectionStart;
-    const end = input.selectionEnd;
+    const { start, end } = transcriptRange(input.value, input.selectionStart, input.selectionEnd, anchor);
     input.setRangeText(formatTranscript(input.value, start, end, text), start, end, 'end');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
@@ -262,7 +270,7 @@
     if (error && error.name !== 'AbortError') {
       session.failure = session.text ?
         new Error('Part of your dictation was saved in your draft. A recording segment failed. Check the end of your draft.', { cause: error }) : error;
-      if (session.text) session.onTranscript(session.text, session.key);
+      if (session.text) session.onTranscript(session.text, session.key, session.anchor);
       session.onError(session.failure, session.key);
     }
     return session.failure ?? error;
@@ -321,9 +329,15 @@
       if (data === null) return session.flush?.();
       if (session !== active || session.samples >= recordingLimit) return;
       const samples = data.subarray(0, recordingLimit - session.samples);
+      if (!samples.length) return;
+      const firstBlock = session.samples === 0;
       session.samples += samples.length;
       appendLevels(session.levels, samples);
-      for (const view of views) if (view.getKey() === session.key) view.strip?.paint();
+      for (const view of views) {
+        if (view.getKey() !== session.key) continue;
+        if (firstBlock) view.refresh();
+        else view.strip?.paint();
+      }
       session.segments.add(samples);
       if (session.samples >= recordingLimit) void finish(session).catch(() => {});
     };
@@ -375,7 +389,7 @@
     await Promise.all([finishAudio(session), session.processing]);
     check(session);
     if (!session.text) throw new Error('No speech was recognized. Try again.');
-    session.onTranscript(session.text, session.key);
+    session.onTranscript(session.text, session.key, session.anchor);
     return session.text;
   }
 
@@ -515,7 +529,7 @@
   }
 
   function attach({ key = Symbol('dictation composer'), input, button, icon,
-    onState = () => {}, onError = () => {}, onTranscript = text => insertTranscript(input, text),
+    onState = () => {}, onError = () => {}, onTranscript = (text, key, anchor) => insertTranscript(input, text, anchor),
     prepare = () => window.convoke.prepareDictation?.(),
     transcribe = payload => window.convoke.transcribeAudio(payload),
     cancelAudio = payload => window.convoke.cancelDictationAudio?.(payload) }) {
@@ -533,17 +547,21 @@
 
     const strip = recordingStrip(input, button, getKey);
     function refresh() {
-      if (!disposed) strip?.show(sessionFor(getKey()));
-      const next = getState();
-      if (disposed || paintedState === next) return;
+      if (disposed) return;
+      const session = sessionFor(getKey());
+      const next = session?.state === 'recording' && !session.samples ? 'requesting' : session?.state ?? 'idle';
+      // A permission grant or resumed audio graph alone doesn't confirm capture.
+      // Silence is valid input, so wait for PCM rather than a volume threshold.
+      strip?.show(session?.samples && next !== 'requesting' ? session : undefined);
+      if (paintedState === next) return;
       paintedState = next;
       button.dataset.dictationState = next;
       button.title = labels[next];
       button.setAttribute('aria-label', labels[next]);
       button.setAttribute('aria-pressed', String(next === 'recording'));
-      button.setAttribute('aria-busy', String(next === 'requesting' || next === 'transcribing'));
+      button.setAttribute('aria-busy', String(next === 'transcribing'));
       const symbol = document.createElementNS(ns, 'use');
-      symbol.setAttribute('href', next === 'recording' ? '#i-stop' : '#i-microphone');
+      symbol.setAttribute('href', next === 'requesting' ? '#i-close' : next === 'recording' ? '#i-stop' : '#i-microphone');
       svg.replaceChildren(symbol);
       onState(next);
     }
@@ -552,8 +570,11 @@
       if (disposed) return Promise.resolve();
       const owner = getKey();
       const session = sessionFor(owner);
-      if (!session) return request(owner, { onTranscript, onError, prepare, transcribe, cancelAudio });
-      if (session.state === 'requesting') {
+      if (!session) {
+        const anchor = input && { value: input.value, start: input.selectionStart, end: input.selectionEnd };
+        return request(owner, { anchor, onTranscript, onError, prepare, transcribe, cancelAudio });
+      }
+      if (session.state === 'requesting' || (session.state === 'recording' && !session.samples)) {
         cancel(owner);
         return Promise.resolve();
       }

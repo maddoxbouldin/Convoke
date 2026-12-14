@@ -2142,6 +2142,34 @@ test('lead and worker queues stay on disk after a process exit and wait for expl
   await workspace.close();
 });
 
+test('dragging queued messages changes persistent order and dispatch without disturbing a running turn', { timeout: 10000 }, async t => {
+  const dataDir = tempDir(t);
+  const ready = gate(), finish = gate();
+  const { workspace, until } = await open(dataDir, async (_input, number) => {
+    if (number === 1) {
+      ready.release();
+      await finish.promise;
+    }
+    return { text: 'Done' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Running', autoDelegate: false });
+  await ready.promise;
+  for (const text of ['First', 'Second', 'Third']) workspace.sendMessage({ id, text, followUpMode: 'queue' });
+  const chat = workspace.exportData({ id }).conversation;
+  const [a, b, c] = chat.queuedMessages;
+  workspace.reorderQueuedMessage({ id, messageId: c.id, targetId: a.id });
+  assert.deepEqual(chat.queuedMessages, [c, a, b]);
+  workspace.reorderQueuedMessage({ id, agentId: 'lead', messageId: a.id, targetId: b.id });
+  assert.throws(() => workspace.reorderQueuedMessage({ id, messageId: a.id, targetId: 'gone' }), /removed/);
+  assert.deepEqual(createSessionStore(dataDir).load().conversations[0].queuedMessages.map(m => m.text),
+    ['Third', 'Second', 'First']);
+  finish.release();
+  await until(() => chat.runs[3]?.finishedAt);
+  assert.deepEqual(chat.messages.filter(m => m.role === 'user').map(m => m.text), ['Running', 'Third', 'Second', 'First']);
+  await workspace.close();
+});
+
 test('a lead queue edit holds the head across turn completion and saves text in place with attachments', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const ready = gate(), finish = gate();
