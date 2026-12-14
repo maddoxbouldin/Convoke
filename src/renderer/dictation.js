@@ -174,6 +174,8 @@
   }
 
   function transcriptRange(value, start, end, anchor) {
+    // Queue submits the whole draft, including edits made while speech was processing.
+    if (anchor?.append) return { start: value.length, end: value.length };
     // Focus changes can move the caret while speech is being processed.
     // If the user edited the draft, use its current range instead of stale offsets.
     if (anchor && anchor.value === value) ({ start, end } = anchor);
@@ -406,8 +408,10 @@
     return session.finishing;
   }
 
-  function finishKey(key) {
-    return finish(sessionFor(key));
+  function finishKey(key, { append = false } = {}) {
+    const session = sessionFor(key);
+    if (session && append) session.anchor = { append: true };
+    return finish(session);
   }
 
   function cancel(key) {
@@ -590,7 +594,7 @@
       get busy() { return getState() !== 'idle'; },
       get recording() { return getState() === 'recording'; },
       get state() { return getState(); },
-      finish: () => finishKey(getKey()),
+      finish: options => finishKey(getKey(), options),
       cancel: () => cancel(getKey()),
       toggle, refresh,
       dispose() {

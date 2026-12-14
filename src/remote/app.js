@@ -1566,7 +1566,9 @@ const phoneVoice = window.phoneDictation.create({
     const draft = id ? null : owner.target;
     if (draft && newChatDraft !== draft) return;
     const value = draft ? draft.text : drafts.get(id) || "";
-    const next = window.phoneDictation.insertTranscript(value, owner.selection, text, ui.message.maxLength);
+    const selection = dictationSend?.target === owner.target && dictationSend.append
+      ? { value, start: value.length, end: value.length } : owner.selection;
+    const next = window.phoneDictation.insertTranscript(value, selection, text, ui.message.maxLength);
     if (draft) draft.text = next.value;
     else drafts.set(id, next.value);
     if (owner.target === dictationTarget()) {
@@ -1987,7 +1989,8 @@ async function sendMessage(event) {
   }
   const target = dictationTarget();
   if (target && phoneVoice.owner?.target === target && phoneVoice.state === "recording") {
-    const attempt = dictationSend = { target, revision: selectionRevision };
+    const attempt = dictationSend = { target, revision: selectionRevision,
+      append: chat?.status === "running" && ui.followUpSelect.value === "queue" };
     renderComposer();
     let recognized;
     try { recognized = await phoneVoice.stop(); }

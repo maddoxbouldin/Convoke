@@ -1144,7 +1144,7 @@ window.convokeAgentTabs = (() => {
     let unstage;
     try {
       if (voice?.busy) {
-        try { await voice.finish(); }
+        try { await voice.finish({ append: followUpMode === 'queue' && busyAgent(tabs.get(record.id)) }); }
         catch { return; } // The dictation controller displays active capture errors.
       }
       if (agentPanes.get(record.id) !== record || (voice && record.dictation !== voice)) return;

@@ -705,3 +705,33 @@ test('a second mic click cancels during permission and before the first audio bl
   assert.equal(view.state, 'idle');
   assert.deepEqual(dictation.events, ['open', 'stop', 'open', 'stop']);
 });
+
+test('queue waits for the final speech and appends once without replacing the selected draft', async t => {
+  const mic = rendererDictation(t);
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const input = {
+    value: 'My typed draft.', selectionStart: 3, selectionEnd: 8,
+    setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
+    dispatchEvent() {},
+  };
+  let calls = 0;
+  const { view } = mic.attach({ input, transcribe: async () => {
+    if (++calls === 1) return { text: 'First part.' };
+    started.resolve();
+    return pending.promise;
+  } });
+  await view.toggle();
+  mic.sample(7 * 16000);
+  mic.sample();
+  const stopping = view.finish();
+  await started.promise;
+  const queue = view.finish({ append: true });
+  assert.equal(input.value, 'My typed draft.');
+  input.value += ' More typing.';
+  pending.resolve({ text: 'Last words.' });
+  await Promise.all([stopping, queue]);
+  assert.equal(input.value, 'My typed draft. More typing. First part. Last words.');
+  assert.equal(calls, 2);
+  assert.equal(view.state, 'idle');
+});

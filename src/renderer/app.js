@@ -1839,7 +1839,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
     transcribingToSend = true;
     adjustPrompt();
     try {
-      await dictation.finish();
+      await dictation.finish({ append: followUpMode === 'queue' && Boolean(activeRun()) });
     } catch {
       // Dictation reports errors to the chat that owns the recording.
       return;
