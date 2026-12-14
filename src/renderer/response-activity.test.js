@@ -5,7 +5,18 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 const { sameSnapshotValue } = require('./stream-updates');
-const { label: responseStatus } = require('./response-status');
+const { label: responseStatus, inlineLabel } = require('./response-status');
+
+test('visible answers have no redundant streaming or finishing line and keep real tool status', () => {
+  const run = { status: 'running', events: [{ type: 'provider_call_started', phase: 'direct' },
+    { type: 'text_delta', text: 'Done.' }] };
+  assert.equal(inlineLabel(run, 'lead', 'running', 'Done.'), '');
+  assert.equal(inlineLabel(run, 'lead', 'running', ''), 'Streaming a response…');
+  run.events.push({ type: 'command_activity', status: 'running' });
+  assert.equal(inlineLabel(run, 'lead', 'running', 'Done.'), 'Running a command…');
+  run.events.push({ type: 'provider_call_finished', status: 'completed' });
+  assert.equal(inlineLabel(run, 'lead', 'running', 'Done.'), '');
+});
 
 test('the lead shows follow-up work while a sub-agent is running', () => {
   const run = { status: 'running', agents: [{ id: 'lead', role: 'lead', status: 'running' },

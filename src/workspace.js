@@ -349,6 +349,24 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
   }
 
+  // A turn can finish and start its queued successor in the same stack. Publish
+  // them together and use a single asynchronous checkpoint for both jobs.
+  const turnSaves = new WeakMap();
+  function saveTurnBoundary(conversation) {
+    let saving = turnSaves.get(conversation);
+    if (!saving) {
+      saving = Promise.resolve().then(() => {
+        turnSaves.delete(conversation);
+        // Desktop patches can paint immediately. Full-state subscribers use the
+        // completion notification as a durability signal (see execute).
+        if (publishConversationUpdates && !closing && saved.conversations.includes(conversation)) announce(true, conversation);
+        return flushCheckpoint();
+      });
+      turnSaves.set(conversation, saving);
+    }
+    return saving;
+  }
+
   async function saveBackgroundChange(conversation) {
     await flushCheckpoint();
     if (!closing && saved.conversations.includes(conversation)) return announce(true, conversation);
@@ -1946,16 +1964,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         } else drainQueue(conversation, target);
       }
       try {
-        // The finished run and its message must travel together if a stream timer
-        // fires while the final checkpoint is being written.
-        if (pendingStreams.has(run)) pendingConversations.add(conversation);
-        await flushCheckpoint();
+        await saveTurnBoundary(conversation);
       } catch (error) {
         if (!closing) checkpoint();
         throw error;
       } finally {
         liveRuns.delete(run.id);
-        if (!closing && saved.conversations.includes(conversation)) announce(true, conversation);
+        if (!publishConversationUpdates && !closing && saved.conversations.includes(conversation)) announce(true, conversation);
         scheduleUsageContinuations();
       }
       if (!closing && !controller.signal.aborted) void refreshUsage({ returnState: false });
@@ -2328,18 +2343,28 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     const index = lane.queuedMessages.indexOf(next);
     lane.queuedMessages.splice(index, 1);
-    const patch = { id: conversation.id, text: next.text, attachments: next.attachments, clientMessageId: next.id };
-    try {
-      if (lane === conversation && next.participant?.id === REMOTE_PHONE.id) {
-        startRemoteTextTurn(conversation, next.text, remoteAccess, { userMessageId: next.id, attachments: next.attachments });
-      } else if (next.participant?.id === REMOTE_PHONE.id) {
-        startRemoteAgentTextTurn(conversation, lane.id, next.text, remoteAccess, next.id, next.attachments);
-      } else if (lane === conversation) sendMessage(patch);
-      else sendAgentMessage({ ...patch, agentId: lane.id });
-    } catch (error) {
+    function restore(error) {
       clearPendingSteer(next);
       lane.queuedMessages.splice(index, 0, next);
       lane.queuePaused = error.message;
+    }
+    function onQueueFailure(error) {
+      restore(error);
+      if (!closing && saved.conversations.includes(conversation)) {
+        announce(true, conversation);
+        checkpoint();
+      }
+    }
+    const patch = { id: conversation.id, text: next.text, attachments: next.attachments, clientMessageId: next.id };
+    try {
+      if (lane === conversation && next.participant?.id === REMOTE_PHONE.id) {
+        startRemoteTextTurn(conversation, next.text, remoteAccess, { userMessageId: next.id, attachments: next.attachments, onQueueFailure });
+      } else if (next.participant?.id === REMOTE_PHONE.id) {
+        startRemoteAgentTextTurn(conversation, lane.id, next.text, remoteAccess, next.id, next.attachments, onQueueFailure);
+      } else if (lane === conversation) sendMessage(patch, null, null, { onQueueFailure });
+      else sendAgentMessage({ ...patch, agentId: lane.id }, null, null, { onQueueFailure });
+    } catch (error) {
+      restore(error);
     }
   }
 
@@ -2654,7 +2679,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return { workers, cwd: workingDirectory(conversation) };
   }
 
-  function sendMessage(patch, participant = null, edit = null, { saveAsync = false, checkSignIn = true } = {}) {
+  function sendMessage(patch, participant = null, edit = null, { saveAsync = false, checkSignIn = true, onQueueFailure } = {}) {
     if (closing) throw new Error('Convoke is closing.');
     const fresh = patch.id === null;
     const conversation = fresh ? makeConversation(patch.projectId) : conversationFor(patch.id);
@@ -2696,7 +2721,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     try {
       const started = startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant, userMessageId, saveAsync,
         collaboration: shared, autoDelegate: !participant && settings.autoDelegate, requestTitle: !participant && requestTitle, newConversation: fresh,
-        ...(edit && { runSettings: { ...settings, lead, workers } }) });
+        ...(edit && { runSettings: { ...settings, lead, workers } }) }, onQueueFailure);
       return started instanceof Promise ? started.catch(restoreNewChat) : started;
     } catch (error) {
       return restoreNewChat(error);
@@ -2883,7 +2908,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       access.allowDesktopActions?.() && !isShared(conversation));
   }
 
-  function startRemoteTextTurn(conversation, text, access, { userMessageId, newConversation, selection, attachments = [] } = {}) {
+  function startRemoteTextTurn(conversation, text, access, { userMessageId, newConversation, selection, attachments = [], onQueueFailure } = {}) {
     let lead;
     try {
       lead = readySelection(selection ?? conversation.settings.lead);
@@ -2905,7 +2930,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       text, attachments, lead, ...prepared, collaboration: !desktop, remotePhone: true,
       participant: REMOTE_PHONE, userMessageId, newConversation,
       autoDelegate: desktop && conversation.settings.autoDelegate,
-    });
+    }, onQueueFailure);
     return trackRemoteTurn(conversation, access, desktop);
   }
 
@@ -2957,14 +2982,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return startRemoteAgentTextTurn(conversation, agentId, message, access, undefined, attachments);
   }
 
-  function startRemoteAgentTextTurn(conversation, agentId, message, access, clientMessageId, attachments = []) {
+  function startRemoteAgentTextTurn(conversation, agentId, message, access, clientMessageId, attachments = [], onQueueFailure) {
     const desktop = phoneDesktopAllowed(conversation, access);
-    const result = sendAgentMessage({ id: conversation.id, agentId, text: message, attachments, followUpMode: 'queue', clientMessageId }, null, access ?? {});
+    const result = sendAgentMessage({ id: conversation.id, agentId, text: message, attachments, followUpMode: 'queue', clientMessageId }, null, access ?? {}, { onQueueFailure });
     if (result.followUpResult) return { followUpResult: result.followUpResult };
     return trackRemoteTurn(conversation.agentChats.find(chat => chat.id === agentId), access, desktop);
   }
 
-  function sendAgentMessage(patch, edit = null, remoteAccess = null, { saveAsync = false, checkSignIn = true } = {}) {
+  function sendAgentMessage(patch, edit = null, remoteAccess = null, { saveAsync = false, checkSignIn = true, onQueueFailure } = {}) {
     const { id, agentId, text, attachments = [], followUpMode, clientMessageId } = patch;
     if (closing) throw new Error('Convoke is closing.');
     const conversation = conversationFor(id);
@@ -3013,7 +3038,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (!directWorker.reasoningMode) delete lane.reasoningMode;
     }
     return startTurn(conversation, lane, { text: message, attachments, cwd, directWorker, workerContext, userMessageId, saveAsync,
-      ...(remoteAccess && { collaboration: Boolean(restricted), remotePhone: true, participant: REMOTE_PHONE }) });
+      ...(remoteAccess && { collaboration: Boolean(restricted), remotePhone: true, participant: REMOTE_PHONE }) }, onQueueFailure);
   }
 
   function recordResponse(lane, run, { text, requiresInput, question }, createdAt = new Date().toISOString()) {
@@ -3211,7 +3236,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     scheduleUsageContinuations();
   }
 
-  function startTurn(conversation, lane, details) {
+  function startTurn(conversation, lane, details, onQueueFailure) {
     const computerTurns = new Set(lane.runs.filter(wasComputerTurn).map(run => run.id));
     const providerByRun = new Map(lane.runs.map(run => [run.id, run.model?.provider]));
     const providerId = details.lead?.provider;
@@ -3272,7 +3297,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (conversation.updatedAt === now) conversation.updatedAt = previousUpdate;
       if (hadScheduledContinue) supersededLimit.autoContinue = true;
       if (remainingQuestions?.length) previousRun.queuedQuestions = remainingQuestions;
+      if (onQueueFailure && store.saveCheckpoint) return onQueueFailure(error);
       throw error;
+    }
+    if (onQueueFailure && store.saveCheckpoint) {
+      // Reserve the lane now, but never invoke a provider until the turn is durable.
+      live.job = saveTurnBoundary(conversation).then(() => {
+        startProvider();
+        return live.job;
+      }, rollback);
+      return getState();
     }
     if (details.saveAsync && store.saveCheckpoint) {
       const ready = flushCheckpoint().then(() => {

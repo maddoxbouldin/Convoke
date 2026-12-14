@@ -2242,7 +2242,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
       liveKey = key;
       // Stream patches retain the unchanged event objects. Comparing the visible
       // inputs avoids stringifying command output and reasoning on every update.
-      const liveStatus = run.pendingQuestion ? '' : window.convokeResponseStatus.label(run, lead?.id);
+      const liveStatus = run.pendingQuestion ? '' : window.convokeResponseStatus.inlineLabel(run, lead?.id, run.status, message?.text);
       const fields = assistantRowData(message?.id ? message : message?.text, run, needsInput, lead, liveStatus, steers);
       addRow(key, null,
         () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn),

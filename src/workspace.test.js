@@ -914,6 +914,75 @@ test('streaming defers background saves behind an in-flight write and still save
   }
 });
 
+for (const fail of [false, true]) {
+  test('automatic queue handoff publishes completion before the shared save ' + (fail ? 'fails' : 'succeeds'),
+    { timeout: 10000 }, async t => {
+      const dataDir = tempDir(t);
+      const store = createSessionStore(dataDir);
+      const ready = gate(), finish = gate(), saving = gate(), release = gate(), next = gate();
+      const finishNext = gate();
+      let writes = 0;
+      let shown;
+      const errors = [];
+      const { workspace, calls } = await open(dataDir, async (_input, index) => {
+        if (index === 1) {
+          ready.release();
+          await finish.promise;
+          return { text: 'First reply' };
+        }
+        next.release();
+        await finishNext.promise;
+        return { text: 'Second reply' };
+      }, undefined, catalog, {
+        store, reportError: error => errors.push(error),
+        publishConversationUpdates: update => {
+          if (update.conversations.length) shown = structuredClone(update.conversations[0]);
+        },
+      });
+      try {
+        const id = workspace.createConversation().activeConversationId;
+        workspace.sendMessage({ id, lead, text: 'First', autoDelegate: false });
+        await ready.promise;
+        workspace.sendMessage({ id, text: 'Second', followUpMode: 'queue' });
+        const write = store.saveCheckpoint;
+        store.save = () => assert.fail('Synchronous workspace save in handoff');
+        store.saveCheckpoint = async state => {
+          writes++;
+          saving.release();
+          await release.promise;
+          if (fail && writes === 1) throw new Error('Disk unavailable');
+          return write(state);
+        };
+        finish.release();
+        await saving.promise;
+        assert.equal(shown.runs[0].status, 'completed');
+        assert.equal(shown.messages.at(-2).text, 'First reply');
+        assert.equal(shown.messages.at(-1).text, 'Second');
+        assert.equal(shown.queuedMessages.length, 0);
+        assert.equal(calls.length, 1);
+        assert.equal(writes, 1);
+        release.release();
+        if (fail) {
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(shown.runs.length, 1);
+          assert.equal(shown.queuedMessages[0].text, 'Second');
+          assert.match(shown.queuePaused, /Disk unavailable/);
+          assert.equal(calls.length, 1);
+        } else {
+          await next.promise;
+          assert.equal(writes, 1);
+          assert.equal(store.load().conversations[0].messages.at(-1).text, 'Second');
+          assert.deepEqual(errors, []);
+        }
+      } finally {
+        release.release();
+        finish.release();
+        finishNext.release();
+        await workspace.close();
+      }
+    });
+}
+
 test('a finished turn flushes asynchronously and shutdown waits for its durable checkpoint', async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);

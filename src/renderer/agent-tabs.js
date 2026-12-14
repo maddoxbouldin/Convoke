@@ -1256,7 +1256,7 @@ window.convokeAgentTabs = (() => {
     if (metadata) heading.append(metadata);
     if (reportAgent) heading.append(make('span', 'agent-report-label', reviewing ? 'Action review' : 'Report to lead'));
     const statusIcon = context.statusTag?.(status, agent?.serviceTier || run?.model?.serviceTier);
-    const liveStatus = !reportAgent && run?.pendingQuestion ? '' : window.convokeResponseStatus.label(run, tab.id, status);
+    const liveStatus = !reportAgent && run?.pendingQuestion ? '' : window.convokeResponseStatus.inlineLabel(run, tab.id, status, text);
     const awaitingReply = !reportAgent && status === 'waiting_for_input' && tab.lane?.runs?.at(-1)?.id === run?.id;
     if (!liveStatus && !awaitingReply && statusIcon && (working.has(status) || finished.has(status))) heading.append(statusIcon);
     article.append(heading);

@@ -89,6 +89,14 @@
     return completedStep ? 'Preparing the next part…' : 'Preparing a reply…';
   }
 
+  // The inline answer already shows new text arriving. A trailing activity
+  // line is useful for tools and pending work, not for the answer itself.
+  function inlineLabel(run, agentId, status, text) {
+    const activity = label(run, agentId, status);
+    if (text?.trim() && (activity === 'Streaming a response…' || activity === 'Finishing the response…')) return '';
+    return activity;
+  }
+
   function render(text, mark) {
     const line = document.createElement('p');
     line.className = 'thinking';
@@ -101,7 +109,7 @@
     return line;
   }
 
-  const responseStatus = { label, render };
+  const responseStatus = { label, inlineLabel, render };
   if (typeof module === 'object' && module.exports) module.exports = responseStatus;
   else window.convokeResponseStatus = responseStatus;
 })();
