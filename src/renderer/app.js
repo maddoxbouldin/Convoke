@@ -483,8 +483,16 @@ function acceptConversationUpdates(update) {
   });
   const added = [];
   for (const id of update.addedConversationIds ?? []) {
-    const chat = changed.get(id);
+    let chat = changed.get(id);
     if (!chat) continue;
+    if (chat.forkHistoryFrom) {
+      const source = conversations.find(item => item.id === chat.forkHistoryFrom);
+      chat = window.convokeStreamUpdates.expandFork(chat, source);
+      if (!chat) {
+        loadWorkspaceState(update.revision);
+        return;
+      }
+    }
     added.push(chat);
     changed.delete(id);
   }
@@ -1994,9 +2002,10 @@ function leadAgent(run) {
 }
 
 async function branchConversation(method, payload) {
-  const snapshot = await mutate(method, payload);
-  const branch = snapshot?.conversations?.find(chat => chat.id === snapshot.activeConversationId);
-  if (branch?.branchOf?.agentId) window.convokeAgentTabs.openAgent(branch.branchOf.agentId);
+  const result = await mutate(method, payload);
+  if (result?.branchId && state.revision < result.revision) await loadWorkspaceState(result.revision);
+  const branch = currentConversation();
+  if (branch?.id === result?.branchId && branch?.branchOf?.agentId) window.convokeAgentTabs.openAgent(branch.branchOf.agentId);
 }
 
 function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn) {

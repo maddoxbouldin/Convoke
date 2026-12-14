@@ -89,6 +89,50 @@
     return next;
   }
 
+  // A fork usually contains only history that is already in the renderer.
+  // Synthetic worker reports have fresh IDs and travel in full.
+  function packForks(update) {
+    if (!update.addedConversationIds?.length) return update;
+    function pack(lane) {
+      const { messages, runs, agentChats, ...fields } = lane;
+      const generated = new Set(runs.filter(run => run.sourceRunId).map(run => run.id));
+      return { ...fields, messages: messages.map(m => generated.has(m.runId) || !m.id ? m : m.id),
+        runs: runs.map(run => generated.has(run.id) ? run : run.id),
+        ...(agentChats && { agentChats: agentChats.map(pack) }) };
+    }
+    return { ...update, conversations: update.conversations.map(chat =>
+      chat.branchOf && update.addedConversationIds.includes(chat.id)
+        ? { ...pack(chat), forkHistoryFrom: chat.branchOf.conversationId } : chat) };
+  }
+
+  function expandFork(packed, source) {
+    if (!source || source.id !== packed.forkHistoryFrom) return null;
+    const { forkHistoryFrom, ...branch } = packed;
+    function expand(lane, original) {
+      const messages = new Map(original?.messages.map(message => [message.id, message]));
+      const runs = new Map(original?.runs.map(run => [run.id, run]));
+      const result = { ...lane, messages: [], runs: [] };
+      for (const item of lane.messages) {
+        const message = typeof item === 'string' ? messages.get(item) : item;
+        if (!message) return null;
+        // Version navigation belongs to the original chat only.
+        const { versionGroupId, version, versionCount, ...copy } = message;
+        result.messages.push(copy);
+      }
+      for (const item of lane.runs) {
+        const run = typeof item === 'string' ? runs.get(item) : item;
+        if (!run || run.status === 'running') return null;
+        result.runs.push({ ...run, inherited: true });
+      }
+      if (lane.agentChats) {
+        result.agentChats = lane.agentChats.map(child => expand(child, original.agentChats?.find(a => a.id === child.id)));
+        if (result.agentChats.some(child => !child)) return null;
+      }
+      return result;
+    }
+    return expand(branch, source);
+  }
+
   function applyQueues(conversations, updates) {
     if (!updates?.length) return conversations;
     const next = conversations.slice();
@@ -117,6 +161,6 @@
     return next;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { apply, applyQueues, eventTailFor, sameSnapshotValue };
-  else window.convokeStreamUpdates = { apply, applyQueues, eventTailFor, sameSnapshotValue };
+  if (typeof module === 'object' && module.exports) module.exports = { apply, applyQueues, packForks, expandFork, eventTailFor, sameSnapshotValue };
+  else window.convokeStreamUpdates = { apply, applyQueues, expandFork, eventTailFor, sameSnapshotValue };
 })();

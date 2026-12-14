@@ -170,7 +170,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   const heldAgentReceipts = new WeakMap();
   const activeWorkerCheckouts = new Set();
   const openingNative = new Set();
-  const pendingNativeForks = new Set();
+  const pendingForks = new Set();
   const startedText = new WeakMap();
   const versionSummaries = new WeakMap();
   const approvals = createActionApprovals({ change: recordApproval, dataDir, reportError });
@@ -3366,26 +3366,45 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return getState();
   }
 
-  function newBranch(original, options) {
-    const branch = makeBranch(original, options);
+  function configureBranch(original, branch) {
     branch.pinned = false;
     if (getNativePreferences().nativeSessions !== false) branch.nativeSessions = {};
     const inheritedWorkspace = importedWorkspaceLink(original);
     if (inheritedWorkspace) branch.forkWorkspace = { cwd: inheritedWorkspace.cwd };
-    return branch;
   }
 
-  function forkConversation(options = {}) {
+  function forkConversation(options = {}, { compact = false } = {}) {
     if (closing) throw new Error('Convoke is closing.');
     if (!options.messageId && (!options.agentId || options.agentId === 'lead' || !options.runId)) {
       throw new Error('Choose a completed response to fork.');
     }
     const original = conversationFor(options.id);
-    const branch = newBranch(original, options);
+    const previous = saved.activeConversationId;
+    const background = Boolean(compact && publishConversationUpdates && store.saveCheckpoint);
+    const copy = makeBranch(original, options, false, background);
+    const result = background
+      ? copy.then(branch => finishFork(original, branch, previous, true))
+      : finishFork(original, copy, previous, false);
+    if (result?.then) {
+      pendingForks.add(result);
+      const release = () => pendingForks.delete(result);
+      result.then(release, release);
+    }
+    return result;
+  }
+
+  function finishFork(original, branch, previous, background) {
+    if (closing || !saved.conversations.includes(original)) throw new Error('The original conversation is no longer available.');
+    configureBranch(original, branch);
     const addBranch = () => {
+      if (closing || !saved.conversations.includes(original)) throw new Error('The original conversation is no longer available.');
       saved.conversations.unshift(branch);
-      saved.activeConversationId = branch.id;
-      return change();
+      if (!background || saved.activeConversationId === previous) saved.activeConversationId = branch.id;
+      if (!background) return change();
+      pendingAddedConversations.add(branch.id);
+      checkpoint();
+      const update = announce(true, branch);
+      return { branchId: branch.id, revision: update.revision };
     };
     const providerId = branch.settings.lead.provider;
     const source = nativeLink(original, providerId);
@@ -3398,7 +3417,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (!branch.messages.every(message => message.nativeSource?.id === source.id || nativeRuns.has(message.runId))) return addBranch();
     const forked = providers.forkCodex({ sourceId: source.id, home: source.home, title: branch.title,
       itemId: last.nativeSource?.itemId, text: last.text, signal: AbortSignal.timeout(10000) }).catch(() => null);
-    const pending = forked.then(link => {
+    return forked.then(link => {
       if (link) {
         const { cutoffItemId, ...session } = link;
         branch.nativeSessions[providerId] = { ...session, kind: 'codex', lastMessageId: last.id,
@@ -3406,9 +3425,6 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       }
       return addBranch();
     });
-    pendingNativeForks.add(pending);
-    pending.then(() => pendingNativeForks.delete(pending), () => pendingNativeForks.delete(pending));
-    return pending;
   }
 
   function editableVersion({ id, agentId, messageId }) {
@@ -3557,7 +3573,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   function canChangeConversationStorage() {
-    return !closing && !liveRuns.size && !openingNative.size && !pendingNativeForks.size &&
+    return !closing && !liveRuns.size && !openingNative.size && !pendingForks.size &&
       !activeWorkerCheckouts.size && !saved.conversations.some(chat => isShared(chat));
   }
 
@@ -3812,7 +3828,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     clearTimeout(usageContinuationTimer);
     const jobs = [...liveRuns.values()];
     for (const { controller } of jobs) controller.abort();
-    await Promise.allSettled([...jobs.map(({ job }) => job), ...pendingNativeForks, providerImport.closeBackground?.()]);
+    await Promise.allSettled([...jobs.map(({ job }) => job), ...pendingForks, providerImport.closeBackground?.()]);
     await checkpointWrite?.catch(() => {});
     await flushCheckpoint();
   }

@@ -20,6 +20,7 @@ const { createComposerDrafts } = require('./composer-drafts');
 const { createQuestionNotifications } = require('./question-notifications');
 const { checkForRelease, releasePage } = require('./release-update');
 const { createWorkspace } = require('./workspace');
+const { packForks } = require('./renderer/stream-updates');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
 const { createProviders } = require('./providers');
@@ -329,7 +330,7 @@ function registerIpc() {
   const actions = Object.fromEntries(methods.map(method => [method, payload => workspace[method](payload)]));
   for (const method of ['updateSettings', 'selectConversation', 'markConversationUnread', 'setConversationPinned',
     'moveConversation', 'renameConversation', 'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage',
-    'reorderQueuedMessage', 'resumeQueue', 'steerQueuedMessage', 'selectMessageVersion']) {
+    'forkConversation', 'reorderQueuedMessage', 'resumeQueue', 'steerQueuedMessage', 'selectMessageVersion']) {
     actions[method] = payload => workspace[method](payload, { compact: true });
   }
   actions.cancelRun = payload => { workspace.cancelRun(payload); };
@@ -992,7 +993,7 @@ async function initializeWorkspace() {
     webFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }),
   }), sessionRoot });
   const publishWorkspaceUpdate = state => {
-    emit('state', state);
+    emit('state', packForks(state));
     if (!shutdown) questionNotifications.update(state);
     liveRoom?.refreshSoon();
   };

@@ -7,8 +7,8 @@ function copyHistory(lane, messages) {
   const kept = messages.filter(message => !active.has(message.runId));
   const ids = new Set(kept.map(message => message.runId));
   return {
-    messages: structuredClone(kept),
-    runs: lane.runs.filter(run => ids.has(run.id)).map(run => ({ ...structuredClone(run), inherited: true })),
+    messages: kept,
+    runs: lane.runs.filter(run => ids.has(run.id)).map(run => ({ ...run, inherited: true })),
   };
 }
 
@@ -48,7 +48,7 @@ function findTarget(conversation, { messageId, agentId, runId }, editing) {
   throw new Error(editing ? 'Choose a user message to edit.' : 'Choose a completed response to fork.');
 }
 
-function makeBranch(source, { messageId, agentId, runId }, editing = false) {
+function makeBranch(source, { messageId, agentId, runId }, editing = false, background = false) {
   if (agentId === 'lead') agentId = undefined;
   if (editing && !messageId) throw new Error('Choose a user message to edit.');
   const target = findTarget(source, { agentId, messageId, runId }, editing);
@@ -102,7 +102,7 @@ function makeBranch(source, { messageId, agentId, runId }, editing = false) {
       const finished = {
         id: inheritedId, sourceRunId: run.id, inherited: true, status: 'completed', createdAt: run.createdAt, finishedAt: at,
         model: { provider: config.provider, model: config.model, ...(config.serviceTier && { serviceTier: config.serviceTier }), ...(config.reasoningMode ? { reasoningMode: config.reasoningMode } : {}) },
-        agents: [structuredClone(report)], events: structuredClone(report.events || []), usage: { ...report.usage },
+        agents: [report], events: report.events || [], usage: { ...report.usage },
       };
       prior.runs.push(finished);
       prior.messages.push({ ...structuredClone(message), id: randomUUID(), runId: inheritedId },
@@ -116,7 +116,32 @@ function makeBranch(source, { messageId, agentId, runId }, editing = false) {
     }
   }
   if (chats.length) branch.agentChats = chats;
-  return branch;
+  return background ? copyBranch(branch) : structuredClone(branch);
+}
+
+// Fork history is session data (plain records, arrays and immutable strings).
+// Copy the containers independently, yielding even within a single large run.
+async function copyBranch(branch) {
+  const copies = new Map();
+  const todo = [];
+  function copy(value) {
+    if (!value || typeof value !== 'object') return value;
+    if (copies.has(value)) return copies.get(value);
+    const result = Array.isArray(value) ? value.slice() : { ...value };
+    copies.set(value, result);
+    todo.push(result);
+    return result;
+  }
+  const result = copy(branch);
+  while (todo.length) {
+    await new Promise(resolve => setImmediate(resolve));
+    const deadline = performance.now() + 5;
+    do {
+      const record = todo.pop();
+      for (const key of Object.keys(record)) record[key] = copy(record[key]);
+    } while (todo.length && performance.now() < deadline);
+  }
+  return result;
 }
 
 module.exports = { makeBranch };

@@ -5337,3 +5337,48 @@ test('quota windows publish before slow providers finish and retain the last val
   assert.deepEqual((await workspace.refreshUsage()).providerUsage[0],nextRow);
   await workspace.close();
 });
+
+test('desktop forks yield to navigation, copy history independently and publish only references', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const updates = [];
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, {
+    store, publishConversationUpdates: update => updates.push(streamUpdates.packForks(update)),
+  });
+  const other = workspace.createConversation().activeConversationId;
+  const id = workspace.createConversation().activeConversationId;
+  try {
+    const source = workspace.exportData({ id }).conversation;
+    const at = new Date().toISOString();
+    const big = 'x'.repeat(4 * 1024 * 1024);
+    source.runs.push({ id: 'first', status: 'completed', model: lead, agents: [], finishedAt: at,
+      events: [{ type: 'command_activity', output: big }] });
+    source.messages.push({ id: 'answer', role: 'assistant', runId: 'first', text: 'Done', createdAt: at });
+    source.agentChats = [{ ...worker, title: 'Review', messages: [{ id: 'worker-reply', runId: 'worker-run',
+      text: 'Review', role: 'assistant', createdAt: at }], runs: [{ id: 'worker-run', status: 'completed',
+      finishedAt: at, model: lead, agents: [], events: [{ text: big }] }] }];
+    store.save = () => assert.fail('Fork must not save the entire workspace synchronously');
+    updates.length = 0;
+    const pending = workspace.forkConversation({ id, messageId: 'answer' }, { compact: true });
+    assert.equal(updates.length, 0);
+    workspace.selectConversation({ id: other }, { compact: true });
+    const receipt = await pending;
+    const patch = updates.at(-1);
+    const branch = workspace.exportData({ id: receipt.branchId }).conversation;
+    assert.equal(receipt.revision, patch.revision);
+    assert.equal(workspace.getState().activeConversationId, other);
+    assert.deepEqual(patch.addedConversationIds, [branch.id]);
+    assert.ok(JSON.stringify(receipt).length < 160);
+    assert.ok(JSON.stringify(patch).length < 4096);
+    assert.equal(patch.conversations.length, 1);
+    assert.deepEqual(streamUpdates.expandFork(patch.conversations[0], source), branch);
+    assert.equal(streamUpdates.expandFork(patch.conversations[0], { ...source, runs: [] }), null);
+    branch.runs[0].events[0].output = 'Changed';
+    assert.equal(source.runs[0].events[0].output, big);
+    assert.notEqual(source.agentChats[0].runs[0].events, branch.agentChats[0].runs[0].events);
+    t.diagnostic('Fork of 8 MiB of tool output sent ' + JSON.stringify(patch).length + ' bytes.');
+  } finally {
+    await workspace.close();
+  }
+  assert.equal(store.load().conversations[0].branchOf.conversationId, id);
+});

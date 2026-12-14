@@ -24,6 +24,15 @@
     return query.toLowerCase().trim().split(/\s+/).every(term => search.includes(term));
   }
 
+  function commandAt(value, caret) {
+    const start = value.lastIndexOf('/', caret - 1);
+    if (start < 0 || start >= caret || (start && !/\s/.test(value[start - 1]))) return;
+    if (caret < value.length && !/\s/.test(value[caret])) return;
+    const command = value.slice(start, caret);
+    if (/[\r\n\\]/.test(command)) return;
+    return { start, end: caret, command };
+  }
+
   function attach({ input, form, commands, onOpen, onError, enabled = () => true }) {
     const host = element('div', 'slash-palette popover');
     const heading = element('div', 'slash-heading');
@@ -49,6 +58,7 @@
 
     const root = { title: 'Commands', items: commands, prefix: '/' };
     const pages = [root];
+    let range;
     let ignoredValue;
     let updating = false;
     let index = -1;
@@ -66,6 +76,7 @@
     function reset() {
       close();
       pages.length = 1;
+      range = undefined;
       ignoredValue = undefined;
       revision++;
     }
@@ -113,14 +124,24 @@
     }
 
     function refresh() {
-      const value = input.value;
-      if (!enabled() || document.activeElement !== input || input.readOnly || input.disabled || value === ignoredValue ||
-          !value.startsWith(root.prefix) || /[\r\n/\\]/.test(value.slice(1))) {
+      const nextRange = input.selectionStart === input.selectionEnd && commandAt(input.value, input.selectionStart);
+      if (!enabled() || document.activeElement !== input || input.readOnly || input.disabled ||
+          input.value === ignoredValue || !nextRange) {
         close();
-        if (!value.startsWith(root.prefix)) pages.length = 1;
+        if (!nextRange) pages.length = 1;
         return;
       }
+      if (range?.start !== nextRange.start) pages.length = 1;
+      range = nextRange;
+      const value = range.command;
       while (pages.length > 1 && !value.startsWith(pages.at(-1).prefix)) pages.pop();
+      if (pages.length === 1 && /\s/.test(value)) {
+        const name = value.split(' ', 1)[0];
+        const parent = root.items()?.find(item => item.items && '/' + item.id === name);
+        if (!parent) return close();
+        pages.push({ title: parent.title || parent.label, items: parent.items, empty: parent.empty,
+          prefix: name + ' ', parentValue: name, parentId: parent.id });
+      }
       const page = pages.at(-1);
       const available = page.items();
       if (!available) {
@@ -129,6 +150,8 @@
       }
       const query = value.slice(page.prefix.length);
       const next = available.filter(item => matches(item, query));
+      // Inline paths and ordinary prose must not capture the send shortcut.
+      if (range.start && !next.length && page === root) return close();
       const previous = items[index]?.id;
       items = next;
       const signature = JSON.stringify([page.prefix, page.title, page.empty, available.length, query,
@@ -153,18 +176,24 @@
       if (wasHidden) onOpen?.();
     }
 
-    function write(value) {
+    function write(value, caret = value.length) {
       updating = true;
       input.value = value;
-      input.setSelectionRange(value.length, value.length);
+      input.setSelectionRange(caret, caret);
       input.dispatchEvent(new Event('input', { bubbles: true }));
       updating = false;
+    }
+
+    function replaceCommand(text) {
+      const before = input.value.slice(0, range.start);
+      const after = input.value.slice(range.end);
+      write(before + text + after, before.length + text.length);
     }
 
     function goBack() {
       if (pages.length === 1) return;
       const page = pages.pop();
-      write(page.parentValue);
+      replaceCommand(page.parentValue);
       refresh();
       const prior = items.findIndex(item => item.id === page.parentId);
       if (prior >= 0) select(prior);
@@ -175,8 +204,8 @@
       if (host.hidden || !item) return;
       if (item.items) {
         const prefix = pages.at(-1).prefix + item.id + ' ';
-        pages.push({ title: item.title || item.label, items: item.items, empty: item.empty, prefix, parentValue: input.value, parentId: item.id });
-        write(prefix);
+        pages.push({ title: item.title || item.label, items: item.items, empty: item.empty, prefix, parentValue: range.command, parentId: item.id });
+        replaceCommand(prefix);
         refresh();
         return;
       }
@@ -185,16 +214,22 @@
         return;
       }
       const draft = input.value;
+      const { start, end } = range;
+      // Remove the single separator typed before the command, preserving
+      // line breaks, indentation and the rest of the draft on either side.
+      const caret = start && draft[start - 1] === ' ' && (end === draft.length || draft[end] === ' ')
+        ? start - 1 : start;
+      const remaining = draft.slice(0, caret) + draft.slice(end);
       reset();
       const submittedRevision = revision;
-      write('');
+      write(remaining, caret);
       try {
         await item.run();
       } catch (error) {
         if (!input.isConnected || revision !== submittedRevision) return;
-        if (!input.value) {
+        if (input.value === remaining) {
           ignoredValue = draft;
-          write(draft);
+          write(draft, end);
         }
         onError?.(error);
       }
@@ -203,7 +238,7 @@
     function handleKey(event) {
       if (host.hidden || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
       const page = pages.at(-1);
-      const caretAtEnd = input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
+      const caretAtEnd = input.selectionStart === range.end && input.selectionEnd === range.end;
       if (event.key === 'Escape') {
         if (page !== root) goBack();
         else {
@@ -214,7 +249,7 @@
         return;
       } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         if (items.length) select((index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length);
-      } else if (page !== root && caretAtEnd && input.value === page.prefix && ['ArrowLeft', 'Backspace'].includes(event.key)) {
+      } else if (page !== root && caretAtEnd && range.command === page.prefix && ['ArrowLeft', 'Backspace'].includes(event.key)) {
         goBack();
       } else if (event.key === 'Enter' || event.key === 'Tab' && items.length ||
           event.key === 'ArrowRight' && caretAtEnd && items[index]?.items) {
@@ -234,6 +269,9 @@
       if (updating || event.isComposing) return;
       if (input.value !== ignoredValue) ignoredValue = undefined;
       refresh();
+    });
+    input.addEventListener('selectionchange', () => {
+      if (!updating && !host.hidden && (input.selectionStart !== range.end || input.selectionEnd !== range.end)) refresh();
     });
     input.addEventListener('compositionend', refresh);
     input.addEventListener('focus', refresh);

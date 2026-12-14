@@ -603,3 +603,49 @@ test('ordinary composer replies target only the current unanswered question', ()
   lane.runs.push({ id: 'next', status: 'running' });
   assert.equal(composerReply(lane, 'More'), undefined);
 });
+
+test('inline slash commands complete and run without submitting or replacing the draft', async () => {
+  const make = tag => Object.assign(element(tag), { scrollIntoView() {}, removeAttribute() {} });
+  const input = Object.assign(make('textarea'), new EventTarget());
+  const events = new EventTarget();
+  input.addEventListener = events.addEventListener.bind(events);
+  input.dispatchEvent = events.dispatchEvent.bind(events);
+  input.setSelectionRange = (start, end) => { input.selectionStart = start; input.selectionEnd = end; };
+  const form = make('form');
+  const document = { activeElement: input, createElement: make, createElementNS: (_, tag) => make(tag) };
+  const window = {};
+  vm.runInNewContext(fs.readFileSync(require.resolve('./slash-commands'), 'utf8'), { document, window, Event });
+  let runs = 0;
+  window.convokeSlashCommands.attach({ form, input, commands: () => [
+    { id: 'reasoning', label: '/reasoning', items: () => [{ id: 'high', label: 'High', run: () => runs++ }] },
+  ] });
+  function type(value, caret = value.length) {
+    input.value = value;
+    input.setSelectionRange(caret, caret);
+    input.dispatchEvent(new Event('input'));
+  }
+  const key = key => !input.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key }));
+  type('Keep this /rea');
+  assert.ok(key('Tab'));
+  assert.equal(input.value, 'Keep this /reasoning ');
+  assert.ok(key('Enter'));
+  assert.equal(input.value, 'Keep this');
+  assert.equal(runs, 1);
+  type('Before /rea after', 11);
+  assert.ok(key('Tab'));
+  assert.ok(key('Escape'));
+  assert.equal(input.value, 'Before /rea after');
+  assert.ok(key('Enter'));
+  assert.ok(key('Tab'));
+  assert.equal(input.value, 'Before after');
+  assert.equal(input.selectionStart, 6);
+  type('First line\nNext /reasoning high');
+  assert.ok(key('Enter'));
+  assert.equal(input.value, 'First line\nNext');
+  assert.equal(runs, 3);
+  for (const text of ['https://example.org/rea', 'file /usr/rea', 'Keep /unknown']) {
+    type(text);
+    assert.equal(key('Enter'), false);
+    assert.equal(input.value, text);
+  }
+});
