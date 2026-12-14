@@ -276,6 +276,56 @@ for (const fail of [false, true]) {
   });
 }
 
+test('desktop agent steers bypass synchronous saves and retry only explicit busy responses', { timeout: 10000 }, async t => {
+  const dir = tempDir(t);
+  const store = createSessionStore(dir);
+  const finish = gate(), unblockSave = gate(), delivered = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  let source, writes = 0, syncSaves = 0;
+  const patches = [];
+  const { workspace } = await open(dir, undefined, undefined, catalog, {
+    store, publishConversationUpdates: patch => patches.push(patch), publishProviderState() {},
+    orchestrator: { async run(call) {
+      call.onEvent({ type: 'agent_upsert', agent });
+      if (call.text === 'Receive') {
+        call.registerSteer('lead', entry => {
+          if (++writes === 1) return false;
+          delivered.release(entry);
+          return true;
+        });
+      } else source = call.chatMessaging;
+      await finish.promise;
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const projectId = workspace.createProject({ name: 'Test' }).projects.at(-1).id;
+    const id = workspace.createConversation({ projectId }).activeConversationId;
+    const sender = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.sendMessage({ id, text: 'Receive', lead });
+    workspace.sendMessage({ id: sender, text: 'Coordinate', lead });
+    const save = store.save, checkpoint = store.saveCheckpoint;
+    store.save = state => { syncSaves++; save(state); };
+    store.saveCheckpoint = async state => { await unblockSave.promise; return checkpoint(state); };
+    const receipt = await source.send({ agent, conversationId: id, message: 'Coordinate while saving.' });
+    assert.ok(patches.some(update => update.queues?.some(queue => queue.id === id &&
+      queue.queuedMessages.some(item => item.id === receipt.messageId))));
+    const entry = await delivered.promise;
+    assert.equal(entry.id, receipt.messageId);
+    assert.equal(entry.fromConvokeAgent, true);
+    await new Promise(setImmediate);
+    assert.deepEqual(source.read(receipt), { status: 'steered' });
+    assert.equal(writes, 2);
+    assert.equal(syncSaves, 0);
+    assert.equal(workspace.getState().conversations.find(chat => chat.id === id).queuedMessages.length, 0);
+  } finally {
+    unblockSave.release();
+    finish.release();
+    await workspace.close();
+  }
+});
+
 test('cross-chat messages wait for live steering and stay within the receiving turn', { timeout: 8000 }, async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);
@@ -5381,4 +5431,71 @@ test('desktop forks yield to navigation, copy history independently and publish 
     await workspace.close();
   }
   assert.equal(store.load().conversations[0].branchOf.conversationId, id);
+});
+
+test('desktop snapshots release inactive activity and restore it on selection without changing the session', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const at = new Date().toISOString();
+  const large = 'command details'.repeat(4096);
+  function chat(id) {
+    const events = [{ type: 'agent_assignment', agentId: 'editor', text: 'Searchable assignment' },
+      { type: 'command_activity', agentId: 'editor', command: large },
+      { type: 'provider_call_finished', agentId: 'editor', provider: 'claude', usage: { totalTokens: 25 } }];
+    const run = { id: 'run-' + id, status: 'completed', createdAt: at, finishedAt: at, events,
+      approvals: [{ id: 'review', status: 'approved', details: large }, { id: 'old', status: 'approved', details: large }],
+      agents: [{ ...worker, role: 'worker', events, approvalId: 'review', text: 'report' }] };
+    return { id, title: id, createdAt: at, updatedAt: at, settings: { lead, workers: [worker] }, runs: [run],
+      messages: [{ id: 'message-' + id, role: 'assistant', text: 'Searchable reply', runId: run.id }] };
+  }
+  const chats = Array.from({ length: 12 }, (_, i) => chat('chat-' + i));
+  store.save({ ...store.load(), conversations: chats, activeConversationId: chats[0].id });
+  const updates = [];
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, { store, loadSelectedActivity: true, publishProviderState() {},
+    publishConversationUpdates: update => updates.push(streamUpdates.desktopSnapshot(update)) });
+  const full = workspace.getState();
+  const projected = streamUpdates.desktopSnapshot(full);
+  assert.ok(JSON.stringify(projected).length < JSON.stringify(full).length / 10);
+  assert.deepEqual(totalsFor(projected), totalsFor(full));
+  assert.equal(projected.conversations[0].runs[0].approvals[0].details, large);
+  const inactive = projected.conversations[1];
+  assert.equal(inactive.runs[0].agents[0].events[0].text, 'Searchable assignment');
+  assert.equal(inactive.messages[0].text, 'Searchable reply');
+  assert.equal(JSON.stringify(inactive).includes(large), false);
+  workspace.selectConversation({ id: inactive.id }, { compact: true });
+  const update = updates.at(-1);
+  assert.equal(update.activityConversationId, inactive.id);
+  assert.equal(update.conversations.length, 1);
+  assert.equal(update.conversations[0].runs[0].events[1].command, large);
+  assert.deepEqual(streamUpdates.desktopChat(update.conversations[0], false), inactive);
+  assert.equal(full.conversations[1].runs[0].agents[0].events[1].command, large);
+  assert.equal(full.conversations[1].runs[0].approvals.length, 2);
+  const live = { ...chats[0].runs[0], status: 'running', finishedAt: undefined };
+  const background = streamUpdates.desktopChat({ ...chats[0], agentChats: [{ id: 'agent', runs: [live] }] }, false);
+  assert.equal(background.agentChats[0].runs[0], live);
+  await workspace.close();
+});
+
+test('large sessions round-trip escaped content across chunks and restore only identical timeline entries', async t => {
+  const root = tempDir(t);
+  const store = createSessionStore(root);
+  const event = { agentId: 'editor', command: 'a'.repeat(524288) + '🦊"\\}][{'.repeat(80000) };
+  const different = { ...event, type: 'other' };
+  const input = { version: 1, projects: [{ title: '"conversations": [ {} ]' }], conversations: [
+    { id: 'a', runs: [{ events: [event, event], agents: [{ id: 'editor', events: [event, different] }] }] },
+    { id: 'b', agentChats: [{ id: 'lane', runs: [] }], messages: [{ text: '[{}]' }] }],
+    activeConversationId: 'b', other: [null, {}, []] };
+  store.save(input);
+  const loaded = await store.loadAsync();
+  assert.deepEqual(loaded, input);
+  const run = loaded.conversations[0].runs[0];
+  assert.equal(run.agents[0].events[0], run.events[0]);
+  assert.notEqual(run.agents[0].events[1], run.events[1]);
+  await store.saveCheckpoint(loaded);
+  assert.deepEqual(store.load(), input);
+  const file = path.join(root, 'sessions.json');
+  for (const invalid of ['[{}{}]', '[{"id":"bad}', '[{"x":}]', '[{},]']) {
+    fs.writeFileSync(file, '{"version":1,"projects":[],"conversations":' + invalid + '}');
+    await assert.rejects(store.loadAsync(), /could not read/);
+  }
 });

@@ -119,7 +119,7 @@ async function deliverSteer(handler, entry, signal, waitForToolBoundary) {
 
 function createWorkspace({ store, dataDir, providers, orchestrator, isShared = () => false, sessionRoot = (provider, cwd) => convokeSessionRoot(dataDir, provider, cwd),
   getGitPreferences = () => ({}), getNativePreferences = () => ({ nativeSessions: false }), providerImport = createProviderImport({ dataDir }),
-  publish = () => {}, publishConversationUpdates, publishProviderState, reportError = console.error, savedState, agentSteerTimeoutMs = 10_000 }) {
+  publish = () => {}, publishConversationUpdates, publishProviderState, reportError = console.error, savedState, loadSelectedActivity = false, agentSteerTimeoutMs = 10_000 }) {
   const saved = savedState ?? store.load();
   saved.accessSettings = accessModes.has(saved.accessSettings?.accessMode) ? readAccessSettings(saved.accessSettings) : null;
   for (const conversation of saved.conversations) {
@@ -131,6 +131,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let providerDiscoveryPending = true;
   let revision = 0;
   let publishedRevision = 0;
+  let publishedSelection = saved.activeConversationId;
   let publishFullState = false;
   const pendingConversations = new Set();
   const pendingStreams = new Map();
@@ -229,6 +230,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const baseRevision = publishedRevision;
     publishedRevision = revision;
     const full = publishFullState || !publishConversationUpdates;
+    if (loadSelectedActivity && !full && publishedSelection !== saved.activeConversationId) {
+      const selected = saved.conversations.find(chat => chat.id === saved.activeConversationId);
+      if (selected) pendingConversations.add(selected);
+    }
+    publishedSelection = saved.activeConversationId;
     const streamUpdates = [];
     if (!full) {
       for (const [run, pending] of pendingStreams) {
@@ -2077,6 +2083,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const attempt = agentDeliveries.get(entry);
     if (!attempt) return;
     clearTimeout(attempt.timer);
+    clearTimeout(attempt.retry);
     agentDeliveries.delete(entry);
     attempt.controller.abort();
     return attempt;
@@ -2089,6 +2096,17 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     entry.deliveryStatus = attempt.inFlight || attempt.wasUnconfirmed ? 'unconfirmed' : 'manual';
     if (attempt.inFlight) heldAgentReceipts.set(entry, attempt);
     updateAgentReceipt(entry, entry.deliveryStatus);
+  }
+
+  function saveSteerResult(conversation, entry) {
+    if (!backgroundSteers.has(entry)) return change(conversation);
+    announce(true, conversation);
+    scheduleUsageContinuations();
+    // A receipt is final. Retry persistence, never the provider write.
+    void flushCheckpoint().catch(error => {
+      reportError(error);
+      if (!closing) checkpoint();
+    });
   }
 
   function nextFollowUp(lane, runId) {
@@ -2116,7 +2134,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         wasUnconfirmed: previousStatus === 'unconfirmed' };
       attempt.timer = setTimeout(() => {
         holdAgentDelivery(entry);
-        try { change(conversation); } catch (error) { reportError(error); }
+        try { saveSteerResult(conversation, entry); } catch (error) { reportError(error); }
       }, agentSteerTimeoutMs);
       attempt.timer.unref();
       agentDeliveries.set(entry, attempt);
@@ -2199,9 +2217,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const { id, text, createdAt } = entry;
     const fromConvokeAgent = entry.participant?.id === CONVOKE_AGENT;
     const attempt = agentDeliveries.get(entry);
+    if (attempt) clearTimeout(attempt.retry);
     if (attempt && Date.now() >= attempt.expires) {
       holdAgentDelivery(entry);
-      change(conversation);
+      saveSteerResult(conversation, entry);
       return true;
     }
     const question = entry.questionId && live.question?.id === entry.questionId ? live.question : undefined;
@@ -2240,7 +2259,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (attempt) {
         run.events.splice(run.events.indexOf(boundary), 1);
         if (agentDeliveries.get(entry) === attempt) holdAgentDelivery(entry);
-        change(conversation);
+        saveSteerResult(conversation, entry);
         return true;
       }
       clearPendingSteer(entry);
@@ -2261,12 +2280,20 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         delete entry.steeringRunId;
         entry.steerDeferred = true;
       }
-      saveSteerResult();
+      saveSteerResult(conversation, entry);
       return true;
     }
     if (!delivered) {
       run.events.splice(run.events.indexOf(boundary), 1);
-      if (lane.queuePaused) saveSteerResult();
+      // Some native handlers are temporarily busy without registering a
+      // fresh handler. Only an explicit refusal is safe to try again.
+      if (attempt && delivered === false && !live.finishing && !live.controller.signal.aborted) {
+        attempt.retry = setTimeout(() => {
+          if (agentDeliveries.get(entry) === attempt && !attempt.inFlight) void scheduleSteers(conversation, run, agentId);
+        }, 500);
+        attempt.retry.unref();
+      }
+      if (lane.queuePaused) saveSteerResult(conversation, entry);
       else announce(false, conversation);
       return false;
     }
@@ -2299,19 +2326,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       }
       if (direct && agentId === 'lead' && run.nativeSession) run.nativeSession.steerHashes.push(digest(steerText.trim()));
       conversation.updatedAt = at;
-      saveSteerResult();
-    }
-
-    function saveSteerResult() {
-      if (!backgroundSteers.has(entry)) return change(conversation);
-      announce(true, conversation);
-      scheduleUsageContinuations();
-      // The provider may already have accepted this message. Never replay it
-      // on a disk error. Retry persistence with the latest state instead.
-      void flushCheckpoint().catch(error => {
-        reportError(error);
-        if (!closing) checkpoint();
-      });
+      saveSteerResult(conversation, entry);
     }
   }
 
@@ -2492,7 +2507,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (!live || live.finishing || live.collaboration || live.controller.signal.aborted) {
         throw new Error('Wait for the current turn to finish before sending this message.');
       }
-      return requestSteer(conversation, lane, run, entry);
+      return requestSteer(conversation, lane, run, entry, Boolean(publishConversationUpdates));
     }
     const worker = lane !== conversation && workerFor(conversation, agentId);
     if (lane !== conversation && !worker) throw new Error('This sub-agent could not be found.');
@@ -2635,7 +2650,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         }
         const queue = lane.queuedMessages ??= [];
         queue.push(entry);
-        try { requestSteer(chat, lane, turn, entry); }
+        // Start delivery before a large session write can consume the entire
+        // timeout. Use the same compact queue patch as a desktop user steer.
+        try { requestSteer(chat, lane, turn, entry, Boolean(publishConversationUpdates)); }
         catch (error) { queue.pop(); throw error; }
         const status = 'steering';
         record(source, run, { type: 'convoke_chat_message', agentId: agent.id, status, conversationId, conversationTitle: chat.title,

@@ -21,12 +21,20 @@ test('Copilot keeps linked history, resumes the same session, and only executes 
   const { CopilotClient } = await import('@microsoft/copilot-sdk');
   const proto = CopilotClient.prototype;
   const created = [], resumed = [], sent = [], deleted = [], events = [], executed = [];
-  let busy = false, missing = false, fail = false;
+  let busy = false, missing = false, fail = false, receipt;
+  const coordination = { id: randomUUID(), text: 'Coordination from another Convoke agent.', fromConvokeAgent: true };
+  const immediate = [];
   const session = sessionId => {
     let emit;
     return {
       sessionId, on(listener) { emit = listener; }, async disconnect() {},
+      async send(turn) {
+        immediate.push(turn);
+        emit({ type: 'user.message', data: { clientTurnId: turn.clientTurnId, delivery: 'steering' } });
+      },
       async sendAndWait(turn) {
+        emit({ type: 'user.message', data: { clientTurnId: turn.clientTurnId } });
+        await receipt;
         sent.push(turn);
         if (fail) throw new Error('fixture failure');
         emit({ type: 'assistant.message_delta', data: { messageId: 'progress', deltaContent: 'Checking.' } });
@@ -61,7 +69,11 @@ test('Copilot keeps linked history, resumes the same session, and only executes 
   const linked = events.find(event => event.type === 'native_session');
   assert.deepEqual(linked, { type: 'native_session', sessionId: created[0].sessionId, home, cwd: home });
   assert.equal(created[0].name, 'Chat  one');
-  await invoke('second', { id: linked.sessionId, home, instructions: 'New context', messageId: nextTurn });
+  await invoke('second', { id: linked.sessionId, home, instructions: 'New context', messageId: nextTurn }, {
+    registerNativeSteer(send) { receipt = send(coordination); return () => {}; },
+  });
+  assert.equal(await receipt, true);
+  assert.deepEqual(immediate, [{ prompt: coordination.text, mode: 'immediate', clientTurnId: coordination.id }]);
   assert.deepEqual(sent, [{ prompt: 'first', clientTurnId: firstTurn }, { prompt: 'second', clientTurnId: nextTurn }]);
   for (const config of [created[0], resumed[0]]) {
     assert.equal(config.enableConfigDiscovery, false);

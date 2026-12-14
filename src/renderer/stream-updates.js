@@ -89,6 +89,38 @@
     return next;
   }
 
+  // The desktop sidebar needs messages, assignments, and usage, but not every
+  // command and diff from every closed chat. Keep live streams intact because
+  // their patches address both event arrays by index.
+  function desktopChat(chat, selected) {
+    function projectRun(run) {
+      if (!run.finishedAt || run.status === 'running') return run;
+      const reviewed = selected && run.approvals?.length
+        ? new Set(run.agents?.map(agent => agent.approvalId).filter(Boolean)) : null;
+      return { ...run,
+        events: selected ? run.events : run.events?.filter(event =>
+          event.type === 'provider_call_finished' || event.type === 'provider_call_started' || event.type === 'agent_assignment'),
+        // Activity uses run.events. Only worker search and dispatch detection
+        // need the separate per-agent index once streaming has ended.
+        agents: run.agents?.map(agent => ({ ...agent, events: agent.events?.filter(event =>
+          event.type === 'agent_assignment' || event.type === 'provider_call_started') })),
+        approvals: reviewed?.size ? run.approvals.filter(item => reviewed.has(item.id)) : [],
+      };
+    }
+    const lane = value => ({ ...value, runs: value.runs?.map(projectRun) });
+    return { ...lane(chat), ...(chat.agentChats && { agentChats: chat.agentChats.map(lane) }) };
+  }
+
+  function desktopSnapshot(value) {
+    if (value?.state?.conversations && Number.isSafeInteger(value.state.revision)) {
+      return { ...value, state: desktopSnapshot(value.state) };
+    }
+    if (!Array.isArray(value?.conversations) || !Number.isSafeInteger(value.revision) ||
+        !Object.hasOwn(value, 'activeConversationId')) return value;
+    return { ...value, activityConversationId: value.activeConversationId,
+      conversations: value.conversations.map(chat => desktopChat(chat, chat.id === value.activeConversationId)) };
+  }
+
   // A fork usually contains only history that is already in the renderer.
   // Synthetic worker reports have fresh IDs and travel in full.
   function packForks(update) {
@@ -161,6 +193,6 @@
     return next;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { apply, applyQueues, packForks, expandFork, eventTailFor, sameSnapshotValue };
-  else window.convokeStreamUpdates = { apply, applyQueues, expandFork, eventTailFor, sameSnapshotValue };
+  if (typeof module === 'object' && module.exports) module.exports = { desktopSnapshot, desktopChat, apply, applyQueues, packForks, expandFork, eventTailFor, sameSnapshotValue };
+  else window.convokeStreamUpdates = { desktopChat, apply, applyQueues, expandFork, eventTailFor, sameSnapshotValue };
 })();

@@ -392,6 +392,7 @@ test('linked Claude steers the running CLI at its next tool boundary and confirm
         assert.equal(steer, undefined);
         assert.deepEqual([frame.session_id, frame.priority, frame.client_composed, frame.message.content],
           [session, 'next', true, 'Change the ending.']);
+        assert.equal(frame.origin?.kind, mode === 'combined result' ? undefined : 'human');
         steer = frame;
         send({ ...steer, isReplay: true, session_id: 'other-session' });
         send({ ...steer, isReplay: true, parent_tool_use_id: 'subagent' });
@@ -429,9 +430,8 @@ test('linked Claude steers the running CLI at its next tool boundary and confirm
     });
     try {
       await Promise.race([ready.promise, run]);
-      assert.equal(await handler({ id: steerId, text: 'Cross-chat coordination', fromConvokeAgent: true }), 'deferred');
       let delivered = false;
-      const receipt = handler({ id: steerId, text: 'Change the ending.' }).then(value => { delivered = value; return value; });
+      const receipt = handler({ id: steerId, text: 'Change the ending.', fromConvokeAgent: mode === 'combined result' }).then(value => { delivered = value; return value; });
       await Promise.race([boundary.promise, run]);
       assert.equal(delivered, false);
       if (mode === 'disconnect' || mode === 'abort') {

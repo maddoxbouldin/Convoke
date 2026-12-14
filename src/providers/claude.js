@@ -321,14 +321,13 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   let finished = false;
   const turnUsage = {};
   function sendSteer(send, { id, text, fromConvokeAgent }) {
-    // The stream can promote this input to a separate provider turn at the end of a reply.
-    if (fromConvokeAgent) return 'deferred';
     if (finished || signal?.aborted || receipt) return false;
     lastSteerId = id;
     return new Promise((resolve, reject) => {
       receipt = { resolve, reject };
       send({ type: 'user', uuid: id, session_id: sessionId, parent_tool_use_id: null,
-        priority: 'next', origin: { kind: 'human' }, client_composed: true, message: { role: 'user', content: text } });
+        priority: 'next', ...(fromConvokeAgent ? {} : { origin: { kind: 'human' } }),
+        client_composed: true, message: { role: 'user', content: text } });
     });
   }
   let messageText = '';

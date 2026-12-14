@@ -487,7 +487,10 @@ function acceptConversationUpdates(update) {
     if (!chat) continue;
     if (chat.forkHistoryFrom) {
       const source = conversations.find(item => item.id === chat.forkHistoryFrom);
-      chat = window.convokeStreamUpdates.expandFork(chat, source);
+      // A fork can finish after the user has left its source. In that
+      // case the source no longer holds the full timeline.
+      chat = Object.hasOwn(state, 'activityConversationId') && state.activityConversationId !== source?.id
+        ? null : window.convokeStreamUpdates.expandFork(chat, source);
       if (!chat) {
         loadWorkspaceState(update.revision);
         return;
@@ -499,6 +502,12 @@ function acceptConversationUpdates(update) {
   if (changed.size) {
     loadWorkspaceState(update.revision);
     return;
+  }
+  // Expand forks before releasing the previous timeline. The optimistic
+  // sidebar selection can already point at a different chat.
+  if (Object.hasOwn(update, 'activityConversationId') && update.activityConversationId !== state.activityConversationId) {
+    const index = conversations.findIndex(chat => chat.id === state.activityConversationId);
+    if (index >= 0) conversations[index] = window.convokeStreamUpdates.desktopChat(conversations[index], false);
   }
   updateSequence++;
   // A lead model, speed or reasoning change only affects the composer.
@@ -526,6 +535,7 @@ function acceptConversationUpdates(update) {
   }
   const deferRender = Boolean((update.streamUpdates?.length || update.queues?.length) && !update.conversations.length && !reads.size);
   acceptState({ ...state, conversations: added.concat(conversations), revision: update.revision,
+    ...(Object.hasOwn(update, 'activityConversationId') && { activityConversationId: update.activityConversationId }),
     activeConversationId: Object.hasOwn(update, 'activeConversationId') ? update.activeConversationId : state.activeConversationId,
     pendingApprovals: update.pendingApprovals ?? state.pendingApprovals,
     hasActiveAccessTurns: update.hasActiveAccessTurns ?? state.hasActiveAccessTurns }, null, deferRender);

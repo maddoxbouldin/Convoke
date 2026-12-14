@@ -20,7 +20,7 @@ const { createComposerDrafts } = require('./composer-drafts');
 const { createQuestionNotifications } = require('./question-notifications');
 const { checkForRelease, releasePage } = require('./release-update');
 const { createWorkspace } = require('./workspace');
-const { packForks } = require('./renderer/stream-updates');
+const { packForks, desktopSnapshot } = require('./renderer/stream-updates');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
 const { createProviders } = require('./providers');
@@ -813,7 +813,15 @@ function registerIpc() {
       if (event.sender !== window?.webContents || event.senderFrame !== event.sender.mainFrame) {
         throw new Error('Convoke only accepts requests from its main window.');
       }
-      return startupActions.has(method) ? action(payload) : workspaceReady.then(() => action(payload));
+      if (startupActions.has(method)) return action(payload);
+      return workspaceReady.then(() => action(payload)).then(result => {
+        // Selection already published the newly selected history. A revision
+        // acknowledgement lets a renderer that missed it request a fresh copy.
+        if (method === 'selectConversation' && Number.isSafeInteger(result?.baseRevision)) {
+          return { baseRevision: result.revision, revision: result.revision, conversations: [] };
+        }
+        return desktopSnapshot(result);
+      });
     });
   }
 }
@@ -993,12 +1001,12 @@ async function initializeWorkspace() {
     webFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }),
   }), sessionRoot });
   const publishWorkspaceUpdate = state => {
-    emit('state', packForks(state));
+    emit('state', packForks(desktopSnapshot(state)));
     if (!shutdown) questionNotifications.update(state);
     liveRoom?.refreshSoon();
   };
   workspace = createWorkspace({
-    store, savedState, dataDir, providers, sessionRoot, providerImport,
+    store, savedState, loadSelectedActivity: true, dataDir, providers, sessionRoot, providerImport,
     getGitPreferences: () => preferences.get().git,
     getNativePreferences: () => preferences.get().personalization,
     isShared: chat => liveRoom?.isShared(chat) === true,
