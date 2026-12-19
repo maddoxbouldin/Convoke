@@ -1,5 +1,7 @@
 # Convoke for iOS
 
+[Preview builds](https://github.com/maddoxbouldin/Convoke/releases) · [Build and TestFlight setup](Docs/IOS-BUILDS.md)
+
 Open Convoke.xcodeproj with Xcode 26 or later for native Liquid Glass styling on supported OS versions. Choose Convoke and an installed iOS simulator. The app opens Settings for pairing. Chats and Workspace appear only during a desktop session. Disconnecting or losing access returns to Settings.
 
 [Desktop companion](https://github.com/maddoxbouldin/Convoke) · Preview. LAN verified with Simulator. Live Tailscale testing was not run. Cloudflare could not complete its HTTPS readiness check on the test network.
@@ -8,7 +10,7 @@ Open Convoke.xcodeproj with Xcode 26 or later for native Liquid Glass styling on
 
 Clone this repository. With GitHub CLI, run:
 
-    git clone --branch ios-release --single-branch https://github.com/pradvasishta/Convoke.git Convoke-iOS
+    git clone --branch ios-release --single-branch https://github.com/maddoxbouldin/Convoke.git Convoke-iOS
     cd Convoke-iOS
     open Convoke.xcodeproj
 

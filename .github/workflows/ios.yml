@@ -1,0 +1,75 @@
+name: Convoke iOS
+on:
+  push:
+    branches: [ios-release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/ios-release'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test Swift core
+        run: |
+          xcodebuild -version
+          xcrun swift test
+      - name: Compile and verify iPhone and simulator builds
+        id: package
+        run: bash Scripts/package-ios.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ios
+          path: dist
+      - name: Publish iOS preview without changing the desktop update channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd dist
+          sha256sum *.ipa *.zip > SHA256SUMS.txt
+          tag="ios-v$VERSION"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Convoke for iOS $VERSION" \
+            --notes 'The unsigned IPA requires signing before installation on an iPhone or iPad (iOS 17+). The Simulator ZIP runs in Xcode Simulator on Apple Silicon. See the [iOS installation guide](https://github.com/maddoxbouldin/Convoke/blob/ios-release/README.md).' \
+            *.ipa *.zip SHA256SUMS.txt
+
+  testflight:
+    needs: build
+    if: vars.IOS_TESTFLIGHT_ENABLED == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    environment: testflight
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Sign and upload to App Store Connect
+        env:
+          IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: bash Scripts/testflight.sh

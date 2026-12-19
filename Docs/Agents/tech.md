@@ -65,3 +65,7 @@ Final gate on 0ae7075 passed, including 81 desktop tests, v1 compatibility, 3 ro
 Isolated tech/device-beta builds on the pairing-only app in tech/phone-beta. The main checkout had Xcode formatting changes. Compared parsed projects, preserved the Xcode format and excluded both mock products. Set a distinct beta identifier, version 0.1.0 (2) and automatic signing with no personal team committed. The simulator test build passed. The signed device build stopped at missing development team and the Mac reported zero valid signing identities. Owner asked to select a team in Xcode. Next verify the unsigned arm64 application, simulator tests and local integration.
 
 Device beta checks passed for iPhone 17 Pro simulator on iOS 27.0. All three UI tests passed, covering unpaired startup without tabs or welcome chat, invalid invitation and consent reset. Release compiled for arm64. Both packaged builds passed checks for sample labels and mock symbols, beta version and permissions. The independent source review found no sample UI or loss of connected functionality. Signing remains blocked until the owner selects a development team in Xcode. Physical iPhone install and live pairing remain unverified.
+
+## iOS release automation
+
+The iOS branch uses GitHub-hosted Xcode for device and simulator previews. TestFlight needs Apple credentials. No device installation or Apple distribution verified.
