@@ -233,14 +233,16 @@
   function remoteControl(host) {
     const panel = group(host, 'Phone access');
     const toggle = switchControl(false, 'Allow workspace phone access');
-    const mode = select([['internet', 'Internet'], ['lan', 'Local network']], 'internet');
+    const mode = select([['tailscale', 'Tailscale · Private'], ['internet', 'Internet'], ['lan', 'Local network']], 'internet');
     const lanOption = mode.querySelector('option[value="lan"]');
     mode.setAttribute('aria-label', 'Connection');
     const address = select([], '');
     address.setAttribute('aria-label', 'Local network address');
     const toggleRow = row('Allow phone access', 'Anyone with the link can open active chats, send files and start conversations. Turn this off to disconnect the link.', toggle);
-    const desktop = switchControl(true, 'Use desktop permissions');
+    const desktop = switchControl(false, 'Use desktop permissions');
     const desktopRow = row('Use desktop permissions', 'Anyone with the link can use project tools, approve actions and change turn permissions in existing and new chats. Restrict individual chats in Remote Control. Turn off the link to change this default.', desktop);
+    const remember = switchControl(false, 'Resume private access');
+    const rememberRow = row('Resume private access', 'Restore this link when Convoke reopens. Desktop permissions reset. Turn off phone access to forget it.', remember);
     const connectionRow = row('Connection', '', mode);
     const connectionNote = element('p', 'settings-muted');
     connectionRow.firstElementChild.append(connectionNote);
@@ -264,11 +266,15 @@
     const pairNote = element('p', 'settings-muted');
     const copied = status();
     const copy = button('Copy link', () => void copyLink());
+    const paired = status();
+    const replace = button('Disconnect all and replace link', () => {
+      if (!pending && snapshot?.enabled && !pairing.hidden) void update(true, { mode: mode.value, address: address.value, replaceLink: true });
+    });
     const linkRow = actions(link, copy);
     linkRow.classList.add('settings-remote-link');
-    details.append(element('h4', '', 'Pair your phone'), pairNote, linkRow, copied);
+    details.append(element('h4', '', 'Pair your phone'), pairNote, linkRow, copied, paired, actions(replace));
     pairing.append(qr, details);
-    panel.append(toggleRow, desktopRow, connectionRow, addressRow, progress, errorLine, retry, pairing);
+    panel.append(toggleRow, desktopRow, connectionRow, rememberRow, addressRow, progress, errorLine, retry, pairing);
 
     const startupStages = {
       listening: 'Opening the phone connection…',
@@ -303,13 +309,18 @@
           new Option(label && label !== ip ? `${label} (${ip})` : ip, ip)));
       }
       lanOption.disabled = !addresses.length;
-      mode.value = pending?.mode ?? (snapshot?.enabled ? snapshot.mode : addresses.length ? draftMode : 'internet');
+      mode.value = pending?.mode ?? (snapshot?.enabled ? snapshot.mode : draftMode === 'lan' && !addresses.length ? 'internet' : draftMode);
       const selected = pending?.address ?? (snapshot?.enabled ? snapshot.address : draftAddress);
       address.value = addresses.some(({ address: ip }) => ip === selected) ? selected : addresses[0]?.address ?? '';
       addressRow.hidden = mode.value !== 'lan' || addresses.length < 2;
-      connectionNote.textContent = mode.value === 'internet'
-        ? 'Works on any network over HTTPS. Keep Convoke open on this computer.'
-        : snapshot?.lanHelp ?? 'Connect your phone to the same Wi-Fi.';
+      rememberRow.hidden = mode.value !== 'tailscale';
+      remember.disabled = !editable || enabled;
+      if (snapshot?.enabled) remember.checked = snapshot.resumePrivate === true;
+      connectionNote.textContent = mode.value === 'tailscale'
+        ? 'Connect both devices to your Tailscale network. Keep this Mac or PC awake and Convoke open.'
+        : mode.value === 'internet'
+        ? 'Keep Convoke open. Cloudflare handles HTTPS and can see shared content. On iPhone, turn on “Enable desktop controls” when pairing to send messages.'
+        : 'Use trusted Wi-Fi only. Traffic is unencrypted. The iPhone app is read-only on this connection. ' + (snapshot?.lanHelp ?? 'Connect your phone to the same Wi-Fi.');
 
       const url = snapshot?.enabled && !pending && !newerChange ? snapshot.url || '' : '';
       const image = url && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(snapshot.qr) ? snapshot.qr : '';
@@ -321,8 +332,11 @@
       if (image && qr.getAttribute('src') !== image) qr.src = image;
       if (!image) qr.removeAttribute('src');
       qr.hidden = !image;
-      pairNote.textContent = snapshot?.linkRenewed ? 'The Internet link changed. Scan the new QR code or copy the new link.'
-        : image ? 'Scan the QR code or open the link on your phone.' : 'Open the link on your phone.';
+      message(paired, !url ? '' : snapshot.pairedAt
+        ? 'First connected at ' + new Date(snapshot.pairedAt).toLocaleTimeString() + '.'
+        : 'Waiting for a phone to connect…');
+      pairNote.textContent = snapshot?.linkRenewed && !snapshot.pairedAt ? 'The Internet link changed. Scan the new QR code or copy the new link.'
+        : image ? 'Scan in Convoke on iPhone or paste the link into the app. Keep this link private.' : 'Open the link on your phone.';
 
       const failure = !pending && (readError || actionFailure?.error || snapshot?.error);
       let detail = '';
@@ -355,7 +369,7 @@
       if (!snapshot || (pending && (enabled || !pending.enabled))) return;
       draftMode = previousOperation?.mode ?? mode.value;
       draftAddress = previousOperation?.address ?? address.value;
-      const operation = { enabled, useDesktopPermissions: desktop.checked, mode: draftMode, ...(draftMode === 'lan' && draftAddress && { address: draftAddress }) };
+      const operation = { enabled, remember: remember.checked, replaceLink: previousOperation?.replaceLink === true, useDesktopPermissions: desktop.checked, mode: draftMode, ...(draftMode === 'lan' && draftAddress && { address: draftAddress }) };
       pending = operation;
       actionFailure = null;
       ++readSequence;

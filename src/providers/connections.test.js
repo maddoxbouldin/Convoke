@@ -155,6 +155,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
   }
   if (result) send({jsonrpc:'2.0',id:m.id,result});
 });`);
+  await fs.chmod(script, 0o700);
   process.env.CONVOKE_GEMINI_PATH=script;
   process.env.GEMINI_CLI_HOME=dir;
   assert.equal((await discoverGemini()).models[0].id,'default-model');

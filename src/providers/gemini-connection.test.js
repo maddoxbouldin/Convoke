@@ -71,6 +71,7 @@ test('Gemini links only opted-in turns and resumes the same recording without st
     await fs.rm(root,{recursive:true,force:true});
   });
   process.env.GEMINI_CLI_HOME = root;
+  await fs.chmod(script, 0o700);
   process.env.CONVOKE_GEMINI_PATH = script;
   const events = [];
   const turn = (prompt,nativeSession) => runGemini({prompt,model:'model',nativeSession,onEvent:event => events.push(event)});
