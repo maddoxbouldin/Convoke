@@ -5,9 +5,13 @@ const path = require('node:path');
 const FILE_VERSION = 1;
 const CHECKPOINT_CHUNK_LENGTH = 512 * 1024;
 
+// Loaded, completed activity makes up most of a large workspace. Retain the
+// chunk boundaries with the immutable arrays, without caching their JSON.
+const archivedActivity = new WeakMap();
+
 // Workspace updates mutate objects and arrays in place. Copy the containers in
 // one turn, sharing immutable strings (including command output and attachments).
-function checkpointSnapshot(state, clone = true) {
+function checkpointSnapshot(state, clone = true, freeze = false) {
   const split = new WeakSet();
   let length = 0;
   function copy(value, key) {
@@ -17,6 +21,11 @@ function checkpointSnapshot(state, clone = true) {
       return typeof value === 'function' ? undefined : value;
     }
     if (value instanceof Number || value instanceof Boolean || value instanceof String) return copy(value.valueOf(), key);
+    const archived = Array.isArray(value) && archivedActivity.get(value);
+    if (archived) {
+      length += archived.length;
+      return value;
+    }
     const start = length;
     let record;
     if (Array.isArray(value)) {
@@ -40,12 +49,14 @@ function checkpointSnapshot(state, clone = true) {
     }
     // Most subtrees fit in a single native stringify call.
     if (length - start >= CHECKPOINT_CHUNK_LENGTH) split.add(record);
+    if (freeze) Object.freeze(record);
     return record;
   }
-  return { state: copy(state, ''), split };
+  return { state: copy(state, ''), split, length };
 }
 
 function* jsonParts(value, split) {
+  if (Array.isArray(value)) split = archivedActivity.get(value)?.split ?? split;
   if (typeof value === 'string' && value.length > CHECKPOINT_CHUNK_LENGTH) {
     yield '"';
     for (let start = 0; start < value.length;) {
@@ -109,7 +120,7 @@ function parseSessionState(contents, stateFile) {
 // In memory, record() shares each event with its per-agent timeline. JSON
 // cannot encode those references, and a fork also repeats its source strings.
 // Rebuild only exact matches. The temporary string pool dies after loading.
-function restoreHistory(chat, strings) {
+function restoreHistory(chat, strings, reuseActivity) {
   function pool(record) {
     for (const key of Object.keys(record)) {
       const value = record[key];
@@ -133,12 +144,24 @@ function restoreHistory(chat, strings) {
     }
   }
   pool(chat);
+  if (!reuseActivity) return;
+  for (const lane of [chat, ...(chat.agentChats ?? [])]) {
+    for (const run of lane.runs ?? []) {
+      if (!run.finishedAt || run.status === 'running') continue;
+      // Cross-chat receipts can still change after a restart. Keep those
+      // timelines mutable, including the agent's shared copy of each receipt.
+      for (const entries of [run.events, run.approvals, ...(run.agents ?? []).map(agent => agent.events)]) {
+        if (!entries?.length || entries.some(item => item.type === 'convoke_chat_message')) continue;
+        archivedActivity.set(entries, checkpointSnapshot(entries, false, true));
+      }
+    }
+  }
 }
 
 // Consume a workspace one conversation at a time. Leave a null for each
 // extracted object so JSON.parse still checks commas, brackets and metadata.
 // The decoder handles split UTF-8 sequences, including inside escaped strings.
-async function readSession(stateFile) {
+async function readSession(stateFile, reuseActivity) {
   const strings = new Map();
   const chats = [];
   let metadata = '', entry = '', depth = 0, quoted = false, escaped = false;
@@ -169,7 +192,7 @@ async function readSession(stateFile) {
           depth--;
           if (inEntry && depth === 2) {
             const chat = JSON.parse(entry + chunk.slice(start, i + 1));
-            restoreHistory(chat, strings);
+            restoreHistory(chat, strings, reuseActivity);
             chats.push(chat);
             start = i + 1;
             entry = '';
@@ -218,9 +241,9 @@ function createSessionStore(dataDir) {
     }
   }
 
-  async function loadAsync() {
+  async function loadAsync({ reuseActivity = false } = {}) {
     try {
-      return await readSession(stateFile);
+      return await readSession(stateFile, reuseActivity);
     } catch (error) {
       if (error.code === 'ENOENT') return emptyState();
       throw error;

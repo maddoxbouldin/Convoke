@@ -87,6 +87,7 @@ function createActionApprovals({ change, dataDir, reportError = console.error })
   }
 
   function immediateApproval(action, { accessMode, reviewCommands }) {
+    if (action.kind === 'browser_attach_file') return;
     if (accessMode === 'full') return 'Full access is enabled.';
     if (accessModes.has(accessMode) && routineObservation.has(action.kind)) return 'This is a built-in observation.';
     if (action.requireUser) return;

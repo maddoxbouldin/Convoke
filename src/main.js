@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { isIP } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
+const { watchWindowPaint } = require('./window-paint');
 const { createConversationStorage } = require('./conversation-storage');
 const { createProviderImport } = require('./provider-import');
 const { exportConversationTransfer, importConversationTransfer } = require('./conversation-transfer');
@@ -17,7 +18,7 @@ const { digest } = require('./native-conversations');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createComposerDrafts } = require('./composer-drafts');
-const { createQuestionNotifications } = require('./question-notifications');
+const { createQuestionNotifications, createTaskbarAttention } = require('./question-notifications');
 const { checkForRelease, releasePage } = require('./release-update');
 const { createWorkspace } = require('./workspace');
 const { packForks, desktopSnapshot } = require('./renderer/stream-updates');
@@ -852,7 +853,10 @@ function macMenu() {
   ]);
 }
 
+const taskbarAttention = process.platform === 'win32'
+  ? createTaskbarAttention(() => window, require('electron').nativeImage) : null;
 const questionNotifications = createQuestionNotifications({
+  attention: taskbarAttention,
   Notification,
   open(target) {
     if (!window || window.isDestroyed() || shutdown) return;
@@ -885,6 +889,7 @@ function createWindow() {
     },
   });
   const owner = window;
+  if (process.platform === 'win32') watchWindowPaint(owner, { app, screen, powerMonitor });
   let rendererLoaded = false;
   let rendererRecoveryAttempted = false;
   const publishWindowState = () => {
@@ -895,6 +900,7 @@ function createWindow() {
   owner.on('maximize', publishWindowState);
   owner.on('unmaximize', publishWindowState);
   owner.on('restore', publishWindowState);
+  if (taskbarAttention) owner.on('focus', taskbarAttention.clear);
   // A quota check can start provider CLI processes. Give focus and user input time to settle.
   owner.on('focus', () => scheduleQuotaPoll(quotaQuietSeconds * 1000));
   owner.on('blur', () => clearTimeout(quotaPoll));
@@ -944,7 +950,7 @@ function createWindow() {
 
 async function initializeWorkspace() {
   const store = createSessionStore(conversationStorage.directory);
-  const savedState = await store.loadAsync();
+  const savedState = await store.loadAsync({ reuseActivity: true });
   if (shutdown) return;
   const mcp = createMcpService({
     getServers: () => preferences.get().mcpServers,

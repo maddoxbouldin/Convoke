@@ -234,3 +234,28 @@ test('PC Control starts directly with full access and waits for a decision in as
     pc.dispose();
   }
 });
+
+test('browser attachment names the file and destination and requires consent even with full access', async () => {
+  const approval = createActionApprovals({ change() {} });
+  const agent = { id: 'agent', events: [] };
+  const run = { id: 'run', status: 'running', agents: [agent], events: [] };
+  const calls = [];
+  const tools = withDesktopTools(null, { conversationId: 'chat', provider: 'example', model: 'demo',
+    dispatch: (name, args) => calls.push({ name, args }),
+    approveAction: (action, signal) => approval.request({ conversationId: 'chat', accessMode: 'full', run, agent, action, signal }) });
+  const args = { tab: 'a3346a59-49a7-4bf2-b164-f1df3986b375', url: 'https://example.com/upload',
+    file: require('node:path').resolve('test video.mp4') };
+  const execute = input => tools.execute('browser_attach_file', input);
+  await assert.rejects(execute({ ...args, file: '../secret' }), /absolute local/);
+  await assert.rejects(execute({ ...args, field: '-1' }), /field number/);
+  for (const decision of ['deny', 'allow']) {
+    const result = execute(args);
+    const [entry] = approval.pending();
+    assert.ok(entry.details.includes(args.url) && entry.details.includes(args.file));
+    assert.equal(calls.length, 0);
+    approval.decide({ id: entry.id, conversationId: 'chat', decision });
+    if (decision === 'deny') await assert.rejects(result, /declined/);
+    else await result;
+  }
+  assert.deepEqual(calls, [{ name: 'browser_attach_file', args }]);
+});

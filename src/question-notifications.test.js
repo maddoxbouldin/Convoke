@@ -69,3 +69,53 @@ test('legacy questions and delegated requests work even if native alerts fail', 
   assert.match(seen[1].title, /Terrain/);
   assert.equal(failures.length, 2);
 });
+
+test('Windows flashes for input, prioritizes it over completion and clears on focus', () => {
+  const calls = [];
+  const win = { isDestroyed: () => false, isMinimized: () => false, isFocused: () => false,
+    flashFrame: value => calls.push(['flash', value]), setOverlayIcon: icon => calls.push(['dot', Boolean(icon)]) };
+  const attention = require('./question-notifications').createTaskbarAttention(() => win, { createFromBitmap: () => ({}) });
+  const alerts = createQuestionNotifications({ Notification: { isSupported: () => false }, attention });
+  const a = { id: 'a', runs: [{ id: 'one', status: 'running' }] };
+  const b = { id: 'b', runs: [{ id: 'two', status: 'running' }] };
+  alerts.update({ conversations: [a, b] }, true);
+  a.runs[0].pendingQuestion = { id: 'q', prompt: 'Continue?' };
+  alerts.update({ baseRevision: 1, conversations: [a] });
+  b.runs[0].status = 'completed';
+  alerts.update({ baseRevision: 2, conversations: [b] });
+  assert.deepEqual(calls, [['flash', true]]);
+  delete a.runs[0].pendingQuestion;
+  alerts.update({ baseRevision: 3, conversations: [a] });
+  attention.clear();
+  assert.deepEqual(calls.slice(1), [['flash', false], ['dot', true], ['dot', false]]);
+  const approval = { id: 'approval', conversationId: 'a' };
+  alerts.update({ baseRevision: 4, pendingApprovals: [approval] });
+  attention.clear();
+  alerts.update({ baseRevision: 5, pendingApprovals: [approval] });
+  assert.deepEqual(calls.slice(4), [['flash', true], ['flash', false]]);
+  a.runs[0].status = 'completed';
+  a.agentChats = [{ runs: [{ id: 'worker', status: 'running' }] }];
+  alerts.update({ conversations: [a] });
+  assert.equal(calls.length, 6);
+  a.agentChats[0].runs[0].status = 'completed';
+  alerts.update({ conversations: [a] });
+  assert.deepEqual(calls.at(-1), ['dot', true]);
+});
+
+test('history and handoffs to queued messages do not signal completion', () => {
+  const calls = [];
+  const win = { isDestroyed: () => false, isMinimized: () => true,
+    flashFrame: value => calls.push(value), setOverlayIcon: icon => calls.push(icon) };
+  const attention = require('./question-notifications').createTaskbarAttention(() => win, { createFromBitmap: () => ({}) });
+  const chat = { id: 'c', runs: [] };
+  const update = () => attention.update({ conversations: [chat] }, false, new Map());
+  update();
+  chat.runs.push({ id: 'history', status: 'completed' });
+  update();
+  chat.runs.push({ id: 'current', status: 'running' });
+  update();
+  chat.queuedMessages = [{ id: 'next' }];
+  chat.runs.at(-1).status = 'completed';
+  update();
+  assert.deepEqual(calls, []);
+});

@@ -25,7 +25,7 @@ function pendingQuestions(chat) {
 
 // The workspace publishes both full snapshots and partial updates. A question can
 // move from a live run into its final reply without becoming a new request.
-function createQuestionNotifications({ Notification, open, report = console.warn }) {
+function createQuestionNotifications({ Notification, open, attention, report = console.warn }) {
   const active = new Map();
   function dismiss(items) {
     for (const alert of items.values()) {
@@ -66,8 +66,81 @@ function createQuestionNotifications({ Notification, open, report = console.warn
       if (next.size) active.set(chat.id, next);
       else active.delete(chat.id);
     }
+    attention?.update(state, initial, active);
   }
   return { update, close() { for (const items of active.values()) dismiss(items); active.clear(); } };
 }
 
-module.exports = { createQuestionNotifications };
+
+// Windows owns the flashing highlight. A separate overlay stays solid for
+// completed conversations until the user comes back to the window.
+function createTaskbarAttention(getWindow, nativeImage) {
+  const runs = new Map();
+  const completed = new Set();
+  let previous = new Set();
+  const unseen = new Set();
+  const busyStatuses = new Set(["running", "planning", "queued"]);
+  let flashing = false, marked = false, dot;
+
+  function orangeDot() {
+    const pixels = Buffer.alloc(16 * 16 * 4);
+    for (let i = 0; i < 256; i++) {
+      const distance = Math.hypot(i % 16 - 7.5, Math.floor(i / 16) - 7.5);
+      if (distance < 7.5) pixels.writeUInt32LE(distance < 6.5 ? 0xffff8b20 : 0xff713600, i * 4);
+    }
+    return nativeImage.createFromBitmap(pixels, { width: 16, height: 16 });
+  }
+
+  function paint(flash, mark) {
+    const win = getWindow();
+    if (!win || win.isDestroyed()) return;
+    if (flash !== flashing) win.flashFrame(flash);
+    if (mark !== marked) win.setOverlayIcon(mark ? (dot ??= orangeDot()) : null, mark ? 'Conversation finished' : '');
+    flashing = flash;
+    marked = mark;
+  }
+
+  function clear() {
+    unseen.clear();
+    completed.clear();
+    paint(false, false);
+  }
+
+  function update(state, initial, questions) {
+    const win = getWindow();
+    const away = win && !win.isDestroyed() && (win.isMinimized() || !win.isFocused());
+    const requests = new Set((state.pendingApprovals ?? []).map(item => 'approval:' + item.id));
+    for (const [id, items] of questions) {
+      for (const key of items.keys()) requests.add(JSON.stringify([id, key]));
+    }
+    for (const key of unseen) if (!requests.has(key)) unseen.delete(key);
+    for (const key of requests) if (!previous.has(key)) unseen.add(key);
+    previous = requests;
+    const chats = state.conversations ?? [];
+    if (state.baseRevision == null) {
+      const ids = new Set(chats.map(chat => chat.id));
+      for (const id of runs.keys()) if (!ids.has(id)) {
+        runs.delete(id);
+        completed.delete(id);
+      }
+    }
+    for (const chat of chats) {
+      const lanes = [chat, ...(chat.agentChats ?? [])];
+      const latest = lanes.map(lane => lane.runs?.at(-1)).filter(Boolean);
+      const busy = latest.some(run => busyStatuses.has(run.status));
+      const pending = lanes.some(lane => !lane.queuePaused && lane.queuedMessages?.some(item => !item.deliveryStatus));
+      const before = runs.get(chat.id);
+      const finished = latest.some(run => run.status === 'completed' && !run.inherited &&
+        busyStatuses.has(before?.get(run.id)));
+      runs.set(chat.id, new Map(latest.map(run => [run.id, run.status])));
+      if (chat.archived || busy || pending || questions.has(chat.id)) completed.delete(chat.id);
+      else if (!initial && away && before && finished) completed.add(chat.id);
+    }
+    if (!away || initial) return clear();
+    const flash = unseen.size > 0;
+    paint(flash, !flash && completed.size > 0);
+  }
+  return { update, clear };
+}
+
+module.exports = { createQuestionNotifications, createTaskbarAttention };

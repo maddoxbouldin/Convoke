@@ -25,6 +25,12 @@ function createBrowsers(notify, getParentWindow) {
   partition.on('will-download', denyDownload);
   function denyDownload(event) { event.preventDefault(); }
 
+  function browserPreferences() {
+    return { partition: browserPartition, sandbox: true, contextIsolation: true,
+      nodeIntegration: false, nodeIntegrationInSubFrames: false, webviewTag: false, devTools: false, webSecurity: true,
+      allowRunningInsecureContent: false, navigateOnDragDrop: false, safeDialogs: true, disableDialogs: true };
+  }
+
   function entries(group) {
     return [...(group?.tabs.values() || [])].map(tab => {
       const wc = tab.view.webContents;
@@ -118,12 +124,16 @@ function createBrowsers(notify, getParentWindow) {
     const url = webUrl(input);
     const group = groupFor(conversationId);
     if (group.tabs.size >= tabLimit) throw new Error('Close a browser tab before opening another.');
-    const view = new WebContentsView({ webPreferences: { partition: browserPartition, sandbox: true, contextIsolation: true,
-      nodeIntegration: false, nodeIntegrationInSubFrames: false, webviewTag: false, devTools: false, webSecurity: true,
-      allowRunningInsecureContent: false, navigateOnDragDrop: false, safeDialogs: true, disableDialogs: true } });
+    const tab = addTab(group, url, new WebContentsView({ webPreferences: browserPreferences() }));
+    const entry = navigate(conversationId, tab.id, { url });
+    notify(conversationId, 'browser-open');
+    return entry;
+  }
+  function addTab(group, url, view, openerId) {
     const wc = view.webContents;
-    const tab = { id: randomUUID(), url, title: new URL(url).host, view, error: '' };
+    const tab = { id: randomUUID(), url, title: new URL(url).host || 'New tab', view, openerId, error: '' };
     group.tabs.set(tab.id, tab);
+    wc.once('destroyed', () => removeTab(group, tab));
     const protect = (event, target) => {
       try { webUrl(target || event.url); } catch { event.preventDefault(); }
     };
@@ -131,10 +141,26 @@ function createBrowsers(notify, getParentWindow) {
     wc.on('will-redirect', (event, target) => protect(event, target));
     wc.on('will-attach-webview', event => event.preventDefault());
     wc.setWindowOpenHandler(details => {
-      if (!details.postBody && attached?.tab === tab && group.tabs.size < tabLimit) {
-        try { open(conversationId, details.url); } catch { /* Unsupported link. */ }
-      }
-      return { action: 'deny' };
+      if (attached?.tab !== tab || group.tabs.size >= tabLimit) return { action: 'deny' };
+      // Some providers open a blank popup synchronously and assign its URL later.
+      let target;
+      try { target = details.url === 'about:blank' ? details.url : webUrl(details.url); }
+      catch { return { action: 'deny' }; }
+      return {
+        action: 'allow',
+        outlivesOpener: true, // A normal link can stay open after its source tab closes.
+        overrideBrowserWindowOptions: { webPreferences: browserPreferences() },
+        createWindow(options) {
+          // Adopt Chromium's child so window.opener, postMessage, form bodies
+          // and window.close() stay connected through every redirect.
+          const child = new WebContentsView(options);
+          const popup = addTab(group, target, child, tab.id);
+          group.active = popup.id;
+          updatePresentation();
+          notify(group.conversationId, 'browser-open');
+          return child.webContents;
+        },
+      };
     });
     const navigated = (_event, target, mainFrame = true) => {
       if (!mainFrame) return;
@@ -156,19 +182,46 @@ function createBrowsers(notify, getParentWindow) {
       updatePresentation();
       publish(group);
     }
-    group.active = tab.id;
-    const entry = navigate(conversationId, tab.id, { url });
-    notify(conversationId, 'browser-open');
-    return entry;
+    return tab;
   }
-  async function interact(conversationId, { name, tab: id, url, direction, label, signal }) {
+  async function interact(conversationId, { name, tab: id, url, direction, label, file, field, signal }) {
     const { group, tab } = lookup(conversationId, id);
     const wc = tab.view.webContents;
     const expected = webUrl(url);
     signal.throwIfAborted();
     const owner = attached?.owner;
-    if (group.active !== id || attached?.tab !== tab || !owner || owner.isDestroyed() || !owner.isVisible() || owner.isMinimized() || wc.getURL() !== expected ||
+    const checkTab = () => {
+      signal.throwIfAborted();
+      if (attached?.owner !== owner || group.active !== id || attached?.tab !== tab || !owner || owner.isDestroyed() || !owner.isVisible() || owner.isMinimized() || wc.getURL() !== expected ||
         wc.isLoadingMainFrame() || tab.error) throw new Error('The tab must be visible and fully loaded at the approved URL.');
+    };
+    checkTab();
+    if (name === 'browser_attach_file') {
+      const fs = require('node:fs/promises');
+      if (!(await fs.stat(file)).isFile()) throw new Error('Select a regular file.');
+      await fs.access(file, fs.constants.R_OK);
+      checkTab();
+      const client = wc.debugger;
+      if (client.isAttached()) throw new Error('Close the tab debugger before attaching files.');
+      client.attach();
+      try {
+        // Node IDs belong to this document and expire on navigation.
+        const { root } = await client.sendCommand('DOM.getDocument', { depth: 0 });
+        if (root.documentURL !== expected) throw new Error('Upload page changed.');
+        const { nodeIds } = await client.sendCommand('DOM.querySelectorAll', {
+          nodeId: root.nodeId, selector: 'input[type=file]:enabled',
+        });
+        if (!nodeIds.length) throw new Error('Open the upload form first. No enabled file field found.');
+        if (!field && nodeIds.length !== 1) throw new Error('Use browser_read and specify a file field number.');
+        const nodeId = nodeIds[Number(field || 1) - 1];
+        if (!nodeId) throw new Error('File field unavailable.');
+        checkTab();
+        await client.sendCommand('DOM.setFileInputFiles', { nodeId, files: [file] });
+        return { attached: require('node:path').basename(file) };
+      } finally {
+        if (!wc.isDestroyed() && client.isAttached()) client.detach();
+      }
+    }
     if (!['browser_read', 'browser_scroll', 'browser_click'].includes(name)) throw new Error('Unknown browser action.');
     owner.focus();
     wc.focus();
@@ -207,7 +260,10 @@ function createBrowsers(notify, getParentWindow) {
           length += part.length + 1;
         }
       }
-      return { url: address, text: parts.join('\n').slice(0, 8000) };
+      const fileFields = Array.from(document.querySelectorAll('input[type=file]:enabled')).slice(0, 50)
+        .map((input, i) => ({ field: String(i + 1), accept: input.accept.slice(0, 200),
+          label: (input.getAttribute('aria-label') || input.name || input.id).slice(0, 120) }));
+      return { url: address, ...(fileFields.length && { fileFields }), text: parts.join('\n').slice(0, 8000) };
     }
     const args = [name, expected, direction || '', label || ''].map(value => JSON.stringify(value)).join(',');
     const code = '(() => { try { return { result: (' + pageAction.toString() + ')(' + args +
@@ -216,14 +272,19 @@ function createBrowsers(notify, getParentWindow) {
     if (outcome.error) throw new Error(outcome.error);
     return outcome.result;
   }
+  function removeTab(group, tab) {
+    if (groups.get(group.conversationId) !== group || !group.tabs.delete(tab.id)) return;
+    if (group.active === tab.id) {
+      group.active = group.tabs.has(tab.openerId) ? tab.openerId : [...group.tabs.keys()].at(-1);
+    }
+    if (!group.tabs.size) groups.delete(group.conversationId);
+    updatePresentation();
+    publish(group);
+  }
   function close(conversationId, id) {
     const { group, tab } = lookup(conversationId, id);
-    group.tabs.delete(id);
-    if (id === group.active) group.active = [...group.tabs.keys()].at(-1);
-    if (!group.tabs.size) groups.delete(conversationId);
-    updatePresentation();
+    removeTab(group, tab);
     tab.view.webContents.close({ waitForBeforeUnload: false });
-    publish(group);
     return { closed: true };
   }
   function disposeConversation(conversationId) {

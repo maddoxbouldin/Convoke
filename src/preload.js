@@ -1,5 +1,20 @@
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
 
+// Keep the frame check inside the isolated preload, outside the page API.
+// Two frames give Chromium a chance to paint between the callbacks.
+if (process.platform === 'win32') {
+  let frame;
+  ipcRenderer.on('convoke:check-paint', (_event, id) => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        ipcRenderer.send('convoke:painted', id);
+      });
+    });
+  });
+}
+
 const methods = [
   'getState', 'refreshProviders', 'refreshUsage', 'createConversation', 'selectConversation', 'markConversationUnread', 'createProject', 'renameProject', 'deleteProject', 'setConversationPinned',
   'moveConversation', 'renameConversation', 'updateSettings', 'updateAccessSettings', 'sendMessage', 'sendAgentMessage', 'cancelRun', 'forkConversation', 'editMessage', 'chooseFolder',

@@ -5499,3 +5499,30 @@ test('large sessions round-trip escaped content across chunks and restore only i
     await assert.rejects(store.loadAsync(), /could not read/);
   }
 });
+
+test('desktop checkpoints reuse completed activity without freezing live updates or cross-chat receipts', async t => {
+  const store = createSessionStore(tempDir(t));
+  const event = { type: 'command_activity', agentId: 'lead', files: [{ patch: '🌲'.repeat(270000) }] };
+  const receipt = { type: 'convoke_chat_message', agentId: 'lead', status: 'manual' };
+  const completed = { status: 'completed', finishedAt: '2026-04-04', events: [event],
+    agents: [{ id: 'lead', events: [event] }], approvals: [{ status: 'approved' }] };
+  const sent = { ...completed, events: [receipt], agents: [{ id: 'lead', events: [receipt] }] };
+  const active = { status: 'running', events: [{ text: 'partial' }] };
+  const state = { ...store.load(), conversations: [{ id: 'chat', runs: [completed, sent], agentChats: [{ runs: [active] }] }] };
+  store.save(state);
+  const loaded = await store.loadAsync({ reuseActivity: true });
+  const chat = loaded.conversations[0];
+  assert.ok(Object.isFrozen(chat.runs[0].events[0].files[0]));
+  assert.ok(Object.isFrozen(chat.runs[0].agents[0].events));
+  assert.ok(Object.isFrozen(chat.runs[0].approvals));
+  chat.runs[1].events[0].status = 'steered';
+  chat.agentChats[0].runs[0].events.push({ text: 'complete' });
+  const expected = JSON.stringify(loaded);
+  const writing = store.saveCheckpoint(loaded);
+  await new Promise(setImmediate);
+  chat.agentChats[0].runs[0].events[0].text = 'changed during write';
+  await writing;
+  assert.equal(JSON.stringify(store.load()), expected);
+  store.save(loaded);
+  assert.deepEqual(store.load(), loaded);
+});
