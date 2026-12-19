@@ -1,0 +1,5 @@
+# Foundation
+1. Initialized standalone history and isolated branch. Verified worktree creation. No application tests yet. Waiting on desktop evidence and owner decisions on hosting and deployment target. Next build and test a local agent list.
+2. Added native app shell and project. Project lint, scheme discovery and Swift parsing passed. No installed simulator runtime. Awaiting core integration and review. Hosting and minimum OS still open. Next run builds.
+3. SDK type-check passed against fixture worktree including DEBUG previews for success, empty and retry. Interactive behavior unverified. Next integrate committed fixture tests. Same owner questions.
+4. Integrated fixture commit cc01199. Three Swift tests passed on merged sources. Xcode 27 beta built identical sources for Debug simulator and unsigned Release device. Only App Intents metadata skip warnings observed. No simulator runtime installed. No live API, credential handling or distribution. Independent review report pending. Confirm hosting, minimum OS and integration lane split. Next validate on simulator and reconcile desktop evidence.

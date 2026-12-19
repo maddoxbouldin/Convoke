@@ -1,0 +1,42 @@
+{
+  "list": {
+    "chats": [
+      {
+        "id": "sample",
+        "title": "Sample",
+        "updatedAt": "2026-01-01T00:00:00Z",
+        "status": "idle"
+      }
+    ],
+    "mode": "lan"
+  },
+  "receipt": {
+    "accepted": true
+  },
+  "detail": {
+    "chat": {
+      "id": "sample",
+      "title": "Sample",
+      "updatedAt": "2026-01-01T00:00:00Z",
+      "status": "idle",
+      "historyVersion": "ZeHuYDrhygNumrzMFIQ2gL5rdoPyJVjC9_wH6AEAMZk",
+      "messages": [
+        {
+          "id": "m1",
+          "role": "user",
+          "text": "Hello",
+          "createdAt": "2026-01-01T00:00:00Z"
+        }
+      ]
+    }
+  },
+  "delta": {
+    "chat": {
+      "id": "sample",
+      "title": "Sample",
+      "updatedAt": "2026-01-01T00:00:00Z",
+      "status": "idle",
+      "historyVersion": "ZeHuYDrhygNumrzMFIQ2gL5rdoPyJVjC9_wH6AEAMZk"
+    }
+  }
+}
