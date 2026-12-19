@@ -154,7 +154,7 @@
     };
   }
 
-  function view(question, asker, key, composer) {
+  function view(question, asker, key, composer, host) {
     const section = document.createElement('section');
     const attribution = document.createElement('span');
     const prompt = document.createElement('p');
@@ -211,6 +211,7 @@
         input.disabled = locked;
         send.disabled = locked || !input.value.trim();
       }
+      if (host.firstElementChild === section) host.hidden = Boolean(composer && locked);
       if (locked) composer?.close(editor);
       const label = answerPending ? 'Answer queued…' : pending ? 'Sending answer…' : '';
       if (status.textContent !== label) status.textContent = label;
@@ -294,12 +295,11 @@
       const key = JSON.stringify([id, runId, question.id]);
       if (current?.key !== key) {
         current?.dispose();
-        current = { key, ...view(question, question.askedByAgentId && describeAsker?.(question.askedByAgentId), key, composer) };
+        current = { key, ...view(question, question.askedByAgentId && describeAsker?.(question.askedByAgentId), key, composer, host) };
         host.replaceChildren(current.section);
       }
       current.update(question, (text, attachments) => onAnswer({ runId, questionId: question.id, text,
         ...(attachments.length ? { attachments } : {}) }), onError);
-      host.hidden = false;
     };
   }
 

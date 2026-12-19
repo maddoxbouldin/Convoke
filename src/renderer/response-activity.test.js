@@ -480,9 +480,27 @@ test('uses the normal composer for Other and restores its draft on cancel, chat 
   assert.equal(key('Enter'), true);
   checkDraft();
   assert.deepEqual(answers, [{ runId: 'composer-run', questionId: 'composer-question', text: 'On the desktop' }]);
-  assert.equal(host.firstElementChild.children[2].textContent, 'Sending answer…');
+  assert.equal(host.hidden, true);
+  update({ ...actions, id: 'chat', lane });
+  assert.equal(host.hidden, true);
   receipt.resolve();
   await receipt.promise;
+  assert.equal(host.hidden, true);
+
+  lane.runs[0].pendingQuestion = { ...question, id: 'retry' };
+  let failure;
+  update({ id: 'chat', lane, onAnswer: async () => { throw Error('Offline'); }, onError: error => { failure = error; } });
+  open();
+  input.value = 'Try this answer';
+  const retry = composer.submit();
+  assert.equal(host.hidden, true);
+  await retry;
+  assert.equal(failure.message, 'Offline');
+  assert.equal(host.hidden, false);
+  open();
+  assert.equal(input.value, 'Try this answer');
+  key('Escape');
+  checkDraft();
   delete questionDocument.activeElement;
 });
 

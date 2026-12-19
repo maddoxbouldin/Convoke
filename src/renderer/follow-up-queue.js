@@ -229,6 +229,7 @@
         : sender ? (message.sending ? 'Steering…' : message.deliveryStatus === 'unconfirmed' ? 'Delivery unconfirmed' : 'Not delivered') : '';
       if (status.textContent !== statusText) status.textContent = statusText;
       status.hidden = !statusText;
+      row.item.classList.toggle('is-saving', Boolean(message.saving));
       row.item.classList.toggle('is-editing', editing);
       row.item.classList.toggle('composer-queue-manual', manual);
       send.hidden = !manual;

@@ -964,7 +964,7 @@ function createWindow() {
 }
 
 async function initializeWorkspace() {
-  const store = createSessionStore(conversationStorage.directory);
+  const store = createSessionStore(conversationStorage.directory, { journalQueues: true });
   const savedState = await store.loadAsync({ reuseActivity: true });
   if (shutdown) return;
   const mcp = createMcpService({

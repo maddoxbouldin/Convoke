@@ -219,7 +219,86 @@ async function readSession(stateFile, reuseActivity) {
   }
 }
 
-function createSessionStore(dataDir) {
+// Persist new queue entries independently of the much larger chat history.
+// A snapshot only supersedes entries durable before it started. Its sequence
+// prevents replay after a crash between snapshot promotion and journal cleanup.
+function createQueueJournal(filename) {
+  let sequence = 0;
+  let entries = [];
+  let writing = Promise.resolve();
+
+  function enqueue(task) {
+    const result = writing.then(task);
+    writing = result.catch(() => {});
+    return result;
+  }
+
+  async function write(rows) {
+    const tmp = filename + '.pending';
+    await fs.promises.writeFile(tmp, JSON.stringify(rows), { mode: 0o600, flush: true });
+    await fs.promises.rename(tmp, filename);
+  }
+
+  function append(chat, lane, entry) {
+    const agent = lane === chat ? null : { id: lane.id, title: lane.title, label: lane.label,
+      provider: lane.provider, model: lane.model, instructions: lane.instructions };
+    const row = { chatId: chat.id, agent, entry: structuredClone(entry) };
+    return enqueue(async () => {
+      row.seq = sequence + 1;
+      const next = entries.concat(row);
+      await write(next);
+      entries = next;
+      sequence = row.seq;
+    });
+  }
+
+  function restore(state, rows) {
+    sequence = state.queueSequence ?? 0;
+    entries = rows.filter(row => row.seq > sequence);
+    for (const { chatId, agent, entry, seq } of entries) {
+      sequence = Math.max(sequence, seq);
+      const chat = state.conversations.find(item => item.id === chatId);
+      if (!chat) continue;
+      let lane = chat;
+      if (agent) {
+        lane = (chat.agentChats ??= []).find(item => item.id === agent.id);
+        if (!lane) {
+          lane = { ...agent, runs: [], messages: [] };
+          chat.agentChats.push(lane);
+        }
+      }
+      if (lane.messages.some(item => item.id === entry.id) ||
+          lane.queuedMessages?.some(item => item.id === entry.id)) continue;
+      (lane.queuedMessages ??= []).push(entry);
+    }
+    return state;
+  }
+
+  function compact(through) {
+    if (!entries.length || entries[0].seq > through) return;
+    enqueue(async () => {
+      const remaining = entries.filter(row => row.seq > through);
+      if (remaining.length === entries.length) return;
+      if (remaining.length) await write(remaining);
+      else await fs.promises.rm(filename, { force: true });
+      entries = remaining;
+    }).catch(error => console.warn('Queue cleanup failed', error));
+  }
+
+  return { append, compact, snapshot: state => sequence ? { ...state, queueSequence: sequence } : state,
+    load: async state => {
+      const json = await fs.promises.readFile(filename, 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return '[]';
+      });
+      return restore(state, JSON.parse(json));
+    },
+    read: state => restore(state, fs.existsSync(filename) ? JSON.parse(fs.readFileSync(filename, 'utf8')) : []),
+  };
+}
+
+function createSessionStore(dataDir, { journalQueues = false } = {}) {
+  const journal = createQueueJournal(path.join(dataDir, "sessions.queue.json"));
   const stateFile = path.join(dataDir, 'sessions.json');
   const checkpointFile = stateFile + '.checkpoint';
   let commitRevision = 0;
@@ -234,7 +313,7 @@ function createSessionStore(dataDir) {
 
   function load() {
     try {
-      return parseSessionState(fs.readFileSync(stateFile, 'utf8'), stateFile);
+      return journal.read(parseSessionState(fs.readFileSync(stateFile, 'utf8'), stateFile));
     } catch (error) {
       if (error.code === 'ENOENT') return emptyState();
       throw error;
@@ -243,7 +322,7 @@ function createSessionStore(dataDir) {
 
   async function loadAsync({ reuseActivity = false } = {}) {
     try {
-      return await readSession(stateFile, reuseActivity);
+      return journal.load(await readSession(stateFile, reuseActivity));
     } catch (error) {
       if (error.code === 'ENOENT') return emptyState();
       throw error;
@@ -251,6 +330,7 @@ function createSessionStore(dataDir) {
   }
 
   function save(state) {
+    state = journal.snapshot(state);
     const pendingFile = stateFile + '.pending';
     // The synchronous path cannot be mutated mid-write. Use the same
     // bounded encoder without retaining another tree or a workspace-sized string.
@@ -264,6 +344,7 @@ function createSessionStore(dataDir) {
       fs.closeSync(fd);
     }
     fs.renameSync(pendingFile, stateFile);
+    journal.compact(state.queueSequence ?? 0);
     commitRevision += 1;
     queuedCheckpoint = undefined;
     checkpointAbort?.abort();
@@ -272,7 +353,7 @@ function createSessionStore(dataDir) {
   async function writeCheckpoints() {
     try {
       while (queuedCheckpoint) {
-        const state = queuedCheckpoint;
+        const state = journal.snapshot(queuedCheckpoint);
         queuedCheckpoint = undefined;
         const startedAt = commitRevision;
         checkpointAbort = new AbortController();
@@ -284,7 +365,10 @@ function createSessionStore(dataDir) {
           if (!signal.aborted || error.name !== 'AbortError') throw error;
         }
         // Keep the revision check and promotion together so a synchronous save cannot slip between them.
-        if (startedAt === commitRevision) fs.renameSync(checkpointFile, stateFile);
+        if (startedAt === commitRevision) {
+          fs.renameSync(checkpointFile, stateFile);
+          journal.compact(state.queueSequence ?? 0);
+        }
         else await fs.promises.rm(checkpointFile, { force: true });
       }
     } catch (error) {
@@ -303,7 +387,7 @@ function createSessionStore(dataDir) {
     return checkpointWrite;
   }
 
-  return { load, loadAsync, save, saveCheckpoint };
+  return { load, loadAsync, save, saveCheckpoint, ...(journalQueues && { appendQueue: journal.append }) };
 }
 
 module.exports = { createSessionStore, parseSessionState };

@@ -5526,3 +5526,33 @@ test('desktop checkpoints reuse completed activity without freezing live updates
   store.save(loaded);
   assert.deepEqual(store.load(), loaded);
 });
+
+test('desktop queue journal recovers lead and worker messages without rewriting history or replaying deletions', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'convoke-journal-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createSessionStore(dir, { journalQueues: true });
+  const chat = { id: 'chat', messages: [], runs: [] };
+  store.save({ version: 1, conversations: [chat], projects: [] });
+  const file = path.join(dir, 'sessions.json');
+  const before = fs.readFileSync(file, 'utf8');
+  await Promise.all([
+    store.appendQueue(chat, chat, { id: 'one', text: 'Next' }),
+    store.appendQueue(chat, { id: 'agent' }, { id: 'two', text: 'Worker' }),
+  ]);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  const journal = path.join(dir, 'sessions.queue.json');
+  const stale = fs.readFileSync(journal);
+  const recovered = await createSessionStore(dir).loadAsync();
+  const lane = recovered.conversations[0];
+  assert.equal(lane.queuedMessages[0].id, 'one');
+  assert.equal(lane.agentChats[0].queuedMessages[0].id, 'two');
+  lane.queuedMessages = [];
+  await store.saveCheckpoint(recovered);
+  const copy = path.join(dir, 'crash');
+  fs.mkdirSync(copy);
+  fs.copyFileSync(file, path.join(copy, 'sessions.json'));
+  fs.writeFileSync(path.join(copy, 'sessions.queue.json'), stale);
+  const restored = createSessionStore(copy).load().conversations[0];
+  assert.deepEqual(restored.queuedMessages, []);
+  assert.equal(restored.agentChats[0].queuedMessages.length, 1);
+});

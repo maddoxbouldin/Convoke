@@ -2021,7 +2021,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     if (mode === 'queue' && saveAsync && store.saveCheckpoint) {
       pendingQueueSaves.add(entry);
-      return flushCheckpoint().then(() => {
+      const saving = store.appendQueue ? store.appendQueue(conversation, lane, entry) : flushCheckpoint();
+      return saving.then(() => {
+        if (store.appendQueue && !closing) checkpoint();
         pendingQueueSaves.delete(entry);
         if (!closing && saved.conversations.includes(conversation)) {
           const previousPause = lane.queuePaused;

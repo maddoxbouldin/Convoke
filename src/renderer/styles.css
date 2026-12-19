@@ -139,6 +139,8 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .composer-queue-text, .composer-queue-author { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-queue-text { color: var(--ink); }
 .composer-queue-author { font-size: 11px; }
+.composer-queue-item.is-saving .composer-queue-status { animation: queue-save-delay 350ms step-end; }
+@keyframes queue-save-delay { from { opacity: 0; } to { opacity: 1; } }
 .composer-queue-status { font-size: 11px; white-space: nowrap; }
 .composer-queue-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
 .composer-queue .tool-button { min-height: 26px; }
