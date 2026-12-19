@@ -442,7 +442,10 @@ function stopServer(server) {
   });
 }
 
+const { servePrivate } = require('./tailscale');
+
 function createPhoneSession({
+  startPrivate = servePrivate, privateStore,
   scope, workspace, attachmentStore, tunnelCacheDir, onChange, openConversation, openPhoneFile, openPhoneImage, transcribePhoneAudio, networkAddresses = phoneAddresses,
   startTunnel = startQuickTunnel, verifyTunnel = waitForRoute, probeTunnel = checkRoute,
   relayCheckInterval = RELAY_CHECK_INTERVAL, reconnectDelays = RELAY_RECONNECT_DELAYS, getAppearance = () => undefined
@@ -450,6 +453,7 @@ function createPhoneSession({
   const enabled = new Set();
   let workspaceEnabled = false;
   let workspaceDesktopDefault = false;
+  let resumePrivate = false;
   const restrictedChats = new Set();
 
   function hasActions(id) {
@@ -492,8 +496,9 @@ function createPhoneSession({
       url = session.origin.origin + REMOTE_PATH + '#' + fragment;
     }
     return { scope, id, enabled: permitted, phoneApprovals: permitted && hasActions(id), enabledCount,
-      ...(scope === 'workspace' && { workspaceDesktopDefault }),
+      ...(scope === 'workspace' && { workspaceDesktopDefault, resumePrivate }),
       mode, status, stage: stage(), url, error, address, addresses, lanHelp, revision,
+      ...(session?.pairedAt && { pairedAt: session.pairedAt }),
       ...(session?.linkRenewed && { linkRenewed: true }) };
   }
 
@@ -1096,7 +1101,7 @@ function createPhoneSession({
         (current.mode === 'lan' && !isLocalPeer(req.socket.remoteAddress))) {
       return reject(res, 404, 'Page unavailable.', { Connection: 'close' });
     }
-    if (current.mode === 'internet' && req.method === 'HEAD' && route === ROOM_PATH + '/ready') {
+    if (current.mode !== 'lan' && req.method === 'HEAD' && route === ROOM_PATH + '/ready') {
       res.writeHead(204, { ...HEADERS, 'X-Convoke-Room': current.readiness });
       return res.end();
     }
@@ -1143,10 +1148,15 @@ function createPhoneSession({
       return respond(res, 200, {});
     }
     if (route === API_PATH && req.method === 'GET') {
+      // Both the native app and web client fetch this list after reading the invitation.
+      if (scope === 'workspace' && !current.pairedAt) {
+        current.pairedAt = Date.now();
+        notify();
+      }
       const snapshot = workspace.getState();
       const chats = visibleConversations(snapshot).filter(chat => shares(chat.id)).map(chat => summary(chat, snapshot.pendingApprovals));
       chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      return respond(res, 200, { chats, mode: current.mode,
+      return respond(res, 200, { chats, mode: current.mode === 'tailscale' ? 'internet' : current.mode,
         ...(workspaceEnabled && { scope, projects: publicProjects(snapshot) }), appearance: getAppearance() });
     }
     if (route === API_PATH && req.method === 'POST' && workspaceEnabled && workspace.createRemoteChat && openConversation) {
@@ -1287,7 +1297,10 @@ function createPhoneSession({
       await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS });
       signal.throwIfAborted();
       relay.verified = true;
-      current.linkRenewed ||= Boolean(current.lastRelayOrigin && current.lastRelayOrigin !== origin.origin);
+      if (current.lastRelayOrigin && current.lastRelayOrigin !== origin.origin) {
+        current.linkRenewed = true;
+        current.pairedAt = undefined;
+      }
       current.lastRelayOrigin = origin.origin;
       status = 'ready';
       notify();
@@ -1357,7 +1370,29 @@ function createPhoneSession({
         await listen(server, host, signal);
         signal.throwIfAborted();
         const local = 'http://' + host + ':' + server.address().port;
-        if (nextMode === 'internet') {
+        if (nextMode === 'tailscale') {
+          current.stage = 'starting-relay';
+          notify();
+          const relay = current.relay = {controller: new AbortController()};
+          const tunnel = await startPrivate(local, signal, () => {
+            if (session === current && status === 'ready') fail(current, 'Tailscale stopped. Reconnect Tailscale and try again.');
+          });
+          if (signal.aborted) return tunnel.close();
+          relay.tunnel = tunnel;
+          current.origin = tunnel.origin;
+          if (resumePrivate) {
+            const saved = privateStore.read();
+            if (saved?.origin === current.origin.origin && /^[A-Za-z0-9_-]{43}$/.test(saved.key))
+              current.secret = Buffer.from(saved.key);
+          }
+          current.stage = 'checking-route';
+          notify();
+          await verifyTunnel(current.origin.origin, current.readiness, signal);
+          signal.throwIfAborted();
+          if (resumePrivate) privateStore.save({origin: current.origin.origin, key: current.secret.toString()});
+          status = 'ready';
+          notify();
+        } else if (nextMode === 'internet') {
           await connectRelay(current, local);
         } else {
           current.origin = new URL(local);
@@ -1366,7 +1401,9 @@ function createPhoneSession({
         }
       } catch (cause) {
         if (signal.aborted) return;
-        const message = nextMode === 'lan'
+        const message = nextMode === 'tailscale'
+          ? 'Check Tailscale sign-in, MagicDNS, HTTPS and Serve permissions. Port 8443 must be free. Then try again.'
+          : nextMode === 'lan'
           ? 'Convoke could not listen on the selected local network. Check the connection and try again.'
           : cause instanceof QuickTunnelError ? `${cause.message} Try again later or use LAN.`
             : current.stage === 'checking-route' ? 'Convoke could not reach the new HTTPS phone link. Try again or use LAN.'
@@ -1378,7 +1415,7 @@ function createPhoneSession({
     return current.ready;
   }
 
-  async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals, useDesktopPermissions } = {}) {
+  async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals, useDesktopPermissions, remember = false, replaceLink = false } = {}) {
     if (closing) throw new Error('Convoke is closing.');
     if (typeof requested !== 'boolean') throw new Error('Choose whether to enable phone access.');
     if (scope === 'chat' && (typeof id !== 'string' || !CHAT_ID.test(id))) throw new Error('Choose a saved conversation.');
@@ -1386,6 +1423,10 @@ function createPhoneSession({
     if (phoneApprovals !== undefined && typeof phoneApprovals !== 'boolean') throw new Error('Choose whether to allow desktop actions.');
     if (useDesktopPermissions !== undefined && (scope !== 'workspace' || typeof useDesktopPermissions !== 'boolean')) {
       throw new Error('Choose workspace desktop permissions.');
+    }
+    if (scope === 'workspace' && !requested) {
+      privateStore?.clear();
+      resumePrivate = false;
     }
     if (!requested) {
       if (scope === 'workspace') {
@@ -1404,7 +1445,7 @@ function createPhoneSession({
       return state({ id });
     }
     if (scope === 'chat' && !visibleConversations().some(chat => chat.id === id)) throw new Error('Choose an active saved conversation.');
-    if (nextMode !== 'lan' && nextMode !== 'internet') throw new Error('Choose LAN or Internet phone access.');
+    if (nextMode !== 'lan' && nextMode !== 'internet' && !(scope === 'workspace' && nextMode === 'tailscale')) throw new Error('Choose LAN or Internet phone access.');
     if (nextMode === 'lan') {
       const addresses = networkAddresses();
       nextAddress ??= addresses.find(item => item.address === address)?.address ?? addresses[0]?.address;
@@ -1413,6 +1454,13 @@ function createPhoneSession({
       }
     } else nextAddress = '';
 
+    if (replaceLink && (scope !== 'workspace' || replaceLink !== true || !workspaceEnabled)) {
+      throw new Error('Enable workspace phone access before replacing the link.');
+    }
+    if (scope === 'workspace') {
+      if (replaceLink || nextMode !== 'tailscale') privateStore?.clear();
+      if (!workspaceEnabled || nextMode !== mode) resumePrivate = Boolean(privateStore && nextMode === 'tailscale' && remember === true);
+    }
     const added = !shares(id);
     const permissionChanged = typeof phoneApprovals === 'boolean' && setPhoneApproval(id, phoneApprovals);
     if (scope === 'workspace') {
@@ -1420,7 +1468,7 @@ function createPhoneSession({
       workspaceEnabled = true;
     }
     else enabled.add(id);
-    if (!session || mode !== nextMode || address !== nextAddress) {
+    if (replaceLink || !session || mode !== nextMode || address !== nextAddress) {
       await start(nextMode, nextAddress);
     } else {
       if (added || permissionChanged) notify();

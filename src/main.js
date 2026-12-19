@@ -106,6 +106,21 @@ let localModels;
 let shutdown;
 let liveRoom;
 let remoteControl;
+const privateStore = {
+  get file() { return path.join(chromiumDir, 'private-phone.bin'); },
+  read() {
+    if (!fs.existsSync(this.file)) return null;
+    return JSON.parse(safeStorage.decryptString(fs.readFileSync(this.file)));
+  },
+  save(value) {
+    if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text'))
+      throw Error('Secure credential storage unavailable.');
+    const bytes = safeStorage.encryptString(JSON.stringify(value));
+    fs.writeFileSync(this.file + '.tmp', bytes, {mode: 0o600});
+    fs.renameSync(this.file + '.tmp', this.file);
+  },
+  clear() { fs.rmSync(this.file, {force:true}); }
+};
 const remoteQrs = new Map();
 let qrEncoder;
 let warmingQr = false;
@@ -1043,6 +1058,7 @@ async function initializeWorkspace() {
   const phoneListeners = new Set();
   let phoneSleepBlocker;
   remoteControl = createRemoteControl({
+    privateStore,
     openPhoneFile: replyMedia.openPhoneFile,
     openPhoneImage: id => attachmentStore.openPreview(id, true),
     async transcribePhoneAudio(wav, { signal }) {
@@ -1108,6 +1124,10 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     workspaceReady = initializeWorkspace();
     await Promise.all([createWindow(), workspaceReady]);
+    if (fs.existsSync(privateStore.file) && !remoteControl.workspaceState().enabled) {
+      void remoteControl.setWorkspaceEnabled({enabled:true, mode:'tailscale', remember:true, useDesktopPermissions:false})
+        .catch(() => console.warn('Could not resume private phone access.'));
+    }
   }).catch(async error => {
     if (shutdown) return;
     console.error('Convoke startup failed:', error);

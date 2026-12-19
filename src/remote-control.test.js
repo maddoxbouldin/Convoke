@@ -1360,3 +1360,76 @@ test('phone worker messages target an authorized lane, queue while busy and stop
   await remote.setEnabled({ enabled: false, id: 'first' });
   assert.ok(deliveries.every(item => item.signal.aborted && !item.active()));
 });
+
+test('workspace pairing confirms authenticated discovery once and replacement invalidates previous credentials', async t => {
+  const { remote } = createFixture(t);
+  const options = { enabled: true, mode: 'lan', useDesktopPermissions: false };
+  const initial = await remote.setWorkspaceEnabled(options);
+  const first = credentials(initial);
+  assert.equal((await api(first.origin, API, 'x'.repeat(43))).status, 401);
+  assert.equal(remote.workspaceState().pairedAt, undefined);
+  const response = await api(first.origin, API, first.key);
+  assert.equal((await response.json()).chats.length, 2);
+  const paired = remote.workspaceState();
+  assert.ok(paired.pairedAt);
+  await api(first.origin, API, first.key);
+  assert.equal(remote.workspaceState().revision, paired.revision);
+  const replacement = await remote.setWorkspaceEnabled({ ...options, replaceLink: true });
+  assert.equal(replacement.pairedAt, undefined);
+  assert.equal(replacement.workspaceDesktopDefault, false);
+  const next = credentials(replacement);
+  assert.notEqual(next.key, first.key);
+  assert.equal((await api(next.origin, API, first.key)).status, 401);
+  assert.equal((await api(next.origin, API, next.key)).status, 200);
+  assert.ok(remote.workspaceState().pairedAt);
+  await remote.setWorkspaceEnabled({ enabled: false });
+  assert.equal(remote.workspaceState().pairedAt, undefined);
+  await assert.rejects(remote.setWorkspaceEnabled({ ...options, replaceLink: true }), /Enable workspace/);
+});
+
+test('Tailscale validates device names, restores only the same device and revokes saved access', async t => {
+  const {tailOrigin} = require('./tailscale');
+  const device = host => tailOrigin({BackendState:'Running', Self:{DNSName:host}});
+  assert.throws(() => device('mac.tail.ts.net.invalid'));
+  let origin = device('mac.tail.ts.net.');
+  let saved;
+  let closed = 0;
+  const options = {remote:{
+    privateStore:{read:()=>saved, save:value=>{saved=value;}, clear:()=>{saved=undefined;}},
+    startPrivate:async local=>{
+      assert.equal(new URL(local).hostname,'127.0.0.1');
+      return {origin, close(){closed++;}};
+    },
+    verifyTunnel:async url=>assert.equal(url,origin.origin)
+  }};
+  const enable = {mode:'tailscale',enabled:true,remember:true};
+  const a=createFixture(t,options).remote;
+  const first=await a.setWorkspaceEnabled({...enable,useDesktopPermissions:true});
+  assert.equal(credentials(first).origin,'https://mac.tail.ts.net:8443');
+  await a.close();
+  assert.equal(closed,1);
+  const b=createFixture(t,options).remote;
+  const restored=await b.setWorkspaceEnabled(enable);
+  assert.equal(restored.url,first.url);
+  assert.equal(restored.workspaceDesktopDefault,false);
+  const rotated=await b.setWorkspaceEnabled({...enable,replaceLink:true});
+  assert.notEqual(rotated.url,first.url);
+  await b.close();
+  origin=device('other.tail.ts.net.');
+  const c=createFixture(t,options).remote;
+  const changed=await c.setWorkspaceEnabled(enable);
+  assert.notEqual(credentials(changed).key,credentials(rotated).key);
+  await c.setWorkspaceEnabled({enabled:false});
+  assert.equal(saved,undefined);
+  assert.equal(closed,4);
+});
+
+test('Tailscale fails closed if the HTTPS readiness probe fails',async t=>{
+  const {remote}=createFixture(t,{remote:{
+    startPrivate:async()=>({origin:new URL('https://mac.tail.ts.net:8443'),close(){}}),
+    verifyTunnel:async()=>{throw Error('offline');}
+  }});
+  const state=await remote.setWorkspaceEnabled({enabled:true,mode:'tailscale'});
+  assert.equal(state.status,'error');
+  assert.equal(state.url,'');
+});
