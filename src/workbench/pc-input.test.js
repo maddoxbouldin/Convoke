@@ -303,6 +303,7 @@ test('Windows serializes Unicode, shortcuts and physical clicks only after verif
     OpenProcessToken: (_, access, token) => { token[0] = 88; return 1; },
     GetTokenInformation: (_, type, result) => { result[0] = elevated; return 1; },
     GetSystemMetrics: id => ({ 76: -1920, 77: 0, 78: 3840, 79: 1080 })[id],
+    GetAsyncKeyState: () => 0,
     SendInput: (count, input, size) => { packets.push({ count, input, size }); return count; },
     GetPhysicalCursorPos: point => { point.writeInt32LE(cursor.x, 0); point.writeInt32LE(cursor.y, 4); return 1; },
     SetPhysicalCursorPos: (x, y) => { cursor = { x, y }; return 1; },
@@ -313,6 +314,10 @@ test('Windows serializes Unicode, shortcuts and physical clicks only after verif
   api.move({ x: -101, y: 200 });
   assert.deepEqual(api.getCursorPosition(), { x: -101, y: 200 });
   assert.deepEqual(packets, []);
+  api.prepareFocusRetry();
+  const zeroMove = Buffer.alloc(40);
+  zeroMove.writeUInt32LE(1, 20);
+  assert.deepEqual(packets.pop(), { count: 1, input: zeroMove, size: 40 });
   api.click({ x: -100, y: 200 }, 'left', 2);
   let packet = packets.pop();
   assert.equal(packet.count, 5);

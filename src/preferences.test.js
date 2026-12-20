@@ -287,6 +287,14 @@ test('dictation defaults to automatic and remembers a selected model', t => {
   assert.equal(reopened.tone, 'direct');
 });
 
+test('next message suggestions default on and remember opt-out', t => {
+  const dataDir = sandbox(t);
+  const preferences = createPreferences({ dataDir });
+  assert.equal(preferences.get().personalization.messageSuggestions, true);
+  preferences.update({ section: 'personalization', values: { messageSuggestions: false } });
+  assert.equal(createPreferences({ dataDir }).get().personalization.messageSuggestions, false);
+});
+
 test('the chat list hides sub-agents by default and remembers the setting', t => {
   const dataDir = sandbox(t);
   fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ personalization: { tone: 'direct' } }));

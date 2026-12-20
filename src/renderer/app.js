@@ -68,6 +68,7 @@ let shortcutBindings = Object.fromEntries(shortcutActions.map(({ id, accelerator
 let gitPreferences;
 let followUpBehavior = 'steer';
 let showSidebarAgents = false;
+let suggestMessages = true;
 let leadFollowUpReason;
 let leadQueueEdit;
 const optimisticLeadSteers = new Map();
@@ -273,9 +274,11 @@ function applyPreferences(preferences) {
   shortcutBindings = preferences.shortcuts ?? shortcutBindings;
   const nextFollowUpBehavior = preferences.personalization?.followUpBehavior === 'queue' ? 'queue' : 'steer';
   const nextShowSidebarAgents = preferences.personalization?.showSidebarAgents === true;
-  const chatPreferencesChanged = followUpBehavior !== nextFollowUpBehavior || showSidebarAgents !== nextShowSidebarAgents;
+  const nextSuggestions = preferences.personalization?.messageSuggestions !== false;
+  const chatPreferencesChanged = suggestMessages !== nextSuggestions || followUpBehavior !== nextFollowUpBehavior || showSidebarAgents !== nextShowSidebarAgents;
   followUpBehavior = nextFollowUpBehavior;
   showSidebarAgents = nextShowSidebarAgents;
+  suggestMessages = nextSuggestions;
   const search = shortcutBindings.search;
   byId('search-chats').title = search?.enabled ? `Search chats (${search.accelerator})` : 'Search chats';
   if (JSON.stringify(gitPreferences) !== JSON.stringify(preferences.git)) {
@@ -579,6 +582,8 @@ function adjustPrompt() {
   const pendingLabel = transcribingToSend ? (edit ? 'Transcribing edit…' : 'Transcribing and sending…') : sending ? 'Sending…' : '';
   const sendLabel = pendingLabel || (edit ? (sendBusy ? 'Saving queued message…' : 'Save queued message') : composerSendLabel(running));
   const attachments = edit ? edit.hasAttachments : leadAttachments?.ids().length;
+  window.convokeSuggestions.update(prompt, chat, suggestMessages && started && !archived && !historyPending &&
+    !edit && !answering && !awaitingReply && !running && !attachments && !sendBusy && !dictation?.busy);
   const hasDraft = Boolean(prompt.value.trim() || attachments || dictation?.busy);
   byId('dictate').disabled = Boolean(edit?.pending) || archived || historyPending || !started || sending || dictation?.state === 'transcribing';
   if (answering) {
@@ -2510,6 +2515,7 @@ function render() {
     },
     onToggleUsageLimit: (agentId, runId, enabled) => mutate('setUsageLimitAutoContinue', { id: chat?.id, agentId, runId, enabled }),
     onContinueUsageLimit: (agentId, runId) => mutate('continueUsageLimitedTurn', { id: chat?.id, agentId, runId }),
+    suggestMessages,
     getFollowUpMode: () => followUpBehavior,
     composerSendLabel, updateComposerAction,
     onCancel: (_agentId, runId) => mutate('cancelRun', { id: chat?.id, runId }),

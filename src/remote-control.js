@@ -52,6 +52,7 @@ const STATIC = new Map([
   [REMOTE_PATH + 'app.js', ['app.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'dictation.js', ['dictation.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'dictation-worklet.js', ['../renderer/dictation-worklet.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'message-suggestions.js', ['../renderer/message-suggestions.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'markdown.js', ['../renderer/markdown.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'response-activity.js', ['../renderer/response-activity.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'response-activity.css', ['../renderer/response-activity.css', 'text/css; charset=utf-8']],
@@ -93,7 +94,14 @@ function accepts(req, secret) {
   return Boolean(value && timingSafeEqual(Buffer.from(value), secret));
 }
 
+// Complete the receipt before writing to a socket that the phone may have lost.
+const deliveryReceipt = Symbol('deliveryReceipt');
 function respond(res, status, body, extra) {
+  const receipt = res[deliveryReceipt];
+  if (receipt && !receipt.result) {
+    if (status === 201) receipt.chatId = body.chat.id;
+    receipt.result = { status, data: status === 201 ? null : body };
+  }
   res.writeHead(status, { ...HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'X-Convoke-Phone': '1', ...extra });
   res.end(JSON.stringify(body));
 }
@@ -594,11 +602,13 @@ function createPhoneSession({
 
   function summary(chat, pendingApprovals) {
     const latest = chat.runs?.at(-1)?.status;
-    const sidebarStatus = chatSidebarStatus(chat, pendingApprovals) || (turns.get(chat.id)?.running ? 'running' : '');
+    // A phone job can outlive its reply while history is being saved.
+    // Only use the job as a startup hint before the first run exists.
+    const starting = !chat.runs?.length && turns.get(chat.id)?.running;
+    const sidebarStatus = chatSidebarStatus(chat, pendingApprovals) || (starting ? 'running' : '');
     return {
       id: chat.id, title: field(chat.title, 240) || 'Conversation', updatedAt: time(chat.updatedAt),
-      status: turns.get(chat.id)?.running || chat.runs?.some(run => run.status === 'running')
-        ? 'running' : (STATUS.has(latest) ? latest : 'idle'),
+      status: starting ? 'running' : (STATUS.has(latest) ? latest : 'idle'),
       ...(sidebarStatus && { sidebarStatus })
     };
   }
@@ -718,7 +728,37 @@ function createPhoneSession({
   }
 
   let pendingUploads = 0;
-  async function readMessage(req, res, fields) {
+  // Keep only outcomes, never draft text or attachment contents. The link owns
+  // these receipts, so another Remote session cannot inspect or replay them.
+  function rememberReceipt(current, key, receipt) {
+    if (current.receipts.size >= 2048) {
+      for (const [id, entry] of current.receipts) {
+        if (entry.result) { current.receipts.delete(id); break; }
+      }
+    }
+    current.receipts.set(key, receipt);
+  }
+
+  function checkDelivery(res, current, key) {
+    const entry = current.receipts.get(key);
+    if (!entry) {
+      // A check can overtake the original POST in the tunnel. Retire its ID
+      // before reporting non-delivery so a late POST cannot start a second turn.
+      const result = { status: 409, data: { notDelivered: true } };
+      rememberReceipt(current, key, { result });
+      return respond(res, 200, result);
+    }
+    if (entry.chatId && !allowed(entry.chatId)) return reject(res, 404, 'Conversation unavailable.');
+    if (!entry.result) return respond(res, 200, { pending: true });
+    if (entry.result.status === 201) {
+      const chat = visibleConversations().find(chat => chat.id === entry.chatId);
+      return respond(res, 200, { status: 201, data: { chat: summary(chat) } });
+    }
+    return respond(res, 200, entry.result);
+  }
+
+  async function readMessage(req, res, fields, current, chatId) {
+    fields.push('deliveryId');
     const contentType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (contentType !== 'application/json' || req.headers['content-encoding']) {
       req.resume();
@@ -762,6 +802,15 @@ function createPhoneSession({
     if (!body || Object.keys(body).some(key => !fields.includes(key)) || typeof body.text !== 'string' ||
         (!body.text.trim() && !body.attachments) || body.text.length > TEXT_LIMIT) {
       return reject(res, 400, 'Enter a message between 1 and 20,000 characters.');
+    }
+    if (body.deliveryId !== undefined) {
+      const key = body.deliveryId;
+      if (session !== current) return reject(res, 401, 'This link is no longer active.');
+      if (typeof key !== 'string' || !/^[a-f0-9]{32}$/.test(key)) return reject(res, 400, 'Invalid delivery ID.');
+      if (current.receipts.has(key)) return reject(res, 409, 'Delivery ID already used.');
+      const receipt = { chatId };
+      rememberReceipt(current, key, receipt);
+      res[deliveryReceipt] = receipt;
     }
     body.text = body.text.trim();
     return body;
@@ -809,7 +858,7 @@ function createPhoneSession({
   }
 
   async function send(req, res, current, id) {
-    const body = await readMessage(req, res, ['text', 'followUpMode', 'questionRunId', 'questionId']);
+    const body = await readMessage(req, res, ['text', 'followUpMode', 'questionRunId', 'questionId'], current, id);
     if (!body) return;
     const followUpMode = body.followUpMode === undefined ? 'queue' : body.followUpMode;
     if (followUpMode !== 'queue' && followUpMode !== 'steer') return reject(res, 400, 'Choose Queue or Steer.');
@@ -838,7 +887,7 @@ function createPhoneSession({
   }
 
   async function sendAgent(req, res, current, id, agentId) {
-    const body = await readMessage(req, res, ['text']);
+    const body = await readMessage(req, res, ['text'], current, id);
     if (!body) return;
     if (session !== current || !allowed(id)) return reject(res, 404, 'This conversation is unavailable.');
     if (agentId === 'lead' || !workspace.canSendRemoteAgentText?.({ id, agentId })) {
@@ -861,7 +910,7 @@ function createPhoneSession({
   }
 
   async function createChat(req, res, current) {
-    const body = await readMessage(req, res, ['text', 'projectId', 'clientMessageId', 'selection']);
+    const body = await readMessage(req, res, ['text', 'projectId', 'clientMessageId', 'selection'], current);
     if (!body) return;
     if (session !== current || !workspaceEnabled) return reject(res, 401, 'This link is no longer active.');
     const { text, projectId, clientMessageId } = body;
@@ -1139,6 +1188,8 @@ function createPhoneSession({
     if (!allowRequest(current.reads, READ_RATE)) {
       return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60', Connection: 'close' });
     }
+    const receipt = /^\/remote\/api\/chats\/receipts\/([a-f0-9]{32})$/.exec(route);
+    if (receipt && req.method === 'POST') return checkDelivery(res, current, receipt[1]);
     if (attachmentStore && route === API_PATH + '/uploads' && req.method === 'POST') {
       return startUpload(req, res, current);
     }
@@ -1174,8 +1225,8 @@ function createPhoneSession({
     const chat = CHAT_ID.test(id) && shares(id) && visibleConversations(snapshot).find(chat => chat.id === id);
     if (!chat) return reject(res, 404, 'This conversation is unavailable.', { Connection: 'close' });
     if (segments.length === 1 && req.method === 'GET') {
-      const run = chat.runs?.findLast(run => run.status === 'running');
       const state = summary(chat, snapshot.pendingApprovals);
+      const run = state.status === 'running' ? chat.runs?.at(-1) : undefined;
       const { transcript, assistantRuns } = readTranscript(chat, req.headers['x-convoke-history'], snapshot.providers);
       const latest = run ?? chat.runs?.at(-1);
       const turn = latest && (run || !assistantRuns.has(latest.id)) && publicTurn(latest, snapshot.providers);
@@ -1339,7 +1390,7 @@ function createPhoneSession({
     error = '';
     const current = {
       mode, controller: new AbortController(), secret: Buffer.from(randomBytes(32).toString('base64url')),
-      readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: [], opens: [], createdChats: new Map(), uploads: new Map(),
+      readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: [], opens: [], createdChats: new Map(), receipts: new Map(), uploads: new Map(),
       artifacts: createPhoneArtifacts({ openPhoneFile, openPhoneImage }), assetReads: [], transcriptVersions: new WeakMap()
     };
     const { signal } = current.controller;

@@ -277,7 +277,7 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
     return createWindowsSession(windowsBackend, display => {
       verify(display);
       return screen.dipToScreenRect(null, display.bounds);
-    });
+    }, () => nativeInput.prepareFocusRetry());
   }
   return { capture, act, listDisplays, pointFor, ...(platform === 'win32' && { createWindowSession }) };
 }

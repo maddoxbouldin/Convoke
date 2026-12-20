@@ -1337,6 +1337,18 @@
       followUps.disabled = false;
     });
 
+    const suggestionLabel = 'Next message suggestions';
+    const suggestions = switchControl(preferences.personalization?.messageSuggestions !== false, suggestionLabel);
+    const suggestionFeedback = status();
+    behavior.append(row(suggestionLabel, 'Suggest replies locally from this chat. Press Tab on desktop or Space on Remote to fill the draft.', suggestions), suggestionFeedback);
+    suggestions.addEventListener('change', async () => {
+      suggestions.disabled = true;
+      if (!await savePreferences('personalization', { messageSuggestions: suggestions.checked }, suggestionFeedback)) {
+        suggestions.checked = preferences.personalization?.messageSuggestions !== false;
+      }
+      suggestions.disabled = false;
+    });
+
     const sidebarAgentsLabel = 'Show sub-agents in the chat list';
     const sidebarAgents = switchControl(preferences.personalization?.showSidebarAgents === true, sidebarAgentsLabel);
     const sidebarFeedback = status();

@@ -895,6 +895,8 @@ window.convokeAgentTabs = (() => {
     record.input.placeholder = answering ? 'Type your answer…' : edit ? 'Edit queued message…'
       : awaitingReply ? 'Reply to the question…'
       : busy ? queue ? 'Queue a follow-up…' : 'Steer ' + label + '…' : 'Message ' + label + '…';
+    window.convokeSuggestions.update(record.input, tab?.lane, context.suggestMessages && !archived &&
+      !answering && !edit && !awaitingReply && !busy && !hasDraft && !record.pending);
     record.input.setAttribute('aria-label', answering ? 'Answer' : edit ? 'Edit queued message' : awaitingReply ? 'Reply to ' + label + '’s question' : 'Message ' + label);
     record.attachments.enabled(!edit && !archived && !record.pending);
     record.attachmentDraft.hidden = Boolean(edit);

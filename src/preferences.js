@@ -15,7 +15,7 @@ const defaults = {
   appearance: { providerLayout: 'compact', theme: 'dark', themePreset: 'default', backgroundColor: '', foregroundColor: '', fontFamily: '',
     vantaEnabled: true, backgroundAnimation: palette.defaultAnimation, backgroundAnimationOpacity: palette.defaultAnimationOpacity,
     vantaColor: '', vantaBackgroundColor: '' },
-  personalization: { replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer', dictationModel: 'auto',
+  personalization: { messageSuggestions: true, replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer', dictationModel: 'auto',
     openAiDictationModel: defaultOpenAiModel, trimDictationSilence: false,
     nativeSessions: true, groupNativeSessions: true, showSidebarAgents: false },
   git: { defaultBranch: '', branchPrefix: '', remote: 'origin', mergeMethod: 'merge', forcePush: false },
@@ -82,7 +82,7 @@ function normalize(section, values, current, normalizeMcpServers) {
         backgroundAnimationOpacity, vantaColor, vantaBackgroundColor };
     }
     case 'personalization':
-      return { replyStyle: option(result.replyStyle, ['default', 'concise', 'detailed'], 'reply length'),
+      return { messageSuggestions: result.messageSuggestions !== false, replyStyle: option(result.replyStyle, ['default', 'concise', 'detailed'], 'reply length'),
         tone: option(result.tone, ['default', 'direct', 'friendly', 'technical'], 'tone'),
         instructions: bounded(result.instructions, 12000, 'Reply instructions'),
         followUpBehavior: option(result.followUpBehavior, ['steer', 'queue'], 'follow-up behavior'),

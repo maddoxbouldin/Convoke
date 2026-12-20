@@ -69,11 +69,15 @@ test('phone streams large files intact and discards unfinished uploads', async t
   });
   const { origin, key } = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
   const source = await fs.readFile(path.join(__dirname, 'remote/app.js'), 'utf8');
-  let lostAck = false;
+  let lostAck = false, checked = false;
   const request = require('node:vm').runInNewContext(
-    source.slice(source.indexOf('async function request('), source.indexOf('function selectChat(')) + '\nrequest',
-    { token: key, fetch: async (url, options) => {
+    source.slice(source.indexOf('async function request('), source.indexOf('function selectChat(')) + '\nsendWithReceipt',
+    { token: key, crypto: require('node:crypto').webcrypto, fetch: async (url, options) => {
       const response = await fetch(origin + url, options);
+      if (url.endsWith('/messages')) {
+        await response.text();
+        throw new Error('Connection lost after message was saved');
+      }
       if (!lostAck && url.endsWith('/0/1048576')) {
         await response.text();
         lostAck = true;
@@ -85,7 +89,9 @@ test('phone streams large files intact and discards unfinished uploads', async t
   const data = Buffer.alloc(17 * 1024 * 1024 + 13, 0);
   data.write('tail', data.length - 4);
   const attachments = [new File([data], 'large.mp4', { type: 'video/mp4' }), new File(['note'], 'note.txt')];
-  const result = await request('/chats/first/messages', { method: 'POST', body: { text: 'Watch this', attachments } });
+  const result = await request('/chats/first/messages', { text: 'Watch this', attachments }, () => { checked = true; });
+  assert.equal(checked, true);
+  assert.equal(received.length, 1);
   assert.equal(lostAck, true);
   assert.equal(received[0]?.text, 'Watch this');
   assert.equal(result.status, 202, JSON.stringify(result.data));
@@ -137,7 +143,12 @@ test('phone uploads persist desktop attachments and inherit the selected link pe
   });
   assert.equal((await post('/first/agents/worker/messages', body)).status, 202);
   const draft = { ...body, projectId: null, clientMessageId: 'retry' };
-  assert.equal((await post('', draft)).status, 201);
+  const deliveryId = 'c'.repeat(32);
+  const creation = await post('', { ...draft, deliveryId });
+  assert.equal(creation.status, 201);
+  const receipt = await (await api(origin, API + '/receipts/' + deliveryId, key, { method: 'POST' })).json();
+  assert.equal(receipt.status, 201);
+  assert.equal(receipt.data.chat.id, (await creation.json()).chat.id);
   assert.equal((await post('', draft)).status, 201);
   assert.equal((await post('', { ...draft, attachments: [file] })).status, 409);
   assert.equal(received.length, 3);
@@ -155,6 +166,67 @@ test('phone uploads persist desktop attachments and inherit the selected link pe
   assert.equal(received[2].allowDesktopActions(), true);
   await remote.setWorkspaceEnabled({ enabled: false });
   assert.equal(received[2].desktopSignal.aborted, true);
+});
+
+test('Remote recovers a lost send response without posting twice, including after an offline check', async t => {
+  let dispatched = 0;
+  const { remote } = createFixture(t, { workspace: {
+    sendRemoteText() { dispatched++; return { followUpResult: { mode: 'queue' } }; },
+    canSendRemoteAgentText: () => true,
+    sendRemoteAgentText() { dispatched++; return {}; }
+  } });
+  const { origin, key } = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  const source = await fs.readFile(path.join(__dirname, 'remote/app.js'), 'utf8');
+  let posts = 0, checks = 0, checking = 0;
+  const sendWithReceipt = require('node:vm').runInNewContext(
+    source.slice(source.indexOf('async function request('), source.indexOf('function selectChat(')) + '\nsendWithReceipt',
+    { token: key, crypto: require('node:crypto').webcrypto, Uint8Array, AbortController, setTimeout, clearTimeout,
+      fetch: async (url, options) => {
+        if (url.includes('/receipts/')) {
+          if (++checks === 1) throw new Error('Still offline');
+          return fetch(origin + url, options);
+        }
+        posts++;
+        const response = await fetch(origin + url, options);
+        await response.text();
+        throw new Error('Lost confirmation');
+      } }
+  );
+  const lead = await sendWithReceipt('/chats/first/messages', { text: 'same message' }, () => checking++);
+  assert.equal(lead.status, 202);
+  assert.equal(lead.data.accepted, true);
+  assert.equal(lead.data.followUpResult.mode, 'queue');
+  const worker = await sendWithReceipt('/chats/first/agents/worker/messages', { text: 'same message' }, () => checking++);
+  assert.equal(worker.status, 202);
+  assert.equal(checking, 2);
+  assert.equal(checks, 3);
+  assert.equal(posts, 2);
+  assert.equal(dispatched, 2);
+});
+
+test('delivery checks distinguish pending, accepted and absent sends and fence late arrivals', async t => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let count = 0;
+  const { remote } = createFixture(t, { workspace: {
+    async sendRemoteText() { count++; started.resolve(); await finish.promise; return {}; }
+  } });
+  const { origin, key } = credentials(await remote.setWorkspaceEnabled({ enabled: true }));
+  const deliveryId = 'a'.repeat(32);
+  const check = id => api(origin, API + '/receipts/' + id, key, { method: 'POST' }).then(r => r.json());
+  const body = { text: 'hello', deliveryId };
+  const pending = send(origin, 'first', key, body);
+  await started.promise;
+  assert.deepEqual(await check(deliveryId), { pending: true });
+  assert.equal((await send(origin, 'first', key, body)).status, 409);
+  finish.resolve();
+  assert.equal((await pending).status, 202);
+  assert.deepEqual(await check(deliveryId), { status: 202, data: { accepted: true } });
+  const absent = 'b'.repeat(32);
+  assert.equal((await check(absent)).data.notDelivered, true);
+  assert.equal((await send(origin, 'first', key, { ...body, deliveryId: absent })).status, 409);
+  assert.equal((await api(origin, API + '/receipts/' + deliveryId, null, { method: 'POST' })).status, 401);
+  assert.equal(count, 1);
 });
 
 function useHost(url, headers, method = 'GET', body) {
@@ -790,6 +862,32 @@ test('phone timelines preserve the public event order, checklist and completed t
   assert.equal(failed.turn.status, 'failed');
 });
 
+test('remote completion clears activity before the send job settles and shows a real successor', async t => {
+  const job = Promise.withResolvers();
+  t.after(job.resolve);
+  const { remote, conversations } = createFixture(t, { workspace: {
+    sendRemoteText() {
+      conversations[0].runs.push({ id: 'run1', status: 'running' });
+      return { runId: 'run1', finished: job.promise };
+    },
+  } });
+  const { origin, key } = credentials(await remote.setEnabled({ id: 'first', enabled: true }));
+  const read = async () => (await (await api(origin, API + '/first', key)).json()).chat;
+  assert.equal((await send(origin, 'first', key, { text: 'Hi' })).status, 202);
+  assert.equal((await read()).status, 'running');
+  const chat = conversations[0];
+  chat.runs[0].status = 'completed';
+  chat.messages.push({ role: 'assistant', runId: 'run1', text: 'Done', createdAt: DATE });
+  const done = await read();
+  assert.equal(done.status, 'completed');
+  assert.notEqual(done.sidebarStatus, 'running');
+  assert.equal(done.activity, undefined);
+  assert.equal(done.queue, undefined);
+  chat.runs.push({ id: 'run2', status: 'running' });
+  job.resolve();
+  assert.equal((await read()).status, 'running');
+});
+
 test('phone sends validate text, marshal the right lane, and abort on revocation', async t => {
   const turns = new Map();
   const followUps = [];
@@ -802,6 +900,7 @@ test('phone sends validate text, marshal the right lane, and abort on revocation
       }
       const { promise, resolve } = Promise.withResolvers();
       signal.addEventListener('abort', resolve, { once: true });
+      conversations.find(chat => chat.id === id).runs.push({ id: 'run-' + id, status: 'running' });
       turns.set(id, { text, active, signal });
       return { finished: promise };
     }

@@ -57,7 +57,7 @@ function fixture() {
       out.writeInt32LE(Number(desktop.active && desk === 1));
       return 1;
     },
-    GetWindow: h => windows.get(h).owner || 0,
+    GetWindow: (h, relation) => (relation === 6 ? windows.get(h).popup : windows.get(h).owner) || 0,
     GetWindowLongW: (h, index) => index === -16 ? windows.get(h).style : windows.get(h).extended || 0,
     DwmGetWindowAttribute: (h, id, out) => {
       const w = windows.get(h);
@@ -115,6 +115,54 @@ test('discovery lists only eligible windows on the selected monitor and checks p
   assert.deepEqual([windows[0].app, windows[0].title], ['editor.exe', 'Document 1']);
   assert.match(windows[0].id, /^[0-9a-f-]{36}$/);
   assert.deepEqual(f.titlesRead, [1, 90]);
+});
+
+test('a blocked Studio project activates its own verified modal and retries a background focus denial once', async () => {
+  const f = fixture();
+  const app = 'RobloxStudioBeta.exe';
+  const project = f.add(1, { app, title: 'Everything Is a Weapon! - Roblox Studio', disabled: true, popup: 2 });
+  const dialog = f.add(2, { app, pid: project.pid, owner: 1, title: 'Manage audience', style: 0, denyFocus: true });
+  f.add(3, { app, title: 'Other project - Roblox Studio' });
+  let retries = 0;
+  const session = createWindowsSession(f.backend, () => rect, () => { retries++; dialog.denyFocus = false; });
+  const resolve = application => session.resolveApplication({ application, displays: [display] });
+  assert.throws(() => resolve('Roblox Studio'), /More than one/);
+  const target = resolve('Everything Is a Weapon!');
+  assert.equal(target.dialogTitle, dialog.title);
+  assert.equal(session.list({ display }).windows.length, 2);
+  await assert.rejects(session.minimize({ display, id: resolve(project.title).id }), /blocking dialog/);
+  const result = await session.activate({ display, id: resolve(project.title).id });
+  assert.equal(result.focused, true);
+  assert.equal(result.dialogTitle, dialog.title);
+  assert.deepEqual(f.focuses, [2, 2]);
+  assert.equal(retries, 1);
+  assert.deepEqual(f.requests, []);
+});
+
+test('a modal cannot switch process, display, owner or identity after approval', async () => {
+  for (const change of [{ pid: 777 }, { owner: 3 }, { hidden: true }, { cloaked: 1 },
+    { disabled: true }, { frame: [-100, 0, 100, 100] }, { title: 'New prompt' }]) {
+    const f = fixture();
+    const owner = f.add(1, { disabled: true, popup: 2 });
+    const dialog = f.add(2, { pid: owner.pid, owner: 1, style: 0 });
+    const [{ id }] = f.session.list({ display }).windows;
+    Object.assign(dialog, change);
+    await assert.rejects(f.session.activate({ display, id }), /changed or is no longer eligible/);
+    assert.deepEqual(f.focuses, []);
+  }
+});
+
+test('a focus retry cannot target a different window or loop after a denial', async () => {
+  const f = fixture();
+  const window = f.add(1, { denyFocus: true });
+  let changed = false;
+  const session = createWindowsSession(f.backend, () => rect, () => { if (changed) window.title = 'Replacement'; });
+  const activate = () => session.activate({ display, id: session.list({ display }).windows[0].id });
+  assert.equal((await activate()).focused, false);
+  assert.deepEqual(f.focuses, [1, 1]);
+  changed = true;
+  await assert.rejects(activate(), /changed or is no longer eligible/);
+  assert.deepEqual(f.focuses, [1, 1, 1]);
 });
 
 test('application targeting finds Unreal on its actual display and rejects ambiguous and ineligible windows', async () => {

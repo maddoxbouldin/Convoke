@@ -53,6 +53,13 @@ function createWindowsBackend(inspectProcess, koffi = require('koffi')) {
     return Boolean(placement(hwnd, normal)) && fits(rect, normal, 28, dx, dy);
   }
 
+  function available(hwnd) {
+    if (!visible(hwnd) || (style(hwnd, -16) & 0x40000000 /* WS_CHILD */) ||
+        (style(hwnd, -20) & (0x80 /* WS_EX_TOOLWINDOW */ | 0x08000000 /* WS_EX_NOACTIVATE */))) return false;
+    const cloaked = Buffer.alloc(4);
+    return attribute(hwnd, 14 /* DWMWA_CLOAKED */, cloaked, 4) === 0 && !cloaked.readUInt32LE();
+  }
+
   function identity(hwnd) {
     let processInfo;
     try { processInfo = inspectProcess(hwnd); } catch { return null; }
@@ -75,13 +82,18 @@ function createWindowsBackend(inspectProcess, koffi = require('koffi')) {
       return result;
     },
     candidate(hwnd, rect, waitForFrame = false) {
-      if (!visible(hwnd) || !enabled(hwnd) || related(hwnd, 4 /* GW_OWNER */)) return null;
-      const base = style(hwnd, -16);
-      const extended = style(hwnd, -20);
-      if (!(base & 0x20000 /* WS_MINIMIZEBOX */) || (base & 0x40000000 /* WS_CHILD */) ||
-          (extended & (0x80 /* WS_EX_TOOLWINDOW */ | 0x08000000 /* WS_EX_NOACTIVATE */))) return null;
-      const cloaked = Buffer.alloc(4);
-      if (attribute(hwnd, 14 /* DWMWA_CLOAKED */, cloaked, 4) !== 0 || cloaked.readUInt32LE()) return null;
+      if (!available(hwnd) || related(hwnd, 4 /* GW_OWNER */) || !(style(hwnd, -16) & 0x20000 /* WS_MINIMIZEBOX */)) return null;
+      // A modal disables its owner. Keep the project window as the identity,
+      // but focus its enabled dialog after verifying both on the same display.
+      if (!enabled(hwnd)) {
+        const popup = related(hwnd, 6 /* GW_ENABLEDPOPUP */);
+        if (!popup || popup === hwnd || related(popup, 4) !== hwnd || !enabled(popup) ||
+            !available(popup) || iconic(hwnd) || iconic(popup) ||
+            !onDisplay(hwnd, rect, false) || !onDisplay(popup, rect, false)) return null;
+        const owner = identity(hwnd), dialog = identity(popup);
+        if (!owner || !dialog || owner.pid !== dialog.pid || owner.creation !== dialog.creation) return null;
+        return { ...owner, popup, dialog, minimized: false, focused: foreground() === popup };
+      }
       const minimized = Boolean(iconic(hwnd));
       if (!onDisplay(hwnd, rect, minimized)) return waitForFrame && !minimized ? pendingRestoreFrame : null;
       const target = identity(hwnd);
@@ -106,12 +118,13 @@ function applicationKey(value) {
 const unrealNames = new Set(['unreal', 'unrealengine', 'unrealengineeditor', 'unrealeditor', 'ue4editor', 'ue5editor']);
 const unrealExecutables = new Set(['unrealeditor', 'ue4editor', 'ue5editor']);
 
-function createWindowsSession(backend, rectForDisplay) {
+function createWindowsSession(backend, rectForDisplay, prepareFocusRetry) {
   // The map belongs to one approved lease. Each new list invalidates its previous targets.
   const targets = new Map();
   function register(hwnd, target, display, rect) {
     const id = randomUUID();
     const item = { id, title: target.title.slice(0, 256), app: target.app };
+    if (target.dialog) item.dialogTitle = target.dialog.title.slice(0, 256);
     targets.set(id, { hwnd, target, item, displayId: display.id, rect });
     return item;
   }
@@ -168,14 +181,17 @@ function createWindowsSession(backend, rectForDisplay) {
     if (['x', 'y', 'width', 'height'].every(key => entry.rect[key] === rect[key])) {
       const target = backend.candidate(entry.hwnd, rect, waitForFrame);
       if (target === pendingRestoreFrame) return null;
-      if (sameWindow(entry.target, target)) return target;
+      if (sameWindow(entry.target, target) && entry.target.popup === target.popup &&
+          (!target.dialog || sameWindow(entry.target.dialog, target.dialog))) return target;
     }
     throw new Error('That window changed or is no longer eligible. List windows again.');
   }
   async function minimize({ id, display, signal }) {
     const entry = takeTarget(id, display, signal);
     const { hwnd, target, item } = entry;
-    if (current(entry, display).minimized) return { ...item, minimized: true };
+    const state = current(entry, display);
+    if (state.dialog) throw new Error('This window has a blocking dialog. Activate it and inspect the dialog first.');
+    if (state.minimized) return { ...item, minimized: true };
     if (!backend.requestMinimize(hwnd)) throw new Error('Windows declined the minimize request.');
     // Windows acknowledges a queued request before it actually changes the window state.
     for (let attempt = 0; attempt <= 40; attempt++) {
@@ -210,7 +226,18 @@ function createWindowsSession(backend, rectForDisplay) {
       state = readState();
     }
     if (!state.minimized && !state.focused) {
-      if (backend.requestFocus(entry.hwnd)) await observeUntil(window => window.minimized || window.focused);
+      const target = state.popup ?? entry.hwnd;
+      let requested = backend.requestFocus(target);
+      if (!requested && prepareFocusRetry) {
+        // Never retry a stale target or redirect to a new modal after approval.
+        state = readState();
+        if (!state.minimized && !state.focused) {
+          prepareFocusRetry();
+          state = readState();
+          if (!state.minimized && !state.focused) requested = backend.requestFocus(target);
+        }
+      }
+      if (requested) await observeUntil(window => window.minimized || window.focused);
       state = readState();
     }
     return { ...entry.item, visible: !state.minimized, focused: state.focused, restored: wasMinimized && !state.minimized };

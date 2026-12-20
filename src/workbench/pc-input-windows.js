@@ -131,6 +131,12 @@ function createWindowsInput(koffi = require('koffi')) {
         if (modifier) throw new Error(`Windows reports ${modifier[1]} is down. Release it before desktop input.`);
       }
     },
+    prepareFocusRetry() {
+      // A background Remote turn may have no recent Windows input. A relative
+      // move of (0, 0) sends no clicks or keys and leaves the pointer in place.
+      this.ready('focus');
+      post([mouse(1 /* MOUSEEVENTF_MOVE */)]);
+    },
     checkPoint,
     getCursorPosition() {
       const point = Buffer.alloc(8);

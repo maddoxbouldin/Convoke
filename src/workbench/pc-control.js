@@ -108,7 +108,7 @@ function createPcControl({ input, overlay, duration = approvalDuration, currentD
       const display = displayFor(target.displayId, displays);
       const token = randomUUID();
       preparedApps.set(owner, { application: args.application, display, token, target, windows });
-      return { ...summary(display), application: { app: target.app, title: target.title }, targetToken: token };
+      return { ...summary(display), application: { app: target.app, title: target.title, ...(target.dialogTitle && { dialogTitle: target.dialogTitle }) }, targetToken: token };
     }
     if (name === 'computer_start') {
       if (current) throw new Error('An agent already has Computer Use. Wait for it to finish.');

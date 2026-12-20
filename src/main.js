@@ -187,9 +187,10 @@ function effectiveAppearance() {
 
 function phoneAppearance() {
   const { theme: mode, backgroundColor, foregroundColor } = effectiveAppearance();
+  const messageSuggestions = preferences.get().personalization.messageSuggestions;
   const defaults = palette.defaults[mode];
-  if (backgroundColor === defaults.backgroundColor && foregroundColor === defaults.foregroundColor) return { mode };
-  return { mode, background: backgroundColor, foreground: foregroundColor, blend: palette.blendScale(backgroundColor, foregroundColor) };
+  if (backgroundColor === defaults.backgroundColor && foregroundColor === defaults.foregroundColor) return { mode, messageSuggestions };
+  return { mode, messageSuggestions, background: backgroundColor, foreground: foregroundColor, blend: palette.blendScale(backgroundColor, foregroundColor) };
 }
 
 async function remoteControlSnapshot(snapshot, readCurrent) {

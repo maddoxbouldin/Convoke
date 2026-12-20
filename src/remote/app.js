@@ -474,6 +474,26 @@ async function request(path, options = {}) {
   }
 }
 
+// Never repeat the message POST after a lost acknowledgement. Poll the
+// desktop for its original result, even across temporary offline revisions.
+async function sendWithReceipt(path, body, checking) {
+  const link = token;
+  const deliveryId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+  const response = await request(path, { method: "POST", body: { ...body, deliveryId } }).catch(() => null);
+  if (response && response.status < 500 && response.status !== 408) return response;
+  if (response?.status === 503 && response.data?.error?.includes("model is unavailable")) return response;
+  if (token === link) checking();
+  let delay = 500;
+  while (link && token === link) {
+    const check = await fetchRemote("/chats/receipts/" + deliveryId, { method: "POST" }).catch(() => null);
+    if (check?.status === 200 && check.data?.status) return check.data;
+    if ([401, 403, 404].includes(check?.status)) return check;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    delay = Math.min(delay * 2, 7000);
+  }
+  return { status: 401 };
+}
+
 async function fetchRemote(path, { method = "GET", body, historyVersion, agentId, agentHistoryVersion, runId } = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), body instanceof Uint8Array || body?.upload ? 90_000 : 7000);
@@ -1011,6 +1031,8 @@ function renderAgentComposer(data) {
   ui.agentComposerStatus.dataset.tone = notice?.tone || "status";
   if (ui.agentMessage.value !== draft) ui.agentMessage.value = draft;
   ui.agentMessage.readOnly = pending;
+  window.convokeSuggestions.update(ui.agentMessage, data, appearance?.messageSuggestions && canSend &&
+    !pending && !hasDraft && !data?.activity && !data?.question && !workingAgentStatuses.has(data?.status), true);
   renderAttachments(agentAttachmentUI, { canPick: canSend && connection === "ready", locked: pending });
   ui.sendAgentMessage.disabled = !canSend || pending || !hasDraft;
 }
@@ -1048,16 +1070,18 @@ async function sendAgentMessage(event) {
   const target = agentAttachmentTarget();
   const files = attachmentFiles(target);
   if (connection !== "ready" || ui.sendAgentMessage.disabled || !id || !agentId) return;
-  const currentRevision = revision;
   const ticket = Symbol();
   workerSending.set(key, ticket);
   workerNotices.delete(key);
   renderAgents();
-  const response = await request(`${chatRoute(id)}/agents/${encodeURIComponent(agentId)}/messages`, {
-    method: "POST", body: { text: draft?.trim() || "", ...attachmentBody(files) }
-  }).catch(() => null);
-  if (workerSending.get(key) === ticket) workerSending.delete(key);
-  if (currentRevision !== revision) return;
+  const response = await sendWithReceipt(`${chatRoute(id)}/agents/${encodeURIComponent(agentId)}/messages`,
+    { text: draft?.trim() || "", ...attachmentBody(files) }, () => {
+      workerNotices.set(key, { text: "Checking delivery…" });
+      renderAgents();
+    });
+  if (workerSending.get(key) !== ticket) return;
+  workerSending.delete(key);
+  workerNotices.delete(key);
   if (response?.status === 202 && response.data?.accepted) {
     sendRevision += 1;
     if (workerDrafts.get(key) === draft) workerDrafts.delete(key);
@@ -1067,8 +1091,8 @@ async function sendAgentMessage(event) {
     disconnect("expired");
     return;
   } else {
-    const text = (files.length && attachmentSendError(response)) || (response?.status === 409 ? "This sub-agent cannot accept messages right now."
-      : "Could not confirm the send. Check the messages before trying again.");
+    const text = response?.data?.notDelivered ? "Message not delivered. Try again." : (files.length && attachmentSendError(response)) || (response?.status === 409 ? "This sub-agent cannot accept messages right now."
+      : "Could not send the message. Your draft is saved.");
     workerNotices.set(key, { tone: "error", text });
   }
   renderAgents();
@@ -1628,8 +1652,10 @@ function renderComposer() {
     (requestingStop || (chat.canStop === true && Boolean(chat.stopRunId)));
   if (ui.message.value !== draft) ui.message.value = draft;
   ui.message.readOnly = Boolean(newDraft?.sending);
+  window.convokeSuggestions.update(ui.message, chat, appearance?.messageSuggestions && !newDraft && !busy &&
+    !submitting && !hasMessage && !chat?.question && !chat?.queue?.length && voiceState === "idle", true);
   if (ui.composerStatus.textContent !== status) ui.composerStatus.textContent = status;
-  ui.composerStatus.dataset.tone = notice ? "error" : "status";
+  ui.composerStatus.dataset.tone = notice && !submitting ? "error" : "status";
   ui.composerStatus.hidden = !status;
   ui.followUpMode.hidden = !busy || Boolean(answering);
   ui.followUpSelect.options[1].disabled = !canSteer;
@@ -1911,7 +1937,6 @@ function startNewChat() {
 
 async function sendNewChat() {
   const draft = newChatDraft;
-  const currentRevision = revision;
   if (!draft || draft.sending) return;
   const attachments = attachmentDrafts.get(draft);
   const files = attachmentFiles(draft);
@@ -1929,17 +1954,13 @@ async function sendNewChat() {
   renderNavigation();
   renderComposer();
 
-  const response = await request("/chats", { method: "POST", body: { ...draft.attempt, ...attachmentBody(files) } }).catch(() => null);
+  const response = await sendWithReceipt("/chats", { ...draft.attempt, ...attachmentBody(files) }, () => {
+    draft.error = "Checking delivery…";
+    renderComposer();
+  });
   if (newChatDraft !== draft) return;
   draft.sending = false;
-  if (revision !== currentRevision) {
-    draft.error = "Could not confirm the send. Send again to retry.";
-    if (connection === "ready") {
-      renderNavigation();
-      renderComposer();
-    }
-    return;
-  }
+  draft.error = "";
   const created = response?.data?.chat;
   if (response?.status === 201 && typeof created?.id === "string" && created.id) {
     sendRevision += 1;
@@ -2006,7 +2027,6 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId, f
   const id = activeId;
   const target = `lead/${id}`;
   if (connection !== "ready" || !id || (!text && !files.length) || sending.has(id)) return;
-  const currentRevision = revision;
   const draft = drafts.get(id);
   const followUpMode = chat?.status === "running" ? ui.followUpSelect.value : undefined;
   const attempt = Symbol();
@@ -2015,10 +2035,13 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId, f
   renderComposer();
 
   try {
-    const response = await request(`${chatRoute(id)}/messages`, {
-      method: "POST", body: { text, followUpMode, questionRunId, questionId, ...attachmentBody(files) }
-    });
-    if (revision !== currentRevision) return;
+    const response = await sendWithReceipt(`${chatRoute(id)}/messages`,
+      { text, followUpMode, questionRunId, questionId, ...attachmentBody(files) }, () => {
+        notices.set(id, "Checking delivery…");
+        renderComposer();
+      });
+    if (sending.get(id) !== attempt) return;
+    notices.delete(id);
     if (response.status === 202 && response.data?.accepted) {
       sendRevision += 1;
       if (clearDraft && drafts.get(id) === draft) drafts.delete(id);
@@ -2028,13 +2051,7 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId, f
       if (questionRunId && chat?.id === id && chat.question?.runId === questionRunId && chat.question.questionId === questionId) {
         chat = { ...chat, question: result?.mode === "queue" ? { ...chat.question, answerPending: true } : undefined };
       }
-      if (chat?.id === id && chat.status !== "running") {
-        chat = { ...chat, status: "running", sidebarStatus: "running", activity: "Starting this turn…", canSteer: false, question: undefined };
-        const row = chats.find(item => item.id === id);
-        if (row) row.sidebarStatus = "running";
-        renderDrawer();
-        runningSince = Date.now();
-      }
+      // Acceptance can arrive after a final poll. The refresh below supplies the actual run status.
     } else if (response.status === 401 || response.status === 403) {
       disconnect("expired");
     } else if (response.status === 404) {
@@ -2047,7 +2064,7 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId, f
         renderDrawer();
       }
     } else if (response.status === 409) {
-      notices.set(id, questionRunId ? "This question no longer needs an answer." : "Convoke could not send your message. Try again.");
+      notices.set(id, response.data?.notDelivered ? "Message not delivered. Try again." : questionRunId ? "This question no longer needs an answer." : "Convoke could not send your message. Try again.");
     } else if (response.status === 429) {
       notices.set(id, "Too many requests. Wait a moment and try again.");
     } else if (response.status === 400 || response.status === 413) {
@@ -2055,12 +2072,7 @@ async function sendText(text, { clearDraft = false, questionRunId, questionId, f
     } else if (response.status === 503 && response.data?.error === "The chat’s model is unavailable. Check the provider on your desktop.") {
       notices.set(id, "The chat’s model is unavailable. Check its provider in Convoke on your computer.");
     } else {
-      throw new Error("Unable to send message");
-    }
-  } catch {
-    if (revision === currentRevision) {
-      notices.set(id, "Check whether your message arrived before sending it again.");
-      disconnect("offline");
+      notices.set(id, "Convoke could not send your message. Try again.");
     }
   } finally {
     if (sending.get(id) === attempt) sending.delete(id);
