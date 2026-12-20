@@ -1455,6 +1455,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const live = run && liveRuns.get(run.id);
     return {
       accessMode: (live?.accessPolicy ?? saved.accessSettings ?? readAccessSettings(conversation.settings)).accessMode,
+      ...(live?.remotePhone && live.collaboration && !live.finishing && { chatOnlyTurn: true }),
       ...(live && !live.finishing && canApplyAccess(live) && { runId: run.id }),
     };
   }

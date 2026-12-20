@@ -4,6 +4,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { createWindowsInput } = require('./pc-input-windows');
 const { createWindowsBackend, createWindowsSession } = require('./pc-windows');
 const { createMacInput } = require('./pc-input-mac');
+const { captureDisplay } = require('./display-capture');
 
 const maxEdge = 1600;
 const maxPngBytes = 3 * 1024 * 1024;
@@ -77,34 +78,10 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
   }
   async function capture({ signal, displayId } = {}) {
     signal?.throwIfAborted();
-    function checkPermission() {
-      if (platform === 'darwin' && ['denied', 'restricted'].includes(systemPreferences?.getMediaAccessStatus('screen'))) {
-        throw new Error('Enable Screen Recording for Convoke in macOS Privacy & Security.');
-      }
-    }
-    checkPermission();
     const display = current(displayId ?? screen.getPrimaryDisplay().id);
     const { width, height } = display.bounds;
     const thumbnailSize = { width: display.width, height: display.height };
-    // Electron cannot cancel enumeration while the OS screen-sharing prompt is open.
-    // Release the caller immediately on stop and discard any late image.
-    let abort;
-    let sources;
-    try {
-      const pending = desktopCapturer.getSources({ types: ['screen'], thumbnailSize, fetchWindowIcons: false });
-      sources = signal ? await Promise.race([pending, new Promise((_, reject) => {
-        abort = () => reject(signal.reason);
-        signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) abort();
-      })]) : await pending;
-    } finally {
-      if (abort) signal.removeEventListener('abort', abort);
-    }
-    signal?.throwIfAborted();
-    checkPermission();
-    verify(display);
-    let thumbnail = sources.find(source => source.display_id === display.id)?.thumbnail;
-    if (!thumbnail || thumbnail.isEmpty()) throw new Error('Could not capture the selected display. Check screen recording permission.');
+    let thumbnail = await captureDisplay({ screen, desktopCapturer, systemPreferences, platform, display, thumbnailSize, signal });
     for (let attempt = 0; attempt < 5; attempt++) {
       const image = thumbnail.toPNG({ scaleFactor: 1 });
       if (image.length < 24 || !image.subarray(0, 8).equals(pngHeader)) throw new Error('The screen capture did not return a PNG.');
@@ -184,9 +161,8 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
       return true;
     }
     function keyboardTarget() {
-      if (String(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id) !== display.id) {
-        throw new Error('Move the pointer to the selected display before sending keyboard input.');
-      }
+      // Both native implementations check the foreground window's monitor.
+      // Activating that window does not move the pointer between displays.
       return nativeInput.keyboardTarget(rect);
     }
     busy = true;

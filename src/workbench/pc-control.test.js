@@ -102,7 +102,9 @@ test('the current display is preferred and the visible status counts only verifi
   await assert.rejects(tools.execute('computer_minimize_window', { windowId: 'fixture' }), /List the windows/);
   for (const moved of [false, true]) {
     const id = frameId(await tools.execute('computer_screenshot', {}));
-    assert.equal(JSON.parse(await tools.execute('computer_action', { frameId: id, action: { type: 'move', x: 10, y: 20 } })).moved, moved);
+    const result = JSON.parse(await tools.execute('computer_action', { frameId: id, action: { type: 'move', x: 10, y: 20 } }));
+    assert.equal(result.moved, moved);
+    assert.deepEqual(result.verifiedPosition, { x: 10, y: 20 });
   }
   assert.ok(calls.some(([kind, details]) => kind === 'cursor' && details.cursor.x === 4));
   await tools.execute('computer_windows', {});
@@ -190,6 +192,15 @@ test('emergency stop cancels in-flight input, keeps other agents out until it se
   await assert.rejects(start(replacement.tools), /stopped for this turn/);
   await start(waiting.tools);
   service.dispose();
+});
+
+test('unavailable display fails in activity before requesting permission or opening the overlay', async () => {
+  const { connection, calls } = fixture();
+  const { tools, events } = connection();
+  await assert.rejects(tools.execute('computer_start', { display: '999', purpose: 'Check a window.' }), /unavailable/);
+  assert.deepEqual(calls, []);
+  assert.equal(events.at(-1).title, 'PC Control could not start');
+  assert.equal(events.at(-1).status, 'failed');
 });
 
 test('remote lanes do not expose computer tools and text-only connections cannot capture a screen', async () => {

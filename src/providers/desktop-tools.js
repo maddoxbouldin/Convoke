@@ -145,7 +145,14 @@ function withDesktopTools(mcp, { dispatch, approveAction, conversationId, signal
         throw new Error('Choose one application or display and give a short, single-line purpose.');
       }
       if (application) args.application = application;
-      const display = await dispatch('computer_prepare', args, context);
+      let display;
+      try {
+        display = await dispatch('computer_prepare', args, context);
+      } catch (error) {
+        if (!active.aborted) onEvent({ type: 'computer_activity', id: randomUUID(), title: inputFailures.computer_start,
+          status: 'failed', error: activityError(error) });
+        throw error;
+      }
       active.throwIfAborted();
       const target = display.application;
       if (application && (!target?.app || !display.targetToken)) throw new Error('The application could not be verified on its display.');

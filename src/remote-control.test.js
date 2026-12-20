@@ -303,6 +303,16 @@ test('phone approvals require separate desktop opt-in and stay scoped to the ena
   assert.equal((await decision('first','approvals',{ id:'approval-first', decision:'deny' })).status, 403);
 });
 
+test('a newly enabled phone grant distinguishes a still chat-only turn from the next desktop turn', async t => {
+  let access = { accessMode: 'full', chatOnlyTurn: true };
+  const { remote } = createFixture(t, { workspace: { remoteTurnAccess: () => access } });
+  const { origin, key } = credentials(await remote.setWorkspaceEnabled({ enabled: true, useDesktopPermissions: true }));
+  const read = async () => (await (await api(origin, API + '/first', key)).json()).chat.permissions;
+  assert.deepEqual(await read(), { granted: true, accessMode: 'full', chatOnlyTurn: true, approvals: [] });
+  access = { accessMode: 'full', runId: 'next' };
+  assert.deepEqual(await read(), { granted: true, accessMode: 'full', runId: 'next', approvals: [] });
+});
+
 test('phone project tools use only the desktop grant active when the message arrived', async t => {
   const requests = new Map();
   function record({ text, ...access }) {
@@ -724,6 +734,16 @@ test('phone status reads send only bounded public lead text and reuse unchanged 
 
   await remote.revoke('first');
   assert.equal((await api(origin, API + '/first', key, { headers: { 'X-Convoke-History': complete.historyVersion } })).status, 404);
+});
+
+test('phone PC activity distinguishes captures and errors without revealing display data', () => {
+  const { phoneTurn } = require('./phone-activity');
+  const titles = ['Could not capture the desktop', 'Viewed a desktop screenshot', 'Could not activate the window', 'private-title'];
+  const events = titles.map((title, i) => ({ type: 'computer_activity', id: 'activity-' + i, title, status: 'failed',
+    screenshotId: 'private-shot', error: 'private-error', displayName: 'private-display' }));
+  const result = phoneTurn({ id: 'run', status: 'completed', events });
+  assert.deepEqual(result.events.map(event => event.title), [...titles.slice(0, 3), 'Used the computer']);
+  assert.doesNotMatch(JSON.stringify(result), /private-/);
 });
 
 test('phone activity follows the live turn without publishing tool payloads or hidden reasoning', async t => {
@@ -1531,4 +1551,31 @@ test('Tailscale fails closed if the HTTPS readiness probe fails',async t=>{
   const state=await remote.setWorkspaceEnabled({enabled:true,mode:'tailscale'});
   assert.equal(state.status,'error');
   assert.equal(state.url,'');
+});
+
+test('Serve setup interrupts the probe, exposes only the official setup link and clears on retry', async t => {
+  const {serveError} = require('./tailscale');
+  const url = 'https://login.tailscale.com/f/serve?node=test123';
+  const notice = 'Serve is not enabled on your tailnet.\nTo enable, visit:\n';
+  assert.equal(serveError(notice + url.replace('.com/', '.com.invalid/') + '\n'), undefined);
+  assert.equal(serveError(notice + url + '&other=1\n'), undefined);
+  let attempts = 0;
+  const {remote} = createFixture(t, {remote: {
+    startPrivate: async (_, signal, onExit) => {
+      if (++attempts === 1) setImmediate(() => onExit(serveError(notice + url + '\r\n')));
+      return {origin: new URL('https://pc.tail.ts.net:8443'), close() {}};
+    },
+    verifyTunnel: async (_, readiness, signal) => {
+      if (attempts === 1) await new Promise((resolve, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {once:true}));
+    }
+  }});
+  const start = () => remote.setWorkspaceEnabled({enabled:true,mode:'tailscale'});
+  const failed = await start();
+  assert.equal(failed.setupUrl, url);
+  assert.match(failed.error, /Serve is disabled/);
+  assert.equal(failed.url, '');
+  const ready = await start();
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.setupUrl, undefined);
 });

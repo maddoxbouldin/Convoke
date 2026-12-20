@@ -52,6 +52,7 @@ const STATIC = new Map([
   [REMOTE_PATH + 'app.js', ['app.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'dictation.js', ['dictation.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'dictation-worklet.js', ['../renderer/dictation-worklet.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'message-suggestions.css', ['../renderer/message-suggestions.css', 'text/css; charset=utf-8']],
   [REMOTE_PATH + 'message-suggestions.js', ['../renderer/message-suggestions.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'markdown.js', ['../renderer/markdown.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'response-activity.js', ['../renderer/response-activity.js', 'text/javascript; charset=utf-8']],
@@ -450,7 +451,7 @@ function stopServer(server) {
   });
 }
 
-const { servePrivate } = require('./tailscale');
+const { servePrivate, TailscaleError } = require('./tailscale');
 
 function createPhoneSession({
   startPrivate = servePrivate, privateStore,
@@ -473,6 +474,7 @@ function createPhoneSession({
   let mode = 'lan';
   let address = '';
   let status = 'off';
+  let setupUrl;
   let error = '';
   let revision = 0;
   let closing = false;
@@ -505,7 +507,7 @@ function createPhoneSession({
     }
     return { scope, id, enabled: permitted, phoneApprovals: permitted && hasActions(id), enabledCount,
       ...(scope === 'workspace' && { workspaceDesktopDefault, resumePrivate }),
-      mode, status, stage: stage(), url, error, address, addresses, lanHelp, revision,
+      mode, status, stage: stage(), url, error, ...(status === 'error' && setupUrl ? {setupUrl} : {}), address, addresses, lanHelp, revision,
       ...(session?.pairedAt && { pairedAt: session.pairedAt }),
       ...(session?.linkRenewed && { linkRenewed: true }) };
   }
@@ -543,10 +545,11 @@ function createPhoneSession({
     return cleanup;
   }
 
-  function fail(current, message) {
+  function fail(current, message, setup) {
     if (session !== current) return;
     detach();
     status = 'error';
+    setupUrl = setup;
     error = message;
     notify();
   }
@@ -1021,13 +1024,14 @@ function createPhoneSession({
   }
 
   function phonePermissions(id, snapshot) {
-    const { accessMode = 'ask', runId } = workspace.remoteTurnAccess?.(id) ?? {};
+    const { accessMode = 'ask', runId, chatOnlyTurn } = workspace.remoteTurnAccess?.(id) ?? {};
     const granted = hasActions(id);
     const approvals = granted ? (snapshot.pendingApprovals ?? []).filter(item => item.conversationId === id).map(item => ({
       id: field(item.id, 96), title: field(item.title, 180), agent: field(item.agentLabel, 100),
       details: field(item.command || item.details, 10_000), justification: field(item.justification, 500),
     })) : [];
-    return { accessMode, granted, ...(granted && runId && { runId }), approvals };
+    return { accessMode, granted, ...(granted && runId && { runId }),
+      ...(granted && chatOnlyTurn && { chatOnlyTurn: true }), approvals };
   }
 
   async function changePhonePermission(req, res, current, id, resource) {
@@ -1425,8 +1429,10 @@ function createPhoneSession({
           current.stage = 'starting-relay';
           notify();
           const relay = current.relay = {controller: new AbortController()};
-          const tunnel = await startPrivate(local, signal, () => {
-            if (session === current && status === 'ready') fail(current, 'Tailscale stopped. Reconnect Tailscale and try again.');
+          const tunnel = await startPrivate(local, signal, cause => {
+            if (session !== current) return;
+            if (cause instanceof TailscaleError) fail(current, cause.message, cause.setupUrl);
+            else fail(current, 'Tailscale stopped. Reconnect Tailscale and try again.');
           });
           if (signal.aborted) return tunnel.close();
           relay.tunnel = tunnel;
@@ -1453,7 +1459,9 @@ function createPhoneSession({
       } catch (cause) {
         if (signal.aborted) return;
         const message = nextMode === 'tailscale'
-          ? 'Check Tailscale sign-in, MagicDNS, HTTPS and Serve permissions. Port 8443 must be free. Then try again.'
+          ? cause instanceof TailscaleError ? cause.message
+            : current.stage === 'checking-route' ? 'The private HTTPS link did not respond. Check MagicDNS and HTTPS certificates, then retry.'
+              : 'Could not read Tailscale status. Check that the Tailscale service is running.'
           : nextMode === 'lan'
           ? 'Convoke could not listen on the selected local network. Check the connection and try again.'
           : cause instanceof QuickTunnelError ? `${cause.message} Try again later or use LAN.`

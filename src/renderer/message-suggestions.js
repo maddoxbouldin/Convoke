@@ -78,7 +78,19 @@
   function update(input, lane, enabled, remote = false) {
     let state = fields.get(input);
     if (!state) {
-      state = { placeholder: input.placeholder };
+      const hint = input.ownerDocument.createElement('span');
+      hint.className = 'message-suggestion';
+      hint.setAttribute('aria-hidden', 'true');
+      hint.hidden = true;
+      const copy = input.ownerDocument.createElement('span');
+      const key = input.ownerDocument.createElement('kbd');
+      key.textContent = remote ? 'Space' : 'Tab';
+      hint.append(copy, key);
+      input.after(hint);
+      state = { placeholder: input.placeholder, hint, copy };
+      input.addEventListener('input', () => {
+        if (input.value) hint.hidden = true;
+      });
       fields.set(input, state);
       function accept(event) {
         if (!state.text || event.defaultPrevented || event.isComposing || input.value || input.disabled || input.readOnly) return;
@@ -104,7 +116,7 @@
         input.setSelectionRange(input.value.length, input.value.length);
       }, true);
     }
-    if (input.placeholder !== state.hint) state.placeholder = input.placeholder;
+    if (input.placeholder !== state.label) state.placeholder = input.placeholder;
     const last = lane?.messages?.at(-1);
     const eligible = enabled && !input.value && !lane?.question && !lane?.queue?.length && !lane?.queuedMessages?.length && last?.role === 'assistant';
     if (eligible && (state.last !== last || state.reply !== last.text)) {
@@ -113,9 +125,10 @@
       state.prediction = predict(lane.messages);
     }
     state.text = eligible ? state.prediction : '';
-    state.hint = state.text ? (remote ? 'Space' : 'Tab') + ' · ' + state.text : '';
-    const label = state.hint || state.placeholder;
-    if (input.placeholder !== label) input.placeholder = label;
+    state.label = state.text || state.placeholder;
+    if (input.placeholder !== state.label) input.placeholder = state.label;
+    if (state.copy.textContent !== state.text) state.copy.textContent = state.text;
+    state.hint.hidden = !state.text;
   }
   if (typeof module === 'object') module.exports = { predict, update };
   else window.convokeSuggestions = { update };

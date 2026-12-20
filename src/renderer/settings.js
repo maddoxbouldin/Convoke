@@ -249,6 +249,12 @@
     const addressRow = row('Local network address', '', address);
     const progress = status();
     const errorLine = status();
+    const setup = button('Enable Tailscale Serve', async () => {
+      const url = snapshot?.setupUrl;
+      if (!/^https:\/\/login\.tailscale\.com\/f\/serve\?node=[a-zA-Z0-9_-]+$/.test(url)) return;
+      try { await request('openExternal', {url}); }
+      catch { message(errorLine, 'Open ' + url + ' to enable Serve, then try again.', true); }
+    });
     const retry = button('Try again', () => {
       if (readError || !snapshot) void refresh();
       else if (actionFailure) void update(actionFailure.operation.enabled, actionFailure.operation);
@@ -274,7 +280,7 @@
     linkRow.classList.add('settings-remote-link');
     details.append(element('h4', '', 'Pair your phone'), pairNote, linkRow, copied, paired, actions(replace));
     pairing.append(qr, details);
-    panel.append(toggleRow, desktopRow, connectionRow, rememberRow, addressRow, progress, errorLine, retry, pairing);
+    panel.append(toggleRow, desktopRow, connectionRow, rememberRow, addressRow, progress, errorLine, setup, retry, pairing);
 
     const startupStages = {
       listening: 'Opening the phone connection…',
@@ -348,6 +354,7 @@
       message(progress, detail);
       message(errorLine, failure ? errorText(failure) : '', true);
       retry.hidden = Boolean(pending || !failure);
+      setup.hidden = retry.hidden || mode.value !== 'tailscale' || !snapshot?.setupUrl;
     }
 
     async function refresh() {

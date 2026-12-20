@@ -84,6 +84,63 @@ test('downsizing a large PNG returns the dimensions of the bytes actually sent',
   assert.equal(shot.display.height, 675);
 });
 
+test('Windows captures a single display even when Electron leaves display_id blank', async () => {
+  const { input, screen, desktopCapturer } = fixture();
+  screen.getAllDisplays = () => [screen.getPrimaryDisplay()];
+  const frame = thumbnail(1280, 800);
+  for (const display_id of ['', undefined, '10', 10]) {
+    desktopCapturer.getSources = async () => [{ id: 'screen:0:0', display_id, thumbnail: frame }];
+    const shot = await input.capture();
+    assert.equal(shot.display.id, '10');
+    assert.equal(shot.image, frame.toPNG());
+  }
+  desktopCapturer.getSources = async () => [{ display_id: '77', thumbnail: frame }];
+  await assert.rejects(input.capture(), /identify the selected display/);
+});
+
+test('anonymous screens never use source order or similar dimensions to guess a monitor', async () => {
+  const { input, desktopCapturer } = fixture();
+  const other = { id: 'screen:1:0', thumbnail: thumbnail(1280, 800) };
+  const target = { id: 'screen:0:0', display_id: '', thumbnail: thumbnail(800, 450) };
+  desktopCapturer.getSources = async () => [target, { ...other, display_id: '10' }];
+  const shot = await input.capture({ displayId: '20' });
+  assert.equal(shot.image, target.thumbnail.toPNG());
+  for (const sources of [[target], [other, target], [{ ...other, display_id: '55' }, target],
+    [{ ...target, display_id: '20' }, { ...other, display_id: '20' }]]) {
+    desktopCapturer.getSources = async () => sources;
+    await assert.rejects(input.capture({ displayId: '20' }), /identify the selected display/);
+  }
+});
+
+test('capture retries an empty thumbnail once and explicitly distinguishes failure from denial', async () => {
+  const { input, desktopCapturer } = fixture();
+  let calls = 0;
+  desktopCapturer.getSources = async () => [{ display_id: '20', thumbnail: ++calls === 1
+    ? { isEmpty: () => true } : thumbnail(1600, 900) }];
+  assert.equal((await input.capture({ displayId: '20' })).display.width, 1600);
+  assert.equal(calls, 2);
+  desktopCapturer.getSources = async () => { calls++; return []; };
+  await assert.rejects(input.capture(), /returned no image/);
+  assert.equal(calls, 4);
+  desktopCapturer.getSources = async () => { calls++; throw new Error('Capture denied by OS'); };
+  await assert.rejects(input.capture(), /denied by OS/);
+  assert.equal(calls, 5);
+});
+
+test('capture is bounded and a hot-plug invalidates even a valid anonymous frame', async () => {
+  const { screen, desktopCapturer, input, second } = fixture();
+  const primary = screen.getPrimaryDisplay();
+  screen.getAllDisplays = () => [primary];
+  const { captureDisplay } = require('./display-capture');
+  desktopCapturer.getSources = () => new Promise(() => {});
+  await assert.rejects(captureDisplay({ screen, desktopCapturer, display: primary, timeoutMs: 20 }), /timed out/);
+  desktopCapturer.getSources = async () => {
+    screen.getAllDisplays = () => [primary, second];
+    return [{ display_id: '', thumbnail: thumbnail(1280, 800) }];
+  };
+  await assert.rejects(input.capture(), /layout changed/);
+});
+
 test('reject unavailable, changed, unauthorized, and canceled captures', async () => {
   const { input, desktopCapturer, second, events } = fixture();
   await assert.rejects(input.capture({ displayId: '5' }), /no longer available/);
@@ -157,14 +214,18 @@ test('a paused or unresponsive Windows pointer never reports a completed move', 
   assert.deepEqual(frames, []);
 });
 
-test('a protected pointer target and a keyboard on another monitor both fail before input', async () => {
+test('protected mouse targets stay blocked and keyboard input follows the verified foreground monitor', async () => {
   const { input, screen, nativeInput, events } = fixture();
   const display = input.listDisplays()[1];
   nativeInput.checkPoint = () => { throw new Error('focus outside Convoke'); };
   await assert.rejects(input.act({ display, action: { type: 'click', x: 0, y: 0 } }), /outside Convoke/);
   screen.getDisplayNearestPoint = () => ({ id: 10 });
-  await assert.rejects(input.act({ display, action: { type: 'key', keys: ['Enter'] } }), /pointer/);
+  nativeInput.keyboardTarget = () => { throw new Error('Focus the target window on the selected display.'); };
+  await assert.rejects(input.act({ display, action: { type: 'key', keys: ['Enter'] } }), /selected display/);
   assert.deepEqual(events, []);
+  nativeInput.keyboardTarget = () => 'approved-window';
+  await input.act({ display, action: { type: 'key', keys: ['Enter'] } });
+  assert.deepEqual(events, [['chord', ['Enter']]]);
 });
 
 test('stopping during a click glide leaves the buttons untouched', async () => {

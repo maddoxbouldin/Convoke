@@ -4312,6 +4312,7 @@ test('a phone grant added mid-turn queues tool-enabled instructions for a fresh 
     const access = { id, active: () => true };
     const first = workspace.sendRemoteText({ ...access, text: 'Start text-only' });
     await started.promise;
+    assert.equal(workspace.remoteTurnAccess(id).chatOnlyTurn, true);
     assert.equal(calls[0].toolsDisabled, true);
 
     const trusted = { ...access, desktopSignal: grant.signal, allowDesktopActions: () => !grant.signal.aborted };

@@ -197,6 +197,10 @@ function server() {
         send({ id: 102, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', ...routed } });
         return;
       }
+      if (mode === 'screen-resume') {
+        return send({ id: 101, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'convoke_tools',
+          arguments: { name: 'computer_screenshot', arguments: {} } } });
+      }
       if (mode === 'resume') {
         send({ id: 100, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'convoke_tools', arguments: { name: 'run_command', arguments: {} } } });
         send({ id: 101, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'convoke_tools', arguments: { name: 'new_tool', arguments: { value: 7 } } } });
@@ -457,6 +461,23 @@ test('Codex explains and routes approved host writes while its own sandbox stays
     assert.equal(requests.find(r => r.id === 102).result.success, true);
     assert.equal(await fs.readFile(path.join(f.cwd, 'proof.txt'), 'utf8'), 'Convoke host wrote this');
   }
+});
+
+test('a resumed Codex conversation receives the current PC screenshot and frame ID through the tool directory', async t => {
+  const image = Buffer.from('fixture frame');
+  const f = await setup(t, 'screen-resume', { id }, {
+    mcp: { tools: [{ name: 'computer_start' }, { name: 'computer_screenshot' }], execute: async name => {
+      assert.equal(name, 'computer_screenshot');
+      return { image, text: 'frameId: 0123456789abcdef' };
+    } },
+  });
+  await f.invoke();
+  const requests = await f.requests();
+  assert.match(requests.find(row => row.method === 'thread/resume').params.developerInstructions, /current PC Control entries/);
+  assert.deepEqual(requests.find(row => row.id === 101).result.contentItems, [
+    { type: 'inputText', text: 'frameId: 0123456789abcdef' },
+    { type: 'inputImage', imageUrl: 'data:image/png;base64,' + image.toString('base64') },
+  ]);
 });
 
 test('Codex resumes the linked thread, refreshes tool access, and counts usage for this turn', async t => {

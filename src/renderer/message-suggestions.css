@@ -1,0 +1,31 @@
+.suggestion-field { position: relative; min-width: 0; }
+.agent-composer .suggestion-field { flex: 1; }
+.agent-composer .suggestion-field textarea { display: block; width: 100%; }
+.suggestion-field textarea:has(+ .message-suggestion:not([hidden]))::placeholder { color: transparent; }
+.message-suggestion { display: none; }
+textarea:placeholder-shown + .message-suggestion:not([hidden]) {
+  position: absolute;
+  inset: 5px 6px auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  line-height: 22px;
+  pointer-events: none;
+  user-select: none;
+}
+.message-suggestion > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.message-suggestion kbd {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  font-family: inherit;
+}
+#message + .message-suggestion, #agent-message + .message-suggestion { font-size: 16px; }
+#agent-message + .message-suggestion { inset: 9px 9px auto; }
+:root[data-short-phone-viewport] #message + .message-suggestion { top: 3px; }

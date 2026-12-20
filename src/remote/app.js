@@ -193,12 +193,13 @@ function updateSecurity() {
 function renderPhonePermissions() {
   const access = chat?.permissions;
   const desktopActions = access?.granted === true;
-  const mode = desktopActions && Object.hasOwn(accessModes, access?.accessMode) ? accessModes[access.accessMode] : null;
+  const nextTurnOnly = desktopActions && access.chatOnlyTurn === true;
+  const mode = desktopActions && !nextTurnOnly && Object.hasOwn(accessModes, access?.accessMode) ? accessModes[access.accessMode] : null;
   const approvalPending = Boolean(access?.approvals?.length);
   const title = chat ? "Computer access" : "Phone access";
   const icon = approvalPending ? "shield-alert" : mode?.icon || (chat ? "shield" : "phone");
   const alert = approvalPending || (desktopActions && access.accessMode === "full");
-  const toolsLabel = desktopActions ? "Workspace and tools" : "Chat only";
+  const toolsLabel = nextTurnOnly ? "Chat only for this turn" : desktopActions ? "Workspace and tools" : "Chat only";
   const label = approvalPending ? `${title}, approval needed` : [title, chat && toolsLabel, mode?.label].filter(Boolean).join(" · ");
   for (const control of [ui.openSecurity, ui.securityMark]) {
     control.classList.toggle("security-alert", alert);
@@ -220,8 +221,9 @@ function renderPhonePermissions() {
   tools.textContent = toolsLabel;
   const note = document.createElement("p");
   note.className = "phone-permissions-note";
-  note.textContent = desktopActions
-    ? "Phone turns can use this chat’s project files and tools under its current permissions."
+  note.textContent = nextTurnOnly
+    ? "Desktop access was enabled after this turn started. Your next turn can use project files and tools."
+    : desktopActions ? "Phone turns can use this chat’s project files and tools under its current permissions."
     : workspaceScope
       ? "For project tools, enable ‘Allow desktop actions from the workspace phone link’ in this chat’s Remote Control panel on your computer."
       : "For project tools, enable ‘Allow desktop actions from this chat link’ in this chat’s Remote Control panel on your computer.";

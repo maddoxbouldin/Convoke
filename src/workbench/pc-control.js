@@ -201,7 +201,10 @@ function createPcControl({ input, overlay, duration = approvalDuration, currentD
           publish(lease, true);
         }
         const { cursor, ...outcome } = result;
-        return cursor && result.performed === 'move' ? { ...outcome, verifiedPosition: cursor } : outcome;
+        // act() verifies the final physical pixel. The overlay uses global DIPs,
+        // but the model must get its original frame-relative coordinates back.
+        return cursor && result.performed === 'move'
+          ? { ...outcome, verifiedPosition: { x: args.action.x, y: args.action.y } } : outcome;
       });
     }
     throw new Error('Unknown Computer Use operation.');

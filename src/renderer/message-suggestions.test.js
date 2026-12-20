@@ -24,7 +24,8 @@ test('learns a repeated personal follow-up for similar responses only', () => {
 });
 
 function field() {
-  return Object.assign(new EventTarget(), { placeholder: 'Message…', value: '',
+  const ownerDocument = { createElement: tag => ({ tag, setAttribute() {}, append(...children) { this.children = children; } }) };
+  return Object.assign(new EventTarget(), { ownerDocument, after(hint) { this.hint = hint; }, placeholder: 'Message…', value: '',
     setSelectionRange(start, end) { assert.equal(start, this.value.length); assert.equal(start, end); } });
 }
 function fire(input, type, props) {
@@ -36,12 +37,15 @@ test('Tab fills a draft once and leaves normal editing and focus navigation inta
   let edits = 0;
   input.addEventListener('input', () => edits++);
   update(input, lane, true);
-  assert.equal(input.placeholder, 'Tab · test it');
+  assert.equal(input.placeholder, 'test it');
+  assert.deepEqual(input.hint.children.map(el => [el.tag, el.textContent]), [['span', 'test it'], ['kbd', 'Tab']]);
+  assert.equal(input.hint.hidden, false);
   assert.ok(fire(input, 'keydown', { key: 'Tab', shiftKey: true }));
   assert.ok(fire(input, 'keydown', { key: 'Tab', isComposing: true }));
   assert.equal(fire(input, 'keydown', { key: 'Tab' }), false);
   assert.equal(input.value, 'test it');
   assert.equal(edits, 1);
+  assert.equal(input.hint.hidden, true);
   input.value = '/rea';
   update(input, lane, true);
   assert.ok(fire(input, 'keydown', { key: 'Tab' }));
@@ -52,7 +56,8 @@ test('Remote accepts one Space from hardware or software keyboards', () => {
   for (const type of ['keydown', 'beforeinput', 'input']) {
     const input = field();
     update(input, lane, true, true);
-    assert.equal(input.placeholder, 'Space · test it');
+    assert.equal(input.placeholder, 'test it');
+    assert.equal(input.hint.children[1].textContent, 'Space');
     if (type === 'input') input.value = ' ';
     fire(input, type, { key: ' ', data: ' ', inputType: 'insertText' });
     assert.equal(input.value, 'test it');
@@ -66,6 +71,7 @@ test('disabling, queuing or switching away clears an old suggestion', () => {
     update(input, lane, true);
     update(input, next, next !== lane);
     assert.equal(input.placeholder, 'Message…');
+    assert.equal(input.hint.hidden, true);
     assert.ok(fire(input, 'keydown', { key: 'Tab' }));
     assert.equal(input.value, '');
   }

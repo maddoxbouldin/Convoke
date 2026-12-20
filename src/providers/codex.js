@@ -438,6 +438,8 @@ async function run(command, options) {
       if (nativeSession && !nativeSession.adopted && !toolsDisabled) common.developerInstructions +=
         ' During Convoke turns, convoke_tools can list and call the tools currently available in Convoke.' +
         (mcpTools.some(tool => tool.name === questionToolName) ? ` If ${questionToolName} is missing from the thread’s direct tools, call it through convoke_tools to show clickable choices.` : '') +
+        (mcpTools.some(tool => tool.name === 'computer_start')
+          ? ' If a PC Control tool or its current arguments are missing from this thread, list the tools with convoke_tools({}) and use its current PC Control entries. Respect denials and stop requests.' : '') +
         (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
       if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
       const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge, environments)

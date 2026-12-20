@@ -6,6 +6,12 @@ const states = new Set(['started', 'running', 'queued', 'planning', 'completed',
 const activityTypes = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened',
   'mcp_tool_activity', 'computer_activity', 'convoke_chat_message', 'action_approval']);
 const chatDeliveryStates = new Set(['sent', 'steering', 'steered', 'not_delivered']);
+// Only fixed UI labels may cross the phone boundary. Never forward a window
+// title, raw provider error, screenshot reference or typed text here.
+const computerLabels = new Set(['Capturing the desktop', 'Viewed a desktop screenshot', 'Could not capture the desktop',
+  'Starting PC Control', 'PC Control could not start', 'Started Computer Use', 'Stopped Computer Use',
+  'Computer input did not complete', 'Could not activate the window', 'Could not minimize the window',
+  'Focused a window', 'Restored and focused a window', 'Restored a window, focus unconfirmed', 'Minimized a window']);
 const timingTypes = new Set(['provider_call_started', 'provider_call_finished', 'usage', 'agent_status']);
 const publicTextTypes = new Set(['text_delta', 'assistant_commentary_delta', 'assistant_commentary']);
 const fileActions = new Set(['created', 'edited', 'deleted', 'renamed', 'read']);
@@ -137,7 +143,8 @@ function safeEvents(run, agentId, live) {
       const path = basename(entry.path);
       if (path) events.push({ ...event, path, kind: entry.kind === 'directory' ? 'directory' : 'file' });
     } else if (type === 'mcp_tool_activity') events.push({ ...event, activityId, listing: entry.listing === true });
-    else if (type === 'computer_activity') events.push({ ...event, activityId, title: 'Used the computer' });
+    else if (type === 'computer_activity') events.push({ ...event, activityId,
+      title: computerLabels.has(entry.title) ? entry.title : 'Used the computer' });
     else events.push({ ...event, activityId });
   }
   let remaining = textLimit;

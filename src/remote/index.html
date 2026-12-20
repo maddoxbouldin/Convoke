@@ -8,6 +8,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Convoke · Phone Access</title>
   <link rel="stylesheet" href="/remote/styles.css">
+  <link rel="stylesheet" href="/remote/message-suggestions.css">
   <link rel="stylesheet" href="/remote/response-activity.css">
   <link rel="stylesheet" href="/remote/checklist.css">
   <script src="/remote/markdown.js" defer></script>
@@ -121,7 +122,9 @@
           <p class="attachment-status" id="attachment-status" role="status" hidden></p>
           <ul class="attachment-previews" id="attachment-previews" aria-label="Attached files" hidden></ul>
           <label class="screen-reader-only" for="message">Message</label>
-          <textarea id="message" rows="2" placeholder="Message the lead agent…" enterkeyhint="enter" maxlength="20000"></textarea>
+          <div class="suggestion-field">
+            <textarea id="message" rows="2" placeholder="Message the lead agent…" enterkeyhint="enter" maxlength="20000"></textarea>
+          </div>
           <div class="composer-toolbar">
             <div class="composer-tools" id="composer-tools">
               <input id="attachment-input" type="file" multiple hidden>
@@ -268,7 +271,9 @@
           <svg aria-hidden="true"><use href="#i-paperclip"></use></svg>
         </button>
         <label class="screen-reader-only" for="agent-message">Message sub-agent</label>
-        <textarea id="agent-message" rows="2" maxlength="20000" placeholder="Message this sub-agent…"></textarea>
+        <div class="suggestion-field">
+          <textarea id="agent-message" rows="2" maxlength="20000" placeholder="Message this sub-agent…"></textarea>
+        </div>
         <button class="send-button" id="send-agent-message" type="submit" aria-label="Send sub-agent message" disabled>
           <svg aria-hidden="true"><use href="#i-send"></use></svg>
         </button>

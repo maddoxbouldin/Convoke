@@ -774,7 +774,9 @@ window.convokeAgentTabs = (() => {
     tools.append(addAttachment);
     actions.append(description, speed, mic, send);
     toolbar.append(tools, actions);
-    form.append(editBanner, input, toolbar);
+    const field = make('div', 'suggestion-field');
+    field.append(input);
+    form.append(editBanner, field, toolbar);
     composerArea.append(error, questionHost, form);
     transcript.append(composerArea);
 

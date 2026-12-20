@@ -48,6 +48,8 @@ function fixture() {
       assert.equal(out.readUInt32LE(), 44);
       const w = windows.get(h);
       if (w.placementUnavailable) return 0;
+      out.writeUInt32LE(w.placementFlags || 0, 4);
+      out.writeUInt32LE(w.showCmd || 0, 8);
       writeRect(out, w.normal || w.frame, 28);
       return 1;
     },
@@ -266,6 +268,20 @@ test('minimized windows use their actual restore monitor and normal workspace bo
     { title: 'Document 1', minimized: true, focused: false },
     { title: 'Document 4', minimized: false, focused: true },
   ]);
+});
+
+test('minimized maximized windows use the pre-minimize monitor, then recheck the restored frame', async () => {
+  const f = fixture();
+  const placement = { minimized: true, normal: [-1000, 20, 600, 900], placementFlags: 2, showCmd: 2 };
+  f.add(1, placement);
+  f.add(2, { ...placement, monitor: 2 });
+  f.add(3, { ...placement, showCmd: 1 });
+  f.add(4, { ...placement, afterRestore: { frame: [20, 0, 300, 600] } });
+  const items = f.session.list({ display }).windows;
+  assert.deepEqual(items.map(w => w.title), ['Document 1', 'Document 4']);
+  assert.equal((await f.session.activate({ display, id: items[0].id })).focused, true);
+  await assert.rejects(f.session.activate({ display, id: items[1].id }), /no longer eligible/);
+  assert.deepEqual(f.focuses, [1]);
 });
 
 test('activation restores and verifies the selected window, or only focuses an already visible target', async () => {

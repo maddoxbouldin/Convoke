@@ -9,6 +9,7 @@
   <script src="./window-chrome.js"></script>
   <link rel="stylesheet" href="./startup.css">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./message-suggestions.css">
   <link rel="stylesheet" href="./workspace.css">
   <link rel="stylesheet" href="./workbench-pane.css">
   <link rel="stylesheet" href="./turn-changes.css">
@@ -183,6 +184,10 @@
         <div id="workbench-panel-chats">
           <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
           <div class="sidebar-scroll">
+            <section id="pinned-project-section" aria-labelledby="pinned-project-title" hidden>
+              <div class="sidebar-section-heading"><h2 id="pinned-project-title">Pinned projects</h2></div>
+              <div class="sidebar-list" id="pinned-project-list"></div>
+            </section>
             <section id="pinned-section" aria-labelledby="pinned-title" hidden>
               <div class="sidebar-section-heading"><h2 id="pinned-title">Pinned chats</h2></div>
               <div class="sidebar-list" id="pinned-list"></div>
@@ -247,7 +252,9 @@
                             </div>
                           </div>
                           <label class="sr-only" for="prompt">Message</label>
-                          <textarea id="prompt" rows="2" placeholder="Message the lead agent…" spellcheck="true"></textarea>
+                          <div class="suggestion-field">
+                            <textarea id="prompt" rows="2" placeholder="Message the lead agent…" spellcheck="true"></textarea>
+                          </div>
                           <div class="composer-toolbar">
                             <div class="composer-tools">
                               <button type="button" class="tool-button add-attachment" id="add-attachment" aria-label="Add files" title="Add files"><svg aria-hidden="true"><use href="#i-plus"></use></svg></button>

@@ -4,6 +4,7 @@ const { spawn, execFile } = require('node:child_process');
 const execFileAsync = require('node:util').promisify(execFile);
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { captureDisplay } = require('./display-capture');
 
 async function openDesktopApp(app, cwd, signal) {
   if (app === 'folder') {
@@ -53,18 +54,14 @@ async function openDesktopApp(app, cwd, signal) {
 }
 
 async function primaryDisplayImage(limit, signal) {
-  const { desktopCapturer, screen } = require('electron');
+  const { desktopCapturer, screen, systemPreferences } = require('electron');
   const display = screen.getPrimaryDisplay();
   const width = Math.max(1, Math.round(display.size.width * display.scaleFactor));
   const height = Math.max(1, Math.round(display.size.height * display.scaleFactor));
   const scale = Math.min(1, limit / Math.max(width, height));
-  const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: {
+  return captureDisplay({ screen, desktopCapturer, systemPreferences, display, signal, thumbnailSize: {
     width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)),
   } });
-  signal.throwIfAborted();
-  const source = sources.find(item => item.display_id === String(display.id));
-  if (!source || source.thumbnail.isEmpty()) throw new Error('The primary display could not be captured. Check system screen recording permissions.');
-  return source.thumbnail;
 }
 
 async function viewDesktop(signal) {

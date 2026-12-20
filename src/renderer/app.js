@@ -6,6 +6,7 @@ const providerNames = { claude: 'Claude', codex: 'Codex' };
 const turnStatuses = { planning: 'Planning', queued: 'Queued', pending: 'Queued', running: 'Running', waiting_for_input: 'Needs your input', completed: 'Complete', failed: 'Failed', cancelled: 'Cancelled', skipped: 'Skipped', ready: 'Ready' };
 const defaultSettings = () => ({ lead: null, workers: [], autoDelegate: true });
 const dragType = 'application/x-convoke-conversation';
+const projectDragType = 'application/x-convoke-project';
 const app = byId('app');
 const prompt = byId('prompt');
 const showError = window.convokeComposerError(byId('error-banner'), prompt);
@@ -57,6 +58,8 @@ let agentSelection = null;
 let renameTarget = null;
 let projectFolder = '';
 let draggedChat = '';
+let draggedProject = null;
+let projectDropTarget = null;
 let started = false;
 let bootstrapping = true;
 let questionToOpen;
@@ -79,6 +82,7 @@ const codexHistoryReads = new Map();
 const projectExpansion = new Map();
 const projectChatPageSize = 5;
 const projectChatLimits = new Map();
+let sidebarProjects = loadSidebarProjects();
 const collapsedChatWorkers = new Set();
 const promptDrafts = new Map();
 const promptSelections = new Map();
@@ -1132,7 +1136,9 @@ function openContext(chat, trigger, event) {
 
 function openProjectContext(project, trigger, event) {
   const entries = [element('div', 'popover-title', 'Project'),
-    sidebarAction('New chat in project', 'plus', () => newChat(project.id))];
+    sidebarAction('New chat in project', 'plus', () => newChat(project.id)),
+    sidebarAction(sidebarProjects.pinned.includes(project.id) ? 'Unpin project' : 'Pin project', 'pin',
+      () => toggleProjectPinned(project.id))];
   if (window.convokeLiveRoom) entries.push(sidebarAction('Share live room…', 'agents',
     () => window.convokeLiveRoom.share({ type: 'project', id: project.id, title: project.name })));
   if (api?.renameProject) entries.push(sidebarAction('Rename project…', 'pencil', () => openRenameDialog(project.id, 'project')));
@@ -1321,6 +1327,92 @@ function configureChatDrop(node, projectId) {
   };
 }
 
+function loadSidebarProjects() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('convoke.sidebar-projects'));
+    const ids = items => Array.isArray(items) ? [...new Set(items.filter(id => typeof id === 'string'))] : [];
+    return { order: ids(saved?.order), pinned: ids(saved?.pinned) };
+  } catch {
+    return { order: [], pinned: [] };
+  }
+}
+
+function saveSidebarProjects(next) {
+  sidebarProjects = next;
+  try { localStorage.setItem('convoke.sidebar-projects', JSON.stringify(next)); } catch {}
+}
+
+function orderedSidebarProjects() {
+  const positions = new Map(sidebarProjects.order.map((id, index) => [id, index]));
+  return [...state.projects].sort((a, b) => (positions.get(a.id) ?? positions.size) - (positions.get(b.id) ?? positions.size));
+}
+
+function toggleProjectPinned(id) {
+  const pinned = new Set(sidebarProjects.pinned);
+  if (!pinned.delete(id)) pinned.add(id);
+  saveSidebarProjects({ ...sidebarProjects, pinned: [...pinned] });
+  render();
+  const button = [...byId('sidebar').querySelectorAll('button[data-project-id]')]
+    .find(item => item.dataset.projectId === id);
+  button?.focus();
+}
+
+function clearProjectDropTarget() {
+  projectDropTarget?.classList.remove('project-drop-before', 'project-drop-after');
+  projectDropTarget = null;
+}
+
+function configureProjectDrag(row, group, id, pinned) {
+  row.draggable = true;
+  row.addEventListener('dragstart', event => {
+    draggedProject = { id, pinned };
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData(projectDragType, id);
+    row.classList.add('dragging');
+    closeChatContext();
+  });
+  row.addEventListener('dragend', () => {
+    row.classList.remove('dragging');
+    if (draggedProject?.id !== id) return;
+    draggedProject = null;
+    clearProjectDropTarget();
+    render();
+  });
+  const canDrop = event => draggedProject && draggedProject.id !== id && draggedProject.pinned === pinned &&
+    Array.from(event.dataTransfer.types).includes(projectDragType);
+  const isAfter = event => {
+    const bounds = row.getBoundingClientRect();
+    return event.clientY > bounds.top + bounds.height / 2;
+  };
+  group.addEventListener('dragover', event => {
+    if (!canDrop(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    if (projectDropTarget !== group) clearProjectDropTarget();
+    projectDropTarget = group;
+    const after = isAfter(event);
+    group.classList.toggle('project-drop-before', !after);
+    group.classList.toggle('project-drop-after', after);
+  });
+  group.addEventListener('dragleave', event => {
+    if (projectDropTarget === group && !group.contains(event.relatedTarget)) clearProjectDropTarget();
+  });
+  group.addEventListener('drop', event => {
+    if (!canDrop(event) || event.dataTransfer.getData(projectDragType) !== draggedProject.id) return;
+    event.preventDefault();
+    const draggedId = draggedProject.id;
+    const order = orderedSidebarProjects().map(project => project.id).filter(projectId => projectId !== draggedId);
+    const target = order.indexOf(id);
+    if (target !== -1 && state.projects.some(project => project.id === draggedId)) {
+      order.splice(target + Number(isAfter(event)), 0, draggedId);
+      saveSidebarProjects({ ...sidebarProjects, order });
+    }
+    draggedProject = null;
+    clearProjectDropTarget();
+    render();
+  });
+}
+
 function projectIsExpanded(id) {
   return projectExpansion.get(id) !== false;
 }
@@ -1340,6 +1432,7 @@ function revealSidebarChat(id) {
 }
 
 function renderSidebar(agentsByChat) {
+  const pinnedProjectList = byId('pinned-project-list');
   const projectList = byId('project-list');
   const chatList = byId('chat-list');
   const sorted = sortSidebarChats(state.conversations.filter(chat => !chat.archived));
@@ -1347,16 +1440,19 @@ function renderSidebar(agentsByChat) {
   const unpinned = sorted.filter(chat => !chat.pinned);
   const loose = unpinned.filter(chat => !chat.projectId || !state.projects.some(project => project.id === chat.projectId));
   const makeRow = chat => makeChatRow(chat, agentsByChat?.get(chat.id));
+  const pinnedProjectRows = [];
   const projectRows = [];
-  for (const project of state.projects) {
-    const group = element('div');
+  for (const project of orderedSidebarProjects()) {
+    const pinnedProject = sidebarProjects.pinned.includes(project.id);
+    const list = pinnedProject ? pinnedProjectList : projectList;
+    const group = element('div', 'sidebar-project-group');
     const row = element('div', 'sidebar-row');
     const expanded = projectIsExpanded(project.id);
     const button = makeButton(project.name, 'row-main', expanded ? 'chevron-down' : 'chevron-right', () => {
       if (expanded) projectChatLimits.delete(project.id);
       projectExpansion.set(project.id, !expanded);
       render();
-      const groupButton = [...projectList.querySelectorAll('[data-project-id]')].find(candidate => candidate.dataset.projectId === project.id);
+      const groupButton = [...list.querySelectorAll('[data-project-id]')].find(candidate => candidate.dataset.projectId === project.id);
       groupButton?.focus();
     }, false);
     button.firstChild.setAttribute('class', 'project-chevron');
@@ -1365,15 +1461,18 @@ function renderSidebar(agentsByChat) {
     if (project.folder) button.title = project.folder;
     button.append(icon('folder'), element('span', 'row-label', project.name));
     const actions = element('div', 'row-actions');
-    actions.append(makeButton('New chat in ' + project.name, 'icon-button compact', 'plus', () => report(newChat(project.id)), false));
+    const context = makeButton('Project actions for ' + project.name, 'icon-button compact', 'ellipsis', () => openProjectContext(project, context), false);
+    context.setAttribute('aria-expanded', 'false');
+    actions.append(makeButton('New chat in ' + project.name, 'icon-button compact', 'plus', () => report(newChat(project.id)), false), context);
     row.append(button, actions);
     row.addEventListener('contextmenu', event => {
       event.preventDefault();
       event.stopPropagation();
-      openProjectContext(project, button, event);
+      openProjectContext(project, context, event);
     });
     group.append(row);
     configureChatDrop(group, project.id);
+    configureProjectDrag(row, group, project.id, pinnedProject);
     if (expanded) {
       const chats = element('div', 'project-chats');
       const associated = unpinned.filter(chat => chat.projectId === project.id);
@@ -1384,7 +1483,7 @@ function renderSidebar(agentsByChat) {
           projectChatLimits.set(project.id, shown + projectChatPageSize);
           render();
           if (event.detail === 0) {
-            const firstNew = [...projectList.querySelectorAll('.sidebar-row[data-chat-id]')]
+            const firstNew = [...list.querySelectorAll('.sidebar-row[data-chat-id]')]
               .find(item => item.dataset.chatId === associated[shown].id && !item.dataset.agentId);
             firstNew?.querySelector('.row-main')?.focus();
           }
@@ -1394,9 +1493,11 @@ function renderSidebar(agentsByChat) {
       }
       group.append(chats);
     }
-    projectRows.push(group);
+    (pinnedProject ? pinnedProjectRows : projectRows).push(group);
   }
   closeChatContext();
+  byId('pinned-project-section').hidden = !pinnedProjectRows.length;
+  pinnedProjectList.replaceChildren(...pinnedProjectRows);
   byId('pinned-section').hidden = !pinned.length;
   byId('pinned-list').replaceChildren(...pinned.map(makeRow));
   projectList.replaceChildren(...(projectRows.length ? projectRows : [element('p', 'list-empty', 'No projects yet')]));
@@ -2431,11 +2532,12 @@ function makeChatLink(target, text, title) {
 
 function renderChatNavigation(chat, project) {
   renderOnce('breadcrumbs', [chat?.id, chatDisplayTitle(chat), chat?.archived, project?.id, project?.name], renderBreadcrumbs);
+  if (draggedProject) return;
   const sidebarChats = state.conversations.filter(item => !item.archived);
   const agentsByChat = showSidebarAgents ? new Map(sidebarChats.map(item => [item.id, sidebarAgents(item)])) : null;
   renderOnce('sidebar', [state.projects, sidebarChats.map(item => [item.id, chatDisplayTitle(item), item.projectId,
     item.updatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]),
-    [...projectExpansion], [...projectChatLimits]], () => {
+    sidebarProjects, [...projectExpansion], [...projectChatLimits]], () => {
     renderSidebar(agentsByChat);
     syncSidebarSelection(chat?.id, window.convokeAgentTabs.selectedAgent(chat?.id));
   });

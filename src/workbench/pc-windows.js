@@ -50,7 +50,13 @@ function createWindowsBackend(inspectProcess, koffi = require('koffi')) {
     normal.writeUInt32LE(normal.length);
     // Normal placement for a top-level non-tool window is in workspace coordinates.
     const dx = info.readInt32LE(20) - rect.x, dy = info.readInt32LE(24) - rect.y;
-    return Boolean(placement(hwnd, normal)) && fits(rect, normal, 28, dx, dy);
+    if (!placement(hwnd, normal)) return false;
+    // A maximized app can have an old normal rectangle off the edge of the
+    // screen. Windows restores it maximized on its pre-minimize monitor,
+    // already verified above. activate() still verifies the actual DWM frame.
+    const restoresMaximized = normal.readUInt32LE(8) === 2 /* SW_SHOWMINIMIZED */ &&
+      (normal.readUInt32LE(4) & 2 /* WPF_RESTORETOMAXIMIZED */) !== 0;
+    return restoresMaximized || fits(rect, normal, 28, dx, dy);
   }
 
   function available(hwnd) {
@@ -95,7 +101,7 @@ function createWindowsBackend(inspectProcess, koffi = require('koffi')) {
         return { ...owner, popup, dialog, minimized: false, focused: foreground() === popup };
       }
       const minimized = Boolean(iconic(hwnd));
-      if (!onDisplay(hwnd, rect, minimized)) return waitForFrame && !minimized ? pendingRestoreFrame : null;
+      if (!onDisplay(hwnd, rect, minimized)) return waitForFrame ? pendingRestoreFrame : null;
       const target = identity(hwnd);
       return target && { ...target, minimized, focused: !minimized && foreground() === hwnd };
     },
@@ -220,8 +226,8 @@ function createWindowsSession(backend, rectForDisplay, prepareFocusRetry) {
     let state = readState();
     const wasMinimized = state.minimized;
     if (wasMinimized) {
-      // DWM can report the parked frame briefly after IsIconic clears. Wait only to
-      // observe it; the subsequent foreground request always requires an eligible frame.
+      // IsIconic, placement and DWM can change between calls during a restore.
+      // Wait for consistent geometry, then revalidate before requesting focus.
       if (backend.requestRestore(entry.hwnd)) await observeUntil(window => !window.minimized, true);
       state = readState();
     }
