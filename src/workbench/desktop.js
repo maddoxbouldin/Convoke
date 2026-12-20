@@ -1,6 +1,7 @@
 'use strict';
 
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
+const execFileAsync = require('node:util').promisify(execFile);
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
@@ -14,9 +15,33 @@ async function openDesktopApp(app, cwd, signal) {
   }
   const windows = process.platform === 'win32';
   if (!windows && process.platform !== 'darwin') throw new Error('This desktop app requires Windows or macOS.');
-  if (!['calculator', 'editor'].includes(app)) throw new Error('Unsupported app.');
-  const executable = windows ? path.join(process.env.SystemRoot, 'System32', app === 'calculator' ? 'calc.exe' : 'notepad.exe') : '/usr/bin/open';
-  const args = windows ? [] : ['-a', app === 'calculator' ? '/System/Applications/Calculator.app' : '/System/Applications/TextEdit.app'];
+  if (!['calculator', 'editor', 'chatgpt'].includes(app)) throw new Error('Unsupported app.');
+  let executable;
+  let args;
+  if (windows) {
+    const system = path.join(process.env.SystemRoot, 'System32');
+    if (app === 'chatgpt') {
+      signal.throwIfAborted();
+      // A Store app can be installed even when it has no open window.
+      const { stdout } = await execFileAsync(path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command',
+          "Get-StartApps -Name ChatGPT | Where-Object Name -eq 'ChatGPT' | Select-Object -ExpandProperty AppID"],
+        { signal, windowsHide: true, timeout: 15000 });
+      const id = stdout.trim();
+      if (!/^OpenAI\.(?:ChatGPT(?:-Desktop)?|Codex)_2p2nqsd0c76g0![a-z0-9.]+$/i.test(id)) {
+        throw new Error('Could not identify a unique ChatGPT Store app in the Windows Start menu.');
+      }
+      executable = path.join(process.env.SystemRoot, 'explorer.exe');
+      args = ['shell:AppsFolder\\' + id];
+    } else {
+      executable = path.join(system, app === 'calculator' ? 'calc.exe' : 'notepad.exe');
+      args = [];
+    }
+  } else {
+    const applications = { chatgpt: 'ChatGPT', calculator: '/System/Applications/Calculator.app', editor: '/System/Applications/TextEdit.app' };
+    executable = '/usr/bin/open';
+    args = ['-a', applications[app]];
+  }
   signal.throwIfAborted();
   await new Promise((resolve, reject) => {
     const child = spawn(executable, args, { detached: windows, stdio: 'ignore', shell: false });
@@ -24,7 +49,7 @@ async function openDesktopApp(app, cwd, signal) {
     if (windows) child.once('spawn', () => { child.unref(); resolve(); });
     else child.once('exit', code => code === 0 ? resolve() : reject(new Error('macOS could not open this app.')));
   });
-  return { opened: app };
+  return windows && app === 'chatgpt' ? { requested: 'ChatGPT' } : { opened: app };
 }
 
 async function primaryDisplayImage(limit, signal) {

@@ -441,6 +441,12 @@ test('Codex explains and routes approved host writes while its own sandbox stays
     const { params } = requests.find(r => ['thread/start', 'thread/resume'].includes(r.method));
     assert.equal(params.sandbox, 'read-only');
     assert.equal(params.approvalPolicy, 'never');
+    const expected = [{ environmentId: 'local', cwd: f.cwd }];
+    if (!nativeSession?.id) assert.deepEqual(params.environments, expected);
+    assert.deepEqual(requests.find(r => r.method === 'turn/start').params.environments, expected);
+    assert.equal(params.config.features.remote_plugin, false);
+    assert.equal(params.config.features.computer_use, false);
+    assert.equal(params.config.features.shell_tool, false);
     assert.match(params.developerInstructions, /built-in Codex sandbox is read-only/);
     assert.match(params.developerInstructions, /use run_command to apply and verify/);
     assert.match(params.developerInstructions, /Convoke approval or host command result/);
@@ -464,6 +470,7 @@ test('Codex resumes the linked thread, refreshes tool access, and counts usage f
   assert.equal(resume.excludeTurns, true);
   assert.equal(resume.approvalPolicy, 'never');
   assert.equal(resume.sandbox, 'read-only');
+  assert.deepEqual(requests.find(r => r.method === 'turn/start').params.environments, []);
   assert.doesNotMatch(resume.developerInstructions, /run_command/);
   assert.equal(requests.find(r => r.id === 100).error.code, -32601);
   assert.equal(requests.find(r => r.id === 101).result.contentItems[0].text, 'Seven');
@@ -506,6 +513,7 @@ test('adopted Codex chats retain their native cwd and expose Convoke tools throu
   assert.ok(requests.some(r => r.method === 'config/read' && r.params.cwd === path.join(f.cwd, 'existing-project')));
   assert.equal(Object.hasOwn(resume, 'cwd'), false);
   assert.equal(Object.hasOwn(turn, 'cwd'), false);
+  assert.deepEqual(turn.environments, [{ environmentId: 'local', cwd: f.cwd }]);
   assert.equal(resume.sandbox, 'read-only');
   assert.equal(resume.approvalPolicy, 'never');
   const { other, projectTool, ...servers } = resume.config.mcp_servers;
@@ -541,6 +549,7 @@ test('adopted Codex host commands honor declined approvals; disabled tools creat
   await assert.rejects(fs.stat(path.join(f.cwd, 'proof.txt')), { code: 'ENOENT' });
   const disabled = await setup(t, 'adopted', { id, adopted: true }, { toolsDisabled: true, accessMode: 'full' });
   await disabled.invoke();
+  assert.deepEqual((await disabled.requests()).find(r => r.method === 'turn/start').params.environments, []);
   const resume = (await disabled.requests()).find(r => r.method === 'thread/resume').params;
   assert.deepEqual(resume.config.mcp_servers, { other: { enabled: false }, projectTool: { enabled: false } });
   assert.doesNotMatch(resume.developerInstructions, /run_command/);

@@ -92,6 +92,24 @@ test('loopback navigation and desktop app launching follow the selected approval
   }
 });
 
+test('ChatGPT launch uses the desktop approval boundary without screen control', async () => {
+  const calls = [];
+  let allow = false;
+  const tools = withDesktopTools(null, { conversationId: 'chat', provider: 'codex',
+    dispatch: (name, args) => calls.push({ name, args }),
+    approveAction(action) {
+      assert.equal(action.kind, 'desktop_open');
+      assert.equal(action.details, 'Open ChatGPT');
+      return allow;
+    } });
+  assert.ok(tools.tools.find(tool => tool.name === 'desktop_open').inputSchema.properties.app.enum.includes('chatgpt'));
+  await assert.rejects(tools.execute('desktop_open', { app: 'chatgpt' }), /declined/);
+  assert.deepEqual(calls, []);
+  allow = true;
+  await tools.execute('desktop_open', { app: 'chatgpt' });
+  assert.deepEqual(calls, [{ name: 'desktop_open', args: { app: 'chatgpt' } }]);
+});
+
 test('Ask for approval allows observing an open browser tab and prompts before clicking', async () => {
   const calls = [];
   const approval = createActionApprovals({ change() {} });

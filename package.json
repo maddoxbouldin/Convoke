@@ -1,7 +1,7 @@
 {
   "name": "convoke",
   "productName": "Convoke",
-  "version": "1.0.24",
+  "version": "1.0.25",
   "description": "A desktop workspace for coordinating subscription, API, and local models.",
   "author": "Convoke",
   "private": true,

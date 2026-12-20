@@ -21,7 +21,7 @@ const { detectUsageLimit } = require('../usage-limit');
 // Use a private stdio server, never the shared daemon or its thread list.
 const args = ['app-server', '--stdio', '-c', 'web_search="disabled"', '-c', 'notify=[]'];
 for (const feature of ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
-  'shell_tool', 'unified_exec', 'computer_use', 'memories', 'code_mode']) {
+  'shell_tool', 'unified_exec', 'computer_use', 'remote_plugin', 'memories', 'code_mode']) {
   args.push('-c', `features.${feature}=false`);
 }
 const loginMessage = 'Sign in with your ChatGPT account using codex login.';
@@ -228,6 +228,9 @@ async function run(command, options) {
   const { cwd, privateCwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled, nativeSession } = options;
   const imageGeneration = !toolsDisabled && options.imageGeneration !== false;
   const hostCommandAvailable = commandAvailable(options);
+  // An empty selection disables execution, including on resumed threads.
+  // Convoke's host tools still authorize commands and desktop input separately.
+  const environments = hostCommandAvailable ? [{ environmentId: 'local', cwd }] : [];
   const dynamicTools = toolsDisabled ? [] : [...workspace.tools];
   if (hostCommandAvailable) dynamicTools.push(commandTool);
   const mcpTools = toolsDisabled ? [] : options.mcp?.tools || [];
@@ -412,14 +415,18 @@ async function run(command, options) {
       const hostCommandInstructions = hostCommandAvailable
         ? ' The built-in Codex sandbox is read-only. Convoke provides a separate host tool, run_command, for file edits and other local commands in the working folder. ' +
           'Convoke applies its access policy to that tool. If the user asks for file changes, use run_command to apply and verify the authorized changes. ' +
-          'Base any report that a write is blocked on the Convoke approval or host command result.'
+          'For local commands use run_command, never the provider shell or exec_command. ' +
+          'For app launches prefer desktop_open when supported. For unlisted apps use run_command to find and launch them. ' +
+          'Respect denied approvals and never retry through another tool to bypass them. ' +
+          'An open-window list is not an installation inventory. Base any report that a write is blocked on the Convoke approval or host command result.'
         : '';
       const common = {
         cwd: privateCwd, model: model === 'default' ? null : model, modelProvider: 'openai',
         approvalPolicy: 'never', sandbox: 'read-only', config: {
-          mcp_servers: servers, web_search: 'disabled', features: { image_generation: imageGeneration },
+          mcp_servers: servers, web_search: 'disabled', features: { image_generation: imageGeneration, remote_plugin: false,
+            apps: false, plugins: false, computer_use: false, shell_tool: false, unified_exec: false },
         },
-        developerInstructions: toolsDisabled ? 'Respond using only the information provided in this request.' :
+        developerInstructions: toolsDisabled ? 'Respond using only the information provided in this request. No desktop or command access is granted for this turn.' :
           (hostBridge ? `You are continuing a linked Codex conversation in Convoke. Use the ${hostBridge.name} MCP server for this turn’s Convoke tools. ` +
             `Its workspace tools operate in ${JSON.stringify(cwd)}, even when the native Codex thread has a different working folder. ` :
             'You are working in Convoke. ') + 'Use list_directory and read_text for files in the linked folder.' +
@@ -433,15 +440,15 @@ async function run(command, options) {
         (mcpTools.some(tool => tool.name === questionToolName) ? ` If ${questionToolName} is missing from the thread’s direct tools, call it through convoke_tools to show clickable choices.` : '') +
         (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
       if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
-      const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge)
-        : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: true, environments: [],
+      const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge, environments)
+        : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: true, environments,
           selectedCapabilityRoots: [], dynamicTools });
       if (!nativeSession && started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
       threadId = started.thread.id;
       onEvent({ type: 'status', code: 'codex_workspace_connected', text: `Connected to ${started.model || 'Codex'}.` });
       queuedMessages = [];
       options.preventSteerRestart?.();
-      const startedTurn = await call('turn/start', { threadId, environments: [], summary: 'auto',
+      const startedTurn = await call('turn/start', { threadId, environments, summary: 'auto',
         ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
         serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
         input: turnInput(prompt, options.media ?? []) });

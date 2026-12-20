@@ -181,11 +181,6 @@ function fitKeyboard() {
   });
 }
 
-function placeSecurity(inComposer) {
-  const target = inComposer ? ui.composerTools : ui.workspaceActions;
-  if (ui.openSecurity.parentElement !== target) target.append(ui.openSecurity);
-}
-
 function updateSecurity() {
   ui.openSecurity.hidden = !token;
   if (!token && ui.securityDialog.open) ui.securityDialog.close();
@@ -213,6 +208,7 @@ function renderPhonePermissions() {
   ui.openChatPermissions.querySelector("use").setAttribute("href", `#i-${icon}`);
   ui.openSecurity.setAttribute("aria-label", label);
   ui.openSecurity.title = label;
+  ui.openSecurity.classList.toggle("chat-only", access?.granted === false);
   if (!ui.securityDialog.open) return;
   ui.securityTitle.textContent = title;
   permissionsPanel.hidden = !chat;
@@ -343,7 +339,6 @@ function setConnection(next) {
   updateSecurity();
   if (ready) return;
 
-  placeSecurity(false);
   ui.workspace.classList.remove("is-empty");
   closeDrawer();
   ui.queuedMessageDialog.close();
@@ -1621,7 +1616,6 @@ function renderComposer() {
   const notice = newDraft ? newDraft.error : notices.get(activeId);
   const status = notice || (requestingStop ? "Stopping…" : submitting ? "Sending…" : "");
   ui.composerArea.hidden = !chat && !newDraft;
-  placeSecurity(Boolean(chat || newDraft));
   renderProjectPicker(newDraft);
   const draft = newDraft ? newDraft.text : drafts.get(activeId) || "";
   const attachments = attachmentDrafts.get(leadAttachmentTarget());

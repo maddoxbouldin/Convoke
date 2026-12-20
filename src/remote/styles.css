@@ -273,6 +273,18 @@ svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke:
 .composer textarea::placeholder { color: var(--muted); opacity: 1; }
 .composer-toolbar, .composer-tools, .composer-submit { display: flex; min-width: 0; align-items: center; gap: 5px; }
 .composer-toolbar { justify-content: space-between; }
+.composer-tools { flex-shrink: 0; max-width: max(135px, 45%); }
+.security-toggle.chat-only { width: auto; display: flex; gap: 4px; padding-inline: 6px; }
+.security-toggle.chat-only::after { content: "Chat only"; font-size: 12px; font-weight: 600; }
+@media (max-width: 410px) {
+  .composer-toolbar:has(.follow-up-mode:not([hidden])) .model-details > svg:first-child { display: none; }
+  .composer-toolbar:has(.follow-up-mode:not([hidden])) .model-details { padding-inline: 0; }
+}
+@media (max-width: 365px) {
+  .composer-toolbar, .composer-submit { gap: 2px; }
+  .composer-toolbar .icon-button { width: 40px; }
+  .composer-toolbar:has(.follow-up-mode:not([hidden])) .reasoning-label { display: none; }
+}
 .composer-submit { margin-inline-start: auto; }
 .attachment-status { margin: 0 6px 5px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .attachment-status[data-tone="error"] { color: var(--red); }
@@ -287,7 +299,7 @@ svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke:
 .message-file-name > svg { color: var(--muted); }
 .follow-up-mode { position: relative; flex: none; }
 .follow-up-mode select {
-  width: 75px;
+  width: 86px;
   min-height: 44px;
   padding: 0 21px 0 8px;
   appearance: none;

@@ -92,7 +92,7 @@ async function forkNativeThread(call, options, codexHome) {
     ...(typeof copiedAnswer.id === 'string' && { cutoffItemId: copiedAnswer.id }) };
 }
 
-async function openNativeThread(call, options, common, tools, codexHome, claimSession, hostBridge) {
+async function openNativeThread(call, options, common, tools, codexHome, claimSession, hostBridge, environments = []) {
   const { nativeSession, onEvent, signal } = options;
   const { id, title, group } = nativeSession;
   const resume = id !== undefined;
@@ -127,7 +127,7 @@ async function openNativeThread(call, options, common, tools, codexHome, claimSe
   const result = resume
     ? await call('thread/resume', { ...resumeOptions, threadId: id, excludeTurns: true })
     : await call('thread/start', { ...common, ...(projectId && { projectId }), ephemeral: false,
-      allowProviderModelFallback: false, environments: [], selectedCapabilityRoots: [], dynamicTools: [...tools, toolDirectory] });
+      allowProviderModelFallback: false, environments, selectedCapabilityRoots: [], dynamicTools: [...tools, toolDirectory] });
   const { thread } = result;
   if (thread?.ephemeral !== false || typeof thread.id !== 'string' || !nativeIdPattern.test(thread.id) || (resume && thread.id !== id)) {
     throw new Error('Codex did not confirm the requested persistent chat.');
