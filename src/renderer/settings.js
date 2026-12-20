@@ -239,7 +239,7 @@
     const address = select([], '');
     address.setAttribute('aria-label', 'Local network address');
     const toggleRow = row('Allow phone access', 'Anyone with the link can open active chats, send files and start conversations. Turn this off to disconnect the link.', toggle);
-    const desktop = switchControl(false, 'Use desktop permissions');
+    const desktop = switchControl(true, 'Use desktop permissions');
     const desktopRow = row('Use desktop permissions', 'Anyone with the link can use project tools, approve actions and change turn permissions in existing and new chats. Restrict individual chats in Remote Control. Turn off the link to change this default.', desktop);
     const remember = switchControl(false, 'Resume private access');
     const rememberRow = row('Resume private access', 'Restore this link when Convoke reopens. Desktop permissions reset. Turn off phone access to forget it.', remember);
