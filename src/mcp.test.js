@@ -529,3 +529,17 @@ test('ambiguous markers get a bounded correction without execution or leaking JS
   const result = await runWithMcpText({prompt:'demo',mcp,onEvent:()=>{},run:async()=>({text:example})});
   assert.equal(result.text,example);
 });
+
+test('a model repeating the same tool lookup sees the existing result without rerunning it', async () => {
+  let calls = 0, turns = 0;
+  const result = await runWithMcpText({prompt:'Which tools?',onEvent:()=>{},mcp:{
+    tools:[{name:'list_mcp_tools'}],execute:async()=>{calls++;return 'fixture_action';}
+  },run:async prompt=>{
+    if (++turns < 3) return {text:'[[CONVOKE_MCP]]\n{"name":"list_mcp_tools","input":{"server":"demo"}}'};
+    assert.match(prompt,/fixture_action/);
+    assert.match(prompt,/Already listed/);
+    return {text:'fixture_action'};
+  }});
+  assert.equal(result.text,'fixture_action');
+  assert.equal(calls,1);
+});
