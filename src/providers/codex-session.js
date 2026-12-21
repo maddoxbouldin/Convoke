@@ -2,6 +2,7 @@
 
 const os = require('node:os');
 const path = require('node:path');
+const fs = require('node:fs/promises');
 const { nativeIdPattern } = require('../native-conversations');
 
 // Codex restores the original dynamic tool declarations when resuming a
@@ -11,6 +12,33 @@ const toolDirectory = {
   description: 'List the currently available Convoke tools by passing {}. To call one, supply its name and arguments.',
   inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' } }, additionalProperties: false },
 };
+
+let flock;
+async function hasNativeWriter(home, id) {
+  // Codex holds an OS lock for the lifetime of a writable thread. The empty
+  // file can outlive the owner, so its existence alone says nothing.
+  if (!nativeIdPattern.test(id) || !path.isAbsolute(home)) return false;
+  let file;
+  try {
+    file = await fs.open(path.join(home, 'thread-writer-locks', id.toLowerCase() + '.lock'),
+      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    if (!(await file.stat()).isFile()) return false;
+    if (process.platform === 'win32') {
+      // A Windows byte-range lock rejects even a one-byte read at EOF.
+      try { await file.read(Buffer.alloc(1), 0, 1, 0); }
+      catch (error) { return error.code === 'EBUSY'; }
+    } else if (process.platform === 'darwin' || process.platform === 'linux') {
+      const koffi = require('koffi');
+      flock ??= koffi.load(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6').func('int flock(int, int)');
+      // Probe with LOCK_SH | LOCK_NB. Release immediately so the CLI can resume.
+      if (flock(file.fd, 1 | 4) !== 0) return koffi.errno() === os.constants.errno.EWOULDBLOCK;
+      flock(file.fd, 8); // LOCK_UN
+    }
+  } catch {
+    // Missing files, unsupported runtimes and I/O errors leave the decision to Codex.
+  } finally { await file?.close(); }
+  return false;
+}
 
 async function preservedNativeConfig(call, common, originalCwd, hostBridge) {
   // Overriding cwd on resume would permanently change the native working folder.
@@ -155,4 +183,4 @@ async function openNativeThread(call, options, common, tools, codexHome, claimSe
   return result;
 }
 
-module.exports = { openNativeThread, forkNativeThread, finalAnswer, toolDirectory };
+module.exports = { openNativeThread, forkNativeThread, finalAnswer, toolDirectory, hasNativeWriter };

@@ -61,6 +61,13 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
     let pending = '';
     let held = false;
     const receive = event => {
+      if (event?.type === 'usage') {
+        // Providers report a snapshot for this inference, while the UI groups
+        // every continuation under one provider call ID.
+        const cumulative = { ...usage };
+        addUsage(cumulative, event.usage);
+        return onEvent({ ...event, usage: cumulative });
+      }
       if (event?.type !== 'text_delta' || typeof event.text !== 'string') return onEvent(event);
       output += event.text;
       if (held) return;

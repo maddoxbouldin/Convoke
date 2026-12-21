@@ -543,3 +543,20 @@ test('a model repeating the same tool lookup sees the existing result without re
   assert.equal(result.text,'fixture_action');
   assert.equal(calls,1);
 });
+
+test('usage snapshots accumulate across tool continuations without counting provisional estimates twice', async () => {
+  let calls = 0;
+  const updates = [];
+  const result = await runWithMcpText({prompt:'check', onEvent:e=>{if(e.type==='usage')updates.push(e.usage)},
+    mcp:{tools:[{name:'lookup'}],execute:async()=> 'found'},
+    run:async(prompt,send)=>{
+      calls++;
+      send({type:'usage',usage:{estimatedTokens:3}});
+      const usage = {totalTokens:10*calls};
+      send({type:'usage',usage});
+      return {text:calls===1?'[[CONVOKE_MCP]]\n{"name":"lookup","input":{}}':'found',usage};
+    }
+  });
+  assert.deepEqual(updates,[{estimatedTokens:3},{totalTokens:10},{totalTokens:10,estimatedTokens:3},{totalTokens:30}]);
+  assert.deepEqual(result.usage,{totalTokens:30});
+});

@@ -526,6 +526,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       onEvent({ type: 'agent_event', agentId: id, event: { type: 'provider_call_started', ...call, cwd: callCwd } });
       let stream = '';
       let observedUsage;
+      let estimatedTokens = 0;
       let submittedQuestion;
       let open = true;
       let readingPrefix = true;
@@ -712,6 +713,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         for (;;) {
           try {
             const files = !link && rows === sourceRows ? turnAttachments : collectAttachments(attachments, rows);
+            // Display only. Keep provisional counts out of provider metrics,
+            // billing analytics and the usage archive.
+            estimatedTokens = Math.ceil(prepared.length / 4);
+            onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'usage', usage: { estimatedTokens } } });
             result = await send(prepared, files);
             break;
           }
@@ -732,6 +737,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         }
         metrics ??= result?.usage;
         const rawAnswer = !questionShutdown?.signal.aborted && nonempty(result?.text) ? result.text : stream;
+        estimatedTokens += Math.ceil(rawAnswer.length / 4);
         const { text: answer, suggestion } = internal ? { text: rawAnswer } : splitSuggestion(rawAnswer);
         const pending = submittedQuestion && (getPendingQuestion ? getPendingQuestion(submittedQuestion.id) : submittedQuestion);
         if (pending && pending.id === submittedQuestion.id) {
@@ -759,6 +765,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         if (liveWorkers.size) await Promise.allSettled(liveWorkers);
         recordUsage(id, metrics);
         const event = { type: 'provider_call_finished', ...call, status, usage: addUsage({}, metrics) };
+        const hasCount = value => [value?.inputTokens, value?.outputTokens, value?.totalTokens].some(Number.isFinite);
+        if (status === 'completed' && !hasCount(metrics) && !hasCount(observedUsage) && estimatedTokens) {
+          event.usage.estimatedTokens = metrics?.estimatedTokens || estimatedTokens;
+        }
         if (message) event.text = message;
         onEvent({ type: 'agent_event', agentId: id, event });
       }

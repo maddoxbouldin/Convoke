@@ -143,10 +143,49 @@ async function discoverOpenCode({cwd}) {
   } catch(err) { return {installed:!err.message.startsWith('Install'),authenticated:false,status:'unavailable',models:[],message:err.message}; }
 }
 
-async function waitForReply(json, session, id) {
+// OpenCode session counts split uncached input, cached input, visible
+// output and reasoning into separate buckets. Convoke includes the
+// breakdowns in its input/output totals exactly once.
+function sessionUsage(messages, promptLength) {
+  const usage = {};
+  const add = (key, count) => { usage[key] = (usage[key] || 0) + count; };
+  let estimated = 0;
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    const t = message.tokens;
+    const valid = value => Number.isSafeInteger(value) && value >= 0;
+    if (valid(t?.input) && valid(t?.output)) {
+      const read = valid(t.cache?.read) ? t.cache.read : 0;
+      const write = valid(t.cache?.write) ? t.cache.write : 0;
+      const reasoning = valid(t.reasoning) ? t.reasoning : 0;
+      add('inputTokens', t.input + read + write);
+      add('outputTokens', t.output + reasoning);
+      add('cachedInputTokens', read);
+      add('cacheCreationInputTokens', write);
+      add('reasoningTokens', reasoning);
+    } else {
+      // Only measure lengths. Never forward reasoning text or unfinished
+      // protocol payloads as chat content.
+      for (const part of message.content || []) estimated += part.text?.length || 0;
+    }
+  }
+  if (usage.inputTokens !== undefined) usage.totalTokens = usage.inputTokens + usage.outputTokens;
+  else estimated += promptLength;
+  if (estimated) usage.estimatedTokens = Math.ceil(estimated / 4);
+  return usage;
+}
+
+async function waitForReply(json, session, id, progress) {
+  let nextUpdate = 0;
   const waiting = json('/api/experimental/session/'+id+'/wait', {}).then(() => true);
   while (!await Promise.race([waiting, delay(400, false, {ref:false})])) {
     const {data} = await json(session+'/permission');
+    if (progress && !data.length && Date.now() >= nextUpdate) {
+      nextUpdate = Date.now() + 1200;
+      // A transient metrics failure must not interrupt an active response.
+      const snapshot = await json(session+'/message', null, true).catch(() => null);
+      if (Array.isArray(snapshot?.data)) progress(snapshot.data);
+    }
     for (const request of data) {
       await json(session+'/permission/'+encodeURIComponent(request.id)+'/reply', {
         decision:'reject', message:'Do not use OpenCode native tools. Follow the Convoke response protocol in the prompt.'
@@ -159,7 +198,15 @@ async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}
   return withServer({cwd,signal},async ({json,generate,route})=>{
     const separator=model.indexOf('/');
     const ref={providerID:model.slice(0,separator),id:model.slice(separator+1),...(reasoningMode && {variant:reasoningMode})};
-    let result;
+    let result, usage;
+    let last;
+    const report = numbers => {
+      const key = JSON.stringify(numbers);
+      if (key === last) return;
+      last = key;
+      onEvent({type:'usage',usage:numbers});
+    };
+    report(sessionUsage([],prompt.length));
     if (ref.providerID === 'opencode' && (ref.id.endsWith('-free') || ref.id === 'big-pickle')) {
       const sessions = route('session.create','post');
       const created = await json(sessions, {title:'Convoke', model:ref,
@@ -171,11 +218,12 @@ async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}
         await json(session+'/prompt',{text:'Respond in text only. Do not call OpenCode native tools. When the prompt provides a Convoke tool protocol, use that exact text format to request a tool. Do not add commentary before a request.\n\n'+prompt});
         // OpenCode's native agent requests permission before acting. Convoke's
         // text provider never approves a request, including in full access mode.
-        await waitForReply(json, session, id);
+        await waitForReply(json, session, id, snapshot => report(sessionUsage(snapshot, prompt.length)));
         const messages = await json(session+'/message');
         const answer = messages.data.find(item => item.type === 'assistant');
         const failure = messages.data.find(item => item.type === 'idle')?.error || answer?.error;
-        if (failure) throw openCodeError(502, failure);
+        usage = sessionUsage(messages.data, prompt.length);
+        if (failure) throw Object.assign(openCodeError(502, failure), {usage});
         const text = answer?.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
         result = {data:{text}};
       } finally {
@@ -184,9 +232,11 @@ async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}
     } else result=await json(generate,{prompt,model:ref});
     const text=result.data?.text;
     if (typeof text!=='string' || !text.trim()) throw new Error('OpenCode finished without a text answer.');
+    usage ??= sessionUsage([{ type:'assistant', tokens:result.data.usage, content:[{text}] }], prompt.length);
+    report(usage);
     onEvent({type:'text_delta',text});
-    return {text,usage:{}};
+    return {text,usage};
   });
 }
 
-module.exports={waitForReply,openCodeError,findOpenCode,opencodeOption,discoverOpenCode,runOpenCode};
+module.exports={sessionUsage,waitForReply,openCodeError,findOpenCode,opencodeOption,discoverOpenCode,runOpenCode};

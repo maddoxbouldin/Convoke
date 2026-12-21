@@ -2,6 +2,7 @@
 
 const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
+const os = require('node:os');
 const { realpath } = require('node:fs/promises');
 const { communicate } = require('./process');
 const { nativeIdPattern } = require('../native-conversations');
@@ -10,7 +11,7 @@ const { imageUrl } = require('../attachments');
 const { hasReference } = require('../renderer/markdown');
 const { screenshotResult } = require('./screenshot-result');
 const { createReasoningFeed } = require('./reasoning');
-const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory } = require('./codex-session');
+const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory, hasNativeWriter } = require('./codex-session');
 const { createCodexWorkerFeed } = require('./codex-workers');
 const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
@@ -27,6 +28,26 @@ for (const feature of ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v
 const loginMessage = 'Sign in with your ChatGPT account using codex login.';
 const routingTimeout = 'workspace routing discovery timed out';
 const activeNativeSessions = new Set();
+
+function activeWriterError(cause, beforeTurn) {
+  const error = new Error('This Codex chat has an active writer (another app or Codex session). ' +
+    'Close the chat in the Codex app, IDE extension, or CLI that opened it, then retry in Convoke.', { cause });
+  if (beforeTurn) error.code = 'CODEX_ACTIVE_WRITER_BEFORE_TURN';
+  return error;
+}
+
+async function checkNativeWriter(nativeSession, cwd, signal) {
+  const id = nativeSession?.id;
+  if (typeof id !== 'string' || !nativeIdPattern.test(id) || activeNativeSessions.has(id.toLowerCase())) return;
+  signal?.throwIfAborted();
+  const home = path.resolve(cwd, process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+  if (nativeSession.home && path.relative(home, nativeSession.home)) return;
+  if (await hasNativeWriter(home, id)) {
+    // A writer can be in the middle of closing, especially between queued turns.
+    await delay(100, undefined, { signal });
+    if (!activeNativeSessions.has(id.toLowerCase()) && await hasNativeWriter(home, id)) throw activeWriterError(undefined, true);
+  }
+}
 
 class WorkspaceRoutingTimeout extends Error {
   constructor(cause) {
@@ -507,11 +528,8 @@ async function run(command, options) {
     const failure = error instanceof WorkspaceRoutingTimeout
       ? new Error(error.message + ' The message was not sent.', { cause: error })
       : writerConflict
-      ? new Error('This Codex chat has an active writer (another app or Codex session). ' +
-        'A client can keep the chat open in the background while it is idle. Close the chat in Codex, the IDE extension, or the CLI that opened it. ' +
-        'If the message persists, quit that client and retry in Convoke.', { cause: error })
+      ? activeWriterError(error, !activeTurnId)
       : error;
-    if (writerConflict && !activeTurnId) failure.code = 'CODEX_ACTIVE_WRITER_BEFORE_TURN';
     failure.usage = usage;
     throw failure;
   }
@@ -522,4 +540,4 @@ async function run(command, options) {
   }
 }
 
-module.exports = { discover, run, forkNative, restoreNativeTitles, normalizedUsage, accountUsage, browserSignIn };
+module.exports = { discover, run, forkNative, restoreNativeTitles, normalizedUsage, accountUsage, browserSignIn, checkNativeWriter };

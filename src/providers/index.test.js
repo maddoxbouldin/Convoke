@@ -27,6 +27,49 @@ function setTestEnv(t, key, value) {
   });
 }
 
+test('Codex checks the target writer before discovery and accepts the same lock file after release', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-writer-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  setTestEnv(t, 'CODEX_HOME', dir);
+  setTestEnv(t, 'CONVOKE_CODEX_PATH', process.execPath);
+  const id = '01910000-0000-7000-8000-000000000001';
+  const locks = path.join(dir, 'thread-writer-locks');
+  const filename = path.join(locks, id + '.lock');
+  await fs.mkdir(locks);
+  await fs.writeFile(filename, '');
+  const koffi = require('koffi');
+  let release;
+  if (process.platform === 'win32') {
+    const kernel = koffi.load('kernel32.dll');
+    const open = kernel.func('intptr_t __stdcall CreateFileW(str16, uint32_t, uint32_t, void *, uint32_t, uint32_t, void *)');
+    const lock = kernel.func('int __stdcall LockFile(intptr_t, uint32_t, uint32_t, uint32_t, uint32_t)');
+    const close = kernel.func('int __stdcall CloseHandle(intptr_t)');
+    const handle = open(filename, 0xc0000000, 7, null, 3, 0, null);
+    assert.notEqual(Number(handle), -1);
+    release = () => close(handle);
+    assert.ok(lock(handle, 0, 0, 1, 0));
+  } else {
+    const file = await fs.open(filename, 'r+');
+    const flock = koffi.load(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6').func('int flock(int, int)');
+    release = () => file.close();
+    assert.equal(flock(file.fd, 2 | 4), 0);
+  }
+  const discover = t.mock.method(codex, 'discover', async () => ({
+    authenticated: true, models: [{ id: 'codex-model', isDefault: true }], status: 'ready',
+  }));
+  const run = t.mock.method(codex, 'run', async () => ({ text: 'Answer' }));
+  const providers = createProviders({ dataDir: dir });
+  const send = threadId => providers.run({ provider: 'codex', prompt: 'Hello', cwd: dir, nativeSession: { id: threadId, home: dir } });
+  try {
+    await assert.rejects(send(id), { code: 'CODEX_ACTIVE_WRITER_BEFORE_TURN' });
+    assert.equal(discover.mock.callCount(), 0);
+    assert.equal(run.mock.callCount(), 0);
+    assert.equal((await send(id.slice(0, -1) + '2')).text, 'Answer');
+  } finally { await release(); }
+  assert.equal((await send(id)).text, 'Answer');
+  assert.equal(await fs.readFile(filename, 'utf8'), '');
+});
+
 test('usage limit detection respects scope and the provider’s reset evidence', () => {
   const failedAt = new Date(2030, 8, 10, 8, 0).getTime();
   const usageLimitCode = Object.assign(new Error('Quota exhausted.'), { code: 'usageLimitExceeded' });

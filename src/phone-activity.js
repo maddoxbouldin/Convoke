@@ -43,8 +43,9 @@ function number(value) {
 }
 
 function usage(value) {
-  if (!value || ![value.inputTokens, value.outputTokens, value.totalTokens].some(item => number(item) !== undefined)) return undefined;
-  return { inputTokens: number(value.inputTokens), outputTokens: number(value.outputTokens), totalTokens: number(value.totalTokens) };
+  if (!value || ![value.inputTokens, value.outputTokens, value.totalTokens, value.estimatedTokens].some(item => number(item) !== undefined)) return undefined;
+  return { inputTokens: number(value.inputTokens), outputTokens: number(value.outputTokens), totalTokens: number(value.totalTokens),
+    ...(number(value.estimatedTokens) !== undefined && { estimatedTokens: number(value.estimatedTokens) }) };
 }
 
 function basename(value) {

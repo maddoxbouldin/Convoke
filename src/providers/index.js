@@ -188,6 +188,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A nonempty prompt is required.');
     if (model != null && (typeof model !== 'string' || model.startsWith('-') || /[\x00-\x1f]/.test(model))) throw new Error('Invalid model identifier.');
+    if (provider === 'codex' && nativeSession?.id) await codex.checkNativeWriter(nativeSession, privateCwd, signal);
     const catalog = await turnCatalog(provider, signal, { retrySignIn: true, requestedModel: model });
     if (Object.hasOwn(adapters, provider)) onTurnCatalog?.(catalog);
     if (!catalog?.authenticated) throw new Error(catalog?.message || 'Connect this provider and refresh its models.');

@@ -601,8 +601,7 @@ test('linked Codex ownership conflicts explain the retained writer without start
     const fixture = await setup(t, mode, { id });
     await assert.rejects(fixture.invoke, error => {
       assert.match(error.message, /active writer \(another app or Codex session\)/);
-      assert.match(error.message, /background while it is idle/);
-      assert.match(error.message, /quit that client and retry in Convoke/);
+      assert.match(error.message, /Close the chat.*retry in Convoke/);
       assert.match(error.cause.message, /already has an active writer/);
       assert.equal(error.code, 'CODEX_ACTIVE_WRITER_BEFORE_TURN');
       return true;

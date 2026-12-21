@@ -667,3 +667,17 @@ test('inline slash commands complete and run without submitting or replacing the
     assert.equal(input.value, text);
   }
 });
+
+test('token badges use provisional counts until OpenCode reports its cumulative total', () => {
+  const window = {};
+  const document = {createElement:()=>({dataset:{},setAttribute(){},append(child){this.child=child;}})};
+  vm.runInNewContext(fs.readFileSync(require.resolve('./response-activity'),'utf8'),{document,window});
+  const run = {events:[]};
+  const label = (type,usage) => {
+    run.events.push({type,usage,callId:'one'});
+    return window.convokeResponseActivity.metadata({run,agentId:'lead',key:'one',text:'',live:type!=='provider_call_finished'}).child.textContent;
+  };
+  assert.equal(label('usage',{estimatedTokens:15}),'~15 tokens');
+  assert.equal(label('usage',{totalTokens:40,estimatedTokens:5}),'~45 tokens');
+  assert.equal(label('provider_call_finished',{totalTokens:51}),'51 tokens');
+});

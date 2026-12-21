@@ -27,3 +27,14 @@ test('native session declines requests and waits for completion',async()=>{
     assert.deepEqual(actions,[['/api/session/ses_test/permission/ask1/reply','reject']]);
   }finally{clearTimeout(keepAlive)}
 });
+
+test('session usage counts cache and reasoning once, replacing provisional estimates', () => {
+  const {sessionUsage} = require('./opencode-connection');
+  const answer = {type:'assistant',content:[{text:'12345678'}]};
+  assert.deepEqual(sessionUsage([answer],40), {estimatedTokens:12});
+  answer.tokens = {input:90,output:50,reasoning:20,cache:{read:60,write:5}};
+  assert.deepEqual(sessionUsage([answer,{type:'user'},answer],40),{
+    inputTokens:310,outputTokens:140,totalTokens:450,reasoningTokens:40,cachedInputTokens:120,cacheCreationInputTokens:10,
+  });
+  assert.deepEqual(sessionUsage([{...answer,tokens:{input:NaN,output:-2}}],40),{estimatedTokens:12});
+});

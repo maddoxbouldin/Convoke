@@ -1034,3 +1034,15 @@ test('generated image links survive a suggested reply and every split of the foo
     assert.ok(visible.endsWith(links));
   }
 });
+
+test('providers without usage get display estimates without altering recorded analytics', async () => {
+  const {run,events} = setup(async ({prompt,onEvent}) => {
+    assert.equal(events.at(-1).event.usage.estimatedTokens,Math.ceil(prompt.length/4));
+    onEvent({type:'text_delta',text:'Done'});
+    return {text:'Done',usage:{}};
+  });
+  const result = await run({});
+  const counts = events.filter(e=>e.event?.usage?.estimatedTokens).map(e=>e.event.usage.estimatedTokens);
+  assert.equal(counts[1],counts[0]+1);
+  assert.deepEqual(result.usage,{});
+});

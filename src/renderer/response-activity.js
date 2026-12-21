@@ -950,6 +950,8 @@ window.convokeResponseActivity = (() => {
     if (!usage) return null;
     const input = count(usage.inputTokens), output = count(usage.outputTokens);
     const exact = count(usage.totalTokens);
+    const estimate = count(usage.estimatedTokens) || 0;
+    if (estimate) return { value: (exact ?? ((input ?? 0) + (output ?? 0))) + estimate, partial: true };
     if (exact != null) return { value: exact, partial: false };
     if (input == null && output == null) return null;
     return { value: (input ?? 0) + (output ?? 0), partial: input == null || output == null };
