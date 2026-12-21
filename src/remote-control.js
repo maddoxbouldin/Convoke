@@ -1215,8 +1215,9 @@ function createPhoneSession({
         notify();
       }
       const snapshot = workspace.getState();
-      const chats = visibleConversations(snapshot).filter(chat => shares(chat.id)).map(chat => summary(chat, snapshot.pendingApprovals));
-      chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const chats = visibleConversations(snapshot).filter(chat => shares(chat.id))
+        .sort((a, b) => time(b.sidebarUpdatedAt ?? b.updatedAt).localeCompare(time(a.sidebarUpdatedAt ?? a.updatedAt)))
+        .map(chat => summary(chat, snapshot.pendingApprovals));
       return respond(res, 200, { chats, mode: current.mode === 'tailscale' ? 'internet' : current.mode,
         ...(workspaceEnabled && { scope, projects: publicProjects(snapshot) }), appearance: getAppearance() });
     }

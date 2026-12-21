@@ -618,6 +618,7 @@ test('same-project agent delivery expires without a handler and can be sent to t
     const [match] = sourceCall.chatMessaging.list({ query: worker.label }).chats;
     assert.equal(match.id, targetId);
     assert.deepEqual(match.agents, [{ agentId: worker.id, label: worker.label }]);
+    const previousActivity = [senderId, targetId].map(id => readChat(id).updatedAt);
     const receipt = await sourceCall.chatMessaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Check the conclusion.' });
     const lane = () => readChat(targetId).agentChats[0];
     const outgoing = () => readChat(senderId).runs[0].events.find(event => event.messageId === receipt.messageId);
@@ -643,6 +644,7 @@ test('same-project agent delivery expires without a handler and can be sent to t
     assert.throws(() => workspace.retryAgentMessage(activeRequest), /already being sent or was removed/);
     await until(() => lane().messages.some(message => message.id === second.messageId));
     assert.equal(manualSteers, 1);
+    assert.deepEqual([senderId, targetId].map(id => readChat(id).sidebarUpdatedAt), previousActivity);
     receiver.release();
     await until(() => lane().runs[0].status === 'completed');
     const request = { id: targetId, agentId: worker.id, messageId: receipt.messageId };
@@ -652,6 +654,7 @@ test('same-project agent delivery expires without a handler and can be sent to t
     assert.equal(lane().runs.length, 2);
     assert.equal(lane().queuedMessages.length, 0);
     assert.equal(lane().messages.find(message => message.id === receipt.messageId).participant.conversationId, senderId);
+    assert.equal(readChat(targetId).sidebarUpdatedAt, previousActivity[1]);
     assert.equal(manualCall.chatMessage.senderLabel, 'Lead agent · ' + readChat(senderId).title);
     assert.equal(manualCall.collaboration, true);
     assert.equal(manualCall.desktopAllowed, false);
@@ -5641,4 +5644,103 @@ test('a failed turn journal write rolls back the new conversation and never call
     assert.equal(workspace.getState().conversations.length,0);
     assert.equal(calls.length,0);
   } finally { await workspace.close(); }
+});
+
+test('live Codex sub-agent sends use only the registered child connection and preserve repeated messages', async t => {
+  const gateTurn = gate();
+  const workerId = '1c991678-ffee-4a1f-af15-2627c900af36';
+  const sent = [];
+  const { workspace, until, calls } = await open(tempDir(t), async ({ onEvent, registerNativeWorkerSteer }) => {
+    onEvent({ type: 'codex_worker', worker: { id: workerId, label: 'Reviewer', status: 'running', progress: 'Checking assets' } });
+    const release = registerNativeWorkerSteer(workerId, async entry => { sent.push(entry); return true; });
+    await gateTurn.promise;
+    release();
+    return { text: 'Done', usage: {} };
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead });
+    workspace.sendMessage({ id, text: 'Parent only' });
+    await until(state => state.conversations[0].runs[0]?.nativeWorkers?.[0]?.status === 'running');
+    const patch = { id, workerId, text: 'Child only' };
+    const first = await workspace.sendCodexWorkerMessage(patch);
+    const second = await workspace.sendCodexWorkerMessage(patch);
+    assert.equal(first.status, 'sent');
+    assert.deepEqual(sent.map(entry => entry.id), [first.id, second.id]);
+    const view = await workspace.readCodexWorker({ id, workerId });
+    assert.deepEqual(view.messages.filter(row => row.role === 'user').map(row => row.id), [first.id, second.id]);
+    assert.ok(view.messages.some(row => row.text === 'Checking assets'));
+    assert.ok(!JSON.stringify(view).includes('Parent only'));
+    assert.deepEqual(workspace.getState().conversations[0].messages.map(row => row.text), ['Parent only']);
+    await assert.rejects(workspace.sendCodexWorkerMessage({ ...patch, workerId: workerId.replace(/6$/, '7') }), /confirm/);
+    assert.equal(calls.length, 1);
+  } finally { gateTurn.release(); await workspace.close(); }
+});
+
+test('idle Codex worker resumes its own native thread, isolated from the main conversation', async t => {
+  const parentId = '1c991678-ffee-4a1f-af15-2627c900af35';
+  const workerId = '1c991678-ffee-4a1f-af15-2627c900af36';
+  const worker = { id: workerId, label: 'Reviewer', model: 'default', status: 'completed', messages: [] };
+  const dataDir = tempDir(t);
+  const { workspace, until, calls, finished } = await open(dataDir, async ({ onEvent }, n) => {
+    onEvent({ type: 'native_session', sessionId: n === 1 ? parentId : workerId });
+    return { text: n === 1 ? 'Main answer' : 'Child answer', usage: {} };
+  }, undefined, catalog, { getNativePreferences: () => ({ nativeSessions: true }), providerImport: { async codexWorkers(parent, selected) {
+    return parent.id === parentId && selected === workerId ? [worker] : [];
+  } } });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead });
+    workspace.sendMessage({ id, text: 'Parent only' });
+    await finished(id);
+    const receipt = await workspace.sendCodexWorkerMessage({ id, workerId, text: 'Child only' });
+    await until(state => state.conversations[0].agentChats?.[0]?.runs[0]?.finishedAt);
+    const chat = workspace.getState().conversations[0];
+    assert.equal(chat.agentChats[0].runs[0].error, undefined);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].nativeSession.id, workerId);
+    assert.doesNotMatch(calls[1].prompt, /Parent only/);
+    assert.equal(chat.nativeSessions.codex.id, parentId);
+    assert.equal(chat.messages.length, 2);
+    worker.messages.push({ role: 'user', id: 'native', text: 'Child only' }, { role: 'assistant', id: 'native-response', text: 'Child answer' });
+    const view = await workspace.readCodexWorker({ id, workerId });
+    assert.deepEqual(view.messages.map(row => row.text), ['Child only', 'Child answer']);
+    assert.equal(view.messages[0].id, receipt.id);
+    assert.equal(view.status, 'completed');
+  } finally { await workspace.close(); }
+});
+
+test('Ctrl+Enter queues during live and completed questions and drains only after the answer', { timeout: 12000 }, async t => {
+  const asked = gate(), finish = gate();
+  const { workspace, calls, until } = await open(tempDir(t), async (input, index) => {
+    if (index === 1) {
+      await input.requestQuestion({ prompt: 'Which one?', options: ['A', 'B'], blocking: false }, input.signal);
+      asked.release();
+      await finish.promise;
+    }
+    return { text: 'Done.', usage: {} };
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.sendMessage({ id, text: 'Check the preview.', lead, autoDelegate: false });
+    await asked.promise;
+    const chat = workspace.exportData({ id }).conversation;
+    const [run] = chat.runs;
+    const target = { id, runId: run.id, questionId: run.pendingQuestion.id };
+    const queue = text => workspace.answerQuestion({ ...target, text }, { saveAsync: true, queueOnly: true });
+    await queue('First separate request');
+    assert.equal(run.pendingQuestion.answerPending, undefined);
+    finish.release();
+    await until(() => run.finishedAt);
+    await queue('Second separate request');
+    assert.equal(run.status, 'waiting_for_input');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(chat.queuedMessages.map(entry => entry.text), ['First separate request', 'Second separate request']);
+    assert.ok(chat.queuedMessages.every(entry => !entry.questionId));
+    await workspace.answerQuestion({ ...target, text: 'A' }, { saveAsync: true });
+    await until(() => chat.runs[3]?.finishedAt);
+    assert.deepEqual(chat.messages.filter(m => m.role === 'user').map(m => m.text),
+      ['Check the preview.', 'A', 'First separate request', 'Second separate request']);
+    assert.equal(chat.queuedMessages.length, 0);
+  } finally { finish.release(); await workspace.close(); }
 });

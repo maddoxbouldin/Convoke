@@ -251,7 +251,8 @@ function createQueueJournal(filename) {
 
   function append(chat, lane, entry, turn) {
     const agent = lane === chat ? null : { id: lane.id, title: lane.title, label: lane.label,
-      provider: lane.provider, model: lane.model, instructions: lane.instructions };
+      provider: lane.provider, model: lane.model, instructions: lane.instructions,
+      ...(lane.nativeWorkerId && { nativeWorkerId: lane.nativeWorkerId }) };
     if (agent && turn) {
       if (lane.reasoningMode) agent.reasoningMode = lane.reasoningMode;
       if (lane.serviceTier) agent.serviceTier = lane.serviceTier;
@@ -298,6 +299,7 @@ function createQueueJournal(filename) {
         chat.settings = turn.settings;
         chat.title = turn.title;
         chat.updatedAt = turn.updatedAt;
+        delete chat.sidebarUpdatedAt;
       } else (lane.queuedMessages ??= []).push(entry);
     }
     return state;

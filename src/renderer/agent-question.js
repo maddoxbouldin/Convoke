@@ -29,6 +29,13 @@
     if (entry) return { runId: entry.runId, questionId: entry.question.id };
   }
 
+  function queueShortcut(event, lane) {
+    if (event.key !== 'Enter' || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+        event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return;
+    const entry = unanswered(lane);
+    if (entry) return { runId: entry.runId, questionId: entry.question.id, queueOnly: true };
+  }
+
   function button(label, className, type = 'button') {
     const node = document.createElement('button');
     node.type = type;
@@ -304,5 +311,5 @@
   }
 
   if (typeof module === 'object' && module.exports) module.exports = { questionForLane, unanswered };
-  else window.convokeAgentQuestion = { create, createComposer, composerReply, questionForLane, unanswered };
+  else window.convokeAgentQuestion = { create, createComposer, composerReply, queueShortcut, questionForLane, unanswered };
 })();

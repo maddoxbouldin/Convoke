@@ -432,6 +432,66 @@ test('Codex sub-agents are recovered from spawn edges with live status and lazy 
   assert.deepEqual(await importer.codexWorkers({ id: parent }, unrelated), []);
 });
 
+test('forked workers begin at their physical rollout boundary and follow appended child turns', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { zstdCompressSync } = require('node:zlib');
+  const options = fixture(t);
+  const home = options.homes.codex;
+  const [parent, child] = [234, 235].map(uuid);
+  const events = type => ({ timestamp: later, type: 'event_msg', payload: { type } });
+  const inherited = [codexMeta(parent), codexItem('user', 'Parent steer'), codexItem('assistant', 'Parent reply'),
+    { type: 'compacted', payload: { data: 'x'.repeat(8 * 1024 * 1024 + 16) } }, events('task_complete')];
+  const meta = codexMeta(child, { parent_thread_id: parent, thread_source: 'subagent', forked_from_id: parent,
+    subagent_history_start_ordinal: inherited.length + 1 });
+  const file = write(path.join(home, 'sessions', child + '.jsonl'), [meta, ...inherited,
+    events('task_started'), codexItem('assistant', 'Working on my assignment', { phase: 'commentary' })]);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);' +
+      'CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)');
+    db.prepare('INSERT INTO threads VALUES (?, ?)').run(child, file);
+    db.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?, ?)').run(parent, child, 'open');
+  } finally { db.close(); }
+  const history = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
+  try {
+    history.exec('CREATE TABLE thread_turns (thread_id TEXT, status TEXT, started_at INTEGER, completed_at INTEGER, rollout_ordinal INTEGER);' +
+      'CREATE TABLE thread_items (thread_id TEXT, item_id TEXT, item_type TEXT, item_json TEXT, created_at_ms INTEGER, rollout_ordinal INTEGER)');
+    history.prepare('INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)').run(child, 'completed', 1, 2, 4);
+    history.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)').run(child, 'old', 'agentMessage',
+      JSON.stringify({ type: 'agentMessage', text: 'Parent projection' }), Date.parse(later), 3);
+  } finally { history.close(); }
+
+  const importer = createProviderImport(options);
+  const read = async () => (await importer.codexWorkers({ id: parent }, child))[0];
+  assert.equal((await importer.codexWorkers({ id: parent }))[0].status, 'running');
+  assert.deepEqual((await read()).messages.map(row => row.text), ['Working on my assignment']);
+  const indexed = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
+  try {
+    indexed.exec('CREATE TABLE thread_history_projection_state (thread_id TEXT, next_rollout_byte_offset INTEGER)');
+    indexed.prepare('INSERT INTO thread_history_projection_state VALUES (?, ?)').run(child, fs.statSync(file).size);
+    indexed.prepare('INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)').run(child, 'inProgress',
+      Date.parse(timestamp) / 1000, null, meta.payload.subagent_history_start_ordinal);
+  } finally { indexed.close(); }
+  const freshImporter = createProviderImport(options);
+  assert.equal((await freshImporter.codexWorkers({ id: parent }))[0].status, 'running');
+  fs.appendFileSync(file, '\n' + JSON.stringify(events('task_complete')));
+  assert.equal((await importer.codexWorkers({ id: parent }))[0].status, 'completed');
+  fs.appendFileSync(file, '\n' + JSON.stringify(events('task_started')));
+  assert.equal((await importer.codexWorkers({ id: parent }))[0].status, 'running');
+  fs.writeFileSync(file + '.zst', zstdCompressSync(fs.readFileSync(file)));
+  fs.unlinkSync(file);
+  assert.deepEqual((await read()).messages.map(row => row.text), ['Working on my assignment']);
+  const resetHistory = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
+  try { resetHistory.prepare('DELETE FROM thread_turns WHERE rollout_ordinal >= ?').run(meta.payload.subagent_history_start_ordinal); }
+  finally { resetHistory.close(); }
+  write(file, [meta, ...inherited]);
+  assert.deepEqual((await read()).messages, []);
+  assert.equal((await read()).status, 'idle');
+  delete meta.payload.subagent_history_start_ordinal;
+  write(file, [meta, ...inherited]);
+  assert.deepEqual((await read()).messages, []);
+});
+
 test('linked and detached parents see only their read-only Codex side histories, including archived and empty threads', async t => {
   const { DatabaseSync } = require('node:sqlite');
   const { zstdCompressSync } = require('node:zlib');

@@ -343,7 +343,7 @@ function registerIpc() {
     'selectMessageVersion',
     'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'reorderQueuedMessage', 'resumeQueue', 'removeQueuedMessage',
     'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
-    'listCodexWorkers', 'readCodexWorker',
+    'listCodexWorkers', 'readCodexWorker', 'sendCodexWorkerMessage',
     'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'retryAgentMessage', 'answerQuestion',
     'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   ];
@@ -411,7 +411,7 @@ function registerIpc() {
         const { followUpResult, conversationId } = payload.reply
           ? await workspace.answerQuestion({ id: payload.id, agentId: payload.reply.routed ? undefined : payload.agentId,
             runId: payload.reply.runId, questionId: payload.reply.questionId, text: payload.text,
-            clientMessageId: payload.clientMessageId }, { saveAsync: true, attachments })
+            clientMessageId: payload.clientMessageId }, { saveAsync: true, attachments, queueOnly: payload.reply.queueOnly === true })
           : await workspace[method]({ ...payload, attachments }, null, null, { saveAsync: true, compactReceipt: true });
         attachmentStore.sent(attachmentIds);
         if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, true).catch(reportDraftError);

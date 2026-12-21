@@ -263,7 +263,33 @@ async function run(command, options) {
   const mcpTools = toolsDisabled ? [] : options.mcp?.tools || [];
   dynamicTools.push(...mcpTools);
   const reasoning = createReasoningFeed(onEvent);
-  const receiveWorkerEvent = createCodexWorkerFeed(onEvent);
+  const workerRegistrations = [];
+  let callWorker;
+  const receiveWorkerEvent = createCodexWorkerFeed(onEvent, (workerId, activeTurn) => {
+    if (!options.registerNativeWorkerSteer || !callWorker) return;
+    const available = deliverySignal => !turnFinished && !signal?.aborted && !deliverySignal?.aborted && Boolean(callWorker);
+    const release = options.registerNativeWorkerSteer(workerId, async ({ id, text, attachments }, deliverySignal) => {
+      if (!available(deliverySignal) || attachments?.length || !text?.trim()) return false;
+      let expectedTurnId = activeTurn();
+      if (!expectedTurnId) {
+        const page = await callWorker('thread/turns/list', { threadId: workerId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
+        const latest = page.data?.[0];
+        if (latest?.status !== 'inProgress' || !latest.id) return false;
+        expectedTurnId = latest.id;
+      }
+      if (!available(deliverySignal)) return false;
+      try {
+        const receipt = await callWorker('turn/steer', { threadId: workerId, expectedTurnId,
+          clientUserMessageId: id, input: turnInput(text, []) });
+        if (receipt.turnId !== expectedTurnId) throw new Error('Unexpected Codex worker steering receipt.');
+        return true;
+      } catch (error) {
+        if (/no active turn|turn.*(?:mismatch|not active)|method not found/i.test(error.message)) return false;
+        throw error;
+      }
+    });
+    if (release) workerRegistrations.push(release);
+  });
   const messages = new Map();
   const generatedImages = new Set();
   const pendingCommands = new Map();
@@ -473,6 +499,7 @@ async function run(command, options) {
           selectedCapabilityRoots: [], dynamicTools });
       if (!nativeSession && started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
       threadId = started.thread.id;
+      callWorker = call;
       onEvent({ type: 'status', code: 'codex_workspace_connected', text: `Connected to ${started.model || 'Codex'}.` });
       queuedMessages = [];
       options.preventSteerRestart?.();
@@ -539,6 +566,8 @@ async function run(command, options) {
     throw failure;
   }
   finally {
+    callWorker = undefined;
+    for (const release of workerRegistrations) release();
     releaseSteer?.();
     try { await hostBridge?.close(); }
     finally { if (claimedSession) activeNativeSessions.delete(claimedSession); }

@@ -12,14 +12,16 @@ const turnStatuses = new Map([['completed', 'completed'], ['failed', 'failed'], 
 const threadId = value => typeof value === 'string' && nativeIdPattern.test(value) ? value.toLowerCase() : undefined;
 const nonempty = value => typeof value === 'string' && value.trim() ? value : undefined;
 
-function createCodexWorkerFeed(onEvent) {
+function createCodexWorkerFeed(onEvent, onWorker) {
+  let root;
   const workers = new Map();
   const activityIds = new Set();
+  const activeTurns = new Map();
   const finalItems = new Map();
   const usageBaselines = new Map();
 
   function update(id, parentThreadId, fields) {
-    if (!id || id === parentThreadId) return;
+    if (!id || id === root || id === parentThreadId) return;
     const current = workers.get(id);
     if (current && current.parentThreadId !== parentThreadId) return;
     const patch = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== undefined && value !== current?.[key]));
@@ -27,6 +29,7 @@ function createCodexWorkerFeed(onEvent) {
     const identity = { id, parentThreadId };
     workers.set(id, { ...current, ...identity, ...patch });
     onEvent({ type: 'codex_worker', worker: { ...identity, ...patch } });
+    if (!current) onWorker?.(id, () => activeTurns.get(id));
   }
 
   function item(parent, entry, completed) {
@@ -44,6 +47,7 @@ function createCodexWorkerFeed(onEvent) {
     if (!completed || entry?.type !== 'collabAgentToolCall' || threadId(entry.senderThreadId) !== parent || activityIds.has(entry.id)) return;
     if (typeof entry.id === 'string') activityIds.add(entry.id);
     const spawn = entry.tool === 'spawnAgent' && entry.status === 'completed';
+    const assigned = ['sendInput', 'followupTask'].includes(entry.tool) && entry.status === 'completed';
     const receivers = Array.isArray(entry.receiverThreadIds) ? entry.receiverThreadIds : [];
     for (const target of receivers) {
       const id = threadId(target);
@@ -52,15 +56,16 @@ function createCodexWorkerFeed(onEvent) {
       if (state?.status === 'notFound') continue;
       const current = workers.get(id)?.status;
       const status = state?.status === 'shutdown' && current === 'completed' ? current :
-        collabStatuses.get(state?.status) || (spawn && !current ? 'running' : undefined);
+        collabStatuses.get(state?.status) || (assigned || spawn && !current ? 'running' : undefined);
       const text = status === 'completed' || status === 'failed' ? nonempty(state?.message) : undefined;
-      update(id, parent, { status, text, ...(spawn && { instructions: nonempty(entry.prompt), model: nonempty(entry.model),
-        reasoningMode: nonempty(entry.reasoningEffort) }) });
+      update(id, parent, { status, text,
+        instructions: spawn || assigned ? nonempty(entry.prompt) : undefined,
+        ...(spawn && { model: nonempty(entry.model), reasoningMode: nonempty(entry.reasoningEffort) }) });
     }
   }
 
   return (method, params, rootThreadId) => {
-    const root = threadId(rootThreadId);
+    root = threadId(rootThreadId);
     if (!root) return;
     if (method === 'thread/started') {
       const thread = params.thread;
@@ -94,12 +99,17 @@ function createCodexWorkerFeed(onEvent) {
       return;
     }
     if (method === 'turn/started') {
+      if (nonempty(params.turn?.id)) activeTurns.set(source, params.turn.id);
       finalItems.delete(source);
       update(source, worker.parentThreadId, { status: 'running' });
-    } else if (method === 'item/completed' && params.item?.type === 'agentMessage' && params.item.phase !== 'commentary') {
+    } else if (method === 'item/completed' && params.item?.type === 'agentMessage' && params.item.phase === 'commentary') {
+      update(source, worker.parentThreadId, { progress: nonempty(params.item.text) });
+    } else if (method === 'item/completed' && params.item?.type === 'agentMessage') {
       const next = params.item;
       if (nonempty(next.text) && (next.phase === 'final_answer' || finalItems.get(source)?.phase !== 'final_answer')) finalItems.set(source, next);
     } else if (method === 'turn/completed') {
+      if (activeTurns.has(source) && activeTurns.get(source) !== params.turn?.id) return;
+      activeTurns.delete(source);
       const status = turnStatuses.get(params.turn?.status);
       const answer = finalAnswer(params.turn) || finalItems.get(source);
       update(source, worker.parentThreadId, { status,

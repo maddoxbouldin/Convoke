@@ -1442,7 +1442,8 @@ function projectIsExpanded(id) {
 }
 
 function sortSidebarChats(chats) {
-  return chats.sort((a, b) => (new Date(b.updatedAt ?? b.createdAt).valueOf() || 0) - (new Date(a.updatedAt ?? a.createdAt).valueOf() || 0));
+  const recency = chat => new Date(chat.sidebarUpdatedAt ?? chat.updatedAt ?? chat.createdAt).valueOf() || 0;
+  return chats.sort((a, b) => recency(b) - recency(a));
 }
 
 function revealSidebarChat(id) {
@@ -1995,8 +1996,9 @@ function assignPendingLeadChat(group, id) {
   leadAttachments?.moveDraft(leadAttachmentKey(null), leadAttachmentKey(id));
 }
 
-async function sendMessage(followUpMode = followUpBehavior) {
-  if (leadAnswerComposer.active) return leadAnswerComposer.submit();
+async function sendMessage(followUpMode = followUpBehavior, queueRequest) {
+  const other = leadAnswerComposer.active;
+  if (other && !queueRequest) return leadAnswerComposer.submit();
   if (hasPendingCodexHistory(currentConversation())) return;
   if (leadQueueEdit) return saveLeadQueueEdit(leadQueueEdit);
   if (!started || currentConversation()?.archived || transcribingToSend || leadAttachments?.busy || dictation?.state === 'requesting') return;
@@ -2005,7 +2007,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
     transcribingToSend = true;
     adjustPrompt();
     try {
-      await dictation.finish({ append: followUpMode === 'queue' && Boolean(activeRun() || sending) });
+      await dictation.finish({ append: followUpMode === 'queue' && Boolean(queueRequest || activeRun() || sending) });
     } catch {
       // Dictation reports errors to the chat that owns the recording.
       return;
@@ -2024,7 +2026,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
   const leadProvider = provider(lead?.provider);
   const missingCodexCatalog = lead?.provider === 'codex' && !leadProvider?.models?.length;
   const canSend = canRecheckNativeSignIn(leadProvider) || (providerReady(leadProvider) && !missingCodexCatalog);
-  const running = Boolean(activeRun() || sending);
+  const running = Boolean(queueRequest || activeRun() || sending);
   if (!running && (!lead || !canSend)) {
     const codexProblem = lead?.provider === 'codex' && (leadProvider?.status === 'checking' ? 'Convoke is still checking Codex models.'
       : leadProvider?.message || 'Could not load the Codex model list. Refresh providers and try again.');
@@ -2036,8 +2038,8 @@ async function sendMessage(followUpMode = followUpBehavior) {
 
   const originalDraft = prompt.value;
   const originalProject = currentProjectId();
-  const reply = !sending ? window.convokeAgentQuestion.composerReply(currentConversation(), text) : undefined;
-  if (reply) followUpMode = 'steer';
+  const reply = queueRequest || (!sending ? window.convokeAgentQuestion.composerReply(currentConversation(), text) : undefined);
+  if (reply && !queueRequest) followUpMode = 'steer';
   const queueing = running && followUpMode === 'queue';
   const clientMessageId = crypto.randomUUID();
   let group = pendingSends.get(draftKey);
@@ -2047,7 +2049,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
     group = { id: draftKey, entries: new Map(), title, firstMessageId: clientMessageId };
     pendingSends.set(draftKey, group);
   }
-  promptDrafts.delete(draftKey);
+  if (!other) promptDrafts.delete(draftKey);
   let unstage;
   sending = true;
   adjustPrompt();
@@ -2067,7 +2069,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
         if (group.creationError) throw group.creationError;
         try {
           const result = await mutate('sendMessage', { id: group.id, projectId: originalProject, text, reply, attachmentIds, lead, workers,
-            autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: originalDraft });
+            autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: other ? undefined : originalDraft });
           assignPendingLeadChat(group, result.conversationId);
           return result;
         } catch (error) {
@@ -2090,12 +2092,12 @@ async function sendMessage(followUpMode = followUpBehavior) {
       if (!queueing) refreshLeadQueue();
     }
   } catch (error) {
-    finishAttachments?.(false, leadAttachmentKey(group.id));
+    finishAttachments?.(false, other ? undefined : leadAttachmentKey(group.id));
     const sameDraft = (state.activeConversationId ?? null) === group.id;
     if (originalDraft) {
       const current = sameDraft ? prompt.value : promptDrafts.get(group.id);
       const restored = current ? current + '\n\n' + originalDraft : originalDraft;
-      saveLeadDraft(group.id, restored);
+      if (!other || !sameDraft || !leadAnswerComposer.active) saveLeadDraft(group.id, restored);
       if (sameDraft) prompt.value = restored;
     }
     if (sameDraft) showError(errorMessage(error));
@@ -2586,7 +2588,7 @@ function renderChatNavigation(chat, project) {
   const sidebarChats = state.conversations.filter(item => !item.archived);
   const agentsByChat = showSidebarAgents ? new Map(sidebarChats.map(item => [item.id, sidebarAgents(item)])) : null;
   renderOnce('sidebar', [state.projects, sidebarChats.map(item => [item.id, chatDisplayTitle(item), item.projectId,
-    item.updatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]),
+    item.updatedAt, item.sidebarUpdatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]),
     sidebarProjects, [...projectExpansion], [...projectChatLimits]], () => {
     renderSidebar(agentsByChat);
     syncSidebarSelection(chat?.id, window.convokeAgentTabs.selectedAgent(chat?.id));
@@ -2648,6 +2650,7 @@ function render() {
   window.convokeAgentTabs.render({
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider,
     openSource: viewExternal, makeChatLink,
+    sendCodexWorkerMessage: api.sendCodexWorkerMessage && ((workerId, text) => api.sendCodexWorkerMessage({ id: chat?.id, workerId, text })),
     readCodexWorker: api.readCodexWorker && (workerId => api.readCodexWorker({ id: chat?.id, workerId })),
     onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft, reply) => mutate('sendAgentMessage',
       { id: chat?.id, agentId, text, reply, attachmentIds, followUpMode, clientMessageId, composerDraft }),
@@ -2822,6 +2825,12 @@ leadAttachments = window.convokeAttachments.attach({
   button: byId('add-attachment'), key: () => leadAnswerComposer.attachmentKey ?? leadAttachmentKey(),
   onChange: adjustPrompt, onError: error => showError(errorMessage(error)) });
 prompt.addEventListener('keydown', event => {
+  const queueRequest = !leadQueueEdit && window.convokeAgentQuestion.queueShortcut(event, currentConversation());
+  if (queueRequest) {
+    event.preventDefault();
+    report(sendMessage('queue', queueRequest));
+    return;
+  }
   if (leadAnswerComposer.handleKey(event, key => matchesShortcut('send', key))) return;
   if (leadQueueEdit && event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();

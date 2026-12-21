@@ -243,7 +243,7 @@ window.convokeLibrary = (() => {
     const rows = document.createDocumentFragment();
     const needle = query.trim().toLowerCase();
     const chats = state.conversations.filter(chat => showArchived || !chat.archived)
-      .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+      .sort((a, b) => (b.sidebarUpdatedAt || b.updatedAt || '').localeCompare(a.sidebarUpdatedAt || a.updatedAt || ''));
     const hits = [];
     let moreResults = false;
     outer: for (const chat of chats) {

@@ -107,6 +107,9 @@ function server() {
       }
       return reply({ thread: { ...thread, cwd: originalCwd } });
     }
+    if (mode === 'native-worker-steer' && msg.method === 'thread/turns/list' && msg.params.threadId !== id) {
+      return reply({ data: [{ id: 'worker-turn', status: msg.params.threadId.endsWith('11') ? 'inProgress' : 'completed' }] });
+    }
     if (msg.method === 'thread/turns/list') return reply({ data: [{ status: mode === 'busy' ? 'inProgress' : 'completed' }] });
     if (msg.method === 'thread/resume') {
       if (mode === 'writer-resume') return error(`thread ${id} already has an active writer`);
@@ -114,6 +117,12 @@ function server() {
       if (mode === 'wrong-id') thread.id = '01910000-0000-7000-8000-000000000002';
       if (mode === 'wrong-policy') permissions.sandbox.type = 'workspaceWrite';
       return reply({ thread, ...permissions });
+    }
+    if (mode === 'native-worker-steer' && msg.method === 'turn/steer') {
+      reply({ turnId: 'worker-turn' });
+      return emit('turn/completed', { turn: { id: 'turn', status: 'completed', items: [
+        { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Main answer.' },
+      ] } });
     }
     if (msg.method === 'turn/steer') return reply({ turnId: 'turn' });
     if (msg.method === 'turn/start') {
@@ -127,6 +136,15 @@ function server() {
       }
       if (mode === 'resume') emit('item/agentMessage/delta', { itemId: 'old', turnId: 'old-turn', delta: 'Do not replay' });
       emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 56 }, last: { totalTokens: 6 } } });
+      if (mode === 'native-worker-steer') {
+        reply({ turn: { id: 'turn' } });
+        const prefix = id.slice(0, -2);
+        for (const [suffix, parent] of [['13', prefix + '99'], ['11', id], ['12', id]]) {
+          emit('thread/started', { thread: { id: prefix + suffix, parentThreadId: parent } });
+        }
+        emit('turn/started', { threadId: prefix + '11', turn: { id: 'worker-turn', status: 'inProgress' } });
+        return;
+      }
       if (mode === 'native-workers') {
         const first = '01910000-0000-7000-8000-000000000011';
         const second = '01910000-0000-7000-8000-000000000012';
@@ -142,6 +160,8 @@ function server() {
         const spawned = { id: 'spawn', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', senderThreadId: id,
           receiverThreadIds: [second], prompt: 'Review the map.', model: 'gpt-6.2-sol', agentsStates: { [second]: { status: 'pendingInit' } } };
         emit('item/completed', { item: spawned });
+        emit('item/completed', { item: { ...spawned, id: 'follow-up', tool: 'sendInput',
+          prompt: 'Review the updated map.', agentsStates: {} } });
         for (const threadId of [first, unrelated]) {
           emit('thread/tokenUsage/updated', { threadId, tokenUsage: { total: { totalTokens: 90 }, last: { totalTokens: 10 } } });
           emit('thread/tokenUsage/updated', { threadId, tokenUsage: { total: { totalTokens: 120 }, last: { totalTokens: 30 } } });
@@ -438,8 +458,8 @@ test('Codex reports real worker identities and results without mixing them with 
     // a sub-agent from a tool result or an unrelated thread notification.
     const expected = [
       { id: '01910000-0000-7000-8000-000000000011', parentThreadId: id, label: 'Galileo', status: 'completed',
-        model: 'gpt-6-luna', reasoningMode: 'low', text: 'The map layout is ready.' },
-      { id: '01910000-0000-7000-8000-000000000012', parentThreadId: id, status: 'failed', instructions: 'Review the map.',
+        model: 'gpt-6-luna', reasoningMode: 'low', text: 'The map layout is ready.', progress: 'Working on the map.' },
+      { id: '01910000-0000-7000-8000-000000000012', parentThreadId: id, status: 'failed', instructions: 'Review the updated map.',
         model: 'gpt-6.2-sol', text: 'Review failed.' },
       { id: '01910000-0000-7000-8000-000000000014', parentThreadId: id, label: 'Curie', status: 'completed' },
     ];
@@ -449,6 +469,36 @@ test('Codex reports real worker identities and results without mixing them with 
     assert.equal(f.events.filter(e => e.type === 'codex_worker' && e.worker.id === expected[0].id && e.worker.status === 'running').length, 1);
     assert.ok(!f.events.some(e => e.type !== 'codex_worker' && /The map layout is ready/.test(e.text || '')));
   }
+});
+
+test('Codex steers only a confirmed active descendant on the owning app server', async t => {
+  const ready = Promise.withResolvers();
+  const handlers = new Map();
+  const released = [];
+  const f = await setup(t, 'native-worker-steer', { id }, {
+    registerNativeWorkerSteer(workerId, handler) {
+      handlers.set(workerId, handler);
+      if (handlers.size === 2) ready.resolve();
+      return () => released.push(workerId);
+    },
+  });
+  const answer = f.invoke();
+  await Promise.race([ready.promise, answer.then(() => assert.fail('Parent ended before child registration'))]);
+  const active = id.slice(0, -2) + '11';
+  const idle = id.slice(0, -2) + '12';
+  assert.deepEqual([...handlers.keys()], [active, idle]);
+  const input = { id: 'user-follow-up', text: 'Please check the labels.' };
+  assert.equal(await handlers.get(idle)(input), false);
+  assert.equal(await handlers.get(active)(input), true);
+  assert.equal((await answer).text, 'Main answer.');
+  assert.deepEqual(released, [active, idle]);
+  assert.equal(await handlers.get(active)(input), false);
+  const requests = await f.requests();
+  assert.deepEqual(requests.filter(request => request.method === 'turn/steer').map(request => request.params), [
+    { threadId: active, expectedTurnId: 'worker-turn', clientUserMessageId: input.id,
+      input: [{ type: 'text', text: input.text, text_elements: [] }] },
+  ]);
+  assert.equal(requests.filter(request => request.method === 'turn/start').length, 1);
 });
 
 test('Codex reports a repeated workspace routing timeout before touching the thread', async t => {

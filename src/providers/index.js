@@ -183,7 +183,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
 
   async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
     accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, sessionInfo, attachments = [],
-    registerNativeSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession }) {
+    registerNativeSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession }) {
     if (reasoningMode === 'default') reasoningMode = '';
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A nonempty prompt is required.');
@@ -331,7 +331,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
         ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false }),
-        registerNativeSteer: registerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
+        registerNativeSteer: registerSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
         onEvent: event => onEvent(event.type === 'native_session' ? { ...event, inputHash: event.inputHash || digest(prompt.trim()) } : event) });
     } finally {
       try { await mcpTurn?.close(); } finally { lifetime.abort(); }

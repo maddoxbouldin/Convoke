@@ -64,6 +64,8 @@
 .agent-composer-model { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); min-width: 0; font-size: 12px; font-weight: 600; }
 .agent-composer-model .provider-icon { width: 14px; height: 14px; flex: 0 0 14px; }
 .agent-composer-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-composer-area .native-worker-progress { display: flex; align-items: center; gap: 7px; width: min(100%, 752px); margin: 0 auto 7px; padding-inline: 6px; color: var(--muted); font-size: 12px; }
+.composer-toolbar.native-worker-toolbar { justify-content: flex-end; }
 @media (max-width: 900px) {
   .chat-tabs { padding-inline: 7px; }
   .chat-tab { max-width: min(165px, 46vw); }

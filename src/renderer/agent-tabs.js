@@ -25,6 +25,8 @@ window.convokeAgentTabs = (() => {
   const working = new Set(['planning', 'queued', 'running']);
   const finished = new Set(['completed', 'failed', 'cancelled', 'waiting_for_input']);
   const completedWork = new Set(['completed', 'failed', 'cancelled', 'skipped']);
+  const nativePollActive = 1000;
+  const nativePollIdle = 5000;
   const emptyHistory = [];
   const transcriptPageSize = window.convokeTranscriptPagination.pageSize;
   const drafts = new Map();
@@ -107,10 +109,21 @@ window.convokeAgentTabs = (() => {
       workers.set(id, { ...next, id, label: next.label || next.title || 'Codex sub-agent', provider: 'codex' });
     };
     for (const worker of layout?.discoveredCodexWorkers ?? []) add(worker);
-    for (const lane of [conversation, ...laneList(conversation)]) {
+    const lanes = laneList(conversation);
+    for (const lane of [conversation, ...lanes]) {
       for (const run of lane?.runs ?? []) {
         for (const worker of run.nativeWorkers ?? []) add(worker, true);
       }
+    }
+    for (const lane of lanes) {
+      if (!lane.nativeWorkerId) continue;
+      const id = lane.nativeWorkerId.toLowerCase();
+      const run = activeRun(lane) ?? lane.runs?.at(-1);
+      const previous = workers.get(id);
+      if (!previous) add({ id, model: lane.model, reasoningMode: lane.reasoningMode, label: lane.label, updatedAt: run?.createdAt }, true);
+      const worker = workers.get(id);
+      worker.directRun = run;
+      worker.directLane = lane;
     }
     return workers;
   }
@@ -143,6 +156,7 @@ window.convokeAgentTabs = (() => {
     }
     for (const config of conversation?.settings?.workers ?? []) update(config.id, config);
     for (const lane of laneList(conversation)) {
+      if (lane.nativeWorkerId) continue;
       const id = lane.agentId ?? lane.id;
       const running = activeRun(lane);
       const status = (running ?? lane.runs?.at(-1))?.status;
@@ -166,7 +180,16 @@ window.convokeAgentTabs = (() => {
     for (const [id, tab] of layout.recoveredWorkers) entries.set(id, tab);
     for (const worker of collectCodexWorkers(conversation).values()) {
       const id = 'codex/' + worker.id;
-      entries.set(id, { ...worker, id, nativeWorkerId: worker.id, recovered: true });
+      const { directRun, ...details } = worker;
+      const directIsCurrent = directRun && (working.has(directRun.status) || !worker.updatedAt ||
+        (directRun.finishedAt ?? directRun.createdAt) >= worker.updatedAt);
+      const status = directIsCurrent ? directRun.status : worker.status;
+      const nativeRevision = JSON.stringify([worker.fileRevision, worker.updatedAt, status, directRun?.id, directRun?.status]);
+      const state = layout.nativeWorkerStates.get(id);
+      const observed = state?.revision === nativeRevision ? state.result : undefined;
+      entries.set(id, { ...details, id, nativeWorkerId: worker.id, nativeRevision, recovered: true,
+        status: state?.pending ? working.has(status) ? status : 'running' : observed?.status ?? status,
+        progress: observed?.progress ?? worker.progress });
     }
     for (const tool of layout.tools) {
       const entry = workbenchTab(tool);
@@ -274,7 +297,8 @@ window.convokeAgentTabs = (() => {
       const latest = tab.lane?.runs?.at(-1);
       return !busyAgent(tab) && !tab.questionLane && latest?.status !== 'waiting_for_input' &&
         !latest?.usageLimit?.autoContinue && !tab.lane?.queuedMessages?.length &&
-        !awaitingApproval.has(id) && !agentPanes.get(id)?.pending && !pendingAgentSends.has(JSON.stringify([chatKey, id]));
+        !awaitingApproval.has(id) && !agentPanes.get(id)?.pending && !layout.nativeWorkerStates.get(id)?.pending &&
+        !pendingAgentSends.has(JSON.stringify([chatKey, id]));
     });
   }
 
@@ -851,6 +875,13 @@ window.convokeAgentTabs = (() => {
       void sendMessage(record);
     });
     input.addEventListener('keydown', event => {
+      const tab = tabs.get(id);
+      const queueRequest = !record.queueEdit && window.convokeAgentQuestion.queueShortcut(event, tab?.questionLane ?? tab?.lane);
+      if (queueRequest) {
+        event.preventDefault();
+        void sendMessage(record, 'queue', queueRequest);
+        return;
+      }
       if (record.answerComposer.handleKey(event, key => window.convokeAppShortcuts?.composerShortcut(key, false))) return;
       if (record.queueEdit) {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
@@ -894,6 +925,93 @@ window.convokeAgentTabs = (() => {
       if (send.type === 'button') void cancelMessage(record);
     });
     return record;
+  }
+
+  function createNativeWorkerPane(id) {
+    const record = createTranscript();
+    const composer = make('div', 'agent-composer-area');
+    const progress = make('div', 'native-worker-progress');
+    progress.setAttribute('role', 'status');
+    const error = make('div', 'error-banner');
+    error.hidden = true;
+    const form = make('form', 'composer agent-composer');
+    const input = make('textarea');
+    input.rows = 2;
+    input.spellcheck = true;
+    const send = action('Send message', 'arrow-up', 'send-button');
+    send.type = 'submit';
+    const toolbar = make('div', 'composer-toolbar native-worker-toolbar');
+    toolbar.append(send);
+    form.append(input, toolbar);
+    composer.append(progress, error, form);
+    record.section.append(composer);
+
+    const key = JSON.stringify([chatKey, id]);
+    const state = layout.nativeWorkerStates.get(id) ?? { sent: new Map() };
+    layout.nativeWorkerStates.set(id, state);
+    const showError = window.convokeComposerError(error, input);
+    Object.assign(record, { id, conversationId: chatKey, key, input, send, form, showError, progress, nativeState: state });
+    writeDraft(input, drafts.get(key));
+    input.addEventListener('input', () => {
+      saveDraft(record, readDraft(input));
+      syncNativeWorkerComposer(record, tabs.get(id));
+    });
+    input.addEventListener('keydown', event => {
+      const queueRequest = window.convokeAgentQuestion.queueShortcut(event, tabs.get(id)?.directLane);
+      if (!queueRequest && !window.convokeAppShortcuts?.composerShortcut(event, false)) return;
+      event.preventDefault();
+      void sendNativeWorkerMessage(record, queueRequest);
+    });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void sendNativeWorkerMessage(record);
+    });
+    return record;
+  }
+
+  function syncNativeWorkerComposer(record, tab) {
+    const pending = Boolean(record.nativeState.pending);
+    const label = 'Message ' + tab.label;
+    record.form.hidden = context.conversation?.archived === true || !context.sendCodexWorkerMessage;
+    record.input.readOnly = pending;
+    record.input.placeholder = label + '…';
+    record.input.setAttribute('aria-label', label);
+    context.updateComposerAction(record.send, { stopTurn: false, label: pending ? 'Sending…' : 'Send message',
+      busy: pending, disabled: record.form.hidden || pending || !record.input.value.trim() });
+  }
+
+  async function sendNativeWorkerMessage(record, queueRequest) {
+    const owner = layout;
+    const tab = tabs.get(record.id);
+    const send = context.sendCodexWorkerMessage;
+    const { nativeState: state } = record;
+    const text = record.input.value.trim();
+    if (!tab || !send || context.conversation?.archived || state.pending || !text) return;
+    state.sendError = undefined;
+    state.pending = { id: crypto.randomUUID(), role: 'user', text };
+    rebuildTabs();
+    record.historyPager.jumpToBottom();
+    try {
+      const reply = queueRequest || window.convokeAgentQuestion.composerReply(tab.directLane, text);
+      const result = reply
+        ? await context.onSend(record.id, text, [], queueRequest ? 'queue' : 'steer', state.pending.id, text, reply)
+        : await send(tab.nativeWorkerId, text);
+      const active = layout === owner && agentPanes.get(record.id);
+      const input = active?.input ?? record.input;
+      input.value = '';
+      saveDraft(record, readDraft(input));
+      if (!reply && !state.result?.messages?.some(message => message.id === result.id)) {
+        state.sent.set(result.id, { ...result, role: 'user' });
+      }
+      state.revision = (layout === owner ? tabs.get(record.id) : tab)?.nativeRevision;
+      if (!queueRequest) state.result = { ...state.result, status: 'running', progress: undefined, error: undefined };
+      state.needsRead = true;
+    } catch (error) {
+      state.sendError = error?.message || 'Could not send the message.';
+    } finally {
+      state.pending = undefined;
+      if (layout === owner) rebuildTabs();
+    }
   }
 
   function syncComposer(record) {
@@ -1149,8 +1267,9 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  async function sendMessage(record, followUpMode = context.getFollowUpMode()) {
-    if (record.answerComposer.active) return record.answerComposer.submit();
+  async function sendMessage(record, followUpMode = context.getFollowUpMode(), queueRequest) {
+    const other = record.answerComposer.active;
+    if (other && !queueRequest) return record.answerComposer.submit();
     if (record.queueEdit) return saveQueueEdit(record);
     const voice = record.dictation;
     const send = context.onSend;
@@ -1161,7 +1280,7 @@ window.convokeAgentTabs = (() => {
     if (voice?.busy) {
       record.pending = true;
       syncComposer(record);
-      try { await voice.finish({ append: followUpMode === 'queue' && (busyAgent(tabs.get(record.id)) || pendingAgentSends.has(record.key)) }); }
+      try { await voice.finish({ append: followUpMode === 'queue' && (queueRequest || busyAgent(tabs.get(record.id)) || pendingAgentSends.has(record.key)) }); }
       catch { return; } // The dictation controller displays active capture errors.
       finally {
         record.pending = false;
@@ -1176,11 +1295,11 @@ window.convokeAgentTabs = (() => {
     if (!text && !attachmentIds.length) return;
     const tab = tabs.get(record.id);
     let group = pendingAgentSends.get(record.key);
-    const running = busyAgent(tab) || Boolean(group);
-    const reply = !group ? window.convokeAgentQuestion.composerReply(tab?.questionLane ?? tab?.lane, text) : undefined;
+    const running = Boolean(queueRequest) || busyAgent(tab) || Boolean(group);
+    const reply = queueRequest || (!group ? window.convokeAgentQuestion.composerReply(tab?.questionLane ?? tab?.lane, text) : undefined);
     if (reply) {
       reply.routed = Boolean(tab.questionLane);
-      followUpMode = 'steer';
+      if (!queueRequest) followUpMode = 'steer';
     }
     const queueing = running && followUpMode === 'queue';
     const clientMessageId = crypto.randomUUID();
@@ -1194,11 +1313,11 @@ window.convokeAgentTabs = (() => {
       finishAttachments = record.attachments.beginSend(attachmentIds);
       record.history.reset();
       record.input.value = '';
-      drafts.delete(record.key);
+      if (!other) drafts.delete(record.key);
       const deliveryStatus = queueing ? null : running ? 'Steering…' : 'Sending…';
       const after = tab?.lane?.messages?.at(-1)?.id;
       const operation = window.convokeFollowUpQueue.enqueueComposerSend(group, { id: clientMessageId, text, attachments, deliveryStatus, after },
-        () => send(record.id, text, attachmentIds, followUpMode, clientMessageId, sentDraft.text, reply));
+        () => send(record.id, text, attachmentIds, followUpMode, clientMessageId, other ? undefined : sentDraft.text, reply));
       if (queueing) {
         unstage = window.convokeFollowUpQueue.stage(record.key, clientMessageId, text, attachmentIds.length, tab?.lane);
         refreshQueue(record);
@@ -1218,7 +1337,7 @@ window.convokeAgentTabs = (() => {
       if (sentDraft.text) {
         const current = composer ? readDraft(composer.input) : drafts.get(record.key);
         const restored = current?.text ? { ...current, text: current.text + '\n\n' + sentDraft.text } : sentDraft;
-        saveDraft(record, restored);
+        if (!other || !composer?.answerComposer.active) saveDraft(record, restored);
         if (composer) writeDraft(composer.input, restored);
       }
       if (composer) showPaneError(composer, error);
@@ -1575,7 +1694,7 @@ window.convokeAgentTabs = (() => {
   }
 
   function paintRecoveredPane(record, tab) {
-    const history = tab.nativeWorkerId ? nativeWorkerHistory(record, tab) : tab.history;
+    const history = tab.history;
     if (record.history === history) return;
     record.history = history;
     const messages = history.messages ?? [];
@@ -1595,34 +1714,100 @@ window.convokeAgentTabs = (() => {
     replaceTranscriptRows(record, rows);
   }
 
-  function nativeWorkerHistory(record, tab) {
+  function stopNativeWorkerPoll(record) {
+    clearTimeout(record.nativeTimer);
+    record.nativeTimer = undefined;
+  }
+
+  function refreshNativeWorker(record, tab) {
     const load = context.readCodexWorker;
+    const { nativeState: state } = record;
+    if (!load || document.hidden || state.request) return;
+    if (!state.needsRead && state.attemptedRevision === tab.nativeRevision) {
+      const interval = working.has(tab.status) ? nativePollActive : nativePollIdle;
+      if (record.nativeTimer !== undefined && record.nativeInterval === interval) return;
+      stopNativeWorkerPoll(record);
+      record.nativeInterval = interval;
+      record.nativeTimer = setTimeout(() => {
+        record.nativeTimer = undefined;
+        state.needsRead = true;
+        paint();
+      }, interval);
+      return;
+    }
+    stopNativeWorkerPoll(record);
     const owner = layout;
-    const revision = JSON.stringify([tab.fileRevision, working.has(tab.status)]);
-    if (load && record.nativeRevision !== revision && !record.nativeRequest) {
-      record.nativeRevision = revision;
-      record.nativeRequest = Promise.resolve().then(() => load(tab.nativeWorkerId)).then(result => {
-        record.nativeMessages = result.messages;
-        record.nativeError = '';
-      }).catch(error => {
-        record.nativeError = error?.message || 'Could not load worker history.';
-      }).finally(() => {
-        record.nativeRequest = null;
-        if (layout === owner && agentPanes.get(tab.id) === record && owner.ids.includes(tab.id)) paint();
-      });
+    state.needsRead = false;
+    state.attemptedRevision = tab.nativeRevision;
+    state.request = Promise.resolve().then(() => load(tab.nativeWorkerId)).then(result => {
+      if (state.needsRead) return;
+      state.revision = tab.nativeRevision;
+      state.result = result;
+      state.readError = undefined;
+      for (const message of result.messages ?? []) state.sent.delete(message.id);
+    }).catch(error => {
+      if (state.needsRead) return;
+      state.readError = error?.message || 'Could not load worker history.';
+    }).finally(() => {
+      state.request = undefined;
+      if (layout === owner) rebuildTabs();
+    });
+  }
+
+  function paintNativeWorkerPane(record, tab) {
+    const { nativeState: state } = record;
+    if (!record.nativeVisible) {
+      record.nativeVisible = true;
+      if (!state.request) state.needsRead = true;
     }
-    let messages = record.nativeMessages?.length ? record.nativeMessages : tab.messages;
-    if (!messages?.length) {
-      messages = [];
-      if (tab.instructions) messages.push({ id: 'task', role: 'user', text: tab.instructions });
-      if (tab.text) messages.push({ id: 'report', role: 'assistant', text: tab.text, createdAt: tab.updatedAt });
+    refreshNativeWorker(record, tab);
+    syncNativeWorkerComposer(record, tab);
+    const messages = state.result?.messages ?? [
+      ...(tab.instructions ? [{ id: 'task', role: 'user', text: tab.instructions }] : []),
+      ...(tab.text ? [{ id: 'report', role: 'assistant', text: tab.text, createdAt: tab.updatedAt }] : []),
+    ];
+    const optimistic = [...state.sent.values(), ...(state.pending ? [state.pending] : [])];
+    const loading = !state.result && !state.readError && Boolean(state.request);
+    const live = working.has(tab.status) || Boolean(state.pending);
+    const question = window.convokeAgentQuestion.unanswered(tab.directLane)?.question;
+    const queued = tab.directLane?.queuedMessages?.length;
+    const progress = state.pending ? 'Sending message…' : question ? question.prompt + (queued ? ' · ' + queued + ' queued' : '') : live ?
+      (tab.status === 'queued' ? 'Queued…' : tab.progress || messages.at(-1)?.role === 'assistant' ? 'Responding…' : 'Thinking…') :
+      tab.status === 'waiting_for_input' ? 'Waiting for your input' : '';
+    if (record.nativeProgress !== progress || record.nativeStatus !== tab.status) {
+      record.nativeProgress = progress;
+      record.nativeStatus = tab.status;
+      const mark = progress && context.statusTag?.(tab.status);
+      if (mark) mark.setAttribute('aria-hidden', 'true');
+      record.progress.replaceChildren(...(mark ? [mark, progress] : [progress]));
     }
-    const history = { messages, loading: Boolean(record.nativeRequest || working.has(tab.status)),
-      error: !working.has(tab.status) && !messages.length && record.nativeError };
+    record.progress.hidden = !progress;
+    const error = state.sendError || state.readError || state.result?.error;
+    if (record.nativeError !== error) {
+      record.nativeError = error;
+      showPaneError(record, error);
+    }
     const previous = record.nativeHistory;
-    if (previous && previous.loading === history.loading && previous.error === history.error &&
-        sameItems(previous.messages, messages)) return previous;
-    return record.nativeHistory = history;
+    if (previous && previous.loading === loading && sameItems(previous.messages, messages) &&
+        sameItems(previous.optimistic, optimistic)) return;
+    record.nativeHistory = { messages, optimistic, loading };
+    const rows = messages.map(message => ({ messageId: message.id, draw: () => message.role === 'user'
+      ? window.convokeMessageActions.user({ message, key: JSON.stringify([chatKey, tab.id, message.id]) })
+      : makeResponse(record, tab, message.text, null, null, message) }));
+    for (const message of optimistic) rows.push({ messageId: message.id, draw: () => state.pending === message
+      ? pendingUserMessage(tab, message)
+      : window.convokeMessageActions.user({ message, key: JSON.stringify([chatKey, tab.id, message.id]) }) });
+    record.messages.classList.toggle('empty', !rows.length);
+    if (!rows.length) {
+      rows.push({ draw: () => {
+        const empty = make('div', 'agent-conversation-empty');
+        const line = make('p', '', loading ? 'Loading worker history…' : 'No messages available.');
+        line.setAttribute('role', 'status');
+        empty.append(line);
+        return empty;
+      } });
+    }
+    replaceTranscriptRows(record, rows);
   }
 
   function paint() {
@@ -1655,13 +1840,15 @@ window.convokeAgentTabs = (() => {
       if (tab.tool) {
         wanted = tab.panel;
       } else if (id !== mainId) {
-        if (!agentPanes.has(id)) agentPanes.set(id, tab.recovered ? createTranscript() : createAgentPane(id));
+        if (!agentPanes.has(id)) agentPanes.set(id, tab.nativeWorkerId ? createNativeWorkerPane(id)
+          : tab.recovered ? createTranscript() : createAgentPane(id));
         record = agentPanes.get(id);
         wanted = record.section;
       }
       if (slot.content.firstElementChild !== wanted) slot.content.replaceChildren(wanted);
       if (record) {
-        if (tab.recovered) paintRecoveredPane(record, tab);
+        if (tab.nativeWorkerId) paintNativeWorkerPane(record, tab);
+        else if (tab.recovered) paintRecoveredPane(record, tab);
         else {
           if (tab.role !== 'reviewer') enableDictation(record);
           paintAgentPane(record, tab);
@@ -1684,6 +1871,10 @@ window.convokeAgentTabs = (() => {
     }
     for (const [id, record] of agentPanes) {
       if (layout.ids.includes(id)) continue;
+      if (record.nativeState) {
+        record.nativeVisible = false;
+        stopNativeWorkerPoll(record);
+      }
       record.answerComposer?.close();
       if (record.dictation) disposeDictation(record);
     }
@@ -1740,6 +1931,7 @@ window.convokeAgentTabs = (() => {
       workerMenu.hidePopover();
       for (const record of agentPanes.values()) {
         record.renderQuestion?.({});
+        if (record.nativeState) stopNativeWorkerPoll(record);
         if (record.queueEdit) cancelQueueEdit(record);
         // The dictation result may arrive after this textarea and its current selection are gone.
         if (record.dictation?.busy || drafts.has(record.key)) drafts.set(record.key, readDraft(record.input));
@@ -1753,7 +1945,7 @@ window.convokeAgentTabs = (() => {
       stopTabSettling();
       if (!conversations.has(chatKey)) conversations.set(chatKey, {
         ids: [mainId, null, null], selected: mainId, order: [], closed: new Set(), tools: new Set(), recoveredWorkers: new Map(),
-        questions: new Map(),
+        questions: new Map(), nativeWorkerStates: new Map(),
       });
       layout = conversations.get(chatKey);
     }
@@ -1763,6 +1955,15 @@ window.convokeAgentTabs = (() => {
       tabList.scrollLeft = Math.max(0, button.offsetLeft + button.offsetWidth - tabList.clientWidth);
     }
   }
+
+  document.addEventListener('visibilitychange', () => {
+    for (const record of agentPanes.values()) {
+      if (!record.nativeVisible) continue;
+      if (document.hidden) stopNativeWorkerPoll(record);
+      else if (!record.nativeState.request) record.nativeState.needsRead = true;
+    }
+    if (!document.hidden && layout) paint();
+  });
 
   function rebuildTabs() {
     tabs = buildTabs(context.conversation);

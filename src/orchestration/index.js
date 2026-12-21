@@ -219,7 +219,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
   const observedWindows = new Map();
   const peerMessaging = createPeerMessaging();
   async function run({ lead, workers = [], autoDelegate = false, automaticPlanning = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
-    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, requestQuestion, getPendingQuestion, safetyReviewer, registerSteer, notifySteerReady,
+    history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, requestQuestion, getPendingQuestion, safetyReviewer, registerSteer, notifySteerReady, registerNativeWorkerSteer,
     getAccessPolicy = () => ({ accessMode, safetyReviewer }), collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree, nativeSession,
     providerHandoff, getWorkerCatalog, refreshWorkerCatalog, chatMessaging, chatMessage, remotePhone }) {
     if (!nonempty(text) && attachments.length) {
@@ -496,6 +496,11 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           ? { decision: 'ask', reason: 'Review this action directly to keep the desktop task with your selected agent.' }
           : reviewAction(agent, entry, prompt, reviewSignal) });
     }
+    if (directWorker?.nativeThreadId && (directWorker.provider !== 'codex' || directWorker.nativeThreadId !== nativeSession?.id)) {
+      throw new Error('The selected worker no longer matches its linked Codex thread.');
+    }
+    const nativeAgentId = directWorker?.id || 'lead';
+    const linkedSession = directWorker && !directWorker.nativeThreadId ? undefined : nativeSession;
     async function invoke(id, prompt, phase, callSignal = signal, steering, coordinationDirections) {
       const agent = agents.get(id);
       const callCwd = agent.worktree?.cwd || cwd;
@@ -509,7 +514,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const canLaunch = id === 'lead' && !internal && (allowWorkerLaunch || requestedWorker) && !computerTurn;
       const liveWorkers = new Set();
       const peers = (phase === 'worker' || phase === 'agent_chat') && peerConnections.get(id);
-      const link = id === 'lead' && !internal && !coordinating && !collaboration ? nativeSession : null;
+      const link = id === nativeAgentId && !internal && !coordinating && !collaboration ? linkedSession : null;
       const lifetime = new AbortController();
       const questionShutdown = canQuestion ? new AbortController() : null;
       const providerSignal = questionShutdown ? AbortSignal.any([callSignal, questionShutdown.signal].filter(Boolean)) : callSignal;
@@ -620,10 +625,13 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           provider: agent.provider, model: agent.model, reasoningMode, serviceTier: agent.serviceTier,
           prompt: link ? [text, handoff].filter(Boolean).join('\n\n') : preparedPrompt,
           ...(link && { nativeSession: { id: link.id, group: link.group, title: link.title,
-            messageId: sessionIdentity.runId, conversationId: sessionIdentity.conversationId,
+            messageId: link.userMessageId || sessionIdentity.runId, conversationId: sessionIdentity.conversationId,
             home: link.home, cwd: link.cwd, adopted: link.adopted, instructions: preparedPrompt } }),
           ...(!internal && phase !== 'worker' && files.length && { attachments: files }),
           cwd: callCwd, signal: providerSignal, desktopTurnSignal: localDesktop && !internal && phase !== 'worker' ? signal : undefined, onEvent: receive,
+          ...(!internal && !collaboration && registerNativeWorkerSteer && {
+            registerNativeWorkerSteer: (workerId, handler) => registerNativeWorkerSteer(id, workerId, handler),
+          }),
           ...(steering && {
             registerNativeSteer: handler => steering.registerNativeSteer(async (entry, deliverySignal) => {
               const delivered = await handler(entry, deliverySignal);
@@ -787,7 +795,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         let native;
         let continuation;
         const steering = {
-          canRestart: id !== 'lead' || !nativeSession,
+          canRestart: id !== nativeAgentId || !linkedSession,
           registerNativeSteer(handler) {
             if (attemptSignal.aborted) return;
             steering.canRestart = false;

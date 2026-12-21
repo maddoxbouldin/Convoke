@@ -132,7 +132,7 @@ function decodeZstd(chunks) {
 }
 
 async function* records(handle, { start = 0, end, tail = false, complete = true, matcher,
-  compressed = false, limit = Infinity, onTruncate, onOversizedLine }) {
+  compressed = false, skipLines = 0, limit = Infinity, onTruncate, onOversizedLine }) {
   const raw = fileChunks(handle, start, end);
   const chunks = compressed ? decodeZstd(raw) : raw;
   const decoder = new StringDecoder('utf8');
@@ -144,9 +144,21 @@ async function* records(handle, { start = 0, end, tail = false, complete = true,
   }
   for await (const chunk of chunks) {
     if (!limit) { complete = false; onTruncate?.(); break; }
-    const bytes = chunk.subarray(0, limit);
-    if (bytes.length < chunk.length) { complete = false; onTruncate?.(); }
+    let bytes = chunk.subarray(0, limit);
+    const truncated = bytes.length < chunk.length;
+    if (truncated) { complete = false; onTruncate?.(); }
     limit -= bytes.length;
+    // Native sub-agent boundaries count physical JSONL records, including oversized or unrecognized entries.
+    if (skipLines) {
+      let offset = 0;
+      while (skipLines && offset < bytes.length) {
+        const newline = bytes.indexOf(10, offset);
+        if (newline < 0) { offset = bytes.length; break; }
+        offset = newline + 1;
+        skipLines--;
+      }
+      bytes = bytes.subarray(offset);
+    }
     const lines = decoder.write(bytes).split('\n');
     for (const line of lines.slice(0, -1)) {
       if (!discard) {
@@ -165,7 +177,7 @@ async function* records(handle, { start = 0, end, tail = false, complete = true,
       discard = true;
       partial = '';
     } else if (!discard) partial += last;
-    if (bytes.length < chunk.length) break;
+    if (truncated) break;
   }
   if (complete && !discard) {
     const record = parse(partial + decoder.end());
@@ -419,10 +431,10 @@ async function codexSpawnRows(home, parentId, importId, workerId) {
   }) ?? [];
 }
 
-function codexProjectedWorkerMessages(db, id) {
+function codexProjectedWorkerMessages(db, id, firstOrdinal) {
   const rows = db.prepare(`SELECT item_id, item_json, created_at_ms FROM thread_items
-    WHERE thread_id = ? AND item_type IN ('userMessage', 'agentMessage') AND length(CAST(item_json AS BLOB)) <= ?
-    ORDER BY rollout_ordinal DESC LIMIT 200`).iterate(id, maxRecord);
+    WHERE thread_id = ? AND rollout_ordinal >= ? AND item_type IN ('userMessage', 'agentMessage') AND length(CAST(item_json AS BLOB)) <= ?
+    ORDER BY rollout_ordinal DESC LIMIT 200`).iterate(id, firstOrdinal, maxRecord);
   const messages = [];
   let bytes = 0;
   for (const row of rows) {
@@ -443,18 +455,20 @@ function codexProjectedWorkerMessages(db, id) {
   return messages.reverse();
 }
 
-async function codexProjectedWorkers(home, rows, workerId) {
+async function codexProjectedWorkers(home, rows) {
   return await readCodexState(home, db => {
-    const hasTurns = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_turns'").get());
-    const latestTurn = hasTurns && db.prepare('SELECT status, started_at, completed_at FROM thread_turns' +
+    const hasOffsets = db.prepare('PRAGMA table_info(thread_history_projection_state)').all()
+      .some(column => column.name === 'next_rollout_byte_offset');
+    const latestTurn = db.prepare('SELECT status, started_at, completed_at, rollout_ordinal FROM thread_turns' +
       ' WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1');
+    const projection = hasOffsets && db.prepare('SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id = ?');
     const results = new Map();
     for (const { id } of rows) {
-      const turn = latestTurn && latestTurn.get(id);
-      const status = codexWorkerStatus(turn?.status);
-      const updatedAt = codexTimestamp(turn?.completed_at ?? turn?.started_at, true);
-      const messages = workerId ? codexProjectedWorkerMessages(db, id) : undefined;
-      results.set(id, { status, updatedAt, messages });
+      const turn = latestTurn.get(id);
+      if (!turn) continue;
+      results.set(id, { status: codexWorkerStatus(turn.status), ordinal: turn.rollout_ordinal,
+        updatedAt: codexTimestamp(turn.completed_at ?? turn.started_at, true),
+        byteOffset: projection && projection.get(id)?.next_rollout_byte_offset });
     }
     return results;
   }, /^thread_history_\d+\.sqlite$/) ?? new Map();
@@ -472,33 +486,53 @@ function codexWorkerRolloutStatus(record) {
 
 const codexWorkerRolloutRecords = /"type"\s*:\s*"(?:session_meta|task_started|task_complete|task_aborted|task_failed|turn_started|turn_complete|turn_aborted|turn_failed|message|user_message|agent_message)"/;
 
-async function codexWorkerRollout(home, file, id, parentId, includeMessages) {
+async function codexWorkerRollout(home, file, id, parentId, includeMessages, cache, projected) {
   const permitted = file && historyFile('codex', file) && sources.codex.roots.some(([dir]) => isInside(path.join(home, dir), file));
   if (!permitted) return null;
+  if (!includeMessages) {
+    const stat = await fs.lstat(file).catch(() => null);
+    if (!stat) return null;
+    const entry = cache.get(file);
+    if (entry?.id === id && entry.parentId === parentId && entry.version === historyVersion(file, stat) &&
+      (!entry.result.projectedComplete || projected?.status && projected.ordinal >= entry.result.firstOrdinal && projected.byteOffset === stat.size)) {
+      return entry.result;
+    }
+  }
   const opened = await openHistory(file, home).catch(() => null);
   if (!opened) return null;
   const { handle, stat } = opened;
   const compressed = compressedHistory(file);
   try {
-    let isChild = false;
-    for await (const record of records(handle, { end: compressed ? stat.size : Math.min(stat.size, headSize),
-      complete: compressed || stat.size <= headSize, matcher: /"type"\s*:\s*"session_meta"/, compressed, limit: headSize })) {
-      if (record.type !== 'session_meta') continue;
+    let firstOrdinal;
+    for await (const record of records(handle, { end: stat.size, compressed, limit: maxRecord + 1 })) {
+      if (record.type !== 'session_meta') break;
       const meta = record.payload;
       const nativeParent = meta?.source?.subagent?.thread_spawn?.parent_thread_id || meta?.parent_thread_id;
-      isChild = typeof meta?.id === 'string' && meta.id.toLowerCase() === id &&
-        typeof nativeParent === 'string' && nativeParent.toLowerCase() === parentId.toLowerCase() &&
-        (meta?.source?.subagent?.thread_spawn || meta?.thread_source === 'subagent');
+      if (typeof meta?.id !== 'string' || meta.id.toLowerCase() !== id ||
+        typeof nativeParent !== 'string' || nativeParent.toLowerCase() !== parentId.toLowerCase() ||
+        !(meta?.source?.subagent?.thread_spawn || meta?.thread_source === 'subagent')) break;
+      firstOrdinal = meta.subagent_history_start_ordinal ?? (meta.forked_from_id || meta.history_base ? undefined : 0);
       break;
     }
-    if (!isChild) return null;
-    const start = compressed ? 0 : Math.max(0, stat.size - (includeMessages ? maxTranscriptBytes : tailSize));
+    if (!Number.isSafeInteger(firstOrdinal) || firstOrdinal < 0) return { invalid: true };
+    function remember(result) {
+      if (!includeMessages) {
+        if (cache.size >= 512) cache.delete(cache.keys().next().value);
+        cache.set(file, { id, parentId, version: historyVersion(file, stat), result });
+      }
+      return result;
+    }
+    // The projection covers this exact byte length. Its latest turn is already child-scoped.
+    if (!includeMessages && !compressed && projected?.status && projected.ordinal >= firstOrdinal && projected.byteOffset === stat.size) {
+      return remember({ firstOrdinal, projectedComplete: true });
+    }
     const messages = [];
     const ids = new Set();
+    let bytes = 0;
     let status;
     let updatedAt;
-    for await (const record of records(handle, { start, end: stat.size, tail: start > 0, matcher: codexWorkerRolloutRecords,
-      compressed, limit: compressed ? maxTranscriptBytes : Infinity })) {
+    for await (const record of records(handle, { end: stat.size, skipLines: firstOrdinal, matcher: codexWorkerRolloutRecords, compressed })) {
+      if (record.type === 'session_meta' && record.payload?.id?.toLowerCase() !== id) return { invalid: true };
       const taskStatus = codexWorkerRolloutStatus(record);
       if (taskStatus) {
         status = taskStatus;
@@ -506,13 +540,22 @@ async function codexWorkerRollout(home, file, id, parentId, includeMessages) {
       }
       if (!includeMessages) continue;
       const message = codexMessage(record, true);
-      if (!message || Buffer.byteLength(message.text) > maxMessageBytes || message.itemId && ids.has(message.itemId)) continue;
+      if (!message || message.itemId && ids.has(message.itemId)) continue;
+      const size = Buffer.byteLength(message.text);
+      if (size > maxMessageBytes) continue;
+      bytes += size;
+      while (messages.length && (bytes > maxTranscriptBytes || messages.length >= 200)) {
+        const removed = messages.shift();
+        ids.delete(removed.itemId);
+        bytes -= Buffer.byteLength(removed.text);
+      }
       if (message.itemId) ids.add(message.itemId);
-      messages.push(message);
+      const { role, text, createdAt, itemId, fallback } = message;
+      messages.push({ role, text, createdAt, itemId, fallback });
     }
     const recordedRoles = new Set(messages.filter(message => !message.fallback).map(message => message.role));
-    return { status, updatedAt, messages: messages.filter(message => !message.fallback || !recordedRoles.has(message.role))
-      .map(({ role, text, createdAt, itemId }, index) => ({ id: itemId || id + '-' + index, role, text, createdAt })) };
+    return remember({ firstOrdinal, status, updatedAt, messages: messages.filter(message => !message.fallback || !recordedRoles.has(message.role))
+      .map(({ role, text, createdAt, itemId }, index) => ({ id: itemId || id + '-' + index, role, text, createdAt })) });
   } finally { await handle.close(); }
 }
 
@@ -746,6 +789,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
   const catalog = new Map();
   const linkedFiles = new Map();
   const codexSegmentCache = new Map();
+  const workerStatusCache = new Map();
   let cachedSegmentBytes = 0;
   const pending = new Map();
   const managed = ['provider-workspace', 'Workspaces'].map(folder => path.resolve(dataDir, folder));
@@ -1388,32 +1432,40 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     if (!home) return [];
     const rows = await codexSpawnRows(home, parentId, parentId ? undefined : importId, workerId?.toLowerCase());
     if (!rows.length) return [];
-    const projected = await codexProjectedWorkers(home, rows, workerId);
-    const workers = await Promise.all(rows.map(async row => {
+    const projected = await codexProjectedWorkers(home, rows);
+    const workers = [];
+    async function worker(row) {
       const id = row.id.toLowerCase();
+      const file = absoluteDirectory(row.rollout_path);
+      const projection = projected.get(row.id);
+      const read = target => codexWorkerRollout(home, target, id, row.parent_thread_id, Boolean(workerId), workerStatusCache, projection)
+        .catch(() => ({ invalid: true }));
+      let rollout = await read(file);
+      if (!rollout && file && !compressedHistory(file)) rollout = await read(file + '.zst');
+      const firstOrdinal = rollout?.firstOrdinal ?? 0;
+      const entry = !rollout?.invalid && projection?.ordinal >= firstOrdinal ? projection : undefined;
       const model = recordedModel(row.model);
       const reasoningMode = recordedEffort(row.reasoning_effort);
       const createdAt = codexTimestamp(row.created_at_ms) ?? codexTimestamp(row.created_at, true);
-      const entry = projected.get(row.id);
-      const file = absoluteDirectory(row.rollout_path);
-      let rollout;
-      if (!entry?.status || workerId && !entry.messages?.length) {
-        rollout = await codexWorkerRollout(home, file, id, row.parent_thread_id, Boolean(workerId)).catch(() => null);
-        if (!rollout && file && !compressedHistory(file)) {
-          rollout = await codexWorkerRollout(home, file + '.zst', id, row.parent_thread_id, Boolean(workerId)).catch(() => null);
-        }
+      let messages = rollout?.messages ?? [];
+      if (workerId && !messages.length && !rollout?.invalid) {
+        messages = await readCodexState(home, db => codexProjectedWorkerMessages(db, id, firstOrdinal),
+          /^thread_history_\d+\.sqlite$/) ?? [];
       }
-      const messages = entry?.messages?.length ? entry.messages : rollout?.messages ?? [];
       const leaf = typeof row.agent_path === 'string' ? row.agent_path.split('/').at(-1) : undefined;
       const label = compact(row.agent_nickname, 120) || compact(leaf, 120) || 'Codex sub-agent';
       // An open spawn edge means the same agent can be messaged again. The child's latest turn determines its status.
-      const status = entry?.status ?? rollout?.status ?? (row.status === 'closed' ? 'cancelled' : 'idle');
+      const latest = entry?.status && (!rollout?.status || entry.updatedAt > rollout.updatedAt) ? entry.status : rollout?.status;
+      const status = row.status === 'closed' && latest === 'running' ? 'cancelled' : latest ?? (row.status === 'closed' ? 'cancelled' : 'idle');
       const updatedAt = [entry?.updatedAt, rollout?.updatedAt, codexTimestamp(row.updated_at_ms) ?? codexTimestamp(row.updated_at, true)]
         .filter(Boolean).sort().at(-1) ?? createdAt;
       return { id, label, status, provider: 'codex', parentThreadId: row.parent_thread_id.toLowerCase(),
         ...(model && { model }), ...(reasoningMode && { reasoningMode }), ...(createdAt && { createdAt }), ...(updatedAt && { updatedAt }),
         ...(workerId && { messages }) };
-    }));
+    }
+    for (let offset = 0; offset < rows.length; offset += 8) {
+      workers.push(...await Promise.all(rows.slice(offset, offset + 8).map(worker)));
+    }
     return workers.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || a.id.localeCompare(b.id));
   }
 

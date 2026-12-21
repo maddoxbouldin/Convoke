@@ -744,3 +744,20 @@ test('missing native worker usage stays approximate and is replaced by the recei
   run.events = [{ type: 'native_worker_usage', workerId: 'native', tokens: 100 }];
   assert.equal(badge().textContent, '145 tokens');
 });
+
+test('only Ctrl+Enter queues a separate message while a live or completed question is unanswered', () => {
+  const { queueShortcut } = window.convokeAgentQuestion;
+  const event = { key: 'Enter', ctrlKey: true };
+  const question = { id: 'q', prompt: 'Continue?' };
+  const run = { id: 'turn', status: 'running', pendingQuestion: question };
+  const lane = { runs: [run], messages: [{ role: 'assistant', runId: run.id, question }] };
+  for (const status of ['running', 'waiting_for_input']) {
+    run.status = status;
+    assert.deepEqual({ ...queueShortcut(event, lane) }, { runId: 'turn', questionId: 'q', queueOnly: true });
+    for (const modifiers of [{ ctrlKey: false }, { shiftKey: true }, { isComposing: true }, { repeat: true }, { defaultPrevented: true }]) {
+      assert.equal(queueShortcut({ ...event, ...modifiers }, lane), undefined);
+    }
+  }
+  run.status = 'completed';
+  assert.equal(queueShortcut(event, lane), undefined);
+});
