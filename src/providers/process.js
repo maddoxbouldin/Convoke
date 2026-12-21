@@ -7,6 +7,8 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { promisify } = require('node:util');
 
+const { managedExecutable } = require('./managed-cli');
+
 const exec = promisify(execFile);
 const windows = process.platform === 'win32';
 
@@ -48,7 +50,7 @@ async function standaloneCommand(provider) {
   if (windows && process.env.APPDATA) folders.push(path.join(process.env.APPDATA, 'npm'));
   if (process.platform === 'darwin') folders.push('/opt/homebrew/bin', '/usr/local/bin');
   const local = process.env.LOCALAPPDATA;
-  const paths = [];
+  const paths = [managedExecutable(provider)];
   if (provider === 'codex' && local) paths.push(path.join(local, 'Programs/OpenAI/Codex/bin', filename));
   paths.push(path.join(os.homedir(), '.local/bin', filename));
   if (local) paths.push(path.join(local, 'Microsoft/WinGet/Links', filename));
@@ -68,6 +70,7 @@ async function standaloneCommand(provider) {
           paths.push(path.join(root, 'vendor', target, 'bin', filename));
         }
       }
+      if (provider === 'claude') paths.push(path.join(folder, 'node_modules/@anthropic-ai/claude-code/bin/claude.exe'));
       paths.push(path.join(folder, 'node_modules', provider === 'codex'
         ? '@openai/codex/bin/codex.js' : '@anthropic-ai/claude-code/cli.js'));
     }
@@ -79,6 +82,8 @@ async function locate(provider) {
   const explicit = process.env[`CONVOKE_${provider.toUpperCase()}_PATH`];
   if (explicit) return findCommand([explicit]);
   if (provider === 'codex') {
+    const managed = await findCommand([managedExecutable(provider)]);
+    if (managed) return managed;
     const bundled = await bundledCodexCommand();
     if (bundled) {
       if (!windows) return bundled;

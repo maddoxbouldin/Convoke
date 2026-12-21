@@ -9,21 +9,25 @@ const { randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { endProcess, environment } = require('./process');
 const { validId } = require('./hosted-catalog');
+const { managedExecutable } = require('./managed-cli');
 const { reasoningModes } = require('./capabilities');
 
 const opencodeOption = { kind:'opencode-cli', label:'OpenCode CLI', group:'Agent CLIs', authMode:'cli',
-  description:'Uses saved OpenCode 2.x logins and its configured provider plugins. Stateless generation returns a completed answer without token counts.' };
+  description:'Uses saved OpenCode 2.x logins and its configured provider plugins. Free models use Convoke tools through temporary OpenCode sessions.' };
 
 async function findOpenCode() {
   const explicit = process.env.CONVOKE_OPENCODE_PATH;
   const dirs = (process.env.PATH || '').split(path.delimiter).map(d=>d.replace(/^"|"$/g,'')).filter(path.isAbsolute);
-  const candidates = explicit ? [explicit] : dirs.flatMap(d=>process.platform === 'win32' ? [
+  if (process.platform === 'darwin') dirs.push('/opt/homebrew/bin','/usr/local/bin');
+  if (process.platform === 'win32' && process.env.APPDATA) dirs.push(path.join(process.env.APPDATA,'npm'));
+  dirs.push(path.join(os.homedir(),'.opencode/bin'),path.join(os.homedir(),'.local/bin'));
+  const candidates = explicit ? [explicit] : [managedExecutable('opencode-cli'), ...dirs.flatMap(d=>process.platform === 'win32' ? [
     path.join(d,'opencode2.exe'),path.join(d,'opencode.exe'),
     path.join(d,'node_modules','@opencode','cli','bin','opencode.exe'),
     path.join(d,'node_modules','@opencode','cli','node_modules','@opencode','cli-windows-'+process.arch,'bin','opencode.exe'),
-  ] : [path.join(d,'opencode2'),path.join(d,'opencode')]);
+  ] : [path.join(d,'opencode2'),path.join(d,'opencode')])];
   for (const file of candidates) {
-    if (!path.isAbsolute(file) || (process.platform === 'win32' && !/\.exe$/i.test(file))) continue;
+    if (!file || !path.isAbsolute(file) || (process.platform === 'win32' && !/\.exe$/i.test(file))) continue;
     try {
       if (!(await fs.stat(file)).isFile()) continue;
       await fs.access(file,fs.constants.X_OK);
@@ -31,6 +35,25 @@ async function findOpenCode() {
     } catch { /* Try the next installed program. */ }
   }
   throw new Error('Install OpenCode 2.x and sign in using opencode auth login.');
+}
+
+// The CLI gateway wraps upstream failures (including 429) in HTTP 502.
+// Never surface raw provider bodies, which may contain request or account data.
+function openCodeError(status, detail, now = Date.now()) {
+  const code = Number.isInteger(detail?.status) ? detail.status : status;
+  if (/^free usage limit/i.test(detail?.message ?? '') || code === 429 || detail?.reason === 'rate_limit') {
+    const free = /^free usage limit/i.test(detail?.message ?? '');
+    const delay = detail?.retryAfterMs;
+    const resetAt = Number.isSafeInteger(delay) && delay > 0 && delay <= 366 * 86400000 ? now + delay : undefined;
+    const when = resetAt ? ' Try again after ' + new Date(resetAt).toLocaleString(undefined,
+      { weekday:'short', hour:'numeric', minute:'2-digit', second:'2-digit' }) + '.' : ' Try again later.';
+    const error = new Error((free ? 'OpenCode free usage limit reached.' : 'OpenCode rate limit reached.') + when);
+    error.usageLimit = resetAt ? { resetAt } : {};
+    return error;
+  }
+  if (code === 401 || code === 403) return new Error('OpenCode denied access. Check the provider login and model permissions.');
+  if (code === 402) return new Error('OpenCode requires credits for this model. Check the provider billing settings.');
+  return new Error('OpenCode returned HTTP ' + code + (code >= 500 ? '. The service could not complete the request. Try again later.' : '. Check the selected model and provider settings.'));
 }
 
 async function withServer({cwd,signal}, work) {
@@ -66,14 +89,14 @@ async function withServer({cwd,signal}, work) {
     const origin = await Promise.race([ready,startup]);
     clearTimeout(timer);
     const authorization = 'Basic '+Buffer.from('opencode:'+password).toString('base64');
-    async function json(route, body, short = false) {
-      const requestSignal = short ? AbortSignal.any([lifetime,AbortSignal.timeout(18000)]) : lifetime;
-      const response = await fetch(origin + route, {signal:requestSignal,redirect:'manual',method:body ? 'POST':'GET',
+    async function json(route, body, short = false, method = body ? 'POST' : 'GET') {
+      const requestSignal = method === 'DELETE' ? AbortSignal.timeout(3000) : short ? AbortSignal.any([lifetime,AbortSignal.timeout(18000)]) : lifetime;
+      const response = await fetch(origin + route, {signal:requestSignal,redirect:'manual',method,
         headers:{Authorization:authorization,'Content-Type':'application/json'}, body:body && JSON.stringify(body)});
       if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error('OpenCode returned HTTP '+response.status+'. Check the saved provider login and OpenCode version.');
+        throw openCodeError(response.status, await response.json().catch(() => null));
       }
+      if (response.status === 204) return;
       try { return await response.json(); }
       catch { throw new Error('OpenCode returned an invalid API response.'); }
     }
@@ -84,7 +107,7 @@ async function withServer({cwd,signal}, work) {
       return item[0];
     }
     const generate = route('experimental.generate.text','post');
-    // Stateless generation uses the global config location. Read exactly that catalog.
+    // Read the global model catalog.
     const directory = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(),'.config'),'opencode');
     const query='?'+new URLSearchParams({'location[directory]':directory});
     const plugins=route('plugin.list','get')+query;
@@ -120,12 +143,45 @@ async function discoverOpenCode({cwd}) {
   } catch(err) { return {installed:!err.message.startsWith('Install'),authenticated:false,status:'unavailable',models:[],message:err.message}; }
 }
 
+async function waitForReply(json, session, id) {
+  const waiting = json('/api/experimental/session/'+id+'/wait', {}).then(() => true);
+  while (!await Promise.race([waiting, delay(400, false, {ref:false})])) {
+    const {data} = await json(session+'/permission');
+    for (const request of data) {
+      await json(session+'/permission/'+encodeURIComponent(request.id)+'/reply', {
+        decision:'reject', message:'Do not use OpenCode native tools. Follow the Convoke response protocol in the prompt.'
+      });
+    }
+  }
+}
+
 async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}}) {
-  return withServer({cwd,signal},async ({json,generate})=>{
+  return withServer({cwd,signal},async ({json,generate,route})=>{
     const separator=model.indexOf('/');
     const ref={providerID:model.slice(0,separator),id:model.slice(separator+1),...(reasoningMode && {variant:reasoningMode})};
-    // generate.text passes plain input directly to the model without an agent, tools or persisted session.
-    const result=await json(generate,{prompt,model:ref});
+    let result;
+    if (ref.providerID === 'opencode' && (ref.id.endsWith('-free') || ref.id === 'big-pickle')) {
+      const sessions = route('session.create','post');
+      const created = await json(sessions, {title:'Convoke', model:ref,
+        permissions:[{action:'*',resource:'*',effect:'ask'}]});
+      const id = created.data?.id;
+      if (!/^ses_[a-zA-Z0-9_-]+$/.test(id)) throw Error('Invalid OpenCode session ID.');
+      const session = sessions+'/'+id;
+      try {
+        await json(session+'/prompt',{text:'Respond in text only. Do not call OpenCode native tools. When the prompt provides a Convoke tool protocol, use that exact text format to request a tool. Do not add commentary before a request.\n\n'+prompt});
+        // OpenCode's native agent requests permission before acting. Convoke's
+        // text provider never approves a request, including in full access mode.
+        await waitForReply(json, session, id);
+        const messages = await json(session+'/message');
+        const answer = messages.data.find(item => item.type === 'assistant');
+        const failure = messages.data.find(item => item.type === 'idle')?.error || answer?.error;
+        if (failure) throw openCodeError(502, failure);
+        const text = answer?.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+        result = {data:{text}};
+      } finally {
+        await json(session,null,true,'DELETE').catch(()=>{});
+      }
+    } else result=await json(generate,{prompt,model:ref});
     const text=result.data?.text;
     if (typeof text!=='string' || !text.trim()) throw new Error('OpenCode finished without a text answer.');
     onEvent({type:'text_delta',text});
@@ -133,4 +189,4 @@ async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}
   });
 }
 
-module.exports={findOpenCode,opencodeOption,discoverOpenCode,runOpenCode};
+module.exports={waitForReply,openCodeError,findOpenCode,opencodeOption,discoverOpenCode,runOpenCode};

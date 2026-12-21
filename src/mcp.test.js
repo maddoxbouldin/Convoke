@@ -486,3 +486,46 @@ test('native Codex and Claude bridges advertise the host tools and route calls b
     assert.ok(received[0][2] instanceof AbortSignal);
   }
 });
+
+test('shared text bridge handles commentary, inline JSON and split markers across session types', async () => {
+  for (const native of [false, true]) {
+    const calls = [], visible = [];
+    const mcp = { tools: [{name:'list_mcp_tools'}, {name:'call_mcp_tool'}], execute: async (name,input) => {
+      calls.push([name,input]);
+      return name === 'list_mcp_tools' ? 'list_roblox_studios' : 'fixture-place';
+    } };
+    let count = 0;
+    const result = await runWithMcpText({ native, prompt:'List my studios', mcp, onEvent:e=>visible.push(e.text),
+      run: async (prompt, send, image, instructions) => {
+        const marker = (instructions || prompt).match(/\[\[CONVOKE_MCP_[a-f0-9]+\]\]/)[0];
+        count++;
+        if (count === 2) assert.match(prompt, /list_roblox_studios/);
+        if (count === 3) assert.match(prompt, /fixture-place/);
+        const text = count === 1 ? 'I will check.\r\n\r\n' + marker + ' {"name":"list_mcp_tools","input":{"server":"demo"}}'
+          : count === 2 ? marker + '\n{"name":"call_mcp_tool","input":{"server":"demo","tool":"list_roblox_studios","arguments":{}}}'
+          : 'Found [fixture-place].';
+        for (const ch of text) send({type:'text_delta',text:ch});
+        return { text };
+      } });
+    assert.equal(result.text,'Found [fixture-place].');
+    assert.equal(visible.join(''),'I will check.\r\n\r\nFound [fixture-place].');
+    assert.deepEqual(calls.map(([name])=>name),['list_mcp_tools','call_mcp_tool']);
+  }
+});
+
+test('ambiguous markers get a bounded correction without execution or leaking JSON', async () => {
+  const sample = 'Checking.\n[[CONVOKE_MCP]] {"name":"example","input":{}}';
+  const mcp = { tools:[{name:'example'}], execute:()=>assert.fail('unexpected call') };
+  const visible = [];
+  let calls = 0;
+  await assert.rejects(runWithMcpText({prompt:'demo', mcp, onEvent:e=>visible.push(e.text), run:async(prompt,send)=>{
+    if (++calls > 1) assert.match(prompt,/No tool ran/);
+    send({type:'text_delta',text:sample});
+    return {text:sample};
+  }}), /could not format/);
+  assert.equal(calls,3);
+  assert.doesNotMatch(visible.join(''), /CONVOKE|example/);
+  const example = '~~~json\n' + sample + '\n~~~';
+  const result = await runWithMcpText({prompt:'demo',mcp,onEvent:()=>{},run:async()=>({text:example})});
+  assert.equal(result.text,example);
+});

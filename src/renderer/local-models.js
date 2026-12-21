@@ -8,6 +8,16 @@
   dialog.innerHTML = `
     <header class="lf-head"><div><h2 id="local-finder-title">Find local models</h2><p data-part="hardware">Detecting hardware…</p></div>
       <button type="button" class="icon-button" aria-label="Close model finder" data-part="close"><svg><use href="#i-close"></use></svg></button></header>
+    <section class="lf-setup" aria-label="Ollama setup">
+      <div role="status">
+        <strong data-part="setup-title">Checking for Ollama…</strong>
+        <p data-part="setup-message" class="lf-subtle"></p>
+      </div>
+      <div class="lf-setup-actions">
+        <button type="button" data-part="get-ollama" class="lf-primary" hidden>Get Ollama ↗</button>
+        <button type="button" data-part="refresh" class="lf-secondary">Check again</button>
+      </div>
+    </section>
     <div class="lf-grid">
       <section class="lf-results" aria-label="Search the model library">
         <div class="lf-library" role="group" aria-label="Model source">
@@ -20,12 +30,13 @@
       </section>
       <section class="lf-detail" data-part="detail" aria-label="Model details"></section>
     </div>
-    <footer class="lf-footer"><span data-part="source">Ollama library</span><div><span data-part="runtime" aria-live="polite"></span>
-      <button type="button" data-part="refresh" class="icon-button compact" title="Refresh local runtimes" aria-label="Refresh local runtimes"><svg><use href="#i-refresh"></use></svg></button></div></footer>`;
+    <footer class="lf-footer"><span data-part="source">Ollama library</span><span data-part="runtime"></span></footer>`;
   document.body.appendChild(dialog);
   const el = Object.fromEntries([...dialog.querySelectorAll('[data-part]')].map(node => [node.dataset.part, node]));
   const tasks = new Map();
   let source = 'ollama', catalog = null, local = null, selected = '', timer, request = 0, searching = false, searchError = '';
+  let discovering = false, discoveryRequest = 0, discoveryFailed = false;
+  let openingSetup = false, setupOpened = false, setupError = '';
 
   function node(tag, cls, text) {
     const element = document.createElement(tag);
@@ -123,7 +134,6 @@
       item.append(node('dt','',label),node('dd','',value || 'Unreported'));
       facts.append(item);
     }
-    box.append(facts);
     const fit = node('div', 'lf-fit' + (m.fit.rank < 2 ? ' lf-fit-good' : ''));
     fit.append(node('strong','',m.fit.label),node('p','', 'About ' + gib(m.fit.estimate) + ' estimated working memory at short context. Longer conversations can use more.'));
     box.append(fit);
@@ -136,29 +146,85 @@
       actions.append(progress, node('p','lf-subtle', job.status + (job.total ? ' · ' + Math.floor(Math.min(1, job.completed / job.total)*100) + '% of layer' : '')),
         button('Cancel download','lf-secondary', () => api.localCancel({id:m.id}).catch(err => report(err.message))));
     } else if (isInstalled(m.id) || job?.stage === 'done') {
-      actions.append(node('strong','lf-installed','Installed in Ollama'));
+      actions.append(node('strong', 'lf-installed', 'Installed in Ollama'),
+        node('p', 'lf-subtle', 'Choose this model under Local models in the model picker.'));
     } else if (!local?.available) {
-      actions.append(node('p','lf-subtle',local ? 'Start Ollama on this PC to download models, then refresh.' : 'Checking for Ollama…'));
-      if (local) actions.append(button('Get Ollama', 'lf-primary', () => api.openExternal({url:'https://ollama.com/download/windows'})));
+      actions.append(node('p', 'lf-subtle', 'Ollama must be running to download this model.'));
     } else {
-      actions.append(button('Install in Ollama · ' + disk(m.bytes),'lf-primary',() => install(m.id)));
+      const download = m.bytes > 0 ? 'Download model · ' + disk(m.bytes) : 'Download model';
+      actions.append(button(download, 'lf-primary', () => install(m.id)));
     }
     if (job && ['error', 'cancelled'].includes(job.stage)) actions.append(node('p',job.stage === 'error' ? 'lf-error' : 'lf-subtle',job.status));
     const modelUrl = m.repo ? 'https://huggingface.co/' + m.repo : 'https://ollama.com/library/'+encodeURIComponent(m.family)+':'+encodeURIComponent(m.id.split(':')[1]);
-    actions.append(button('View model on ' + (m.repo ? 'Hugging Face' : 'Ollama') + ' ↗','lf-link',() => api.openExternal({url:modelUrl})));
-    box.append(actions);
+    box.append(actions, facts,
+      button('View model on ' + (m.repo ? 'Hugging Face' : 'Ollama') + ' ↗', 'lf-link', () => api.openExternal({ url: modelUrl })));
+  }
+  function renderSetup() {
+    const count = local?.models.length || 0;
+    let title, message;
+    if (discovering) {
+      title = 'Checking for Ollama…';
+      message = '';
+    } else if (discoveryFailed) {
+      title = 'Couldn’t check local runtimes';
+      message = 'Select Check again to retry.';
+    } else if (local?.available) {
+      title = count ? 'Ollama is running' : 'Ollama is running. Download your first model.';
+      message = count ? count + (count === 1 ? ' chat model available.' : ' chat models available.')
+        : 'Choose a recommended model below to get started.';
+    } else {
+      title = 'Convoke couldn’t reach Ollama';
+      message = setupOpened ? 'After installing, open Ollama and select Check again.'
+        : 'Install Ollama or open it if you already have it, then select Check again.';
+    }
+    if (openingSetup) message = 'Opening the Ollama download page…';
+    if (setupError && !local?.available) message = setupError;
+    el['setup-title'].textContent = title;
+    el['setup-message'].textContent = message;
+    el['get-ollama'].hidden = Boolean(local?.available || (discovering && !local));
+    el['get-ollama'].disabled = openingSetup;
+    el.refresh.disabled = discovering;
+  }
+  async function openOllamaSetup() {
+    openingSetup = true;
+    setupError = '';
+    renderSetup();
+    try {
+      const result = await api.startProviderSetup({ kind: 'ollama' });
+      if (result?.failed) throw new Error(result.message);
+      setupOpened = true;
+    } catch {
+      setupError = 'Couldn’t open the Ollama download page. Try Get Ollama again.';
+    } finally {
+      openingSetup = false;
+      renderSetup();
+    }
   }
   function report(message) { el.runtime.textContent = message; }
-  async function discover() {
-    el.refresh.disabled = true;
+  async function discover({ refreshProviders = false } = {}) {
+    const n = ++discoveryRequest;
+    discovering = true;
+    discoveryFailed = false;
+    setupError = '';
+    renderSetup();
     try {
       const services = await api.localDiscover();
+      if (n !== discoveryRequest) return;
       local = services.find(r => r.id === 'ollama');
-      const online = services.filter(r => r.available).map(r => r.name);
-      report(online.length ? 'Running · ' + online.join(', ') : 'No local runtimes connected');
-      renderList(); renderDetail();
-    } catch (err) { report(err.message); }
-    finally { el.refresh.disabled = false; }
+      if (local?.available) setupOpened = false;
+      const online = services.filter(r => r.available && r.id !== 'ollama').map(r => r.name);
+      report(online.length ? 'Other runtimes · ' + online.join(', ') : '');
+      if (refreshProviders) void api.refreshProviders().catch(() => {});
+      renderList();
+      renderDetail();
+    } catch {
+      if (n === discoveryRequest) discoveryFailed = true;
+    } finally {
+      if (n === discoveryRequest) {
+        discovering = false;
+        renderSetup();
+      }
+    }
   }
   function showSearchPending() {
     searching = true;
@@ -234,7 +300,8 @@
     else renderList();
   });
   el.close.addEventListener('click',() => dialog.close());
-  el.refresh.addEventListener('click',discover);
+  el['get-ollama'].addEventListener('click', openOllamaSetup);
+  el.refresh.addEventListener('click', () => void discover({ refreshProviders: true }));
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     clearTimeout(timer);

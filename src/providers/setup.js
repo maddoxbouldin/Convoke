@@ -123,9 +123,9 @@ async function openMacTerminal(command, args, cwd, overrides) {
   return { message: 'Complete sign-in in Terminal, then check the connection here.' };
 }
 
-async function start(kind, { dataDir, openExternal, codexSignal }) {
+async function start(kind, { dataDir, openExternal, codexSignal, manual }) {
   const native = Object.hasOwn(login, kind);
-  const command = native && ['win32', 'darwin'].includes(process.platform) ? await loginCommand(kind).catch(() => null) : null;
+  const command = !manual && native && ['win32', 'darwin'].includes(process.platform) ? await loginCommand(kind).catch(() => null) : null;
   if (codexSignal?.aborted) return { failed: true, message: 'Codex sign-in was cancelled.' };
   if (!command) {
     await openExternal(destinations[kind]);

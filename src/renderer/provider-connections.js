@@ -46,6 +46,7 @@
   }
 
   function authLabel(option) {
+    if (option.managed && option.installed === false && option.checked) return 'Install in Convoke';
     if (option.authLabel) return option.authLabel;
     if (option.kind === 'aider-cli') return 'Environment credentials';
     const mode = authMode(option);
@@ -217,22 +218,67 @@
     }
   }
 
+  async function installAndConnect(option, form) {
+    const { kind } = option;
+    if (signingIn.has(kind)) return;
+    const current = () => dialog.open && selected === option;
+    signingIn.add(kind);
+    const needsInstall = option.installed === false;
+    setStatus(needsInstall ? 'Downloading and installing ' + option.label + '…' : 'Checking for an existing sign-in…');
+    for (const control of form.querySelectorAll('button')) control.disabled = true;
+    let signIn = false;
+    let failure;
+    let connected;
+    try {
+      if (needsInstall) {
+        await window.convoke.installProviderCli({kind});
+        option.installed = true;
+        if (current()) setStatus('Installed. Checking for an existing sign-in…');
+      }
+      try {
+        const result = await window.convoke.connectProvider({kind});
+        applyResult(result);
+        connected = result.provider;
+      } catch (error) {
+        // Never launch a login window after the user has left this provider.
+        const message = errorText(error);
+        if (/sign[ -]?in|log[ -]?in|unauthenticated|not authenticated|authentication required|not connected/i.test(message)) signIn = true;
+        else throw error;
+      }
+    } catch (error) {
+      failure = errorText(error);
+    } finally {
+      signingIn.delete(kind);
+      if (dialog.open) drawList();
+    }
+    if (!dialog.open || selected?.kind !== kind) return;
+    if (selected !== option) selected.checked = false;
+    drawDetails();
+    if (!current()) return;
+    if (failure) setStatus(failure, true);
+    else if (signIn) await beginSetup(option, details.querySelector('[data-setup-kind]'));
+    else if (connected) setStatus((connected.label || option.label) + ' connected.');
+  }
+
   async function beginSetup(option, control) {
     if (signingIn.has(option.kind)) return;
     signingIn.add(option.kind);
     control.disabled = true;
-    setStatus(option.setupLabel === 'Log in'
+    const manual = option.managed && option.installed === false;
+    setStatus(!manual && option.setupLabel === 'Log in'
       ? (option.kind === 'codex' ? 'Complete ChatGPT sign-in in your browser. Convoke will check the connection when sign-in finishes.'
         : option.kind === 'gemini-cli' || option.kind === 'antigravity-cli'
         ? 'Complete Google sign-in, then select Check connection.'
         : 'Complete sign-in in the browser or terminal. Convoke will check the connection when the sign-in command finishes.')
       : 'Opening official setup…');
     try {
-      const result = await window.convoke.startProviderSetup({ kind: option.kind });
+      const result = await window.convoke.startProviderSetup({ kind: option.kind, manual });
+      applyResult(result);
       if (selected?.kind !== option.kind || !dialog.open || busy) return;
       if (result.verify) {
         const provider = result.provider;
         const ready = window.convokePickers.providerReady(provider) && window.convokePickers.modelOptions(provider).length > 0;
+        if (ready) { drawList(); drawDetails(); }
         const failure = provider?.authenticated === false
           ? 'The sign-in command finished, but Convoke could not confirm the saved login.'
           : 'The sign-in command finished, but Convoke could not load models. Check the connection to try again.';
@@ -245,6 +291,8 @@
       if (selected?.kind === option.kind && !busy) {
         const setup = details.querySelector('[data-setup-kind]');
         if (setup) setup.disabled = false;
+        const connect = details.querySelector('[data-connect-cli]');
+        if (connect) connect.disabled = false;
       }
     }
   }
@@ -281,9 +329,36 @@
       if (option.needsModel) appendField(fields, 'model', option.modelLabel || 'Model ID', { placeholder: option.modelPlaceholder || '' });
       if (fields.childElementCount) form.append(fields);
       const actions = element('div', 'cvpc-actions');
-      const setupFirst = option.setupLabel && !fields.childElementCount;
+      const guided = option.managed && !connections(option).some(window.convokePickers.providerReady);
+      if (guided && !option.checked) {
+        form.append(element('p', 'cvpc-note', 'Checking this computer for ' + option.label + '…'));
+        details.append(form);
+        option.probe ??= window.convoke.providerCliInstalled({kind:option.kind}).catch(() => undefined);
+        void option.probe.then(installed => {
+          option.installed = installed;
+          option.checked = true;
+          delete option.probe;
+          if (!dialog.open || !catalog.includes(option)) return;
+          drawList();
+          if (selected === option) drawDetails();
+        });
+        return;
+      }
+      const install = guided && option.installed === false;
+      if (guided) {
+        const note = install
+          ? 'Convoke will install a private copy of the official CLI for your account and check for a saved login. Your other installations stay unchanged.'
+          : 'Convoke will use your saved login or guide you through sign-in.';
+        form.append(element('p', 'cvpc-note', note));
+        const start = button('primary-button', install ? 'Install and connect' : 'Connect');
+        start.dataset.connectCli = option.kind;
+        start.disabled = signingIn.has(option.kind);
+        start.addEventListener('click', () => void installAndConnect(option, form));
+        actions.append(start);
+      }
+      const setupFirst = !guided && option.setupLabel && !fields.childElementCount;
       if (option.setupLabel) {
-        const setup = button(setupFirst ? 'primary-button' : 'outline-button', option.setupLabel);
+        const setup = button(setupFirst ? 'primary-button' : 'outline-button', install ? 'Manual setup' : option.setupLabel);
         setup.dataset.setupKind = option.kind;
         setup.disabled = signingIn.has(option.kind);
         setup.addEventListener('click', () => void beginSetup(option, setup));
@@ -291,7 +366,15 @@
       }
       const action = button(setupFirst ? 'outline-button' : 'primary-button', ['cli', 'local', 'subscription'].includes(mode) ? 'Check connection' : 'Connect');
       action.type = 'submit';
-      actions.append(action);
+      if (!guided) actions.append(action);
+      if (option.kind === 'ollama') {
+        const browse = button('outline-button', 'Find local models');
+        browse.addEventListener('click', () => {
+          dialog.close();
+          window.ConvokeLocalModels.open();
+        });
+        actions.append(browse);
+      }
       form.append(actions);
     }
     form.addEventListener('submit', event => {

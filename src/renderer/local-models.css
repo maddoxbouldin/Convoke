@@ -6,13 +6,19 @@
   background: var(--surface);
 }
 .local-finder[open] { display: flex; flex-direction: column; }
-.lf-head, .lf-footer, .lf-footer > div, .lf-filters, .lf-model-heading, .lf-row-name, .lf-search {
+.lf-head, .lf-footer, .lf-filters, .lf-model-heading, .lf-row-name, .lf-search {
   display: flex; align-items: center; gap: 8px;
 }
 .lf-head { justify-content: space-between; padding: 20px 24px 17px; border-bottom: 1px solid var(--border); }
 .lf-head h2 { font-size: 22px; letter-spacing: -.045em; font-weight: 650; }
 .lf-head p, .lf-subtle, .lf-id, .lf-meta, .lf-filters, .lf-footer, .lf-empty { color: var(--muted); font-size: 12px; }
 .lf-head p { margin: 4px 0 0; }
+.lf-setup { display: flex; flex: none; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 10px 24px; border-bottom: 1px solid var(--border); }
+.lf-setup strong { font-size: 13px; }
+.lf-setup p { margin: 2px 0 0; }
+.lf-setup p:empty { display: none; }
+.lf-setup-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.lf-setup-actions button[hidden] { display: none; }
 .lf-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(235px,.84fr) minmax(320px,1.16fr); }
 .lf-results { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 18px 14px 0; border-right: 1px solid var(--border); background: var(--panel); }
 .lf-library { flex: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; margin-bottom: 9px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; }
@@ -58,13 +64,14 @@
 .lf-link:hover { text-decoration: underline; }
 .lf-empty { margin: 15px 8px; }
 .lf-error { color: var(--red); font-size: 12px; }
-.lf-footer { flex: none; justify-content: space-between; border-top: 1px solid var(--border); padding: 5px 16px; font-size: 11.5px; }
+.lf-footer { flex: none; justify-content: space-between; border-top: 1px solid var(--border); padding: 7px 16px; font-size: 11.5px; }
 @media (max-width: 700px) {
   .local-finder { width: calc(100vw - 18px); height: calc(100dvh - 24px); }
   .lf-grid { grid-template-columns: minmax(180px,.8fr) minmax(200px,1.2fr); }
   .lf-results { padding: 12px 8px 0; }
   .lf-detail { padding: 16px 12px; }
   .lf-filters { flex-wrap: wrap; }
+  .lf-setup { padding-inline: 12px; }
 }
 @media (max-width: 450px) {
   .lf-grid { display: flex; flex-direction: column; }

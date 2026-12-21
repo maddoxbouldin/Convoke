@@ -37,7 +37,7 @@ const methods = [
   'conversationArchiveStatus', 'exportConversationArchive', 'importConversationArchive',
   'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'openSkillsFolder', 'importDroppedSkills', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
   'importSkillFolder', 'listPlugins', 'importPlugin', 'updatePlugin', 'removePlugin',
-  'providerOptions', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
+  'providerOptions', 'providerCliInstalled', 'installProviderCli', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',
   'gitStatus', 'gitDiff', 'createWorktree', 'pullRequest', 'mergeBranch', 'pushBranch', 'toolsState',
   'terminalOpen', 'terminalRun', 'terminalStop', 'terminalClose', 'terminalRename', 'terminalRead', 'terminalInput', 'terminalResize',
   'browserOpen', 'browserFocus', 'browserClose', 'browserNavigate', 'browserViewport',

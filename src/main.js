@@ -27,6 +27,7 @@ const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
 const { createProviders } = require('./providers');
 const { convokeSessionRoot } = require('./providers/session-paths');
+const { supportsManagedCli, installManagedCli, isCliInstalled } = require('./providers/managed-cli');
 const { providerSetup, setupLabel, closeSetup } = require('./providers/setup');
 const { openOriginal } = require('./providers/open-original');
 const { createConnections } = require('./providers/connections');
@@ -317,8 +318,8 @@ async function siteIcon({ hostname } = {}) {
 }
 
 const detectedConnections = [
-  { kind: 'claude', label: 'Claude Code', group: 'Agent CLIs', authMode: 'cli', description: 'Use your Claude subscription. Sign in with claude auth login.' },
-  { kind: 'codex', label: 'OpenAI Codex CLI', group: 'Agent CLIs', authMode: 'cli', description: 'Use your ChatGPT subscription. Sign in with codex login.' },
+  { kind: 'claude', label: 'Claude Code', group: 'Agent CLIs', authMode: 'cli', description: 'Use your Claude subscription. Convoke checks your existing sign-in first.' },
+  { kind: 'codex', label: 'OpenAI Codex CLI', group: 'Agent CLIs', authMode: 'cli', description: 'Use your ChatGPT subscription. Convoke checks your existing sign-in first.' },
   { kind: 'ollama', label: 'Ollama', group: 'Local models', authMode: 'local', description: 'Detect the local Ollama service and its downloaded models.' },
   { kind: 'lmstudio', label: 'LM Studio', group: 'Local models', authMode: 'local', description: 'Detect the LM Studio local server.' },
   { kind: 'llamacpp', label: 'llama.cpp server', group: 'Local models', authMode: 'local', description: 'Detect a local llama-server on port 8080.' },
@@ -481,9 +482,22 @@ function registerIpc() {
     return plugins;
   };
   actions.testMcpServer = payload => testMcpServer(payload, { cwd: path.join(dataDir, 'provider-workspace') });
-  actions.startProviderSetup = async ({ kind } = {}) => {
-    const result = await providerSetup(kind, { dataDir, openExternal: url => shell.openExternal(url) });
+  actions.providerCliInstalled = ({kind} = {}) => {
+    if (typeof kind !== 'string' || !supportsManagedCli(kind)) return false;
+    return isCliInstalled(kind);
+  };
+  actions.installProviderCli = async ({ kind } = {}) => {
+    if (typeof kind !== 'string' || !supportsManagedCli(kind)) throw new Error('Automatic install is unavailable for this provider.');
+    return installManagedCli(kind);
+  };
+  actions.startProviderSetup = async ({ kind, manual } = {}) => {
+    const result = await providerSetup(kind, { dataDir, manual: manual === true, openExternal: url => shell.openExternal(url) });
     if (!result.verify || shutdown) return result;
+    // Login for these providers saves credentials in the CLI. A first-time
+    // connection still needs to be registered before discovery can see it.
+    if (['opencode-cli', 'copilot-cli', 'gemini-cli'].includes(kind)) {
+      return { ...result, ...await actions.connectProvider({kind}) };
+    }
     // The renderer can leave Add provider while the terminal is signing in.
     await workspace.refreshProviders({ returnState: false, afterCurrent: true });
     const provider = workspace.getProviderState().providers.find(item => item.id === kind || item.kind === kind);
@@ -504,15 +518,19 @@ function registerIpc() {
     }
     return workspace.syncNativeConversation(payload, { compact: true });
   };
-  actions.providerOptions = () => [...connections.catalog(), ...detectedConnections].map(option => {
-    const detected = workspace.getState().providers.find(provider => provider.id === option.kind || provider.kind === option.kind);
-    return { ...option, setupLabel: setupLabel(option.kind), status: detected?.status, installed: detected?.installed, authenticated: detected?.authenticated };
-  });
+  actions.providerOptions = () => {
+    const { providers } = workspace.getProviderState();
+    return [...connections.catalog(), ...detectedConnections].map(option => {
+      const detected = providers.find(provider => provider.id === option.kind || provider.kind === option.kind);
+      return { ...option, managed: supportsManagedCli(option.kind), setupLabel: setupLabel(option.kind),
+        status: detected?.status, installed: detected?.installed, authenticated: detected?.authenticated };
+    });
+  };
   actions.connectProvider = async payload => {
     const detected = detectedConnections.find(option => option.kind === payload?.kind);
     const connected = detected ? null : await connections.add(payload);
     const id = detected?.kind || connected.id;
-    let state = await workspace.refreshProviders();
+    let state = await workspace.refreshProviders({afterCurrent:true});
     if (connected && !state.providers.some(provider => provider.id === id)) state = await workspace.refreshProviders();
     const provider = state.providers.find(item => item.id === id) ?? connected;
     if (!provider?.authenticated) throw new Error(provider?.message || detected?.description || 'The provider could not be connected.');
