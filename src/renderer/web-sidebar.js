@@ -2,8 +2,7 @@
 
 (() => {
   const byId = id => document.getElementById(id);
-  const tabs = byId('sidebar-source-tabs');
-  const sourceButtons = [...tabs.querySelectorAll('button[data-source]')];
+  const sourceButtons = [...document.querySelectorAll('#workbench-panel-chats .sidebar-web-open')];
   const filter = byId('sidebar-source-filter');
   const checkboxes = [...filter.querySelectorAll('input[data-source]')];
   const importButton = byId('sidebar-import-chatgpt');
@@ -12,7 +11,7 @@
   const webSources = new Map(['chatgpt', 'cloud'].map(source => [source, {
     section: byId(`sidebar-${source}-section`),
     list: byId(`sidebar-${source}-list`),
-    tab: sourceButtons.find(button => button.dataset.source === source),
+    launcher: sourceButtons.find(button => button.dataset.source === source),
     searchButton: byId(`sidebar-search-${source}`),
     search: byId(`sidebar-${source}-filter`),
     rows: new Map(),
@@ -28,7 +27,8 @@
   function updateVisibility() {
     for (const input of checkboxes) {
       const source = input.dataset.source;
-      sourceButtons.find(button => button.dataset.source === source).hidden = !input.checked;
+      const launcher = sourceButtons.find(button => button.dataset.source === source);
+      if (launcher) launcher.hidden = !input.checked;
       const webSource = webSources.get(source);
       if (webSource) {
         webSource.section.hidden = !input.checked;
@@ -46,7 +46,6 @@
         }
       }
     }
-    tabs.hidden = !checkboxes.some(input => input.checked);
   }
 
   async function run(action) {
@@ -118,12 +117,12 @@
           renderRows(source, view);
           if (event.detail === 0) view.rows.get(next.url)?.firstElementChild.focus();
         });
-        more.setAttribute('aria-label', `Show more ${view.tab.textContent} chats`);
+        more.setAttribute('aria-label', `Show more ${view.launcher.textContent} chats`);
         view.list.append(more);
       }
       if (focusedUrl) {
         const selector = focused.matches('.chat-row-menu') ? '.chat-row-menu' : '.row-main';
-        (view.rows.get(focusedUrl)?.querySelector(selector) ?? view.tab).focus({ preventScroll: true });
+        (view.rows.get(focusedUrl)?.querySelector(selector) ?? view.launcher).focus({ preventScroll: true });
       }
     }
     for (const [url, row] of view.rows) {
@@ -139,7 +138,8 @@
     snapshot = { ...next, entries: next.entries ?? [] };
     if (!controls) return;
     for (const button of sourceButtons) {
-      button.setAttribute('aria-pressed', String(button.dataset.source === (snapshot.activeSource || 'convoke')));
+      if (button.dataset.source === snapshot.activeSource) button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
     }
     for (const [source, view] of webSources) renderRows(source, view);
     if (sourceChanged) controls.onSelection();
@@ -151,14 +151,7 @@
     byId('sidebar-source-filter-toggle').hidden = false;
     for (const button of sourceButtons) {
       const source = button.dataset.source;
-      button.addEventListener('click', () => {
-        if (source !== 'convoke') {
-          void open(source);
-          return;
-        }
-        byId('sidebar').querySelector('.sidebar-scroll').scrollTop = 0;
-        controls.openLocal();
-      });
+      button.addEventListener('click', () => void open(source));
     }
     for (const input of checkboxes) {
       const preference = `sidebar-source-${input.dataset.source}`;
@@ -176,7 +169,7 @@
           view.search.value = '';
           view.limit = pageSize;
           renderRows(source, view);
-          (view.searchButton.hidden ? view.tab : view.searchButton).focus();
+          (view.searchButton.hidden ? view.launcher : view.searchButton).focus();
         } else view.search.focus();
       };
       view.searchButton.addEventListener('click', toggleSearch);

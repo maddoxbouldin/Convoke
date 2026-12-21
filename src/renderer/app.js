@@ -2990,10 +2990,6 @@ setSidebar(sidebarExpanded);
 setRightPanel(rightPanelExpanded);
 window.convokeWebSidebar.setup({
   makeButton, errorMessage, loadPreference, savePreference,
-  openLocal() {
-    closeWebChat();
-    window.convokeSettings.close();
-  },
   beforeOpen() {
     window.convokeSettings.close();
     closeMenu();

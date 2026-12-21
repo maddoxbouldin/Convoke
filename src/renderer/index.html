@@ -197,13 +197,6 @@
       </div>
       <div class="sidebar-workbench" id="sidebar-workbench">
         <div id="workbench-panel-chats">
-          <nav class="sidebar-source-tabs" id="sidebar-source-tabs" aria-label="Chat sources" hidden>
-            <button type="button" data-source="convoke" aria-pressed="true">Convoke</button>
-            <button type="button" data-source="chatgpt" aria-pressed="false">ChatGPT</button>
-            <button type="button" data-source="cloud" aria-pressed="false">Codex Cloud</button>
-            <button type="button" data-source="freebuff" aria-pressed="false" hidden>Freebuff</button>
-            <button type="button" data-source="freecode" aria-pressed="false" hidden>Freecode</button>
-          </nav>
           <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
           <p class="sidebar-source-error" id="sidebar-source-error" role="alert" hidden></p>
           <div class="sidebar-scroll">
@@ -231,7 +224,7 @@
             </section>
             <section id="sidebar-chatgpt-section" aria-labelledby="sidebar-chatgpt-title" hidden>
               <div class="sidebar-section-heading">
-                <h2 id="sidebar-chatgpt-title">ChatGPT</h2>
+                <h2 id="sidebar-chatgpt-title"><button class="sidebar-web-open" type="button" data-source="chatgpt" title="Open ChatGPT">ChatGPT<svg aria-hidden="true"><use href="#i-compose"></use></svg></button></h2>
                 <div class="sidebar-library-actions">
                   <button class="icon-button compact" id="sidebar-search-chatgpt" type="button" title="Filter ChatGPT chats" aria-label="Filter ChatGPT chats" aria-expanded="false" aria-controls="sidebar-chatgpt-filter" hidden><svg aria-hidden="true"><use href="#i-search"></use></svg></button>
                   <button class="icon-button compact" id="sidebar-import-chatgpt" type="button" title="Import ChatGPT history" aria-label="Import ChatGPT history" hidden><svg aria-hidden="true"><use href="#i-file-plus"></use></svg></button>
@@ -242,12 +235,14 @@
             </section>
             <section id="sidebar-cloud-section" aria-labelledby="sidebar-cloud-title" hidden>
               <div class="sidebar-section-heading">
-                <h2 id="sidebar-cloud-title">Codex Cloud</h2>
+                <h2 id="sidebar-cloud-title"><button class="sidebar-web-open" type="button" data-source="cloud" title="Open Codex Cloud">Codex Cloud<svg aria-hidden="true"><use href="#i-compose"></use></svg></button></h2>
                 <button class="icon-button compact" id="sidebar-search-cloud" type="button" title="Filter Codex Cloud chats" aria-label="Filter Codex Cloud chats" aria-expanded="false" aria-controls="sidebar-cloud-filter" hidden><svg aria-hidden="true"><use href="#i-search"></use></svg></button>
               </div>
               <input type="search" class="sidebar-web-search" id="sidebar-cloud-filter" placeholder="Filter chats" aria-label="Filter Codex Cloud chats" hidden>
               <div class="sidebar-list" id="sidebar-cloud-list"></div>
             </section>
+            <button class="sidebar-web-open sidebar-web-workspace" type="button" data-source="freebuff" hidden>Freebuff</button>
+            <button class="sidebar-web-open sidebar-web-workspace" type="button" data-source="freecode" hidden>Freecode</button>
           </div>
         </div>
       </div>
