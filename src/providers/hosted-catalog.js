@@ -15,6 +15,8 @@ const kinds = {
   cohere: { label: 'Cohere', defaultUrl: 'https://api.cohere.com', protocol: 'cohere' },
   xai: { label: 'xAI', defaultUrl: 'https://api.x.ai/v1', includeUsage: true },
   openrouter: { label: 'OpenRouter', defaultUrl: 'https://openrouter.ai/api/v1', includeUsage: true },
+  kilo: { label: 'Kilo Code', defaultUrl: 'https://ai-gateway.kilo.ai/api/v1', optionalKey: true, includeUsage: true,
+    description: 'Use Kilo Gateway free models without a key, or enter a Kilo personal access token for the full catalog.' },
   bedrock: { label: 'Amazon Bedrock', defaultUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', needsUrl: true, group: 'Cloud',
     hosts: /^bedrock-mantle\.[a-z0-9-]+\.api\.aws$/, description: 'Use the regional Bedrock Mantle endpoint and a Bedrock API key with model listing and inference access.' },
   azure: { label: 'Microsoft Foundry · Azure OpenAI', group: 'Cloud', needsUrl: true, needsModel: true,
@@ -87,9 +89,11 @@ function modelRow(kind, m) {
   if (kind === 'anthropic' && effort?.supported) {
     levels = ['low','medium','high','xhigh','max'].filter(k => effort[k]?.supported === true);
   }
-  const label = [m.display_name,m.displayName,m.name].find(v => typeof v === 'string' && v.length && !v.startsWith('models/'));
+  let label = [m.display_name,m.displayName,m.name].find(v => typeof v === 'string' && v.length && !v.startsWith('models/')) || id;
+  const isFree = kind === 'kilo' && (m.isFree === true || (m.isFree == null && id.endsWith(':free')));
+  if (isFree && !/\bfree\b/i.test(label)) label += ' (free)';
   const contextWindow = m.inputTokenLimit || m.context_length || m.max_input_tokens || m.context_window;
-  return { id, supportsImageInput: imageInputCapability(m), ...(Number.isSafeInteger(contextWindow) && contextWindow > 0 && { contextWindow }), label: (label || id).slice(0,300), source: 'Provider model catalog', reasoningModes: reasoningModes(levels),
+  return { id, ...(kind === 'kilo' && { isFree }), supportsImageInput: imageInputCapability(m), ...(Number.isSafeInteger(contextWindow) && contextWindow > 0 && { contextWindow }), label: label.slice(0,300), source: 'Provider model catalog', reasoningModes: reasoningModes(levels),
     defaultReasoningMode: '', isDefault: false };
 }
 

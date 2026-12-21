@@ -33,6 +33,12 @@
     return () => staging.delete(id);
   }
 
+  function moveStagedMessages(from, to) {
+    for (const entry of staging.values()) {
+      if (entry.key === from) entry.key = to;
+    }
+  }
+
   function pendingIds(lane, optimistic) {
     const ids = new Set();
     for (const entry of lane?.queuedMessages ?? []) {
@@ -414,5 +420,30 @@
     return message;
   }
 
-  window.convokeFollowUpQueue = { create, stage, pendingIds, visibleMessages, timelineSteers, steeringMessage };
+  function enqueueComposerSend(group, entry, dispatch) {
+    group.entries.set(entry.id, entry);
+    const operation = (group.tail ?? Promise.resolve()).then(dispatch).finally(() => group.entries.delete(entry.id));
+    group.tail = operation.catch(() => {});
+    return operation;
+  }
+
+  const noPendingMessages = Object.freeze([]);
+  function pendingComposerMessages(lane, group) {
+    if (!group?.entries.size) return noPendingMessages;
+    const pending = [];
+    const messages = lane?.messages ?? noPendingMessages;
+    for (const entry of group.entries.values()) {
+      if (!entry.deliveryStatus || lane?.queuedMessages?.some(message => message.id === entry.id)) continue;
+      // A fresh client message can only appear after the last message seen at submit.
+      let index = messages.length - 1;
+      while (index >= 0 && messages[index].id !== entry.after && messages[index].id !== entry.id) index--;
+      if (messages[index]?.id !== entry.id) pending.push(entry);
+    }
+    return pending;
+  }
+
+  window.convokeFollowUpQueue = {
+    create, stage, moveStagedMessages, pendingIds, visibleMessages, timelineSteers, steeringMessage,
+    enqueueComposerSend, pendingComposerMessages,
+  };
 })();

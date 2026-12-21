@@ -189,6 +189,8 @@
             <label class="sidebar-source-filter-option"><input type="checkbox" data-source="convoke" checked>Convoke</label>
             <label class="sidebar-source-filter-option"><input type="checkbox" data-source="chatgpt" checked>ChatGPT</label>
             <label class="sidebar-source-filter-option"><input type="checkbox" data-source="cloud" checked>Codex Cloud</label>
+            <label class="sidebar-source-filter-option"><input type="checkbox" data-source="freebuff">Freebuff</label>
+            <label class="sidebar-source-filter-option"><input type="checkbox" data-source="freecode">Freecode</label>
           </div>
           <button class="icon-button" id="hide-sidebar" type="button" title="Hide sidebar" aria-label="Hide sidebar" aria-controls="sidebar" aria-expanded="true"><svg aria-hidden="true"><use href="#i-sidebar"></use></svg></button>
         </div>
@@ -199,6 +201,8 @@
             <button type="button" data-source="convoke" aria-pressed="true">Convoke</button>
             <button type="button" data-source="chatgpt" aria-pressed="false">ChatGPT</button>
             <button type="button" data-source="cloud" aria-pressed="false">Codex Cloud</button>
+            <button type="button" data-source="freebuff" aria-pressed="false" hidden>Freebuff</button>
+            <button type="button" data-source="freecode" aria-pressed="false" hidden>Freecode</button>
           </nav>
           <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
           <p class="sidebar-source-error" id="sidebar-source-error" role="alert" hidden></p>
@@ -426,6 +430,7 @@
   <script src="./composer-history.js" defer></script>
   <script src="./chat-title.js" defer></script>
   <script src="./composer-error.js" defer></script>
+  <script src="./error-copy.js" defer></script>
   <script src="./follow-up-queue.js" defer></script>
   <script src="./provider-import.js" defer></script>
   <script src="./conversation-export.js" defer></script>

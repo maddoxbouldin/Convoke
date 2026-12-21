@@ -186,6 +186,37 @@ function createQueue(options) {
   return { queue, document, composer, list: queue.box.children[1], followUps: queueWindow.convokeFollowUpQueue };
 }
 
+test('rapid composer sends appear in submission order and dispatch serially through failures', async () => {
+  const { followUps } = createQueue({});
+  const group = { entries: new Map() };
+  const receipt = Promise.withResolvers();
+  const dispatched = [];
+  const initial = { id: 'first', after: 'history', text: 'First', deliveryStatus: 'Sending…' };
+  const steering = { id: 'second', after: 'history', text: 'Second', deliveryStatus: 'Steering…' };
+  const third = { id: 'third', after: 'history', text: 'Third', deliveryStatus: 'Steering…' };
+  const first = followUps.enqueueComposerSend(group, initial, () => {
+    dispatched.push(initial.id);
+    return receipt.promise;
+  });
+  const second = followUps.enqueueComposerSend(group, steering, () => dispatched.push(steering.id));
+  const last = followUps.enqueueComposerSend(group, third, () => dispatched.push(third.id));
+
+  const lane = { messages: [{ id: 'history' }] };
+  assert.deepEqual(Array.from(followUps.pendingComposerMessages(lane, group)), [initial, steering, third]);
+  assert.deepEqual(Array.from(followUps.pendingComposerMessages(lane)), []);
+  await Promise.resolve();
+  assert.deepEqual(dispatched, ['first']);
+  assert.deepEqual(Array.from(followUps.pendingComposerMessages({ ...lane, queuedMessages: [{ id: 'second' }] }, group)), [initial, third]);
+  lane.messages.push({ id: 'first' });
+  assert.deepEqual(Array.from(followUps.pendingComposerMessages(lane, group)), [steering, third]);
+  lane.messages.pop();
+  receipt.reject(new Error('Send failed'));
+  await assert.rejects(first, /Send failed/);
+  await Promise.all([second, last]);
+  assert.deepEqual(dispatched, ['first', 'second', 'third']);
+  assert.equal(group.entries.size, 0);
+});
+
 test('queued sends appear before persistence, stay in their own chat, and reconcile by ID', () => {
   const { queue, list, followUps } = createQueue({});
   const old = { id: 'older', text: 'Before' };

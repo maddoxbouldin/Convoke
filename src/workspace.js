@@ -2700,7 +2700,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return { workers, cwd: workingDirectory(conversation) };
   }
 
-  function sendMessage(patch, participant = null, edit = null, { saveAsync = false, checkSignIn = true, onQueueFailure } = {}) {
+  function sendMessage(patch, participant = null, edit = null, { saveAsync = false, compactReceipt = false, checkSignIn = true, onQueueFailure } = {}) {
     if (closing) throw new Error('Convoke is closing.');
     const fresh = patch.id === null;
     const conversation = fresh ? makeConversation(patch.projectId) : conversationFor(patch.id);
@@ -2720,7 +2720,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (saveAsync && checkSignIn && !edit) {
       const selections = !participant && turnKeepsWorkers(conversation, text, shared) ? [settings.lead, ...settings.workers] : [settings.lead];
       const refresh = refreshNativeSignIn(selections);
-      if (refresh) return refresh.then(() => sendMessage(patch, participant, edit, { saveAsync, checkSignIn: false }));
+      if (refresh) return refresh.then(() => sendMessage(patch, participant, edit, { saveAsync, compactReceipt, checkSignIn: false }));
     }
     const userMessageId = edit?.userMessageId ?? followUpMessageId(conversation, patch.clientMessageId);
     const lead = readySelection(settings.lead);
@@ -2740,7 +2740,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       throw error;
     }
     try {
-      const started = startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant, userMessageId, saveAsync,
+      const started = startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant, userMessageId, saveAsync, compactReceipt,
         collaboration: shared, autoDelegate: !participant && settings.autoDelegate, requestTitle: !participant && requestTitle, newConversation: fresh,
         ...(edit && { runSettings: { ...settings, lead, workers } }) }, onQueueFailure);
       return started instanceof Promise ? started.catch(restoreNewChat) : started;
@@ -3010,7 +3010,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return trackRemoteTurn(conversation.agentChats.find(chat => chat.id === agentId), access, desktop);
   }
 
-  function sendAgentMessage(patch, edit = null, remoteAccess = null, { saveAsync = false, checkSignIn = true, onQueueFailure } = {}) {
+  function sendAgentMessage(patch, edit = null, remoteAccess = null, { saveAsync = false, compactReceipt = false, checkSignIn = true, onQueueFailure } = {}) {
     const { id, agentId, text, attachments = [], followUpMode, clientMessageId } = patch;
     if (closing) throw new Error('Convoke is closing.');
     const conversation = conversationFor(id);
@@ -3033,7 +3033,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const requested = edit?.worker ?? withWorkerSpeed(conversation.settings, worker);
     if (saveAsync && checkSignIn && !edit) {
       const refresh = refreshNativeSignIn([requested]);
-      if (refresh) return refresh.then(() => sendAgentMessage(patch, edit, remoteAccess, { saveAsync, checkSignIn: false }));
+      if (refresh) return refresh.then(() => sendAgentMessage(patch, edit, remoteAccess, { saveAsync, compactReceipt, checkSignIn: false }));
     }
     const userMessageId = edit?.userMessageId ?? followUpMessageId(lane, clientMessageId);
     const workerContext = [];
@@ -3058,7 +3058,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (!directWorker.serviceTier) delete lane.serviceTier;
       if (!directWorker.reasoningMode) delete lane.reasoningMode;
     }
-    return startTurn(conversation, lane, { text: message, attachments, cwd, directWorker, workerContext, userMessageId, saveAsync,
+    return startTurn(conversation, lane, { text: message, attachments, cwd, directWorker, workerContext, userMessageId, saveAsync, compactReceipt,
       ...(remoteAccess && { collaboration: Boolean(restricted), remotePhone: true, participant: REMOTE_PHONE }) }, onQueueFailure);
   }
 
@@ -3359,6 +3359,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         ...live.accessPolicy, getAccessPolicy: () => live.accessPolicy }, controller);
       live.job = job;
       job.catch(reportError);
+      // Desktop callers receive state through the subscription. Keep the
+      // receipt tied to this conversation even when selection changes.
+      if (details.compactReceipt) return { conversationId: conversation.id };
       return getState();
     }
   }

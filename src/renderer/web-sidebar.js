@@ -39,7 +39,7 @@
           webSource.limit = pageSize;
           webSource.key = null;
         }
-      } else {
+      } else if (source === 'convoke') {
         byId('new-chat').hidden = !input.checked;
         for (const section of document.querySelectorAll('[data-local-chat-section]')) {
           section.classList.toggle('source-filtered', !input.checked);
@@ -60,7 +60,7 @@
   }
 
   function open(source, url) {
-    if (!url) webSources.get(source).section.firstElementChild.scrollIntoView({ block: 'start' });
+    if (!url && webSources.has(source)) webSources.get(source).section.firstElementChild.scrollIntoView({ block: 'start' });
     controls.beforeOpen();
     return run(() => url ? window.convokeWeb.open(source, url) : window.convokeWeb.open(source));
   }
@@ -162,7 +162,7 @@
     }
     for (const input of checkboxes) {
       const preference = `sidebar-source-${input.dataset.source}`;
-      input.checked = controls.loadPreference(preference, true);
+      input.checked = controls.loadPreference(preference, input.defaultChecked);
       input.addEventListener('change', () => {
         controls.savePreference(preference, input.checked);
         updateVisibility();
@@ -200,5 +200,14 @@
     render(snapshot);
   }
 
-  window.convokeWebSidebar = { setup, render, dismissFilters, isActive: () => webSources.has(snapshot.activeSource) };
+  function openProvider(source) {
+    const checkbox = checkboxes.find(input => input.dataset.source === source);
+    if (!controls || !checkbox || source === 'convoke') return;
+    if (!checkbox.checked) {
+      checkbox.checked = true;
+      checkbox.dispatchEvent(new Event('change'));
+    }
+    return open(source);
+  }
+  window.convokeWebSidebar = { setup, render, openProvider, dismissFilters, isActive: () => Boolean(snapshot.activeSource) };
 })();

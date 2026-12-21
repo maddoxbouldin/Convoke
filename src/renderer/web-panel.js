@@ -7,7 +7,7 @@
   const panel = document.createElement('section');
   panel.className = 'web-service';
   panel.hidden = true;
-  panel.setAttribute('aria-label', 'OpenAI conversations');
+  panel.setAttribute('aria-label', 'Web conversations');
   const bar = document.createElement('div');
   bar.className = 'web-service-bar';
   const host = document.createElement('span');
@@ -19,7 +19,7 @@
 
   const key = 'convoke.web-conversations.v1';
   const index = new Map();
-  const services = {chatgpt:'ChatGPT', cloud:'Codex Cloud'};
+  const services = {chatgpt:'ChatGPT', cloud:'Codex Cloud', freebuff:'Freebuff', freecode:'Freecode'};
   let activeSource, activeUrl, lastBounds, frame, error;
   const sidebar = () => window.convokeWebSidebar?.render({
     activeSource, activeUrl, entries: [...index.values()].sort((a,b) => b.updatedAt - a.updatedAt)

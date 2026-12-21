@@ -7,7 +7,7 @@ const hosted = require('./providers/hosted-http');
 
 const apiKeys = {
   openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', gemini: 'GEMINI_API_KEY',
-  openrouter: 'OPENROUTER_API_KEY', compatible: 'CONVOKE_API_KEY',
+  kilo: 'KILO_API_KEY', openrouter: 'OPENROUTER_API_KEY', compatible: 'CONVOKE_API_KEY',
 };
 const local = ['ollama', 'lmstudio', 'llamacpp', 'vllm'];
 

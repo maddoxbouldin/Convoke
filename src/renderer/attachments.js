@@ -193,11 +193,7 @@ window.convokeAttachments = (() => {
     let reviewing = false;
 
     function items(draftKey = key()) { return drafts.get(draftKey) ?? []; }
-    function sendPending() { return outgoing.has(key()); }
-    function visibleItems(draftKey = key()) {
-      const pending = outgoing.get(draftKey)?.ids;
-      return pending ? items(draftKey).filter(file => !pending.has(file.id)) : items(draftKey);
-    }
+    function visibleItems(draftKey = key()) { return items(draftKey); }
     function remove(entries, selected) {
       if (!entries.length) return;
       const ids = new Set(entries.map(entry => entry.id));
@@ -256,14 +252,14 @@ window.convokeAttachments = (() => {
         host.replaceChildren(visible, review);
         visible.scrollLeft = left;
       }
-      button.disabled = !enabled || importing || sendPending();
+      button.disabled = !enabled || Boolean(importing);
       if (button.disabled && activeDropTarget === dropTarget) markDropTarget(null);
       button.setAttribute('aria-busy', String(Boolean(importing)));
       for (const control of host.querySelectorAll('.attachment-remove, .attachment-selection-clear')) control.disabled = !enabled || Boolean(importing);
     }
 
     async function addToDraft(entries, load) {
-      if (!enabled || importing || sendPending()) return false;
+      if (!enabled || importing) return false;
       const job = importing = { key: key() };
       update();
       onChange();
@@ -307,7 +303,7 @@ window.convokeAttachments = (() => {
     }
 
     function canAddSelection() {
-      return enabled && !importing && !sendPending() && typeof window.convoke?.stageSelection === 'function';
+      return enabled && !importing && typeof window.convoke?.stageSelection === 'function';
     }
 
     async function addSelection(text) {
@@ -318,27 +314,37 @@ window.convokeAttachments = (() => {
     function beginSend(ids) {
       if (!ids.length) return () => {};
       const selected = key();
-      const pending = { ids: new Set(ids) };
-      outgoing.set(selected, pending);
+      const sending = new Set(ids);
+      const pending = { files: items(selected).filter(file => sending.has(file.id)) };
+      const sends = outgoing.get(selected) ?? new Set();
+      sends.add(pending);
+      outgoing.set(selected, sends);
+      const remaining = items(selected).filter(file => !sending.has(file.id));
+      if (remaining.length) drafts.set(selected, remaining);
+      else drafts.delete(selected);
       update();
-      return delivered => {
-        if (outgoing.get(selected) !== pending) return;
-        outgoing.delete(selected);
-        if (delivered) {
-          const remaining = items(selected).filter(item => !pending.ids.has(item.id));
-          if (remaining.length) drafts.set(selected, remaining);
-          else drafts.delete(selected);
+      return (delivered, restoreKey = selected) => {
+        if (!sends.delete(pending)) return;
+        if (!sends.size) outgoing.delete(selected);
+        if (!delivered) {
+          drafts.set(restoreKey, [...items(restoreKey), ...pending.files]);
+          if (pending.discarded) remove(pending.files, restoreKey);
         }
-        if (pending.discarded) remove(items(selected), selected);
         update();
       };
     }
 
+    function moveDraft(from, to) {
+      if (items(from).length) drafts.set(to, [...items(to), ...items(from)]);
+      drafts.delete(from);
+      if (importing?.key === from) importing.key = to;
+      update();
+    }
+
     function discard(selected) {
       if (importing?.key === selected) importing.discarded = true;
-      const pending = outgoing.get(selected);
-      if (pending) pending.discarded = true;
-      else remove(items(selected), selected);
+      for (const pending of outgoing.get(selected) ?? []) pending.discarded = true;
+      remove(items(selected), selected);
     }
 
     if (input.form) composers.set(input.form, { canAddSelection, addSelection });
@@ -373,7 +379,7 @@ window.convokeAttachments = (() => {
       void add(files);
     });
     update();
-    return { update, beginSend, discard, visible: () => [...visibleItems()], ids: () => visibleItems().map(entry => entry.id), get busy() { return Boolean(importing) || sendPending(); },
+    return { update, beginSend, moveDraft, discard, visible: () => [...visibleItems()], ids: () => visibleItems().map(entry => entry.id), get busy() { return Boolean(importing); },
       enabled(value) { enabled = value; update(); } };
   }
 

@@ -316,6 +316,16 @@
     header.append(mark, title);
     form.append(header);
     if (option.description) form.append(element('p', 'cvpc-note', option.description));
+    if (mode === 'web') {
+      const launch = button('primary-button', 'Open ' + option.label);
+      launch.addEventListener('click', () => {
+        dialog.close();
+        void window.convokeWebSidebar.openProvider(option.kind);
+      });
+      form.append(launch);
+      details.append(form);
+      return;
+    }
     form.append(connectionRows(option));
     if (option.available === false || option.supported === false) {
       const message = option.message || 'This connection method is unavailable.';
@@ -445,8 +455,14 @@
     try {
       const options = await request;
       if (catalogRequest !== request) return;
-      catalog = options;
-      if (!Array.isArray(catalog)) throw new Error('The provider catalog is unavailable.');
+      if (!Array.isArray(options)) throw new Error('The provider catalog is unavailable.');
+      catalog = [...options];
+      if (window.convokeWeb?.open && window.convokeWebSidebar?.openProvider) {
+        for (const [kind, label] of [['freebuff','Freebuff'],['freecode','Freecode']]) {
+          catalog.push({ kind, label, group:'Web providers', authMode:'web', authLabel:'Interactive workspace',
+            description:'Use ' + label + ' in its own Convoke tab. Sign in there to access its models and projects. This workspace uses its own chat, tools and permissions.' });
+        }
+      }
       selected = catalog.find(option => option.kind === preferredKind) ?? null;
     } catch (error) {
       if (catalogRequest !== request) return;

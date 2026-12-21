@@ -42,7 +42,7 @@ const pendingLeadSelections = new Map();
 let draftProject = null;
 let currentMenu = null;
 let openChatContext = null;
-const pendingSends = new Set();
+const pendingSends = new Map();
 const deferredSendErrors = new Map();
 let sending = false;
 let sidebarSelection;
@@ -76,7 +76,6 @@ let leadFollowUpReason;
 let leadQueueEdit;
 const optimisticLeadSteers = new Map();
 const optimisticLeadAnswers = new Map();
-const optimisticLeadMessages = new Map();
 const codexHistoryReads = new Map();
 
 const projectExpansion = new Map();
@@ -413,6 +412,13 @@ function acceptState(snapshot, sequence = null, deferRender = false) {
 
 function displaySnapshot(snapshot, deferRender = false) {
   const previous = state.activeConversationId;
+  const newChatSends = pendingSends.get(null);
+  if (newChatSends) {
+    const knownIds = new Set(state.conversations.map(chat => chat.id));
+    const chat = snapshot.conversations.find(item => !knownIds.has(item.id) &&
+      item.messages?.some(message => message.id === newChatSends.firstMessageId));
+    if (chat) assignPendingLeadChat(newChatSends, chat.id);
+  }
   const fields = providerFields(snapshot) ?? {
     providers: state.providers, providerRevision: state.providerRevision,
     providerUsage: state.providerUsage, providerStateRevision: state.providerStateRevision,
@@ -589,22 +595,22 @@ function adjustPrompt() {
   const edit = leadQueueEdit;
   const answering = leadAnswerComposer.active;
   prompt.readOnly = archived || historyPending || Boolean(edit?.pending);
-  leadAttachments?.enabled(!edit && !archived && !historyPending && !sending && started);
+  leadAttachments?.enabled(!edit && !archived && !historyPending && started);
   byId('composer').classList.toggle('composer-queue-editing', Boolean(edit));
   leadQueueEditBar.hidden = !edit || edit.pending === 'starting';
   leadQueueEditCancel.disabled = Boolean(edit?.pending);
   prompt.placeholder = archived ? 'Restore this chat to reply'
     : answering ? 'Type your answer…' : edit ? 'Edit queued message…'
     : awaitingReply ? 'Reply to the question…'
-    : running ? followUpBehavior === 'queue' ? 'Queue a follow-up…' : 'Steer the lead agent…' : 'Message the lead agent…';
-  const sendBusy = transcribingToSend || sending || edit?.pending === 'saving';
-  const pendingLabel = transcribingToSend ? (edit ? 'Transcribing edit…' : 'Transcribing and sending…') : sending ? 'Sending…' : '';
-  const sendLabel = pendingLabel || (edit ? (sendBusy ? 'Saving queued message…' : 'Save queued message') : composerSendLabel(running));
+    : running || sending ? followUpBehavior === 'queue' ? 'Queue a follow-up…' : 'Steer the lead agent…' : 'Message the lead agent…';
+  const sendBusy = transcribingToSend || edit?.pending === 'saving';
+  const pendingLabel = transcribingToSend ? (edit ? 'Transcribing edit…' : 'Transcribing and sending…') : '';
+  const sendLabel = pendingLabel || (edit ? (sendBusy ? 'Saving queued message…' : 'Save queued message') : composerSendLabel(running || sending));
   const attachments = edit ? edit.hasAttachments : leadAttachments?.ids().length;
   window.convokeSuggestions.update(prompt, chat, suggestMessages && started && !archived && !historyPending &&
-    !edit && !answering && !awaitingReply && !running && !attachments && !sendBusy && !dictation?.busy);
+    !edit && !answering && !awaitingReply && !running && !attachments && !sendBusy && !sending && !dictation?.busy);
   const hasDraft = Boolean(prompt.value.trim() || attachments || dictation?.busy);
-  byId('dictate').disabled = Boolean(edit?.pending) || archived || historyPending || !started || sending || dictation?.state === 'transcribing';
+  byId('dictate').disabled = Boolean(edit?.pending) || archived || historyPending || !started || (sending && !chat) || dictation?.state === 'transcribing';
   if (answering) {
     const busy = leadAnswerComposer.transcribing;
     prompt.setAttribute('aria-label', 'Answer');
@@ -614,7 +620,7 @@ function adjustPrompt() {
     return;
   }
   prompt.removeAttribute('aria-label');
-  const stopTurn = running && !archived && !edit && !hasDraft && !sendBusy && !leadAttachments?.busy;
+  const stopTurn = running && !archived && !edit && !hasDraft && !sendBusy && !sending && !leadAttachments?.busy;
   updateComposerAction(byId('send'), { stopTurn, label: sendLabel, busy: sendBusy,
     disabled: !started || historyPending || (!stopTurn && (archived || !hasDraft || Boolean(edit?.pending) || leadAttachments?.busy ||
       sendBusy || dictation?.state === 'requesting')) });
@@ -1013,9 +1019,8 @@ function renderModelMenu(opening = false) {
 }
 
 function chatDisplayTitle(chat) {
-  const optimisticLeadMessage = optimisticLeadMessages.get(chat?.id ?? null);
-  if (optimisticLeadMessage?.title && optimisticLeadMessage.chatId === (chat?.id ?? null) &&
-      window.convokeChatTitle.titleIsUnset(chat)) return optimisticLeadMessage.title;
+  const optimisticTitle = pendingSends.get(chat?.id ?? null)?.title;
+  if (optimisticTitle && window.convokeChatTitle.titleIsUnset(chat)) return optimisticTitle;
   return chat?.title || 'New chat';
 }
 
@@ -1829,7 +1834,7 @@ function refreshLeadQueue(steering) {
   if (!chat?.queuedMessages?.length) leadFollowUpReason = undefined;
   // Queue-only actions don't need a timeline index for the entire chat.
   const pending = steering?.pending ?? window.convokeFollowUpQueue.pendingIds(chat, optimisticLeadSteers);
-  leadQueue.render(window.convokeFollowUpQueue.visibleMessages(chat?.id, chat, pending), chat?.queuePaused, leadFollowUpReason, {
+  leadQueue.render(window.convokeFollowUpQueue.visibleMessages(chat?.id ?? null, chat, pending), chat?.queuePaused, leadFollowUpReason, {
     canSteer: !chat?.archived && !chat?.queuePaused && Boolean(activeRun()),
     editingId: leadQueueEdit?.messageId,
   });
@@ -1838,12 +1843,10 @@ function refreshLeadQueue(steering) {
 function paintLeadFollowUps(chat = currentConversation()) {
   const steering = leadSteering(chat);
   refreshLeadQueue(steering);
-  const optimisticLeadMessage = optimisticLeadMessages.get(chat?.id ?? null);
-  const optimistic = optimisticLeadMessage?.chatId === (chat?.id ?? null) &&
-    !chat?.messages?.some(message => message.id === optimisticLeadMessage.message.id) ? optimisticLeadMessage.message : null;
+  const optimistic = window.convokeFollowUpQueue.pendingComposerMessages(chat, pendingSends.get(chat?.id ?? null));
   const answer = optimisticLeadAnswers.get(chat?.id);
   const optimisticAnswer = answer && !chat?.messages?.some(message => message.id === answer.id) ? answer : null;
-  app.classList.toggle('empty-chat', !hasPendingCodexHistory(chat) && !(chat?.messages?.length || optimistic || optimisticAnswer));
+  app.classList.toggle('empty-chat', !hasPendingCodexHistory(chat) && !(chat?.messages?.length || optimistic.length || optimisticAnswer));
   renderTranscript(chat, steering, optimistic, optimisticAnswer);
 }
 
@@ -1974,17 +1977,35 @@ async function steerLeadQueueMessage(messageId) {
   }
 }
 
+function assignPendingLeadChat(group, id) {
+  if (group.id || !id) return;
+  pendingSends.delete(null);
+  group.id = id;
+  pendingSends.set(id, group);
+  window.convokeFollowUpQueue.moveStagedMessages(null, id);
+  const active = (state.activeConversationId ?? null) === null;
+  const text = active ? prompt.value : promptDrafts.get(null);
+  if (text) {
+    saveLeadDraft(id, text);
+    promptSelections.set(id, active ? [prompt.selectionStart, prompt.selectionEnd, prompt.selectionDirection] : promptSelections.get(null));
+  }
+  if (active) prompt.value = '';
+  saveLeadDraft(null, '');
+  promptSelections.delete(null);
+  leadAttachments?.moveDraft(leadAttachmentKey(null), leadAttachmentKey(id));
+}
+
 async function sendMessage(followUpMode = followUpBehavior) {
   if (leadAnswerComposer.active) return leadAnswerComposer.submit();
   if (hasPendingCodexHistory(currentConversation())) return;
   if (leadQueueEdit) return saveLeadQueueEdit(leadQueueEdit);
-  if (!started || currentConversation()?.archived || sending || transcribingToSend || leadAttachments?.busy || dictation?.state === 'requesting') return;
+  if (!started || currentConversation()?.archived || transcribingToSend || leadAttachments?.busy || dictation?.state === 'requesting') return;
   const draftKey = currentConversation()?.id ?? null;
   if (dictation?.busy) {
     transcribingToSend = true;
     adjustPrompt();
     try {
-      await dictation.finish({ append: followUpMode === 'queue' && Boolean(activeRun()) });
+      await dictation.finish({ append: followUpMode === 'queue' && Boolean(activeRun() || sending) });
     } catch {
       // Dictation reports errors to the chat that owns the recording.
       return;
@@ -1992,7 +2013,7 @@ async function sendMessage(followUpMode = followUpBehavior) {
       transcribingToSend = false;
       adjustPrompt();
     }
-    if (sending || (currentConversation()?.id ?? null) !== draftKey) return;
+    if ((currentConversation()?.id ?? null) !== draftKey) return;
   }
   const text = prompt.value.trim();
   const attachments = leadAttachments?.visible() ?? [];
@@ -2003,7 +2024,8 @@ async function sendMessage(followUpMode = followUpBehavior) {
   const leadProvider = provider(lead?.provider);
   const missingCodexCatalog = lead?.provider === 'codex' && !leadProvider?.models?.length;
   const canSend = canRecheckNativeSignIn(leadProvider) || (providerReady(leadProvider) && !missingCodexCatalog);
-  if (!activeRun() && (!lead || !canSend)) {
+  const running = Boolean(activeRun() || sending);
+  if (!running && (!lead || !canSend)) {
     const codexProblem = lead?.provider === 'codex' && (leadProvider?.status === 'checking' ? 'Convoke is still checking Codex models.'
       : leadProvider?.message || 'Could not load the Codex model list. Refresh providers and try again.');
     showError(codexProblem || (lead ? providerName(lead.provider) + ' is unavailable. Check the provider status or choose another lead.'
@@ -2014,13 +2036,18 @@ async function sendMessage(followUpMode = followUpBehavior) {
 
   const originalDraft = prompt.value;
   const originalProject = currentProjectId();
-  const reply = window.convokeAgentQuestion.composerReply(currentConversation(), text);
+  const reply = !sending ? window.convokeAgentQuestion.composerReply(currentConversation(), text) : undefined;
   if (reply) followUpMode = 'steer';
-  const running = activeRun();
   const queueing = running && followUpMode === 'queue';
   const clientMessageId = crypto.randomUUID();
+  let group = pendingSends.get(draftKey);
+  if (!group) {
+    const title = !running && window.convokeChatTitle.titleIsUnset(currentConversation()) ?
+      window.convokeChatTitle.firstMessageTitle(text, attachments) : '';
+    group = { id: draftKey, entries: new Map(), title, firstMessageId: clientMessageId };
+    pendingSends.set(draftKey, group);
+  }
   promptDrafts.delete(draftKey);
-  pendingSends.add(draftKey);
   let unstage;
   sending = true;
   adjustPrompt();
@@ -2029,60 +2056,58 @@ async function sendMessage(followUpMode = followUpBehavior) {
   let finishAttachments;
   try {
     finishAttachments = leadAttachments?.beginSend(attachmentIds);
-    if (state.activeConversationId === draftKey) {
-      leadHistory.reset();
-      prompt.value = '';
-      adjustPrompt();
-    }
-    if (!running) {
-      const title = window.convokeChatTitle.titleIsUnset(currentConversation()) ?
-        window.convokeChatTitle.firstMessageTitle(text, attachments) : '';
-      optimisticLeadMessages.set(draftKey, { chatId: draftKey, title, message: { id: clientMessageId, text, attachments } });
-      if (title) renderChatNavigation(currentConversation(), currentProject());
-      paintLeadFollowUps();
-    } else if (followUpMode === 'steer') {
-      optimisticLeadSteers.set(clientMessageId, {
-        id: clientMessageId, chatId: draftKey, text, attachmentCount: attachmentIds.length,
+    leadHistory.reset();
+    prompt.value = '';
+    adjustPrompt();
+    const workers = (settings.workers ?? []).map(worker => resolveSavedModel(worker) ?? worker);
+    const deliveryStatus = queueing ? null : running ? 'Steering…' : 'Sending…';
+    const after = currentConversation()?.messages?.at(-1)?.id;
+    const operation = window.convokeFollowUpQueue.enqueueComposerSend(group, { id: clientMessageId, text, attachments, deliveryStatus, after },
+      async () => {
+        if (group.creationError) throw group.creationError;
+        try {
+          const result = await mutate('sendMessage', { id: group.id, projectId: originalProject, text, reply, attachmentIds, lead, workers,
+            autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: originalDraft });
+          assignPendingLeadChat(group, result.conversationId);
+          return result;
+        } catch (error) {
+          if (group.id === null) group.creationError = error;
+          throw error;
+        }
       });
-      paintLeadFollowUps();
-    } else {
+    if (queueing) {
       unstage = window.convokeFollowUpQueue.stage(draftKey, clientMessageId, text, attachmentIds.length, currentConversation());
       refreshLeadQueue();
+    } else {
+      if (!running && group.title) renderChatNavigation(currentConversation(), currentProject());
+      paintLeadFollowUps();
+      transcript.scrollTop = transcript.scrollHeight;
     }
-    if (!queueing && state.activeConversationId === draftKey) transcript.scrollTop = transcript.scrollHeight;
-    const workers = (settings.workers ?? []).map(worker => resolveSavedModel(worker) ?? worker);
-    const { followUpResult } = await mutate('sendMessage', { id: draftKey, projectId: originalProject, text, reply, attachmentIds, lead, workers,
-      autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: originalDraft });
+    const { followUpResult } = await operation;
     finishAttachments?.(true);
-    if ((state.activeConversationId ?? null) === draftKey) {
+    if ((state.activeConversationId ?? null) === group.id) {
       leadFollowUpReason = followUpResult?.reason;
       if (!queueing) refreshLeadQueue();
     }
   } catch (error) {
-    finishAttachments?.(false);
-    const sameDraft = (state.activeConversationId ?? null) === draftKey;
-    if (sameDraft ? !prompt.value : !promptDrafts.get(draftKey)) {
-      promptDrafts.set(draftKey, originalDraft);
-      if (sameDraft) prompt.value = originalDraft;
+    finishAttachments?.(false, leadAttachmentKey(group.id));
+    const sameDraft = (state.activeConversationId ?? null) === group.id;
+    if (originalDraft) {
+      const current = sameDraft ? prompt.value : promptDrafts.get(group.id);
+      const restored = current ? current + '\n\n' + originalDraft : originalDraft;
+      saveLeadDraft(group.id, restored);
+      if (sameDraft) prompt.value = restored;
     }
     if (sameDraft) showError(errorMessage(error));
-    else deferredSendErrors.set(draftKey, errorMessage(error));
+    else deferredSendErrors.set(group.id, errorMessage(error));
   } finally {
-    if (clientMessageId) {
-      if (unstage) {
-        unstage();
-        if (state.activeConversationId === draftKey) refreshLeadQueue();
-      }
-      const optimisticLeadMessage = optimisticLeadMessages.get(draftKey);
-      if (optimisticLeadMessage?.message.id === clientMessageId) {
-        const { title } = optimisticLeadMessage;
-        optimisticLeadMessages.delete(draftKey);
-        if (title) renderChatNavigation(currentConversation(), currentProject());
-      }
-      optimisticLeadSteers.delete(clientMessageId);
-      if (!queueing && (state.activeConversationId ?? null) === draftKey) paintLeadFollowUps();
+    unstage?.();
+    if (!group.entries.size) {
+      pendingSends.delete(group.id);
+      saveLeadDraft(group.id, promptDrafts.get(group.id) ?? '');
+      if (group.title) renderChatNavigation(currentConversation(), currentProject());
     }
-    pendingSends.delete(draftKey);
+    if ((state.activeConversationId ?? null) === group.id) paintLeadFollowUps();
     sending = pendingSends.has(state.activeConversationId ?? null);
     adjustPrompt();
   }
@@ -2292,7 +2317,8 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
   const catalog = state.providerRevision ?? state.providers;
   const pendingSteers = JSON.stringify([...pending]);
   const historyPending = hasPendingCodexHistory(chat);
-  const inputs = [chatId, chat?.messages, chat?.runs, chat?.archived, catalog, historyPending, historyError, optimistic, optimisticAnswer, pendingSteers];
+  const inputs = [chatId, chat?.messages, chat?.runs, chat?.archived, catalog, historyPending, historyError,
+    optimistic.map(message => message.id).join(','), optimisticAnswer, pendingSteers];
   if (transcriptInput && inputs.every((value, index) => value === transcriptInput[index])) return;
   transcriptInput = inputs;
   const previousHistory = transcriptHistory;
@@ -2326,7 +2352,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
   const sameChat = target.dataset.chatId === chatId && !hasHistoryStatus;
   if (!sameChat) historyPager.cancel();
   const messages = chat?.messages ?? [];
-  if (!messages.length && !optimistic && !optimisticAnswer) {
+  if (!messages.length && !optimistic.length && !optimisticAnswer) {
     historyPager.cancel();
     observeLiveTranscript(undefined);
     if (sameChat && target.classList.contains('empty')) return;
@@ -2449,10 +2475,9 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     const key = 'steering/' + entry.id;
     addRow(key, entry, () => window.convokeFollowUpQueue.steeringMessage(entry, [chatId, 'main', key].join('/')));
   }
-  for (const message of [optimisticAnswer, optimistic]) {
-    if (!message) continue;
+  for (const message of optimisticAnswer ? [optimisticAnswer, ...optimistic] : optimistic) {
     addRow('sending/' + message.id, message, () => window.convokeMessageActions.user({
-      message, key: [chatId, 'main', message.id].join('/'), deliveryStatus: 'Sending…',
+      message, key: [chatId, 'main', message.id].join('/'), deliveryStatus: message.deliveryStatus ?? 'Sending…',
     }));
   }
   const tail = Math.max(0, definitions.length - transcriptPageSize);
@@ -2800,7 +2825,7 @@ prompt.addEventListener('keydown', event => {
     report(cancelLeadQueueEdit());
     return;
   }
-  const followUpMode = composerShortcut(event, Boolean(activeRun()));
+  const followUpMode = composerShortcut(event, Boolean(activeRun() || sending));
   if (followUpMode) {
     event.preventDefault();
     report(sendMessage(followUpMode));

@@ -42,6 +42,7 @@ const destinations = {
   zhipu: 'https://z.ai/manage-apikey/apikey-list',
   cohere: 'https://dashboard.cohere.com/api-keys',
   xai: 'https://console.x.ai/',
+  kilo: 'https://app.kilo.ai/profile',
   openrouter: 'https://openrouter.ai/settings/keys',
   bedrock: 'https://console.aws.amazon.com/bedrock/',
   azure: 'https://ai.azure.com/',

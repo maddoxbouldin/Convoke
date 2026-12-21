@@ -94,7 +94,7 @@ async function withServer({cwd,signal}, work) {
       const response = await fetch(origin + route, {signal:requestSignal,redirect:'manual',method,
         headers:{Authorization:authorization,'Content-Type':'application/json'}, body:body && JSON.stringify(body)});
       if (!response.ok) {
-        throw openCodeError(response.status, await response.json().catch(() => null));
+        throw Object.assign(openCodeError(response.status, await response.json().catch(() => null)), {httpStatus:response.status});
       }
       if (response.status === 204) return;
       try { return await response.json(); }
@@ -177,6 +177,7 @@ function sessionUsage(messages, promptLength) {
 
 async function waitForReply(json, session, id, progress) {
   let nextUpdate = 0;
+  const missing = new Set();
   const waiting = json('/api/experimental/session/'+id+'/wait', {}).then(() => true);
   while (!await Promise.race([waiting, delay(400, false, {ref:false})])) {
     const {data} = await json(session+'/permission');
@@ -187,9 +188,19 @@ async function waitForReply(json, session, id, progress) {
       if (Array.isArray(snapshot?.data)) progress(snapshot.data);
     }
     for (const request of data) {
-      await json(session+'/permission/'+encodeURIComponent(request.id)+'/reply', {
-        decision:'reject', message:'Do not use OpenCode native tools. Follow the Convoke response protocol in the prompt.'
-      });
+      try {
+        await json(session+'/permission/'+encodeURIComponent(request.id)+'/reply', {
+          decision:'reject', message:'Do not use OpenCode native tools. Follow the Convoke response protocol in the prompt.'
+        });
+      } catch (error) {
+        // Rejecting one of several parallel requests may retire the whole
+        // batch. Re-read the queue instead of rejecting a stale sibling or
+        // resending the prompt. Preserve failures for an actually broken API.
+        if (error.httpStatus !== 404) throw error;
+        if (missing.has(request.id)) throw new Error('OpenCode could not resolve a pending tool permission. Update OpenCode and retry.');
+        missing.add(request.id);
+        break;
+      }
     }
   }
 }
@@ -220,7 +231,8 @@ async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}
         // text provider never approves a request, including in full access mode.
         await waitForReply(json, session, id, snapshot => report(sessionUsage(snapshot, prompt.length)));
         const messages = await json(session+'/message');
-        const answer = messages.data.find(item => item.type === 'assistant');
+        const answer = messages.data.filter(item => item.type === 'assistant')
+          .sort((a,b) => (b.time?.created || 0) - (a.time?.created || 0))[0];
         const failure = messages.data.find(item => item.type === 'idle')?.error || answer?.error;
         usage = sessionUsage(messages.data, prompt.length);
         if (failure) throw Object.assign(openCodeError(502, failure), {usage});

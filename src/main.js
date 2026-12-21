@@ -408,14 +408,14 @@ function registerIpc() {
       let attachments;
       try {
         attachments = await attachmentStore.persist(attachmentIds);
-        const { followUpResult } = payload.reply
+        const { followUpResult, conversationId } = payload.reply
           ? await workspace.answerQuestion({ id: payload.id, agentId: payload.reply.routed ? undefined : payload.agentId,
             runId: payload.reply.runId, questionId: payload.reply.questionId, text: payload.text,
             clientMessageId: payload.clientMessageId }, { saveAsync: true, attachments })
-          : await workspace[method]({ ...payload, attachments }, null, null, { saveAsync: true });
+          : await workspace[method]({ ...payload, attachments }, null, null, { saveAsync: true, compactReceipt: true });
         attachmentStore.sent(attachmentIds);
         if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, true).catch(reportDraftError);
-        return { followUpResult };
+        return { followUpResult, conversationId: conversationId ?? payload.id };
       } catch (error) {
         if (attachments) attachmentStore.sendFailed(attachmentIds);
         if (tracksDraft) await composerDrafts.finishSend(draft, payload.clientMessageId, false).catch(reportDraftError);

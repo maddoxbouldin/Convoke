@@ -84,7 +84,8 @@ async function verifyInstalledApp(executable) {
           }
         }
       } catch (error) {
-        if (error.code !== 'ENOENT' && !['TimeoutError', 'TypeError'].includes(error.name)) throw error;
+        // Chromium briefly holds an exclusive handle while writing DevToolsActivePort on Windows.
+        if (!['ENOENT','EBUSY'].includes(error.code) && !['TimeoutError', 'TypeError'].includes(error.name)) throw error;
       }
       await delay(300);
     }

@@ -38,3 +38,39 @@ test('session usage counts cache and reasoning once, replacing provisional estim
   });
   assert.deepEqual(sessionUsage([{...answer,tokens:{input:NaN,output:-2}}],40),{estimatedTokens:12});
 });
+
+test('a stale permission reply refreshes the queue without abandoning or resending the turn', async()=>{
+  const {waitForReply}=require('./opencode-connection');
+  let finish, polls=0, waits=0;
+  const pending = new Promise(resolve=>{finish=resolve});
+  const keepAlive = setTimeout(finish,4000);
+  const actions=[];
+  try {
+    await waitForReply(async (path,body)=>{
+      if(path.endsWith('/wait')){waits++;return pending;}
+      if(path.endsWith('/permission'))return {data:++polls===1?[{id:'expired'},{id:'stale'}]:[{id:'current'}]};
+      actions.push([path.split('/').at(-2),body.decision]);
+      if(path.includes('/expired/'))throw Object.assign(new Error('not found'),{httpStatus:404});
+      finish();
+    },'/api/session/ses_test','ses_test');
+    assert.equal(waits,1);
+    assert.deepEqual(actions,[['expired','reject'],['current','reject']]);
+  }finally{clearTimeout(keepAlive)}
+});
+
+test('persistent permission failures are bounded and unrelated errors still surface',async()=>{
+  const {waitForReply}=require('./opencode-connection');
+  for(const status of [404,403]){
+    const keepAlive=setTimeout(()=>{},4000);
+    let attempts=0;
+    try{
+      await assert.rejects(waitForReply(async(path)=>{
+        if(path.endsWith('/wait'))return new Promise(()=>{});
+        if(path.endsWith('/permission'))return {data:[{id:'same'}]};
+        attempts++;
+        throw Object.assign(new Error('denied'),{httpStatus:status});
+      },'/api/session/ses_test','ses_test'),status===404?/pending tool permission/:/denied/);
+      assert.equal(attempts,status===404?2:1);
+    }finally{clearTimeout(keepAlive)}
+  }
+});

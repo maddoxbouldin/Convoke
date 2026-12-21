@@ -147,7 +147,9 @@ test('desktop lead and agent sends refresh a stale native sign-in before validat
     assert.equal(calls.length, 0);
 
     signedIn = true;
-    await workspace.sendMessage({ id: null, text: 'Lead after sign-in', lead: selection }, null, null, options);
+    const receipt = await workspace.sendMessage({ id: null, text: 'Lead after sign-in', lead: selection },
+      null, null, { ...options, compactReceipt: true });
+    assert.deepEqual(receipt, { conversationId: workspace.getState().conversations[0].id });
     await workspace.refreshProviders();
     const id = workspace.createConversation().activeConversationId;
     workspace.updateSettings({ id, lead, workers: [{ ...worker, ...selection }] });

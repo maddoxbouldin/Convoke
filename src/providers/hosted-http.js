@@ -73,6 +73,10 @@ async function discover(conn, signal) {
     const auth = await request(conn, 'key', {signal});
     if (!auth.data || typeof auth.data !== 'object') throw new Error('OpenRouter could not verify the key.');
   }
+  if (kind === 'kilo' && conn.apiKey) {
+    const profile = await request(conn, 'profile', {signal});
+    if (!profile.account?.id) throw new Error('Kilo Gateway could not verify the personal access token.');
+  }
   let listPath = 'models';
   if (kind === 'anthropic') listPath = 'models?limit=1000';
   if (kind === 'gemini') listPath = 'models?pageSize=1000';
@@ -94,6 +98,7 @@ async function discover(conn, signal) {
     for (const entry of rows) {
       if (!entry || typeof entry !== 'object') continue;
       const row = modelRow(kind, entry);
+      if (kind === 'kilo' && !conn.apiKey && !row?.isFree) continue;
       if (row) models.set(row.id, row);
     }
     let token, param;
@@ -276,6 +281,9 @@ async function accountUsage(conn) {
   } else if (conn.kind === 'moonshot') {
     const data = await request(conn, 'users/me/balance');
     values = [{currency:'USD', remaining:data.data?.available_balance}];
+  } else if (conn.kind === 'kilo' && conn.apiKey) {
+    const profile = await request(conn, 'profile');
+    values = [{ currency:'USD', remaining:profile.balance?.credits, kind:'account', label:'Kilo credits' }];
   } else if (conn.kind === 'openrouter') {
     // Account credits and a key's assigned spend allowance are distinct.
     try {

@@ -1,22 +1,29 @@
 'use strict';
 
-const homes = { chatgpt: 'https://chatgpt.com/', cloud: 'https://chatgpt.com/codex/' };
+const homes = { chatgpt: 'https://chatgpt.com/', cloud: 'https://chatgpt.com/codex/',
+  freebuff: 'https://freebuff.com/login?callbackUrl=%2F', freecode: 'https://freecode.sh/app' };
+function servicePartition(source) {
+  if (source === 'freebuff' || source === 'freecode') return 'persist:convoke-' + source;
+  return partition;
+}
 const partition = 'persist:convoke-chatgpt';
 const authentication = new Set(['auth.openai.com', 'auth0.openai.com', 'auth.chatgpt.com',
   'accounts.google.com', 'appleid.apple.com', 'account.apple.com', 'login.live.com',
   'login.microsoftonline.com', 'github.com', 'www.github.com']);
-function allowed(raw) {
+function allowed(raw, source = 'chatgpt') {
   try {
     const url = new URL(raw);
+    const domain = new URL(homes[source]).hostname;
+    const serviceHost = url.hostname === domain || (domain !== 'chatgpt.com' && url.hostname.endsWith('.' + domain));
     return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
-      (url.hostname === 'chatgpt.com' || authentication.has(url.hostname));
+      (serviceHost || (authentication.has(url.hostname) && (domain === 'chatgpt.com' || !url.hostname.endsWith('openai.com') && url.hostname !== 'auth.chatgpt.com')));
   } catch { return false; }
 }
 
 // Only save stable thread paths. Auth redirects, query strings and page contents
 // never enter the local sidebar index or the agent-accessible browser.
 function thread(raw, source) {
-  if (!allowed(raw)) return;
+  if (!allowed(raw, source)) return;
   const { hostname, pathname } = new URL(raw);
   if (hostname !== 'chatgpt.com') return;
   const path = pathname.replace(/\/$/, '');
@@ -27,11 +34,14 @@ function thread(raw, source) {
 
 function createWebPanel(owner, emit) {
   const { WebContentsView, session, dialog, shell } = require('electron');
-  const profile = session.fromPartition(partition);
-  profile.setPermissionRequestHandler((_contents, _permission, done) => done(false));
-  profile.setPermissionCheckHandler(() => false);
-  const preferences = { partition, sandbox: true, nodeIntegration: false, contextIsolation: true,
-    webSecurity: true, webviewTag: false };
+  function webPreferences(source) {
+    const partition = servicePartition(source);
+    const profile = session.fromPartition(partition);
+    profile.setPermissionRequestHandler((_contents, _permission, done) => done(false));
+    profile.setPermissionCheckHandler(() => false);
+    return { partition, sandbox: true, nodeIntegration: false, contextIsolation: true,
+      webSecurity: true, webviewTag: false };
+  }
   const pages = new Map();
   let active, visible, bounds;
   function detach() {
@@ -59,29 +69,30 @@ function createWebPanel(owner, emit) {
     const url = wc.getURL();
     const item = thread(url, source);
     const history = wc.navigationHistory;
-    emit('web-panel', {source, error, host: allowed(url) ? new URL(url).hostname : '',
+    emit('web-panel', {source, error, host: allowed(url, source) ? new URL(url).hostname : '',
       back: history.canGoBack(), forward: history.canGoForward(), loading: wc.isLoadingMainFrame(),
       entry: item && { ...item, title: wc.getTitle().slice(0, 240) }});
   }
-  function guard(wc) {
+  function guard(wc, source, preferences) {
     const check = (event, url) => {
-      if (!allowed(url)) event.preventDefault();
+      if (!allowed(url, source)) event.preventDefault();
     };
     wc.on('will-navigate', check);
     wc.on('will-redirect', (event, url, _inPlace, main) => { if (main) check(event, url); });
     wc.setWindowOpenHandler(({url}) => {
-      if (allowed(url) || url === 'about:blank') return {
+      if (allowed(url, source) || url === 'about:blank') return {
         action: 'allow', overrideBrowserWindowOptions: {autoHideMenuBar:true, webPreferences:preferences}
       };
       return {action:'deny'};
     });
-    wc.on('did-create-window', popup => guard(popup.webContents));
+    wc.on('did-create-window', popup => guard(popup.webContents, source, preferences));
   }
   function create(source) {
+    const preferences = webPreferences(source);
     const view = new WebContentsView({webPreferences:preferences});
     const wc = view.webContents;
     const page = {source, view, wc, error:''};
-    guard(wc);
+    guard(wc, source, preferences);
     wc.on('did-start-loading', () => { page.error = ''; if (active === page) layout(); publish(page); });
     for (const event of ['did-navigate','did-navigate-in-page','page-title-updated','did-stop-loading'])
       wc.on(event, () => publish(page));
@@ -146,4 +157,4 @@ function createWebPanel(owner, emit) {
     else if (action === 'external') await shell.openExternal(thread(wc.getURL(), active.source)?.url || homes[active.source]);
   };
 }
-module.exports = {createWebPanel, thread, allowed, partition};
+module.exports = {createWebPanel, thread, allowed, partition, servicePartition};
