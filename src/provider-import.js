@@ -208,6 +208,8 @@ function codexUserContent(item) {
   return { text: blocks.join('\n\n').trim(), rawText, explicitUserText };
 }
 
+const { splitSuggestion } = require('./reply-suggestion');
+
 function codexMessage(record, includeCommentary = false) {
   const item = record.payload;
   if (record.type === 'response_item' && item?.type === 'message') {
@@ -1000,7 +1002,8 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     const recordedRoles = new Set(messages.filter(message => !message.fallback).map(message => message.role));
     const visible = messages.filter(message => !message.fallback || !recordedRoles.has(message.role));
     const transcript = visible.map(({ role, text, createdAt = source.createdAt, model, reasoningMode, itemId, rawText, explicitUserText }) =>
-      ({ role, text, createdAt, model, ...(reasoningMode && { reasoningMode }), ...(explicitUserText && { explicitUserText }),
+      ({ role, ...(role === 'assistant' ? splitSuggestion(text) : { text }), createdAt, model,
+        ...(reasoningMode && { reasoningMode }), ...(explicitUserText && { explicitUserText }),
         ...(retainNativeIds && { itemId, ...(!itemId && rawText && { nativeKey: digest(JSON.stringify([role, createdAt, rawText])) }) }) }));
     if (sideParent ? !sideIdentity : !segment && !(retainNativeIds && source.forkedFrom) && !transcript.some(message => message.role === 'user')) return null;
     const latest = visible.findLast(message => message.role === 'assistant' && !message.apiError);

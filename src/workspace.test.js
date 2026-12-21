@@ -5557,3 +5557,37 @@ test('desktop queue journal recovers lead and worker messages without rewriting 
   assert.deepEqual(restored.queuedMessages, []);
   assert.equal(restored.agentChats[0].queuedMessages.length, 1);
 });
+
+test('a model draft stays separate from streamed and saved answers through a restart', async t => {
+  const dataDir = tempDir(t);
+  const suggestion = 'show me the bridge from street level';
+  const answer = 'I added a bridge to Breakwater Bay.';
+  const raw = answer + '\n<!--convoke-next: ' + suggestion + ' -->';
+  let calls = 0;
+  const providers = { list: async () => catalog, run: async input => {
+    calls++;
+    assert.match(input.nativeSession?.instructions || input.prompt, /<!--convoke-next:/);
+    for (const text of raw) input.onEvent({ type:'text_delta', text });
+    return { text:raw };
+  }};
+  const { workspace, finished } = await open(dataDir, undefined, undefined, catalog, {
+    orchestrator:createOrchestrator({ providers, suggestMessages:()=>true })
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, workers:[], autoDelegate:false });
+    workspace.sendMessage({ id, text:'add a bridge' });
+    await finished(id);
+    assert.equal(calls, 1);
+    const chat = workspace.getState().conversations[0];
+    assert.equal(chat.messages.at(-1).text, answer);
+    assert.equal(chat.messages.at(-1).suggestion, suggestion);
+    assert.doesNotMatch(JSON.stringify(chat.runs.at(-1).events), /convoke-next|street level/);
+  } finally { await workspace.close(); }
+  const reopened = await open(dataDir);
+  try {
+    const saved = reopened.workspace.getState().conversations[0].messages.at(-1);
+    assert.equal(saved.text, answer);
+    assert.equal(saved.suggestion, suggestion);
+  } finally { await reopened.workspace.close(); }
+});

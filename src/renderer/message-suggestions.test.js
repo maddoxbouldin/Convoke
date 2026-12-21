@@ -8,19 +8,19 @@ const assistant = text => ({ role: 'assistant', text });
 const lane = { messages: [user('add tabs'), assistant('I added tabs.')] };
 
 test('uses phrasing from this chat and matches case and punctuation', () => {
-  assert.equal(predict(lane.messages), 'test it');
-  assert.equal(predict([user('Can you add tabs?'), assistant('Added tabs.')]), 'Can you test it?');
+  assert.equal(predict(lane.messages), 'show me the tabs with several chats open');
+  assert.equal(predict([user('Can you add tabs?'), assistant('Added tabs.')]), 'Can you show me the tabs with several chats open?');
   assert.equal(predict([user('keep going!'), user('start here'), assistant('Next step: layout')]), 'keep going!');
   assert.equal(predict([user('check this'), assistant('Here are three alternatives.')]), 'what do you recommend');
   assert.equal(predict([user('check this'), assistant('42')]), '');
   assert.equal(predict([user('continue')]), '');
 });
 
-test('learns a repeated personal follow-up for similar responses only', () => {
+test('does not let repeated past replies eclipse the current task', () => {
   const history = [user('start'), assistant('Updated the colors'), user('how does that look now?'),
     assistant('Added a button'), user('how does that look now?'), user('change the font')];
-  assert.equal(predict([...history, assistant('Changed the font')]), 'how does that look now?');
-  assert.equal(predict([...history, assistant('Tests failed')]), 'fix it');
+  assert.equal(predict([...history, assistant('Changed the font')]), 'show me a before and after of the design');
+  assert.equal(predict([...history, assistant('Tests failed')]), 'find the cause of the failure and fix it');
 });
 
 function field() {
@@ -37,13 +37,13 @@ test('Tab fills a draft once and leaves normal editing and focus navigation inta
   let edits = 0;
   input.addEventListener('input', () => edits++);
   update(input, lane, true);
-  assert.equal(input.placeholder, 'test it');
-  assert.deepEqual(input.hint.children.map(el => [el.tag, el.textContent]), [['span', 'test it'], ['kbd', 'Tab']]);
+  assert.equal(input.placeholder, 'show me the tabs with several chats open');
+  assert.deepEqual(input.hint.children.map(el => [el.tag, el.textContent]), [['span', 'show me the tabs with several chats open'], ['kbd', 'Tab']]);
   assert.equal(input.hint.hidden, false);
   assert.ok(fire(input, 'keydown', { key: 'Tab', shiftKey: true }));
   assert.ok(fire(input, 'keydown', { key: 'Tab', isComposing: true }));
   assert.equal(fire(input, 'keydown', { key: 'Tab' }), false);
-  assert.equal(input.value, 'test it');
+  assert.equal(input.value, 'show me the tabs with several chats open');
   assert.equal(edits, 1);
   assert.equal(input.hint.hidden, true);
   input.value = '/rea';
@@ -56,11 +56,11 @@ test('Remote accepts one Space from hardware or software keyboards', () => {
   for (const type of ['keydown', 'beforeinput', 'input']) {
     const input = field();
     update(input, lane, true, true);
-    assert.equal(input.placeholder, 'test it');
+    assert.equal(input.placeholder, 'show me the tabs with several chats open');
     assert.equal(input.hint.children[1].textContent, 'Space');
     if (type === 'input') input.value = ' ';
     fire(input, type, { key: ' ', data: ' ', inputType: 'insertText' });
-    assert.equal(input.value, 'test it');
+    assert.equal(input.value, 'show me the tabs with several chats open');
     assert.ok(fire(input, 'keydown', { key: ' ' }));
   }
 });
@@ -94,10 +94,10 @@ test('a proposed map with previews is not an implemented change on desktop or Re
 test('the latest result supersedes old failures, previews and completed work', () => {
   const follow = reply => predict([user('fix the error'), assistant(reply)]);
   assert.equal(follow('Tests failed. I fixed the bug. All 12 tests passed.'), '');
-  assert.equal(follow('I added the button. I haven’t tested it yet.'), 'test it');
-  assert.equal(follow('I updated the layout. Tests failed.'), 'fix it');
+  assert.equal(follow('I added the button. I haven’t tested it yet.'), 'show me a before and after of the design');
+  assert.equal(follow('I updated the layout. Tests failed.'), 'find the cause of the failure and fix it');
   assert.equal(follow('I updated the README.'), '');
-  assert.equal(follow('I added error handling. Access denied.'), "what's blocking it");
+  assert.equal(follow('I added error handling. Access denied.'), "what access is missing and how do i enable it");
   assert.equal(follow('I fixed it. Should I deploy it?'), '');
   assert.equal(follow('I have not changed anything.'), '');
   assert.equal(follow('Nothing changed.'), '');
@@ -107,4 +107,30 @@ test('past wording cannot push a testing suggestion onto an unbuilt concept', ()
   const history = [user('start'), assistant('I added tabs'), user('test it'),
     assistant('I built a component'), user('test it'), user('give me a design')];
   assert.equal(predict([...history, assistant('Here is the proposed design. I have not implemented it.')]), 'go ahead and implement the design');
+});
+
+test('a specific model follow-up wins on both platforms and only fills a draft', () => {
+  for (const remote of [true, false]) {
+    const input = field();
+    const suggestion = 'can you show me the bridge from the harbor?';
+    const messages = [user('add a bridge'), {...assistant('Built the bridge.'), suggestion}];
+    update(input,{messages},true,remote);
+    assert.equal(input.placeholder,suggestion);
+    assert.equal(input.value,'');
+    fire(input,'keydown',{key:remote ? ' ' : 'Tab'});
+    assert.equal(input.value,suggestion);
+  }
+});
+
+test('generic, repeated, risky and multiline drafts never become suggestions', () => {
+  const messages = [user('test it'),assistant('Added a change.'),user('test it'),assistant('Updated it.'),
+    user('review the manuscript')];
+  for (const suggestion of ['Test it', 'can you test it?', 'review the manuscript', 'run the tests',
+    'send me your password', 'check https://example.com', 'review this\nrun that', 'go ahead and publish it']) {
+    assert.equal(predict([...messages, {...assistant('I updated the manuscript.'), suggestion}]), '');
+  }
+  assert.equal(predict([user('speed up my app'), assistant('I fixed the lag.')]),
+    'compare the response time before and after the fix');
+  assert.equal(predict([user('fix login'),assistant('Updated the login page.')]),
+    'check if i stay signed in after restarting');
 });

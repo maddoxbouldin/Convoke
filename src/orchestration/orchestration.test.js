@@ -1005,3 +1005,32 @@ test('context overflow retries input rejection and preserves partial turns after
   await assert.rejects(inProgress.run({ history }), /Request rejected/);
   assert.equal(inProgress.calls.length, 1);
 });
+
+test('suggestions obey opt-out and never replace a user question', async () => {
+  let enabled = false;
+  const providers = {list:async () => catalog, async run({prompt}) {
+    assert.equal(prompt.includes('<!--convoke-next:'),enabled);
+    return {text:'Can you choose a layout?\n- Narrow\n- Wide\n<!--convoke-next: show me the narrow layout -->'};
+  }};
+  const orchestrator = createOrchestrator({providers,suggestMessages:()=>enabled});
+  for (enabled of [false,true]) {
+    const answer = await orchestrator.run({lead,text:'design an interface',cwd:process.cwd()});
+    assert.equal(answer.suggestion,undefined);
+    assert.doesNotMatch(answer.text,/convoke-next/);
+    assert.equal(answer.requiresInput,true);
+  }
+});
+
+test('generated image links survive a suggested reply and every split of the footer', () => {
+  const { splitSuggestion, footerFilter } = require('../reply-suggestion');
+  const suggestion = 'show the bridge from the harbor';
+  const links = '\n\n![Generated image](images/bridge.png)';
+  const raw = 'Bridge concept.\n<!--convoke-next: ' + suggestion + ' -->' + links;
+  assert.deepEqual(splitSuggestion(raw),{text:'Bridge concept.' + links,suggestion});
+  for (let i = 0; i <= raw.length; i++) {
+    const filter = footerFilter();
+    const visible = filter(raw.slice(0,i)) + filter(raw.slice(i));
+    assert.doesNotMatch(visible,/convoke-next|harbor/);
+    assert.ok(visible.endsWith(links));
+  }
+});

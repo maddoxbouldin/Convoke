@@ -206,6 +206,7 @@ function transcript(messages, projectArtifacts) {
     remaining -= text.length;
     result.push({ id: field(message.id, 160) || String(i), role: message.role, text, ...files, createdAt: time(message.createdAt),
       ...(CHAT_ID.test(message.runId ?? '') && { runId: message.runId }),
+      ...(message.role === 'assistant' && typeof message.suggestion === 'string' && { suggestion: field(message.suggestion, 100) }),
       ...(message.role === 'user' && message.followUpMode === 'steer' && { followUpMode: 'steer' }),
       ...(artifacts?.length && { artifacts }) });
   }

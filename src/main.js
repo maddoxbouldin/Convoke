@@ -8,6 +8,7 @@ const { isIP } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
 const { watchWindowPaint } = require('./window-paint');
+const { installEditMenu } = require('./edit-menu');
 const { createConversationStorage } = require('./conversation-storage');
 const { createProviderImport } = require('./provider-import');
 const { exportConversationTransfer, importConversationTransfer } = require('./conversation-transfer');
@@ -907,6 +908,7 @@ function createWindow() {
     },
   });
   const owner = window;
+  installEditMenu(owner, Menu);
   webPanel = require('./web-panel').createWebPanel(owner, emit);
   if (process.platform === 'win32') watchWindowPaint(owner, { app, screen, powerMonitor });
   let rendererLoaded = false;
@@ -1039,6 +1041,7 @@ async function initializeWorkspace() {
       providers,
       openBrowser: openAgentBrowser,
       getInstructions: text => preferences.promptInstructions(text),
+      suggestMessages: () => preferences.get().personalization.messageSuggestions,
     }),
     publish: publishWorkspaceUpdate,
     publishConversationUpdates: publishWorkspaceUpdate,

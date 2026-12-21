@@ -1579,3 +1579,14 @@ test('Serve setup interrupts the probe, exposes only the official setup link and
   assert.equal(ready.status, 'ready');
   assert.equal(ready.setupUrl, undefined);
 });
+
+test('phone transcripts carry model drafts only on assistant messages', async t => {
+  const {remote,conversations} = createFixture(t);
+  const suggestion = 'show me the bridge from street level';
+  conversations[0].messages = [{role:'user',text:'add a bridge',suggestion},
+    {role:'assistant',text:'Added the bridge.',suggestion}];
+  const {origin,key} = credentials(await remote.setEnabled({enabled:true,id:'first'}));
+  const {chat} = await (await api(origin, API + '/first', key)).json();
+  assert.equal(chat.messages[0].suggestion,undefined);
+  assert.equal(chat.messages[1].suggestion,suggestion);
+});

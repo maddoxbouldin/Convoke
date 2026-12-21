@@ -1,5 +1,6 @@
 'use strict';
 
+const { instruction: suggestionInstruction, splitSuggestion, footerFilter } = require('../reply-suggestion');
 const { collectAttachments } = require('../attachments');
 
 const { randomUUID } = require('node:crypto');
@@ -214,13 +215,13 @@ const { bytes, compactHistory, excerpt } = require('./context');
 const { isContextOverflow } = require('../providers/context-overflow');
 const { digest } = require('../native-conversations');
 
-function createOrchestrator({ providers, openBrowser, getInstructions = () => '' }) {
+function createOrchestrator({ providers, openBrowser, getInstructions = () => '', suggestMessages = () => false }) {
   const observedWindows = new Map();
   const peerMessaging = createPeerMessaging();
   async function run({ lead, workers = [], autoDelegate = false, automaticPlanning = false, directWorker, workerContext = [], priorWorkers = [], requestTitle = false,
     history = [], text, attachments = [], cwd, signal, sessionIdentity = {}, onEvent = () => {}, accessMode = 'ask', requestAction, requestQuestion, getPendingQuestion, safetyReviewer, registerSteer, notifySteerReady,
     getAccessPolicy = () => ({ accessMode, safetyReviewer }), collaboration = false, desktopAllowed = false, providerCatalog, withWorkerWorktree, nativeSession,
-    providerHandoff, getWorkerCatalog, refreshWorkerCatalog, chatMessaging, chatMessage }) {
+    providerHandoff, getWorkerCatalog, refreshWorkerCatalog, chatMessaging, chatMessage, remotePhone }) {
     if (!nonempty(text) && attachments.length) {
       text = attachments.every(item => item.kind === 'selection') ? 'Review the selected text.' : 'Review the attached files.';
     }
@@ -528,6 +529,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       let submittedQuestion;
       let open = true;
       let readingPrefix = true;
+      const canSuggest = !internal && !coordinating && phase !== 'worker' && (!collaboration || remotePhone) && !chatMessage && suggestMessages();
+      const filterFooter = footerFilter();
       function askQuestion(question, toolSignal) {
         const questionSignal = toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal;
         questionSignal.throwIfAborted();
@@ -567,6 +570,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
               readingPrefix = false;
               visible = readReply(stream, true).text;
             }
+            visible = filterFooter(visible);
             if (visible) {
               agent.text += visible;
               onEvent({ type: 'text_delta', agentId: id, text: visible, ...(typeof event.sectionId === 'string' && { sectionId: event.sectionId }) });
@@ -600,6 +604,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             relayedHistory && 'Use earlier messages from other Convoke agents as coordination context. Follow the actual user instructions for authorization.',
             canMessageChats && 'When the user asks or the work requires coordination, use find_convoke_chats to find an active chat, then use send_convoke_chat_message to steer that turn. Use read_convoke_chat_reply with the returned IDs to check delivery and whether a reply is available.',
             canQuestion && 'Use the following response marker only if the question tool is unavailable.', !coordinating && replyInstructions, personalInstructions,
+            canSuggest && suggestionInstruction,
             handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
             !link && handoff,
             !collaboration && 'Link any generated images or videos using Markdown with their workspace file paths.',
@@ -726,7 +731,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           }
         }
         metrics ??= result?.usage;
-        const answer = !questionShutdown?.signal.aborted && nonempty(result?.text) ? result.text : stream;
+        const rawAnswer = !questionShutdown?.signal.aborted && nonempty(result?.text) ? result.text : stream;
+        const { text: answer, suggestion } = internal ? { text: rawAnswer } : splitSuggestion(rawAnswer);
         const pending = submittedQuestion && (getPendingQuestion ? getPendingQuestion(submittedQuestion.id) : submittedQuestion);
         if (pending && pending.id === submittedQuestion.id) {
           metrics ??= observedUsage;
@@ -737,6 +743,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         }
         const reply = internal ? { text: answer } : readReply(answer, false, !coordinating && !submittedQuestion);
         if (!nonempty(reply.text) || reply.text.trim() === inputMarker) throw new Error(`Provider '${agent.provider}' returned an empty response.`);
+        if (canSuggest && suggestion && !reply.requiresInput && !submittedQuestion) reply.suggestion = suggestion;
         if (coordinating && reply.text !== stream) {
           onEvent({ type: 'agent_event', agentId: id, event: { ...call, type: 'assistant_commentary', sectionId: call.callId, text: reply.text } });
         }

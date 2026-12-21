@@ -802,6 +802,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       nativeLabels[link?.kind] || 'Provider';
     return externalMessages(conversation, providerId, nativeId, messages).map(message => ({
       id: randomUUID(), role: message.role, text: message.text, createdAt: message.createdAt,
+      ...(message.role === 'assistant' && message.suggestion && { suggestion: message.suggestion }),
       nativeSource: message.nativeSource,
       ...(message.role === 'assistant' && { participant: { provider: providerId, name: label, model: message.model,
         ...(message.reasoningMode && { reasoningMode: message.reasoningMode }) },
@@ -3061,8 +3062,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       ...(remoteAccess && { collaboration: Boolean(restricted), remotePhone: true, participant: REMOTE_PHONE }) }, onQueueFailure);
   }
 
-  function recordResponse(lane, run, { text, requiresInput, question }, createdAt = new Date().toISOString()) {
+  function recordResponse(lane, run, { text, requiresInput, question, suggestion }, createdAt = new Date().toISOString()) {
     const response = { id: randomUUID(), role: 'assistant', text, createdAt, runId: run.id,
+      ...(!requiresInput && suggestion && { suggestion }),
       ...(requiresInput && { requiresInput: true, ...(question && { question }) }) };
     lane.messages.push(response);
     return response;
