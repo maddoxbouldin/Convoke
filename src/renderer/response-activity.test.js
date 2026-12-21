@@ -106,24 +106,55 @@ test('collapsed thoughts do not read or format summary fragments when loading lo
   assert.equal(reads, 5000);
 });
 
-test('live summaries stay collapsed and status-only thoughts explain unavailable summaries on demand', () => {
-  const events = [{ type: 'reasoning_status', status: 'started', text: 'Thinking…', at: startedAt }];
-  const options = { run: { ...run, events }, key: 'live-summary', agentId: 'lead', text: '', steers: [], formatMarkup };
+test('status-only thoughts use plain timing labels in live and archived turns', () => {
+  const events = [{ type: 'reasoning_status', status: 'started', sectionId: 'a', text: 'Thinking…', at: startedAt }];
+  const options = { run: { ...run, events }, key: 'status-only', agentId: 'lead', text: '', steers: [],
+    formatMarkup: assert.fail };
   const activity = window.convokeResponseActivity;
-  const live = activity.render({ ...options, live: true }).activity;
-  assert.deepEqual(labels(live), ['Thinking']);
-  live.firstElementChild.expand();
-  assert.deepEqual(labels(live), ['Thinking', 'Waiting for a reasoning summary…']);
-  events.push({ type: 'reasoning_delta', provider: 'claude', text: 'Checking the settings.' });
-  assert.deepEqual(labels(activity.render({ ...options, live: true }).activity), ['Thinking', 'Checking the settings.']);
-  const hidden = activity.render({ ...options, key: 'fresh', live: true }).activity;
-  assert.deepEqual(labels(hidden), ['Thinking']);
-  events.pop();
-  events.push({ type: 'reasoning_status', status: 'completed', at: startedAt });
-  const { body } = activity.history({ ...options, key: 'status-only' });
-  assert.deepEqual(labels(body), ['Thought']);
-  body.firstElementChild.expand();
-  assert.deepEqual(labels(body), ['Thought', 'No reasoning summary was provided for this step.']);
+  const thinking = activity.render({ ...options, live: true }).activity.firstElementChild;
+  assert.equal(thinking.tagName, 'p');
+  assert.equal(thinking.getAttribute('role'), 'status');
+  assert.equal(thinking.dataset.active, '');
+  assert.deepEqual(labels(thinking), ['Thinking']);
+
+  events.push({ type: 'reasoning_status', status: 'completed', sectionId: 'a', at: finishedAt });
+  const finished = [activity.render({ ...options, live: true }).activity,
+    activity.history({ ...options, run: { ...options.run, status: 'completed', finishedAt } }).body];
+  for (const container of finished) {
+    const thought = container.firstElementChild;
+    assert.equal(thought.tagName, 'p');
+    assert.equal(thought.getAttribute('role'), undefined);
+    assert.equal(thought.dataset.active, undefined);
+    assert.deepEqual(labels(thought), ['Thought for 2s']);
+  }
+});
+
+test('live thoughts gain a collapsed disclosure when a summary arrives and update while open', () => {
+  const events = [{ type: 'reasoning_status', status: 'started', sectionId: 'a', at: startedAt }];
+  const formatted = [];
+  const options = { run: { ...run, events }, key: 'live-summary', agentId: 'lead', text: '', steers: [], live: true,
+    formatMarkup(value) { formatted.push(value); return formatMarkup(value); } };
+  const renderThought = () => window.convokeResponseActivity.render(options).activity.firstElementChild;
+  assert.equal(renderThought().tagName, 'p');
+
+  const delta = { type: 'reasoning_delta', sectionId: 'a', text: 'Checking' };
+  events.push(delta);
+  const disclosure = renderThought();
+  assert.equal(disclosure.tagName, 'details');
+  assert.equal(disclosure.open, false);
+  assert.equal(disclosure.firstElementChild.tagName, 'summary');
+  assert.deepEqual(labels(disclosure), ['Thinking']);
+  delta.text = 'Checking the settings.';
+  assert.deepEqual(labels(renderThought()), ['Thinking']);
+  assert.deepEqual(formatted, []);
+
+  const open = renderThought();
+  open.expand();
+  assert.deepEqual(labels(open), ['Thinking', 'Checking the settings.']);
+  delta.text += ' Found them.';
+  assert.deepEqual(labels(renderThought()), ['Thinking', 'Checking the settings. Found them.']);
+  events.push({ type: 'reasoning_status', status: 'completed', sectionId: 'a', at: finishedAt });
+  assert.deepEqual(labels(renderThought()), ['Thought for 2s', 'Checking the settings. Found them.']);
 });
 
 test('live and archived progress use the reply media renderer for ordinary image links', () => {

@@ -79,7 +79,8 @@ window.convokeResponseActivity = (() => {
     function populate() {
       if (populated) return;
       populated = true;
-      details.append(typeof body === 'function' ? body() : body);
+      const content = typeof body === 'function' ? body() : body;
+      if (content) details.append(content);
     }
     if (typeof body !== 'function' || details.open) populate();
     details.addEventListener('toggle', () => {
@@ -508,7 +509,7 @@ window.convokeResponseActivity = (() => {
           // Keep references only. Collapsed history never assembles or formats summaries.
           row.parts.push(event);
           section.hasText = true;
-        } else if (event.text) row.status = event.text;
+        }
         continue;
       }
       if (event.type === 'agent_peer_message') {
@@ -680,13 +681,20 @@ window.convokeResponseActivity = (() => {
     const { finished, elapsed } = row.section;
     const thinking = live && !finished;
     const completedLabel = elapsed >= 1000 ? 'Thought for ' + durationLabel(elapsed) : 'Thought';
+    const label = thinking ? 'Thinking' : completedLabel;
+    if (!row.parts.length) {
+      const text = node('p', 'response-thinking-label', label);
+      if (thinking) {
+        text.dataset.active = '';
+        text.setAttribute('role', 'status');
+      }
+      return text;
+    }
     const { details, text } = disclosure({
-      key, label: thinking ? 'Thinking' : completedLabel, glyph: 'brain',
+      key, label, glyph: 'brain',
       body() {
-        const summary = readableReasoning(row.parts.map(part => part.text).join('')) || readableReasoning(row.status);
+        const summary = readableReasoning(row.parts.map(part => part.text).join(''));
         if (summary) return formatMarkup(summary);
-        return node('p', 'markdown response-work-empty', thinking
-          ? 'Waiting for a reasoning summary…' : 'No reasoning summary was provided for this step.');
       },
     });
     details.classList.add('response-reasoning');

@@ -6,6 +6,7 @@ const { isDeepStrictEqual } = require('node:util');
 const test = require('node:test');
 const vm = require('node:vm');
 const { insertTranscript } = require('./dictation');
+const { summarize } = require('./token-totals');
 
 function setup() {
   const elements = new Map();
@@ -13,6 +14,9 @@ function setup() {
   const timers = new Map();
   const savedDrafts = [];
   const dictationFinishes = [];
+  const activities = [];
+  const assistantActions = [];
+  const liveWork = [];
   let timerId = 0;
   let followUpMode = 'steer';
   const document = {
@@ -111,16 +115,23 @@ function setup() {
     convokeStreamUpdates: { sameSnapshotValue: isDeepStrictEqual },
     convokeMessageActions: {
       user: ({ message }) => Object.assign(node('article'), { textContent: message.text }),
-      assistant: () => node('div'),
+      assistant: options => { assistantActions.push(options); return node('div'); },
+      timestamp: () => null,
       crossChatSender: () => null,
     },
-    convokeResponseStatus: { inlineLabel: () => '' },
+    convokeResponseStatus: { inlineLabel: () => '', label: (_run, _agentId, status) => status },
     convokeResponseActivity: {
       completedAnswer: (_run, _agentId, text) => text,
       metadata: () => null,
-      render: ({ text }) => ({ activity: Object.assign(node('div'), { textContent: text }), leadingSteers: [] }),
+      render(options) {
+        activities.push(options);
+        return { activity: Object.assign(node('div'), { textContent: options.text }), leadingSteers: [] };
+      },
     },
-    convokeConversationWork: { create: () => ({}), renderLive: () => node('div') },
+    convokeConversationWork: {
+      create: () => ({}),
+      renderLive(record) { liveWork.push(record); return node('div'); },
+    },
     convokeSlashCommands: { attach: () => ({ dismiss() {}, refresh() {} }) },
     convokeSuggestions: { update() {} },
     convokeAppShortcuts: {
@@ -169,7 +180,7 @@ function setup() {
   const rail = elements.get('agent-tabs');
   let choices;
   return {
-    tabs, savedDrafts, dictationFinishes,
+    tabs, savedDrafts, dictationFinishes, activities, assistantActions, liveWork,
     setFollowUpMode: mode => { followUpMode = mode; },
     render: (conversation, state, context) => tabs.render({ conversation, state, checklistFor() {},
       describeAgentModel() { return ''; }, providerIcon: () => node('svg'),
@@ -249,6 +260,71 @@ test('close finished tabs rechecks whether agents resumed work while the menu wa
   render(conversation);
   close.run();
   assert.deepEqual(visible(), ['main', 'resumed']);
+});
+
+test('redispatch preserves each managed worker assignment, report, activity, steer, and usage', () => {
+  const { tabs, render, pane, activities, assistantActions, liveWork } = setup();
+  const at = seconds => new Date(Date.UTC(2026, 11, 4, 16, 0, seconds)).toISOString();
+  const event = (type, seconds, fields) => ({ type, agentId: 'reader', at: at(seconds), ...fields });
+  const assignment = (seconds, text) => event('agent_assignment', seconds, { senderAgentId: 'lead', text });
+  const steer = (id, seconds) => ({ id, role: 'user', sourceRunId: 'managed-turn', followUpMode: 'steer', text: id, createdAt: at(seconds) });
+  const run = { id: 'managed-turn', status: 'running', createdAt: at(0) };
+  const agent = { ...worker('reader', 'completed'), text: 'First report', usage: { totalTokens: 50 } };
+  const firstEvents = [assignment(1, 'First assignment'), event('provider_call_started', 2, { callId: 'first' }),
+    event('user_steered', 3, { messageId: 'first-steer' }),
+    event('command_activity', 4, { callId: 'first', command: 'Get-Location' }),
+    event('provider_call_finished', 5, { callId: 'first', usage: { totalTokens: 50 } })];
+  const forks = [];
+  function show(events, agent, messages) {
+    render({ id: 'chat', runs: [{ ...run, events, agents: [agent] }], agentChats: [{ id: 'reader', messages }] }, {},
+      { onFork: (...args) => forks.push(args) });
+  }
+  const firstSteer = steer('first-steer', 3);
+  show(firstEvents, agent, [firstSteer]);
+  tabs.openAgent('reader');
+  const transcript = () => pane().querySelector('.agent-conversation-messages').children;
+  assert.deepEqual(transcript().map(row => row.textContent.includes('First assignment')), [true, false]);
+  const firstKey = activities.at(-1).key;
+
+  const resumed = [...firstEvents, event('agent_report', 6, { text: 'First report' }), assignment(7, 'Second assignment'),
+    event('provider_call_started', 8, { callId: 'second' })];
+  show(resumed, { ...agent, status: 'running', text: '' }, [firstSteer]);
+  const starting = activities.at(-1);
+  assert.equal(summarize(starting.run, starting.agentId, starting.live, starting.text), null);
+  assert.equal(liveWork.at(-1).run.createdAt, at(7));
+  assert.deepEqual(Array.from(liveWork.at(-1).run.events, event => event.type), ['agent_assignment', 'provider_call_started']);
+
+  const nextEvents = [...resumed, event('user_steered', 9, { messageId: 'second-steer' }),
+    event('command_activity', 10, { callId: 'second', command: 'Get-Date' }),
+    event('usage', 11, { callId: 'second', usage: { totalTokens: 60, outputTokens: 10 } })];
+  // Its receipt identifies the second dispatch even though the steer was composed earlier.
+  const steers = [firstSteer, steer('second-steer', 4)];
+  show(nextEvents, { ...agent, status: 'running', text: 'Second draft', usage: { totalTokens: 110 } }, steers);
+  assert.deepEqual(transcript().map(row => row.dataset.runId), ['managed-turn', 'managed-turn', 'managed-turn', 'managed-turn']);
+  assert.deepEqual(transcript().map(row => row.dataset.eventType), ['agent_assignment', undefined, 'agent_assignment', undefined]);
+  for (const [index, text] of ['First assignment', 'First report', 'Second assignment', 'Second draft'].entries()) {
+    assert.ok(transcript()[index].textContent.includes(text));
+  }
+  const [first, second] = activities.slice(-2);
+  assert.equal(first.key, firstKey);
+  assert.notEqual(first.key, second.key);
+  assert.equal(first.live, false);
+  assert.equal(second.live, true);
+  assert.deepEqual([first, second].map(frame => frame.run.events.find(event => event.type === 'command_activity').command),
+    ['Get-Location', 'Get-Date']);
+  assert.deepEqual([first, second].map(frame => Array.from(frame.steers, steer => steer.id)), [['first-steer'], ['second-steer']]);
+  assert.deepEqual([first, second].map(frame => summarize(frame.run, frame.agentId, frame.live, frame.text).main), [50, 60]);
+  assert.equal(assistantActions.at(-1).onFork, null);
+
+  show([...nextEvents, event('provider_call_finished', 12, { callId: 'second', usage: { totalTokens: 70 } })],
+    { ...agent, text: 'Second report', usage: { totalTokens: 120 } }, steers);
+  assert.deepEqual(activities.slice(-2).map(frame => summarize(frame.run, frame.agentId, frame.live, frame.text).main), [50, 70]);
+  const [previousActions, currentActions] = assistantActions.slice(-2);
+  assert.equal(previousActions.text, 'First report');
+  assert.equal(currentActions.text, 'Second report');
+  assert.notEqual(previousActions.key, currentActions.key);
+  currentActions.onFork();
+  assert.deepEqual(forks, [['reader', undefined, 'managed-turn']]);
 });
 
 const nativeWorkerId = '0193a4cd-3c3a-7064-9011-26bc7bba2912';

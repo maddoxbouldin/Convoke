@@ -9,12 +9,26 @@ const solo = new RegExp('^(?:(?:don[’\']t|do not|never)\\s+(?:delegate\\b|(?:s
   qualifiers + agent + '\\b)|(?:no|without)\\s+' + agent + '\\b|' +
   '(?:handle|do|complete) (?:this|it|the (?:task|work)) (?:yourself|on your own)\\b|(?:keep|leave) (?:this|it|the (?:task|work)) with (?:the lead|you)\\b)', 'i');
 
+// Model assignments are often phrased as a follow-up instead of "spawn a worker".
+// Match a directive, a worker noun and a model selection, never a bare mention.
+const modelAssignment = /^(?:make sure|ensure|set|put|switch|move|run|assign|have)\s+(?!(?:no|not|none)\b)(?:[\w-]+\s+){0,6}(?:sub[- ]?agents?|workers?|agents?)\b[^.!?\n]{0,80}?\b(?:use|using|on|to|with)\s+(?:the\s+)?(?:[\w.-]*\d+\.\d+|[\w.-]+(?:\s+[\w.-]+){0,3}\s+(?:low|medium|high|xhigh|max|ultra)\b|[\w.-]+\s+(?:model|reasoning)\b)/i;
+const scopedFollowUp = /^(?:so\s+)?you can (?:still )?(?:dispatch|launch|start|use)\s+(?:new |more |additional )?(?:sub[- ]?agents?|workers?)\s+(?:for|to|on)\s+\S/i;
+const roleRequest = /^(?:spawn|start|launch|create|use|ask|have|dispatch|bring in|assign)\s+(?!(?:no|not|none|zero)\b)(?:[\w-]+\s+){1,5}(?:sub[- ]?agents?|workers?)\b/i;
+
+function delegationDirective(part) {
+  if (delegate.test(part)) return true;
+  if (/\b(?:not|never|without|no|none|zero|about|why|how|don['’]t|shouldn['’]t|aren['’]t)\b/i.test(part)) return false;
+  if (modelAssignment.test(part) || scopedFollowUp.test(part)) return true;
+  const role = roleRequest.exec(part)?.[0];
+  return Boolean(role && !/\b(?:for|to|of|from|with|the same|existing)\b/i.test(role));
+}
+
 function instructions(text) {
   return text.replace(/^[ \t]*(`{3,}|~{3,}).*(?:\r?\n[\s\S]*?(?:^[ \t]*\1[ \t]*\r?$|$(?![\s\S]))|$)/gm, '')
     .replace(/^[ \t]*>.*$/gm, '')
     .replace(/`[^`\r\n]*`/g, '')
     .split(/[.!?]\s+|[\r\n]+/)
-    .map(part => part.trim().replace(/^(?:(?:[-*]|\d+[.)])\s+|(?:please|now|also|let's)\s+|(?:can|could|would|will) you\s+|(?:I want|I['’]d like) you to\s+)+/i, ''));
+    .map(part => part.trim().replace(/^(?:(?:[-*]|\d+[.)])\s+|(?:please|now|also|let's)\s+|(?:can|could|would|will) you\s+(?:still\s+)?|(?:I want|I['’]d like) you to\s+)+/i, ''));
 }
 
 function requestsSolo(text) {
@@ -23,7 +37,7 @@ function requestsSolo(text) {
 
 function requestsDelegation(text, priorWorkers) {
   return instructions(text).some(part => {
-    if (delegate.test(part)) return true;
+    if (delegationDirective(part)) return true;
     if (!priorWorkers.length) return false;
     const named = /^(?:ask|have|consult|reuse|resume|re-?run) (?:the )?(.+?)[.!?]*$/i.exec(part)?.[1].toLowerCase();
     const same = /^(?:finish|continue|resume|review|verify|check|complete)\b.+\b(?:with|using) the same ([\w-]+)\b/i.exec(part)?.[1].toLowerCase();
@@ -34,17 +48,23 @@ function requestsDelegation(text, priorWorkers) {
   });
 }
 
+const extraWorker = /\b(?:another|additional|extra|new|fresh|more)\s+(?:[\w-]+\s+){0,2}(?:sub[- ]?agents?|agents?|workers?)\b/i;
+
 function requestsExtraWorker(text) {
-  return instructions(text).some(part => delegate.test(part) &&
-    /\b(?:another|additional|extra|new|fresh|more)\s+(?:sub[- ]?agents?|agents?|workers?)\b/i.test(part));
+  return instructions(text).some(part => delegationDirective(part) && extraWorker.test(part));
 }
 
 function requestedWorkerCount(text) {
   const words = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
   for (const part of instructions(text)) {
-    if (!delegate.test(part)) continue;
-    const count = /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:new|additional|more|extra|fresh)\s+)?(?:sub[- ]?agents?|agents?|workers?)\b/i.exec(part)?.[1];
+    if (!delegationDirective(part)) continue;
+    const count = /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:new|additional|more|extra|fresh)\s+)?(?:[a-z-]+\s+){0,3}(?:sub[- ]?agents?|agents?|workers?)\b/i.exec(part)?.[1];
     if (count) return Number(count) || words.indexOf(count.toLowerCase()) + 1;
+    // An unnumbered plural model assignment may need a pair of parallel slots.
+    if (modelAssignment.test(part) || extraWorker.test(part)) {
+      return /\b(?:sub[- ]?agents|workers|agents)\b/i.test(part) ? 2 : 1;
+    }
+    if (roleRequest.test(part) && !/\b(?:same|existing|previous|earlier|configured|reuse)\b/i.test(part)) return 1;
   }
   return 0;
 }

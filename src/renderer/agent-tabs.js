@@ -1327,16 +1327,18 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  function makeResponse(record, tab, messageText, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt, steers = []) {
+  function makeResponse(record, tab, messageText, run, reportAgent = null, sourceMessage = null, createdAt = sourceMessage?.createdAt,
+    steers = [], dispatch = null) {
     const agent = reportAgent ?? run?.agents?.find(item => item.id === tab.id) ?? run?.agents?.[0];
     const status = reportAgent?.status ?? run?.status;
     const text = status === 'completed' ? window.convokeResponseActivity.completedAnswer(run, tab.id, messageText) : messageText;
     const article = make('article', 'message assistant');
     if (agent?.serviceTier || run?.model?.serviceTier) article.dataset.speed = agent?.serviceTier || run.model.serviceTier;
-    article.dataset.messageKey = (reportAgent ? 'report/' : 'reply/') + (run?.id || sourceMessage?.id || '');
+    const dispatchKey = dispatch?.index ? [dispatch.index] : [];
+    article.dataset.messageKey = [reportAgent ? 'report' : 'reply', run?.id || sourceMessage?.id || '', ...dispatchKey].join('/');
     if (sourceMessage?.id) article.dataset.messageId = sourceMessage.id;
     if (run?.id) article.dataset.runId = run.id;
-    const activityKey = JSON.stringify([chatKey, tab.id, run?.id ?? sourceMessage?.id]);
+    const activityKey = JSON.stringify([chatKey, tab.id, run?.id ?? sourceMessage?.id, ...dispatchKey]);
     const heading = make('div', 'message-heading');
     const provider = agent?.provider ?? tab.provider;
     const reviewing = agent?.role === 'reviewer';
@@ -1402,11 +1404,12 @@ window.convokeAgentTabs = (() => {
     }
     if (!text && !error && status === 'cancelled') article.append(make('p', 'thinking', 'Cancelled.'));
     if (text && !working.has(status) && (sourceMessage || reportAgent && finished.has(status))) {
-      const fork = reviewing || tab.recovered ? null : context.onFork;
+      // Forking by run and worker selects the most recent report for that worker.
+      const fork = reviewing || tab.recovered || dispatch?.completed ? null : context.onFork;
       const sourceRunId = reportAgent ? run?.id : undefined;
       article.append(window.convokeMessageActions.assistant({
         text, createdAt: createdAt ?? run?.finishedAt ?? run?.createdAt,
-        key: JSON.stringify([chatKey, tab.id, sourceRunId, sourceMessage?.id]),
+        key: JSON.stringify([chatKey, tab.id, sourceRunId, sourceMessage?.id, ...dispatchKey]),
         onFork: fork ? () => fork(tab.id, sourceMessage?.id, sourceRunId) : null,
       }));
     }
@@ -1431,9 +1434,7 @@ window.convokeAgentTabs = (() => {
     return article;
   }
 
-  function reportRows(record, tab, report, steers) {
-    const { run, agent } = report;
-    const events = (run.events ?? []).filter(event => event.agentId === agent.id);
+  function dispatchRows(record, tab, run, agent, events, steers, dispatch = null) {
     const assignments = events.filter(event => event.type === 'agent_assignment' && event.senderAgentId === 'lead' && event.text?.trim());
     // Older saves contain only the dispatched worker's instructions and status.
     const instructions = agent.instructions?.trim();
@@ -1448,8 +1449,47 @@ window.convokeAgentTabs = (() => {
     const lastActivity = events.findLast(event => event.type === 'provider_call_finished' || event.type === 'text_delta' ||
       event.type === 'agent_status' && finished.has(event.status));
     const at = lastActivity?.updatedAt ?? lastActivity?.at ?? run.finishedAt ?? assignments.at(-1)?.at ?? run.createdAt;
-    rows.push({ at, model: agent, runId: run.id, draw: () => makeResponse(record, tab, agent.text, run, agent, null, at, steers) });
+    rows.push({ at, model: agent, runId: run.id, draw: () => makeResponse(record, tab, agent.text, run, agent, null, at, steers, dispatch) });
     return rows;
+  }
+
+  function reportRows(record, tab, { run, agent }, steers) {
+    const events = (run.events ?? []).filter(event => event.agentId === agent.id);
+    if (!events.some(event => event.type === 'agent_report')) return dispatchRows(record, tab, run, agent, events, steers);
+
+    const dispatches = [];
+    let start = 0;
+    for (const [index, event] of events.entries()) {
+      if (event.type !== 'agent_report') continue;
+      dispatches.push({ events: events.slice(start, index), completed: event, steers: [] });
+      start = index + 1;
+    }
+    if (start < events.length) dispatches.push({ events: events.slice(start), steers: [] });
+
+    if (steers?.length) {
+      const deliveries = new Map();
+      for (const [index, dispatch] of dispatches.entries()) {
+        for (const event of dispatch.events) {
+          if ((event.type === 'user_steer_pending' || event.type === 'user_steered') && !deliveries.has(event.messageId)) {
+            deliveries.set(event.messageId, index);
+          }
+        }
+      }
+      for (const steer of steers) {
+        const index = deliveries.get(steer.id) ?? dispatches.findIndex(({ completed }) => completed?.at > steer.createdAt);
+        dispatches.at(index).steers.push(steer);
+      }
+    }
+
+    return dispatches.flatMap(({ events, completed, steers }, index) => {
+      // The worker's aggregate usage includes previous dispatches. Each row uses its own call receipts.
+      const worker = { ...agent, usage: undefined,
+        ...(completed && { status: 'completed', text: completed.text, instructions: undefined, error: undefined }) };
+      const dispatchRun = { ...run, events, agents: run.agents.map(item => item.id === agent.id ? worker : item),
+        createdAt: events[0]?.at ?? run.createdAt, tokenTotals: undefined,
+        ...(completed && { status: 'completed', finishedAt: completed.at, error: undefined }) };
+      return dispatchRows(record, tab, dispatchRun, worker, events, steers, { index, completed });
+    });
   }
 
   function pendingUserMessage(tab, message) {

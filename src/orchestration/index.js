@@ -166,7 +166,7 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text) {
   // Reserve explicit IDs and name matches before filling unnamed slots. A generic
   // assignment at the start of a plan must not steal a later worker's chat.
   const pool = [...manual, ...reusable.values()];
-  const reserved = new Set(plan.agents.map(entry => entry?.id));
+  const reserved = new Set(plan.agents.map(entry => entry?.id).filter(Boolean));
   const assignments = plan.agents.map(entry => {
     if (!nonempty(entry?.label) || !nonempty(entry.instructions)) {
       throw new Error('Each planned worker needs a label and instructions.');
@@ -180,7 +180,9 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text) {
   const seen = new Set();
   const extra = requestsExtraWorker(text);
   const count = requestedWorkerCount(text);
-  let openings = extra ? count || 1 : pool.length ? Math.max(0, count - pool.length) : count || Infinity;
+  // Count assignments, not the entire historical roster. A disconnected or
+  // incompatible chat cannot fill a slot on the requested model.
+  let openings = extra ? count || 1 : Math.max(0, (count || (pool.length ? 0 : Infinity)) - reserved.size);
   let unnamed = assignments.filter(item => !item.id).length;
   for (const assignment of assignments) {
     const { entry } = assignment;
@@ -195,7 +197,7 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text) {
       throw new Error('The plan contains an unknown or repeated worker id.');
     }
     if (!target && !openings) continue;
-    if (!target) openings--;
+    if (!target || (!extra && !assignment.id)) openings = Math.max(0, openings - 1);
     const preserve = existing && (entry.id == null || existing.reasoningMode || existing.serviceTier);
     const selection = previous || (preserve ? existing : entry);
     const model = validateModel(catalog, selection, selection === entry);
@@ -206,7 +208,7 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text) {
       instructions = existing.instructions + '\n\nLead assignment for this turn\n' + instructions;
     }
     workers.set(id, workerConfig({ id, label: previous?.label ?? (entry.id == null && existing ? existing.label : entry.label.trim()), provider: selection.provider,
-      model: model.id, reasoningMode: selection.reasoningMode, serviceTier: previous?.serviceTier ?? existing?.serviceTier, instructions }));
+      model: model.id, reasoningMode: selection.reasoningMode || (entry.id == null ? entry.reasoningMode : undefined), serviceTier: previous?.serviceTier ?? existing?.serviceTier, instructions }));
   }
   return { workers: [...workers.values()], title: plan.title };
 }
@@ -281,7 +283,11 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       onEvent({ type: 'agent_upsert', agent: { ...snapshot, usage: { ...snapshot.usage } } });
     }
     function configure(worker) {
-      update(worker.id, { ...workerConfig(worker), role: 'worker', status: 'queued', text: '', usage: {} });
+      const previous = agents.get(worker.id);
+      if (previous?.status === 'completed') {
+        onEvent({ type: 'agent_report', agentId: worker.id, text: previous.text });
+      }
+      update(worker.id, { ...workerConfig(worker), role: 'worker', status: 'queued', text: '', usage: previous?.usage ?? {} });
     }
     function connectWorker(worker, workerSignal = signal) {
       if (collaboration || computerTurn) return;
@@ -327,7 +333,15 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         update(worker.id, { status: 'failed', error: message });
         const { worktree, text: partialText } = agents.get(worker.id);
         return { ...reportSource, status: 'failed', error: message, partialText, ...(worktree && { worktree }) };
-      } finally { peerConnections.get(worker.id)?.close(); }
+      } finally {
+        peerConnections.get(worker.id)?.close();
+        // Do not release a claim until the provider and worktree are both idle.
+        const done = agents.get(worker.id);
+        if (done?.status === 'completed' && !done.requiresInput && !done.pendingQuestion) {
+          reusable.set(worker.id, workerConfig(done));
+          claimed.delete(worker.id);
+        }
+      }
     }
 
     const workerCatalogRefreshes = new Map();
@@ -338,11 +352,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     let fresh = false;
     function allowDelegation(direction) {
       if (typeof direction !== 'string' || !requestsDelegation(direction, priorWorkers)) return;
-      const size = new Set([...claimed, ...reusable.keys()]).size - 1;
       const count = requestedWorkerCount(direction);
       fresh = requestsExtraWorker(direction);
       if (fresh) openings += count || 1;
-      else openings = Math.max(openings, count - size, size ? 0 : 1);
+      else openings = Math.max(openings, count || (reusable.size || claimed.size > 1 ? 0 : 1));
     }
     if (!chatMessage) allowDelegation(text);
     async function prepareWorker(entry, workerSignal) {
@@ -365,14 +378,17 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       workerSignal.throwIfAborted();
       if (computerTurn) throw new Error('Computer Use stays with the lead for this turn.');
       // Claim synchronously after catalog refresh, before dispatch yields to parallel calls.
-      const pool = [...reusable.values()];
+      const pool = [...reusable.values()].filter(item => {
+        const previous = agents.get(item.id);
+        return !previous || previous.instructions !== entry.instructions.trim();
+      });
       const match = compatibleWorker(entry.id == null ? pool : pool.filter(item => item.id === entry.id),
         entry, model.id, claimed, fresh && openings > 0 && entry.id == null);
       if (entry.id != null && !match) throw new Error('Worker is unavailable, already assigned, or uses another model.');
       if (!match && !openings) {
-        throw new Error('No compatible worker is free. Use the current team or ask before adding a new agent chat.');
+        throw new Error('No compatible worker is free for this model and reasoning level. Reuse a finished worker for a different task, or ask the user to request another worker.');
       }
-      if (!match) openings--;
+      if (!match || !fresh) openings = Math.max(0, openings - 1);
       const id = match?.id ?? randomUUID();
       claimed.add(id);
       return workerConfig({ ...match, id, label: match?.label ?? entry.label.trim(), provider: entry.provider,
@@ -397,7 +413,6 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
 
     function coordinate(directions) {
-      directions.forEach(allowDelegation);
       pendingDirections.push(...directions);
       if (coordinationTask || !pendingDirections.length) return;
       coordinationTask = Promise.resolve().then(async () => {
@@ -602,8 +617,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           const body = typeof prompt === 'function' ? prompt(contextFor(rows, link)) : prompt;
           const workerInstructions = id === 'lead' && !collaboration && [
             'Report workers only when Convoke actually dispatched them. Shell commands and external CLIs do not launch Convoke workers.',
-            canLaunch && reusable.size > 0 && 'Reuse these workers by id before requesting new chats: ' +
-              JSON.stringify([...reusable.values()].filter(item => !claimed.has(item.id)).map(({ id, label, provider, model }) => ({ id, label, provider, model }))),
+            canLaunch && reusable.size > 0 && 'Reuse compatible workers by id. Omit id when no listed worker matches the requested model and effort: ' +
+              JSON.stringify([...reusable.values()].filter(item => !claimed.has(item.id)).map(({ id, label, provider, model, reasoningMode }) => ({ id, label, provider, model, reasoningMode }))),
             canLaunch && 'Do not create new worker chats unless explicitly requested. If the user asks for a worker or requests a different worker model while this turn is running, use launch_convoke_worker to dispatch it in the Agents panel. Specify the connected provider and requested model name. Confirm the actual result before reporting that a worker ran. If it cannot use the requested model, respect the user’s instructions before substituting.',
           ].filter(Boolean).join(' ');
           return internal ? body : [canQuestion && questionInstructions, peerInstructions, workerInstructions, relayInstructions,
@@ -818,14 +833,15 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         const unregister = registerSteer(id, async (entry, deliverySignal) => {
           if (callSignal?.aborted || deliverySignal?.aborted) return false;
           if (id === 'lead' && managedWaits && !entry.attachments?.length && !requiresNewTurn(entry.text)) {
+            allowDelegation(steerDirection(entry));
             coordinate([steerDirection(entry)]);
             return true;
           }
           if (steering.deferred) return 'deferred';
           if (requiresNewTurn(entry.text)) return false;
           // Only the live Codex protocol carries images. Keep them out of text-only continuations.
-          if (entry.attachments?.length) return native && !interrupt.signal.aborted ? native(entry, deliverySignal) : false;
-          if (continuation && !attemptSignal.aborted) {
+          if (entry.attachments?.length && (!native || interrupt.signal.aborted)) return false;
+          if (!entry.attachments?.length && continuation && !attemptSignal.aborted) {
             if (id === 'lead') allowDelegation(steerDirection(entry));
             continuation.push(steerDirection(entry));
             return true;
@@ -898,6 +914,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     // upcoming answer. Do not disclose it to other workers or safety reviewers.
     const releaseLead = !directWorker ? registerSteer?.('lead', entry => {
       if (signal?.aborted || entry.attachments?.length || requiresNewTurn(entry.text)) return false;
+      allowDelegation(steerDirection(entry));
       if (managedWaits) coordinate([steerDirection(entry)]);
       else leadDirections.push(steerDirection(entry));
       return true;
@@ -930,7 +947,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         update('lead', { status: 'running' });
       }
       for (const worker of roster) {
-        if (!claimed.has(worker.id) && !reusable.has(worker.id)) openings = Math.max(0, openings - 1);
+        if ((!fresh || !reusable.has(worker.id)) && !claimed.has(worker.id)) openings = Math.max(0, openings - 1);
         claimed.add(worker.id);
         configure(worker);
         connectWorker(worker);

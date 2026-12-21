@@ -770,6 +770,117 @@ test('a plan can customize and add workers, preserve manual work, overlap execut
   });
 });
 
+const visualDirection = 'also make sure the animation subagents like the more visual ones are on 6.3 astra high';
+const astra = { provider: 'codex', model: 'gpt-6.3-astra', reasoningMode: 'high' };
+const visualCatalog = [...catalog, { id: 'codex', models: [
+  { id: astra.model, reasoningModes: [{ id: 'low' }, { id: 'high' }] },
+] }];
+
+test('a live visual model request can dispatch compatible workers and reuse a finished chat', { timeout: 5000 }, async () => {
+  const ready = Promise.withResolvers();
+  const proceed = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const steers = new Map();
+  const ids = [];
+  const { run, events, snapshots } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      assert.equal(input.reasoningMode, 'high');
+      assert.equal(input.model, astra.model);
+      ids.push(input.sessionInfo.agentId);
+      const n = ids.length;
+      if (n === 2) started.resolve();
+      await release.promise;
+      return { text: 'Result ' + n, usage: { totalTokens: 30 } };
+    }
+    input.registerNativeSteer(() => true);
+    ready.resolve();
+    await proceed.promise;
+    const launch = (instructions, id) => input.launchWorker({ ...astra, label: 'Visuals', instructions, id });
+    const first = launch('Animate the shell.');
+    const second = launch('Animate the egg.');
+    await started.promise;
+    assert.equal(new Set(ids).size, 2);
+    assert.ok(ids.includes('visual'));
+    assert.ok(!ids.includes('low'));
+    await assert.rejects(launch('Third task.'), /No compatible worker/);
+    await assert.rejects(launch('Same worker.', ids[0]), /already assigned/);
+    release.resolve();
+    const [report] = await Promise.all([first, second]);
+    assert.equal((await launch('Verify the shell.', report.id)).id, report.id);
+    return { text: 'Done.' };
+  }, async () => visualCatalog);
+  const priorWorkers = [worker, { ...worker, ...astra, id: 'low', reasoningMode: 'low' },
+    { ...worker, ...astra, id: 'visual', label: 'Visuals' }];
+  const done = run({ autoDelegate: true, priorWorkers, registerSteer(id, fn) {
+    steers.set(id, fn);
+    return () => steers.delete(id);
+  } });
+  await ready.promise;
+  assert.equal(await steers.get('lead')({ text: visualDirection, attachments: [{ mime: 'image/png' }] }), true);
+  proceed.resolve();
+  const result = await done;
+  assert.equal(result.usage.totalTokens, 90);
+  assert.equal(snapshots().findLast(item => item.id === ids[0]).usage.totalTokens, 60);
+  assert.deepEqual(events.filter(e => e.type === 'agent_report').map(e => e.text), ['Result 1']);
+});
+
+test('visual plan fills missing model slots without duplicating a compatible chat', async () => {
+  const agents = ['Lighting', 'Animation', 'Unrequested'].map(label => ({ ...astra, label, instructions: label }));
+  const priorWorkers = [worker, { ...worker, ...astra, reasoningMode: 'low', id: 'low' },
+    { ...worker, ...astra, id: 'old', label: 'Animation' }];
+  const { run, calls } = setup(input => ({ text: input.sessionInfo.phase === 'planning' ? JSON.stringify({ agents }) : 'Done.' }),
+    async () => visualCatalog);
+  await run({ text: visualDirection, autoDelegate: true, priorWorkers });
+  const workers = calls.filter(call => call.sessionInfo.phase === 'worker');
+  assert.equal(workers.length, 2);
+  assert.ok(workers.some(call => call.sessionInfo.agentId === 'old'));
+  assert.ok(workers.every(call => call.model === astra.model && call.reasoningMode === 'high'));
+});
+
+test('visual worker mentions and quoted examples do not authorize worker creation', async () => {
+  const { run, calls } = setup(async input => {
+    if (input.launchWorker) await assert.rejects(input.launchWorker({ ...astra, label: 'Test', instructions: 'Test.' }), /No compatible/);
+    return { text: 'Done.' };
+  }, async () => visualCatalog);
+  for (const text of ['Which model are my animation subagents on?', '> ' + visualDirection,
+    'Explain how to use animation subagents.', 'Do not use animation subagents.', 'Ask about workers.', 'Create a button for workers.',
+    'Make sure the animation subagents do not use 6.3 Astra high.']) {
+    await run({ text, autoDelegate: true });
+  }
+  assert.ok(calls.every(call => call.sessionInfo.phase === 'direct'));
+});
+
+test('a scoped follow-up opens worker slots only after a user steer is accepted', { timeout: 5000 }, async () => {
+  const ready = Promise.withResolvers();
+  const proceed = Promise.withResolvers();
+  const steers = new Map();
+  const { run } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Ready.' };
+    input.registerNativeSteer(entry => !entry.decline);
+    ready.resolve();
+    const launch = instructions => input.launchWorker({ ...astra, label: 'Visual', instructions });
+    await proceed.promise;
+    await assert.rejects(launch('Before.'), /No compatible/);
+    const text = 'so you can still dispatch new workers for everything i sent?';
+    const steer = steers.get('lead');
+    assert.equal(await steer({ text, decline: true }), false);
+    assert.equal(await steer({ text, fromConvokeAgent: true }), true);
+    await assert.rejects(launch('Unapproved.'), /No compatible/);
+    assert.equal(await steer({ text }), true);
+    const reports = await Promise.all([launch('Check A.'), launch('Check B.')]);
+    assert.equal(new Set(reports.map(report => report.id)).size, 2);
+    return { text: 'Done.' };
+  }, async () => visualCatalog);
+  const done = run({ autoDelegate: true, registerSteer(id, fn) {
+    steers.set(id, fn);
+    return () => steers.delete(id);
+  } });
+  await ready.promise;
+  proceed.resolve();
+  await done;
+});
+
 test('a normal desktop turn cannot create an unsolicited worker chat', async () => {
   const { run, snapshots } = setup(async input => {
     await assert.rejects(input.launchWorker({ ...other, label: 'Helper', instructions: 'Check.' }), /No compatible worker/);
