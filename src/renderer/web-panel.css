@@ -1,0 +1,9 @@
+.main.show-web-service > .workspace-body { display: none; }
+.web-service { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.web-service-bar { display: flex; gap: 3px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.web-service-bar span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
+.web-service-bar button { min-width: 30px; height: 30px; font-size: 19px; background: transparent; border: 0; border-radius: 8px; color: var(--dim); }
+.web-service-bar button:nth-child(4) { font: inherit; font-weight: 600; padding: 0 8px; color: var(--ink); }
+.web-service-bar button:enabled:hover { background: var(--hover); color: var(--ink); }
+.web-service-bar button:disabled { opacity: .35; cursor: default; }
+.web-service-view { flex: 1; min-height: 0; display: grid; place-items: center; color: var(--dim); }

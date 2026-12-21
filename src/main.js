@@ -77,6 +77,7 @@ const dataDir = process.env.CONVOKE_DATA_DIR
 const rendererFile = path.join(__dirname, 'renderer', 'index.html');
 const rendererFileUrl = pathToFileURL(rendererFile).href;
 let rendererUrl;
+let webPanel;
 const icon = path.join(sourceRoot, 'assets', 'convoke.ico');
 const appId = 'Convoke.Desktop';
 const quotaPollInterval = 150_000;
@@ -823,7 +824,8 @@ function registerIpc() {
     const archive = await readUsageArchive(answer.filePaths[0]);
     return { imported: true, ...workspace.importUsage(archive) };
   };
-  const startupActions = new Set(['getPreferences', 'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow',
+  actions.webPanel = payload => webPanel(payload);
+  const startupActions = new Set(['webPanel', 'getPreferences', 'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow',
     'checkForRelease', 'openReleasePage']);
   for (const [method, action] of Object.entries(actions)) {
     ipcMain.handle('convoke:' + method, (event, payload) => {
@@ -905,6 +907,7 @@ function createWindow() {
     },
   });
   const owner = window;
+  webPanel = require('./web-panel').createWebPanel(owner, emit);
   if (process.platform === 'win32') watchWindowPaint(owner, { app, screen, powerMonitor });
   let rendererLoaded = false;
   let rendererRecoveryAttempted = false;

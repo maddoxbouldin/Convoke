@@ -329,6 +329,20 @@ function updateComposerAction(button, { stopTurn, label, busy, disabled }) {
 
 window.convokeAppShortcuts = { matches: matchesShortcut, composerShortcut };
 
+function closeWebChat() {
+  if (window.convokeWebSidebar.isActive()) report(Promise.resolve(window.convokeWeb.close()));
+}
+
+function openChatSearch() {
+  closeWebChat();
+  window.convokeLibrary.openSearch();
+}
+
+function openArchivedChats() {
+  closeWebChat();
+  window.convokeLibrary.openArchive();
+}
+
 function showSettings(open) {
   closeMenu();
   activeSpeedMenu?.close();
@@ -336,6 +350,7 @@ function showSettings(open) {
   app.classList.toggle('showing-settings', open);
   byId('open-settings').setAttribute('aria-pressed', String(open));
   if (open) {
+    closeWebChat();
     window.convokeWorkbench.showChats?.();
     if (!sidebarExpanded) setSidebar(true);
   }
@@ -608,7 +623,10 @@ function adjustPrompt() {
 function setSidebar(expanded, focusButton = false) {
   if (sidebarExpanded !== expanded) savePreference('sidebar', expanded);
   sidebarExpanded = expanded;
-  if (!expanded) sidebarResize.cancel();
+  if (!expanded) {
+    sidebarResize.cancel();
+    window.convokeWebSidebar.dismissFilters();
+  }
   app.classList.toggle('sidebar-collapsed', !expanded);
   const toggle = byId('show-sidebar');
   const mac = api?.platform === 'darwin';
@@ -835,7 +853,7 @@ function slashCommands(agentId) {
         { id: 'add', label: 'Add sub-agent', icon: 'agent-plus', run: () => openAgentDialog() },
       ],
     },
-    { id: 'search', label: '/search', detail: 'Search chats', icon: 'search', run: () => window.convokeLibrary.openSearch() },
+    { id: 'search', label: '/search', detail: 'Search chats', icon: 'search', run: openChatSearch },
   );
   if (!agentId) commands.push({ id: 'access', label: '/access', detail: 'Configure computer access', icon: 'shield', run: () => openMenu('access') });
   if (chat) commands.push({
@@ -1200,6 +1218,7 @@ function sidebarAgents(chat) {
 
 function syncSidebarSelection(conversationId, agentId) {
   const rows = byId('sidebar').querySelectorAll('.sidebar-row[data-chat-id]');
+  if (window.convokeWebSidebar.isActive()) conversationId = null;
   const child = agentId && Array.from(rows).find(row => row.dataset.chatId === conversationId && row.dataset.agentId === agentId);
   const workers = child?.parentElement;
   if (workers?.hidden) setSidebarWorkersExpanded(conversationId, workers.previousElementSibling.firstElementChild, workers, true);
@@ -1250,7 +1269,7 @@ function makeChatRow(chat, agents = []) {
   const workers = agents.length ? element('div', 'sidebar-agent-chats') : null;
   const button = makeButton(title, 'row-main', null, () => {
     if (workers && state.activeConversationId === chat.id && window.convokeAgentTabs.selectedAgent(chat.id) === 'main' &&
-        !window.convokeSettings.isOpen()) {
+        !window.convokeSettings.isOpen() && !window.convokeWebSidebar.isActive()) {
       setSidebarWorkersExpanded(chat.id, button, workers, workers.hidden);
       if (chat.markedUnread || sidebarStatus(chat) === 'completed') report(selectSidebarConversation(chat.id));
       return;
@@ -1507,6 +1526,7 @@ function renderSidebar(agentsByChat) {
 
 async function newChat(projectId = null) {
   if (!started) return;
+  closeWebChat();
   window.convokeSettings.close();
   window.convokeWorkbench.showChats?.();
   showError('');
@@ -1527,6 +1547,7 @@ async function selectSidebarConversation(id) {
   if (!started) return false;
   const chat = state.conversations.find(candidate => candidate.id === id);
   if (!chat) return false;
+  closeWebChat();
   if (chat.projectId) projectExpansion.set(chat.projectId, true);
   if (state.activeConversationId !== id || chat.markedUnread || sidebarStatus(chat) === 'completed') {
     // The conversations are already loaded. Keep older in-flight updates from
@@ -2495,6 +2516,7 @@ function describeAgent(agent) {
 }
 
 async function jumpFromLibrary({ id, agentId, messageId, runId, eventType }) {
+  closeWebChat();
   window.convokeSettings.close();
   revealSidebarChat(id);
   await mutate('selectConversation', { id, markRead: true });
@@ -2672,8 +2694,8 @@ window.convokeApplicationMenu(byId('application-menu'), {
   view: () => [
     { command: 'toggle-sidebar', label: sidebarExpanded ? 'Hide sidebar' : 'Show sidebar', run: () => setSidebar(!sidebarExpanded, true) },
     { command: 'toggle-right-panel', label: rightPanelExpanded ? 'Hide right panel' : 'Show right panel', run: () => setRightPanel(!rightPanelExpanded, true) },
-    { command: 'search-chats', label: 'Search chats…', run: () => window.convokeLibrary.openSearch() },
-    { command: 'archived-chats', label: 'Archived chats', run: () => window.convokeLibrary.openArchive() },
+    { command: 'search-chats', label: 'Search chats…', run: openChatSearch },
+    { command: 'archived-chats', label: 'Archived chats', run: openArchivedChats },
   ],
 }, {
   createItem: (label, run, disabled) => menuChoice(label, null, run, { disabled }),
@@ -2686,8 +2708,8 @@ window.convokeApplicationMenu(byId('application-menu'), {
 
 byId('new-chat').addEventListener('click', () => report(newChat()));
 byId('open-settings').addEventListener('click', () => window.convokeSettings.open());
-byId('search-chats').addEventListener('click', () => window.convokeLibrary.openSearch());
-byId('archived-chats').addEventListener('click', () => window.convokeLibrary.openArchive());
+byId('search-chats').addEventListener('click', openChatSearch);
+byId('archived-chats').addEventListener('click', openArchivedChats);
 byId('new-project').addEventListener('click', openProjectDialog);
 byId('hide-sidebar').addEventListener('click', () => setSidebar(false, true));
 byId('show-sidebar').addEventListener('click', () => setSidebar(!sidebarExpanded, true));
@@ -2820,6 +2842,7 @@ chatContext.addEventListener('keydown', event => {
 document.addEventListener('keydown', event => {
   if (document.documentElement.hasAttribute('data-startup')) return;
   if (event.target.closest?.('.workbench-terminal-emulator')) return;
+  if (event.key === 'Escape' && byId('sidebar-source-filter').matches(':popover-open')) return;
   if (event.key === 'Escape' && activeSpeedMenu) {
     activeSpeedMenu.close(true);
     event.preventDefault();
@@ -2839,7 +2862,7 @@ document.addEventListener('keydown', event => {
   }
   const actions = {
     settings: () => window.convokeSettings.open(),
-    search: () => window.convokeLibrary.openSearch(),
+    search: openChatSearch,
     newChat: () => report(newChat()),
     sidebar: () => setSidebar(!sidebarExpanded, true),
     usage: () => window.convokeSettings.open('usage'),
@@ -2928,6 +2951,28 @@ window.addEventListener('beforeunload', () => {
 const sidebarResize = window.convokeSidebarResize(app, byId('sidebar-resize'));
 setSidebar(sidebarExpanded);
 setRightPanel(rightPanelExpanded);
+window.convokeWebSidebar.setup({
+  makeButton, errorMessage, loadPreference, savePreference,
+  openLocal() {
+    closeWebChat();
+    window.convokeSettings.close();
+  },
+  beforeOpen() {
+    window.convokeSettings.close();
+    closeMenu();
+    closeChatContext();
+    activeSpeedMenu?.close();
+    if (window.matchMedia('(max-width: 720px)').matches) setSidebar(false);
+  },
+  onSelection() {
+    const id = state.activeConversationId;
+    syncSidebarSelection(id, window.convokeAgentTabs.selectedAgent(id));
+  },
+  openRowMenu({ url, trigger, event, forget }) {
+    showSidebarContext(`web:${url}`, trigger, [element('div', 'popover-title', 'Chat'),
+      sidebarAction('Remove from sidebar', 'trash', forget)], event);
+  },
+});
 const startupPreferences = window.convokeSettings.setup({
   onOpen: () => showSettings(true), onClose: () => showSettings(false), onPreferences: applyPreferences,
   onWorkspaceState: acceptState,

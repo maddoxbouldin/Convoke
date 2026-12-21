@@ -76,3 +76,35 @@ test('disabling, queuing or switching away clears an old suggestion', () => {
     assert.equal(input.value, '');
   }
 });
+
+test('a proposed map with previews is not an implemented change on desktop or Remote', () => {
+  const proposal = assistant("I think **Breakwater Bay** is a much stronger direction. I’d expand the map to 500 x 420 studs.\n" +
+    "[Full map concept](images/failed.png)\nThese are concept images. I haven’t changed the Studio map yet.");
+  for (const remote of [false, true]) {
+    const input = field();
+    update(input, { messages: [user('come up with a new direction'), proposal] }, true, remote);
+    assert.equal(input.placeholder, 'go ahead and build the map');
+    fire(input, 'keydown', { key: remote ? ' ' : 'Tab' });
+    assert.equal(input.value, 'go ahead and build the map');
+  }
+  assert.equal(predict([user("concepts only, don't change it yet"), proposal]), 'show me another option');
+  assert.equal(predict([user('show a new layout'), assistant('Here is my proposal. No changes made.')]), 'go ahead and implement the layout');
+});
+
+test('the latest result supersedes old failures, previews and completed work', () => {
+  const follow = reply => predict([user('fix the error'), assistant(reply)]);
+  assert.equal(follow('Tests failed. I fixed the bug. All 12 tests passed.'), '');
+  assert.equal(follow('I added the button. I haven’t tested it yet.'), 'test it');
+  assert.equal(follow('I updated the layout. Tests failed.'), 'fix it');
+  assert.equal(follow('I updated the README.'), '');
+  assert.equal(follow('I added error handling. Access denied.'), "what's blocking it");
+  assert.equal(follow('I fixed it. Should I deploy it?'), '');
+  assert.equal(follow('I have not changed anything.'), '');
+  assert.equal(follow('Nothing changed.'), '');
+});
+
+test('past wording cannot push a testing suggestion onto an unbuilt concept', () => {
+  const history = [user('start'), assistant('I added tabs'), user('test it'),
+    assistant('I built a component'), user('test it'), user('give me a design')];
+  assert.equal(predict([...history, assistant('Here is the proposed design. I have not implemented it.')]), 'go ahead and implement the design');
+});

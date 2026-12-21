@@ -74,7 +74,11 @@ test('Windows flashes for input, prioritizes it over completion and clears on fo
   const calls = [];
   const win = { isDestroyed: () => false, isMinimized: () => false, isFocused: () => false,
     flashFrame: value => calls.push(['flash', value]), setOverlayIcon: icon => calls.push(['dot', Boolean(icon)]) };
-  const attention = require('./question-notifications').createTaskbarAttention(() => win, { createFromBitmap: () => ({}) });
+  const attention = require('./question-notifications').createTaskbarAttention(() => win, { createFromBitmap: pixels => {
+    // Windows nativeImage bitmaps use BGRA byte order.
+    assert.deepEqual([...pixels.subarray(4 * 119, 4 * 120)], [255, 156, 66, 255]);
+    return {};
+  } });
   const alerts = createQuestionNotifications({ Notification: { isSupported: () => false }, attention });
   const a = { id: 'a', runs: [{ id: 'one', status: 'running' }] };
   const b = { id: 'b', runs: [{ id: 'two', status: 'running' }] };

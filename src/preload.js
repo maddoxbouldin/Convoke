@@ -58,6 +58,8 @@ function subscribe(channel, callback) {
   return () => ipcRenderer.removeListener(channel, listener);
 }
 
+api.webPanel = payload => ipcRenderer.invoke('convoke:webPanel', payload);
+api.onWebPanel = callback => subscribe('convoke:web-panel', callback);
 api.platform = process.platform;
 api.getPageZoom = () => webFrame.getZoomFactor();
 api.onOpenQuestion = callback => subscribe('convoke:open-question', callback);

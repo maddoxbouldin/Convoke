@@ -9,6 +9,8 @@
   <script src="./window-chrome.js"></script>
   <link rel="stylesheet" href="./startup.css">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./web-sidebar.css">
+  <link rel="stylesheet" href="./web-panel.css">
   <link rel="stylesheet" href="./message-suggestions.css">
   <link rel="stylesheet" href="./workspace.css">
   <link rel="stylesheet" href="./workbench-pane.css">
@@ -179,24 +181,41 @@
   </header>
   <div class="app" id="app" inert aria-busy="true">
     <aside class="sidebar" id="sidebar" aria-label="Workspace">
-      <div class="sidebar-heading"><span>Convoke</span><button class="icon-button" id="hide-sidebar" type="button" title="Hide sidebar" aria-label="Hide sidebar" aria-controls="sidebar" aria-expanded="true"><svg aria-hidden="true"><use href="#i-sidebar"></use></svg></button></div>
+      <div class="sidebar-heading">
+        <span>Convoke</span>
+        <div class="sidebar-heading-actions">
+          <button class="icon-button compact sidebar-source-filter-toggle" id="sidebar-source-filter-toggle" type="button" title="Show chat sources" aria-label="Show chat sources" popovertarget="sidebar-source-filter" hidden><svg aria-hidden="true"><use href="#i-chevron-down"></use></svg></button>
+          <div class="popover sidebar-source-filter" id="sidebar-source-filter" popover role="group" aria-label="Show chat sources">
+            <label class="sidebar-source-filter-option"><input type="checkbox" data-source="convoke" checked>Convoke</label>
+            <label class="sidebar-source-filter-option"><input type="checkbox" data-source="chatgpt" checked>ChatGPT</label>
+            <label class="sidebar-source-filter-option"><input type="checkbox" data-source="cloud" checked>Codex Cloud</label>
+          </div>
+          <button class="icon-button" id="hide-sidebar" type="button" title="Hide sidebar" aria-label="Hide sidebar" aria-controls="sidebar" aria-expanded="true"><svg aria-hidden="true"><use href="#i-sidebar"></use></svg></button>
+        </div>
+      </div>
       <div class="sidebar-workbench" id="sidebar-workbench">
         <div id="workbench-panel-chats">
+          <nav class="sidebar-source-tabs" id="sidebar-source-tabs" aria-label="Chat sources" hidden>
+            <button type="button" data-source="convoke" aria-pressed="true">Convoke</button>
+            <button type="button" data-source="chatgpt" aria-pressed="false">ChatGPT</button>
+            <button type="button" data-source="cloud" aria-pressed="false">Codex Cloud</button>
+          </nav>
           <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
+          <p class="sidebar-source-error" id="sidebar-source-error" role="alert" hidden></p>
           <div class="sidebar-scroll">
-            <section id="pinned-project-section" aria-labelledby="pinned-project-title" hidden>
+            <section id="pinned-project-section" data-local-chat-section aria-labelledby="pinned-project-title" hidden>
               <div class="sidebar-section-heading"><h2 id="pinned-project-title">Pinned projects</h2></div>
               <div class="sidebar-list" id="pinned-project-list"></div>
             </section>
-            <section id="pinned-section" aria-labelledby="pinned-title" hidden>
+            <section id="pinned-section" data-local-chat-section aria-labelledby="pinned-title" hidden>
               <div class="sidebar-section-heading"><h2 id="pinned-title">Pinned chats</h2></div>
               <div class="sidebar-list" id="pinned-list"></div>
             </section>
-            <section aria-labelledby="projects-title">
+            <section data-local-chat-section aria-labelledby="projects-title">
               <div class="sidebar-section-heading"><h2 id="projects-title">Projects</h2><button class="icon-button compact" id="new-project" type="button" title="Create project" aria-label="Create project"><svg><use href="#i-plus"></use></svg></button></div>
               <div class="sidebar-list" id="project-list"></div>
             </section>
-            <section aria-labelledby="chats-title">
+            <section data-local-chat-section aria-labelledby="chats-title">
               <div class="sidebar-section-heading">
                 <h2 id="chats-title">Chats</h2>
                 <div class="sidebar-library-actions">
@@ -205,6 +224,25 @@
                 </div>
               </div>
               <div class="sidebar-list" id="chat-list"></div>
+            </section>
+            <section id="sidebar-chatgpt-section" aria-labelledby="sidebar-chatgpt-title" hidden>
+              <div class="sidebar-section-heading">
+                <h2 id="sidebar-chatgpt-title">ChatGPT</h2>
+                <div class="sidebar-library-actions">
+                  <button class="icon-button compact" id="sidebar-search-chatgpt" type="button" title="Filter ChatGPT chats" aria-label="Filter ChatGPT chats" aria-expanded="false" aria-controls="sidebar-chatgpt-filter" hidden><svg aria-hidden="true"><use href="#i-search"></use></svg></button>
+                  <button class="icon-button compact" id="sidebar-import-chatgpt" type="button" title="Import ChatGPT history" aria-label="Import ChatGPT history" hidden><svg aria-hidden="true"><use href="#i-file-plus"></use></svg></button>
+                </div>
+              </div>
+              <input type="search" class="sidebar-web-search" id="sidebar-chatgpt-filter" placeholder="Filter chats" aria-label="Filter ChatGPT chats" hidden>
+              <div class="sidebar-list" id="sidebar-chatgpt-list"></div>
+            </section>
+            <section id="sidebar-cloud-section" aria-labelledby="sidebar-cloud-title" hidden>
+              <div class="sidebar-section-heading">
+                <h2 id="sidebar-cloud-title">Codex Cloud</h2>
+                <button class="icon-button compact" id="sidebar-search-cloud" type="button" title="Filter Codex Cloud chats" aria-label="Filter Codex Cloud chats" aria-expanded="false" aria-controls="sidebar-cloud-filter" hidden><svg aria-hidden="true"><use href="#i-search"></use></svg></button>
+              </div>
+              <input type="search" class="sidebar-web-search" id="sidebar-cloud-filter" placeholder="Filter chats" aria-label="Filter Codex Cloud chats" hidden>
+              <div class="sidebar-list" id="sidebar-cloud-list"></div>
             </section>
           </div>
         </div>
@@ -539,6 +577,8 @@
     </div>
   </dialog>
   <script src="./release-update.js" defer></script>
+  <script src="./web-sidebar.js" defer></script>
+  <script src="./web-panel.js" defer></script>
   <script src="./app.js" defer></script>
 </body>
 </html>

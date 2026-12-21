@@ -82,11 +82,11 @@ function createTaskbarAttention(getWindow, nativeImage) {
   const busyStatuses = new Set(["running", "planning", "queued"]);
   let flashing = false, marked = false, dot;
 
-  function orangeDot() {
+  function completionDot() {
     const pixels = Buffer.alloc(16 * 16 * 4);
     for (let i = 0; i < 256; i++) {
       const distance = Math.hypot(i % 16 - 7.5, Math.floor(i / 16) - 7.5);
-      if (distance < 7.5) pixels.writeUInt32LE(distance < 6.5 ? 0xffff8b20 : 0xff713600, i * 4);
+      if (distance < 7.5) pixels.writeUInt32LE(distance < 6.5 ? 0xff429cff : 0xff144d94, i * 4);
     }
     return nativeImage.createFromBitmap(pixels, { width: 16, height: 16 });
   }
@@ -95,7 +95,7 @@ function createTaskbarAttention(getWindow, nativeImage) {
     const win = getWindow();
     if (!win || win.isDestroyed()) return;
     if (flash !== flashing) win.flashFrame(flash);
-    if (mark !== marked) win.setOverlayIcon(mark ? (dot ??= orangeDot()) : null, mark ? 'Conversation finished' : '');
+    if (mark !== marked) win.setOverlayIcon(mark ? (dot ??= completionDot()) : null, mark ? 'Conversation finished' : '');
     flashing = flash;
     marked = mark;
   }
