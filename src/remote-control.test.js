@@ -823,6 +823,8 @@ test('phone timelines preserve the public event order, checklist and completed t
     { type: 'reasoning_delta', agentId: 'lead', sectionId: 'thinking', text: 'private-second-thought' },
     { type: 'reasoning_status', agentId: 'lead', sectionId: 'thinking', status: 'completed', text: 'private-reasoning' },
     { type: 'assistant_commentary', agentId: 'worker', text: 'private-worker-update' },
+    { type: 'provider_call_finished', agentId: 'worker', callId: 'private-worker', usage: { totalTokens: 55 } },
+    { type: 'native_worker_usage', workerId: 'private-child', tokens: 15 },
     { type: 'assistant_commentary', agentId: 'lead', sectionId: 'two', text: 'Checking the result.' },
     { type: 'checklist', agentId: 'lead', items: [{ status: 'pending', text: 'Earlier task' }] },
     { type: 'checklist', agentId: 'lead', items: [{ status: 'in_progress', text: 'Check the result', extra: 'private-extra' }] },
@@ -849,6 +851,8 @@ test('phone timelines preserve the public event order, checklist and completed t
   const active = await read();
   assert.equal(active.turn.id, 'turn');
   assert.equal(active.turn.agentId, 'lead');
+  assert.equal(active.turn.tokenTotals.main, 140);
+  assert.equal(active.turn.tokenTotals.workers, 70);
   assert.deepEqual(active.turn.modelDisplay, { provider: 'codex', model: 'test', reasoning: '' });
   assert.deepEqual(active.turn.events.map(event => event.type), ['provider_call_started', 'assistant_commentary_delta',
     'command_activity', 'command_activity', 'workspace_file', 'reasoning_status', 'reasoning_status',
@@ -873,6 +877,7 @@ test('phone timelines preserve the public event order, checklist and completed t
   assert.equal(completed.messages.at(-1).runId, 'turn');
   assert.equal(completed.turns.turn.finishedAt, run.finishedAt);
   assert.deepEqual(completed.turns.turn.events, active.turn.events);
+  assert.deepEqual(completed.turns.turn.tokenTotals, active.turn.tokenTotals);
   const unchanged = await read(completed.historyVersion);
   assert.equal(unchanged.messages, undefined);
   assert.equal(unchanged.turns, undefined);

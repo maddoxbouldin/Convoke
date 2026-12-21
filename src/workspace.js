@@ -3331,7 +3331,15 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       return getState();
     }
     if (details.saveAsync && store.saveCheckpoint) {
-      const ready = flushCheckpoint().then(() => {
+      // Persist ordinary desktop sends independently from full-history writes.
+      // A question transfer or a scheduled retry also mutates an earlier run.
+      const incremental = details.compactReceipt && store.appendTurn && !details.collaboration &&
+        !inReplyToQuestion && !hadScheduledContinue;
+      const savedTurn = incremental
+        ? store.appendTurn(conversation, lane, message, run, details.newConversation)
+        : flushCheckpoint();
+      const ready = savedTurn.then(() => {
+        if (incremental) checkpoint();
         if (details.newConversation && publishConversationUpdates) pendingAddedConversations.add(conversation.id);
         if (!closing) announce(true, conversation);
         scheduleUsageContinuations();

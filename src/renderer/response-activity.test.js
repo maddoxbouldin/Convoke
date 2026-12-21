@@ -49,6 +49,7 @@ function element(tagName) {
 }
 
 const window = {
+  convokeTokenTotals: require("./token-totals"),
   convokeStreamingText: { forTurn: () => (_key, markup) => markup },
   convokeMessageActions: { user: ({ message }) => Object.assign(element(), { textContent: message.text }) },
 };
@@ -700,7 +701,7 @@ test('inline slash commands complete and run without submitting or replacing the
 });
 
 test('token badges use provisional counts until OpenCode reports its cumulative total', () => {
-  const window = {};
+  const window = { convokeTokenTotals: require('./token-totals') };
   const document = {createElement:()=>({dataset:{},setAttribute(){},append(child){this.child=child;}})};
   vm.runInNewContext(fs.readFileSync(require.resolve('./response-activity'),'utf8'),{document,window});
   const run = {events:[]};
@@ -711,4 +712,35 @@ test('token badges use provisional counts until OpenCode reports its cumulative 
   assert.equal(label('usage',{estimatedTokens:15}),'~15 tokens');
   assert.equal(label('usage',{totalTokens:40,estimatedTokens:5}),'~45 tokens');
   assert.equal(label('provider_call_finished',{totalTokens:51}),'51 tokens');
+});
+
+test('conversation badge counts each main and worker call once and exposes the full split', () => {
+  const receipt = (agentId, totalTokens, phase) => ({ type: 'provider_call_finished', agentId, callId: 'same', phase, usage: { totalTokens } });
+  const first = { id: 'one', events: [receipt('lead', 1000, 'planning'), receipt('worker', 300)], usage: { totalTokens: 1300 } };
+  const run = { id: 'two', status: 'running', events: [
+    receipt('lead', 100), { type: 'usage', agentId: 'worker', callId: 'same', usage: { totalTokens: 40 } },
+    { type: 'native_worker_usage', workerId: 'child', tokens: 2 },
+    { type: 'native_worker_usage', workerId: 'child', tokens: 35 },
+  ], nativeWorkers: [{ id: 'child', text: 'Already included.' }] };
+  const chat = { runs: [first,run], agentChats: [{ runs: [first, { id: 'side', usage: { totalTokens: 25 } }] }] };
+  const badge = () => window.convokeResponseActivity.metadata({
+    run, key: 'two', agentId: 'lead', totals: window.convokeTokenTotals.conversation(chat).get('two'),
+  }).firstElementChild;
+  assert.equal(badge().textContent, '~1,500 tokens');
+  run.events.push(receipt('worker', 60));
+  assert.equal(badge().textContent, '1,520 tokens');
+  assert.equal(badge().title, '1,520 tokens total | 1,100 tokens main agent | 420 tokens subagents');
+  assert.equal(badge().getAttribute('aria-label'), badge().title);
+  assert.equal(window.convokeTokenTotals.conversation(chat).get('one').workers, 300);
+  const sub = window.convokeResponseActivity.metadata({ run, key: 'worker', agentId: 'worker' }).firstElementChild;
+  assert.equal(sub.textContent, '60 tokens');
+});
+
+test('missing native worker usage stays approximate and is replaced by the receipt', () => {
+  const run = { agents: [{ id: 'lead', usage: { totalTokens: 20 } }, { id: 'a', usage: { totalTokens: 25 } }],
+    usage: { totalTokens: 45 }, nativeWorkers: [{ id: 'native', text: 'abcdefgh' }] };
+  const badge = () => window.convokeResponseActivity.metadata({ run, agentId: 'lead', key: 'mixed' }).firstElementChild;
+  assert.equal(badge().textContent, '~47 tokens');
+  run.events = [{ type: 'native_worker_usage', workerId: 'native', tokens: 100 }];
+  assert.equal(badge().textContent, '145 tokens');
 });

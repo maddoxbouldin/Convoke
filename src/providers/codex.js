@@ -79,6 +79,11 @@ async function connect(command, options, work) {
     const initialized = await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
       capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
+    // The local config and workspace account routing are independent. Keep
+    // both scoped to this server, and require both before opening a thread.
+    const configRead = options.readConfig ? call('config/read', { cwd: options.cwd, includeLayers: false }) : undefined;
+    // Account verification may fail before the config is consumed.
+    configRead?.catch(() => {});
     const accountState = options.metadataOnly ? {} : await readAccount(call, options.signal, retryRead);
     if (!options.metadataOnly && !Object.hasOwn(accountState ?? {}, 'account')) {
       throw new Error('Codex could not confirm your ChatGPT sign-in. Try again in a moment.');
@@ -87,7 +92,9 @@ async function connect(command, options, work) {
     if (retryRead && options.onRoutingRetry && accountState.account === null && accountState.requiresOpenaiAuth !== false) {
       throw new AccountReadRetry();
     }
-    return work(call, accountState.account, initialized?.codexHome);
+    const config = accountState.account?.type === 'chatgpt' ? (await configRead)?.config : undefined;
+    options.signal?.throwIfAborted();
+    return work(call, accountState.account, initialized?.codexHome, config);
   });
   try {
     return await open(true);
@@ -132,9 +139,8 @@ async function browserSignIn(command, { cwd, signal, openExternal }) {
 }
 
 async function discover(command, options) {
-  return connect(command, options, async (call, account) => {
+  return connect(command, { ...options, readConfig: true }, async (call, account, _home, config) => {
     if (account?.type !== 'chatgpt') return { authenticated: false, models: [], status: 'sign_in', message: loginMessage };
-    const { config } = await call('config/read', { cwd: options.cwd, includeLayers: false });
     const configuredEffort = config?.model_reasoning_effort;
     const models = [];
     const seen = new Set();
@@ -423,15 +429,14 @@ async function run(command, options) {
         return executeHostTool(name, input, toolSignal);
       } });
     }
-    return await connect(command, { cwd: privateCwd, signal, onMessage, imageGeneration, envOverrides: hostBridge?.envOverrides,
+    return await connect(command, { cwd: privateCwd, signal, onMessage, imageGeneration, readConfig: true, envOverrides: hostBridge?.envOverrides,
       onRoutingRetry: () => onEvent({ type: 'status', code: 'codex_workspace_routing_retry',
         text: 'Reconnecting to your ChatGPT workspace…' }),
-    }, async (call, account, codexHome) => {
+    }, async (call, account, codexHome, config) => {
       if (account?.type !== 'chatgpt') throw new Error(loginMessage);
       imageHome = codexHome;
       // Config layers merge individual MCP server keys. Override each effective
       // entry before starting a thread so external user MCP tools cannot run.
-      const { config } = await call('config/read', { cwd: privateCwd, includeLayers: false });
       const servers = Object.fromEntries(Object.keys(config.mcp_servers || {}).map(key => [key, { enabled: false }]));
       const hostCommandInstructions = hostCommandAvailable
         ? ' The built-in Codex sandbox is read-only. Convoke provides a separate host tool, run_command, for file edits and other local commands in the working folder. ' +

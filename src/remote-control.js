@@ -14,6 +14,7 @@ const { questionForLane } = require('./renderer/agent-question');
 const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
 const { providerIdPattern } = require('./providers/session-paths');
 const { createPhoneArtifacts } = require('./phone-artifacts');
+const tokenTotals = require('./renderer/token-totals');
 const { phoneTurn } = require('./phone-activity');
 
 const REMOTE_PATH = '/remote/';
@@ -55,6 +56,7 @@ const STATIC = new Map([
   [REMOTE_PATH + 'message-suggestions.css', ['../renderer/message-suggestions.css', 'text/css; charset=utf-8']],
   [REMOTE_PATH + 'message-suggestions.js', ['../renderer/message-suggestions.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'markdown.js', ['../renderer/markdown.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'token-totals.js', ['../renderer/token-totals.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'response-activity.js', ['../renderer/response-activity.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'response-activity.css', ['../renderer/response-activity.css', 'text/css; charset=utf-8']],
   [REMOTE_PATH + 'streaming-text.js', ['../renderer/streaming-text.js', 'text/javascript; charset=utf-8']],
@@ -283,7 +285,7 @@ function publicTurn(run, providers, agentId = 'lead', live = run?.status === 'ru
   return phoneTurn(run, agentId, { live, modelDisplay: publicModel(selection, providers) });
 }
 
-function archivedTurns(runs, assistantRuns, providers, agentId) {
+function archivedTurns(runs, assistantRuns, providers, agentId, totals) {
   let remaining = ARCHIVED_ACTIVITY_LIMIT;
   let count = 0;
   const turns = Object.create(null);
@@ -292,6 +294,7 @@ function archivedTurns(runs, assistantRuns, providers, agentId) {
     if (run.status === 'running' || !assistantRuns.has(run.id)) continue;
     const projected = publicTurn(run, providers, agentId, false);
     if (!projected) continue;
+    if (totals?.has(run.id)) projected.tokenTotals = totals.get(run.id);
     remaining -= JSON.stringify(projected).length;
     if (remaining < 0) break;
     turns[run.id] = projected;
@@ -617,13 +620,15 @@ function createPhoneSession({
     };
   }
 
-  function readTranscript({ id, messages, updatedAt, runs }, knownVersion, providers, agentId = 'lead') {
+  function readTranscript({ id, messages, updatedAt, runs }, knownVersion, providers, agentId = 'lead', totals) {
     const { artifacts, transcriptVersions } = session;
     const last = messages?.at(-1);
     const lastRun = runs?.at(-1);
     const cached = messages && transcriptVersions.get(messages);
+    const latestTotals = lastRun?.status !== 'running' && totals?.get(lastRun?.id);
+    const tokenVersion = latestTotals ? JSON.stringify(latestTotals) : '';
     // Workspace turns append messages. Editing a message creates a new conversation and transcript.
-    if (cached && cached.version === knownVersion && cached.agentId === agentId && cached.length === messages.length &&
+    if (cached && cached.version === knownVersion && cached.tokenVersion === tokenVersion && cached.agentId === agentId && cached.length === messages.length &&
         cached.last === last && cached.lastText === last?.text && cached.updatedAt === updatedAt &&
         cached.runStatus === lastRun?.status && cached.runFinishedAt === lastRun?.finishedAt) {
       return { assistantRuns: cached.assistantRuns, transcript: { historyVersion: cached.version } };
@@ -632,9 +637,9 @@ function createPhoneSession({
     const projectArtifacts = agentId === 'lead' ? (message, index, text) => artifacts.project(id, message, index, text) : undefined;
     const projected = transcript(messages, projectArtifacts);
     const assistantRuns = new Set(projected.filter(message => message.role === 'assistant' && message.runId).map(message => message.runId));
-    const turns = archivedTurns(runs, assistantRuns, providers, agentId);
+    const turns = archivedTurns(runs, assistantRuns, providers, agentId, totals);
     const historyVersion = createHash('sha256').update(JSON.stringify([projected, turns])).digest('base64url');
-    if (messages) transcriptVersions.set(messages, { version: historyVersion, agentId, assistantRuns, length: messages.length,
+    if (messages) transcriptVersions.set(messages, { version: historyVersion, tokenVersion, agentId, assistantRuns, length: messages.length,
       last, lastText: last?.text, updatedAt, runStatus: lastRun?.status, runFinishedAt: lastRun?.finishedAt });
     return { assistantRuns, transcript: { historyVersion, ...(knownVersion !== historyVersion && {
       messages: projected, ...(Object.keys(turns).length && { turns })
@@ -1232,9 +1237,11 @@ function createPhoneSession({
     if (segments.length === 1 && req.method === 'GET') {
       const state = summary(chat, snapshot.pendingApprovals);
       const run = state.status === 'running' ? chat.runs?.at(-1) : undefined;
-      const { transcript, assistantRuns } = readTranscript(chat, req.headers['x-convoke-history'], snapshot.providers);
+      const totals = tokenTotals.conversation(chat);
+      const { transcript, assistantRuns } = readTranscript(chat, req.headers['x-convoke-history'], snapshot.providers, 'lead', totals);
       const latest = run ?? chat.runs?.at(-1);
       const turn = latest && (run || !assistantRuns.has(latest.id)) && publicTurn(latest, snapshot.providers);
+      if (turn && totals.has(latest.id)) turn.tokenTotals = totals.get(latest.id);
       const pendingText = publicReply(run);
       const pendingUpdate = publicUpdate(run);
       const activity = publicActivity(run, state.status);

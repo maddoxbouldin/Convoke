@@ -62,6 +62,8 @@ function server() {
   if (missingAccount) writeFileSync('auth-attempted', '');
   let bridge;
   let accountReads = 0;
+  const accountRequested = Promise.withResolvers();
+  const configRequested = Promise.withResolvers();
   const send = object => console.log(JSON.stringify(object));
   const emit = (method, params) => send({ method, params: { threadId: id, turnId: 'turn', ...params } });
   require('node:readline').createInterface({ input: process.stdin }).on('line', async line => {
@@ -74,15 +76,25 @@ function server() {
     if (msg.method === 'initialize') return reply({ codexHome: process.cwd() });
     if (msg.method === 'initialized') return;
     if (msg.method === 'account/read') {
+      if (mode === 'parallel-preflight') {
+        accountRequested.resolve();
+        await configRequested.promise;
+      }
       accountReads++;
       if (mode === 'routing-timeout' || needsFreshServer || (mode === 'routing-retry' && accountReads === 1)) {
         return error('workspace routing discovery timed out');
       }
       return reply({ account: missingAccount ? null : { type: 'chatgpt' }, requiresOpenaiAuth: true });
     }
-    if (msg.method === 'config/read') return reply({ config: {
-      mcp_servers: { [msg.params.cwd === originalCwd ? 'projectTool' : 'other']: { enabled: true } },
-    } });
+    if (msg.method === 'config/read') {
+      if (mode === 'parallel-preflight') {
+        configRequested.resolve();
+        await accountRequested.promise;
+      }
+      return reply({ config: {
+        mcp_servers: { [msg.params.cwd === originalCwd ? 'projectTool' : 'other']: { enabled: true } },
+      } });
+    }
     if (msg.method === 'project/create') return mode === 'no-project' ? error('Unknown method') : reply({ project: { id: 'project' } });
     if (msg.method === 'thread/start') return reply({ thread: { ...thread, ephemeral: msg.params.ephemeral }, ...permissions });
     if (msg.method === 'thread/name/set') return reply({});
@@ -130,6 +142,10 @@ function server() {
         const spawned = { id: 'spawn', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', senderThreadId: id,
           receiverThreadIds: [second], prompt: 'Review the map.', model: 'gpt-6.2-sol', agentsStates: { [second]: { status: 'pendingInit' } } };
         emit('item/completed', { item: spawned });
+        for (const threadId of [first, unrelated]) {
+          emit('thread/tokenUsage/updated', { threadId, tokenUsage: { total: { totalTokens: 90 }, last: { totalTokens: 10 } } });
+          emit('thread/tokenUsage/updated', { threadId, tokenUsage: { total: { totalTokens: 120 }, last: { totalTokens: 30 } } });
+        }
         emit('item/completed', { threadId: first, turnId: 'child-turn', item: { id: 'child-commentary', type: 'agentMessage',
           phase: 'commentary', text: 'Working on the map.' } });
         emit('item/completed', { threadId: first, turnId: 'child-turn', item: { id: 'child-answer', type: 'agentMessage',
@@ -335,6 +351,14 @@ test('Codex image generation stays disabled for restricted and internal calls', 
   }
 });
 
+test('Codex checks the local configuration while workspace account routing is in flight', async t => {
+  const f = await setup(t, 'parallel-preflight', { id });
+  assert.equal((await f.invoke()).text, 'Answer');
+  const requests = await f.requests();
+  assert.equal(requests.filter(r => r.method === 'config/read').length, 1);
+  assert.deepEqual(requests.find(r => r.method === 'thread/resume').params.config.mcp_servers, { other: { enabled: false } });
+});
+
 test('Codex retries workspace routing once before starting a single turn', async t => {
   const f = await setup(t, 'routing-retry', { id });
   assert.equal((await f.invoke()).text, 'Answer');
@@ -420,6 +444,8 @@ test('Codex reports real worker identities and results without mixing them with 
       { id: '01910000-0000-7000-8000-000000000014', parentThreadId: id, label: 'Curie', status: 'completed' },
     ];
     assert.deepEqual([...workers.values()], expected);
+    assert.deepEqual(f.events.filter(e => e.type === 'native_worker_usage').map(e => [e.workerId, e.tokens]),
+      [[expected[0].id, 10], [expected[0].id, 40]]);
     assert.equal(f.events.filter(e => e.type === 'codex_worker' && e.worker.id === expected[0].id && e.worker.status === 'running').length, 1);
     assert.ok(!f.events.some(e => e.type !== 'codex_worker' && /The map layout is ready/.test(e.text || '')));
   }

@@ -219,7 +219,7 @@ async function readSession(stateFile, reuseActivity) {
   }
 }
 
-// Persist new queue entries independently of the much larger chat history.
+// Persist desktop turn starts and new queue entries independently of the much larger chat history.
 // A snapshot only supersedes entries durable before it started. Its sequence
 // prevents replay after a crash between snapshot promotion and journal cleanup.
 function createQueueJournal(filename) {
@@ -239,10 +239,24 @@ function createQueueJournal(filename) {
     await fs.promises.rename(tmp, filename);
   }
 
-  function append(chat, lane, entry) {
+  async function appendTurn(chat, lane, message, run, fresh) {
+    // Keep only the newly appended records and the metadata needed to
+    // reconstruct an interrupted first turn. Never clone a lane's history.
+    const { id, projectId, title, createdAt, updatedAt, settings } = chat;
+    const turn = { run, title, updatedAt, settings };
+    if (fresh) turn.created = { id, projectId, title, createdAt, updatedAt, settings, pinned: false,
+      ...(chat.nativeSessions && { nativeSessions: {} }) };
+    return append(chat, lane, message, turn);
+  }
+
+  function append(chat, lane, entry, turn) {
     const agent = lane === chat ? null : { id: lane.id, title: lane.title, label: lane.label,
       provider: lane.provider, model: lane.model, instructions: lane.instructions };
-    const row = { chatId: chat.id, agent, entry: structuredClone(entry) };
+    if (agent && turn) {
+      if (lane.reasoningMode) agent.reasoningMode = lane.reasoningMode;
+      if (lane.serviceTier) agent.serviceTier = lane.serviceTier;
+    }
+    const row = structuredClone({ chatId: chat.id, agent, entry, turn });
     return enqueue(async () => {
       row.seq = sequence + 1;
       const next = entries.concat(row);
@@ -255,9 +269,14 @@ function createQueueJournal(filename) {
   function restore(state, rows) {
     sequence = state.queueSequence ?? 0;
     entries = rows.filter(row => row.seq > sequence);
-    for (const { chatId, agent, entry, seq } of entries) {
+    for (const { chatId, agent, entry, turn, seq } of entries) {
       sequence = Math.max(sequence, seq);
-      const chat = state.conversations.find(item => item.id === chatId);
+      let chat = state.conversations.find(item => item.id === chatId);
+      if (!chat && turn?.created) {
+        chat = { ...turn.created, messages: [], runs: [] };
+        state.conversations.unshift(chat);
+        state.activeConversationId ??= chat.id;
+      }
       if (!chat) continue;
       let lane = chat;
       if (agent) {
@@ -269,7 +288,17 @@ function createQueueJournal(filename) {
       }
       if (lane.messages.some(item => item.id === entry.id) ||
           lane.queuedMessages?.some(item => item.id === entry.id)) continue;
-      (lane.queuedMessages ??= []).push(entry);
+      if (turn) {
+        // Recovery marks a running turn interrupted. Never replay a prompt
+        // automatically, even if the process stopped before dispatch.
+        if (lane.runs.some(item => item.id === turn.run.id)) continue;
+        if (agent) Object.assign(lane, agent);
+        lane.messages.push(entry);
+        lane.runs.push(turn.run);
+        chat.settings = turn.settings;
+        chat.title = turn.title;
+        chat.updatedAt = turn.updatedAt;
+      } else (lane.queuedMessages ??= []).push(entry);
     }
     return state;
   }
@@ -285,7 +314,7 @@ function createQueueJournal(filename) {
     }).catch(error => console.warn('Queue cleanup failed', error));
   }
 
-  return { append, compact, snapshot: state => sequence ? { ...state, queueSequence: sequence } : state,
+  return { append, appendTurn, compact, snapshot: state => sequence ? { ...state, queueSequence: sequence } : state,
     load: async state => {
       const json = await fs.promises.readFile(filename, 'utf8').catch(error => {
         if (error.code !== 'ENOENT') throw error;
@@ -315,7 +344,7 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
     try {
       return journal.read(parseSessionState(fs.readFileSync(stateFile, 'utf8'), stateFile));
     } catch (error) {
-      if (error.code === 'ENOENT') return emptyState();
+      if (error.code === 'ENOENT') return journal.read(emptyState());
       throw error;
     }
   }
@@ -324,7 +353,7 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
     try {
       return journal.load(await readSession(stateFile, reuseActivity));
     } catch (error) {
-      if (error.code === 'ENOENT') return emptyState();
+      if (error.code === 'ENOENT') return journal.load(emptyState());
       throw error;
     }
   }
@@ -387,7 +416,7 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
     return checkpointWrite;
   }
 
-  return { load, loadAsync, save, saveCheckpoint, ...(journalQueues && { appendQueue: journal.append }) };
+  return { load, loadAsync, save, saveCheckpoint, ...(journalQueues && { appendQueue: journal.append, appendTurn: journal.appendTurn }) };
 }
 
 module.exports = { createSessionStore, parseSessionState };

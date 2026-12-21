@@ -944,68 +944,23 @@ window.convokeResponseActivity = (() => {
     return { body, elapsed };
   }
 
-  function count(value) { return Number.isFinite(value) && value >= 0 ? value : null; }
-
-  function reported(usage) {
-    if (!usage) return null;
-    const input = count(usage.inputTokens), output = count(usage.outputTokens);
-    const exact = count(usage.totalTokens);
-    const estimate = count(usage.estimatedTokens) || 0;
-    if (estimate) return { value: (exact ?? ((input ?? 0) + (output ?? 0))) + estimate, partial: true };
-    if (exact != null) return { value: exact, partial: false };
-    if (input == null && output == null) return null;
-    return { value: (input ?? 0) + (output ?? 0), partial: input == null || output == null };
-  }
-
-  function tokens(run, agentId, text, live) {
+  function metadata({ run, agentId, text, key, live, totals = run?.tokenTotals }) {
     if (!run) return null;
-    const calls = new Map();
-    for (const event of relevant(run, agentId, type => ['usage', 'provider_call_started', 'provider_call_finished'].includes(type))) {
-      const id = event.callId || 'legacy';
-      const previous = calls.get(id);
-      if (event.type === 'provider_call_started' && previous) continue;
-      if (event.type === 'provider_call_finished' || !previous?.finished) {
-        calls.set(id, { usage: reported(event.usage) ? event.usage : previous?.usage, finished: event.type === 'provider_call_finished' });
-      }
-    }
-    let total = 0;
-    let hasReported = false;
-    let approximate = false;
-    let unfinished = false;
-    let outputSoFar = 0;
-    for (const { usage, finished } of calls.values()) {
-      const part = reported(usage);
-      if (!finished) unfinished = true;
-      if (!part) { approximate = true; continue; }
-      hasReported = true;
-      total += part.value;
-      approximate ||= part.partial || !finished;
-      outputSoFar += count(usage.outputTokens) ?? 0;
-    }
-    if (!hasReported && !live && !calls.size) {
-      const fallback = reported(run.agents?.find(agent => agent.id === agentId)?.usage ?? (!agentId ? run.usage : null));
-      if (fallback) return { value: fallback.value, approximate: fallback.partial };
-    }
-    if (live && (unfinished || !calls.size) && text) {
-      const estimate = Math.ceil(text.length / 4);
-      if (estimate > outputSoFar) {
-        total += estimate - outputSoFar;
-        approximate = true;
-      }
-    }
-    return hasReported || total ? { value: total, approximate } : null;
-  }
-
-  function metadata({ run, agentId, text, key, live }) {
-    const tokenTotal = tokens(run, agentId, text, live);
-    if (!tokenTotal) return null;
+    const worker = agentId && agentId !== 'lead' && !run.agents?.some(agent => agent.id === agentId && agent.role === 'lead');
+    const data = totals ?? window.convokeTokenTotals.summarize(run, worker ? agentId : null, live, text);
+    if (!data) return null;
+    const { main, workers, mainApproximate, workersApproximate } = data;
+    const value = main + workers;
+    const approximate = mainApproximate || workersApproximate;
     const line = node('span', 'response-metadata');
     if (live) line.dataset.live = '';
-    const { value, approximate } = tokenTotal;
     const formatted = (value >= 10000 ? compact : integer).format(value);
     const previous = tokenDisplays.get(key);
     const count = node('span', 'message-token-count', (approximate ? '~' : '') + formatted + ' tokens');
-    const explanation = (approximate ? 'Approximate or partial usage · ' : 'Reported usage · ') + integer.format(value) + ' tokens';
+    const label = (amount, partial) => (partial ? '~' : '') + integer.format(amount) + ' tokens';
+    const explanation = worker ? label(value, approximate) + ' · This subagent' :
+      [label(value, approximate) + ' total', label(main, mainApproximate) + ' main agent',
+        label(workers, workersApproximate) + ' subagents'].join(' | ');
     count.title = explanation;
     count.setAttribute('aria-label', explanation);
     if (previous && previous.value < value && previous.formatted !== formatted) count.dataset.increased = '';

@@ -16,6 +16,7 @@ function createCodexWorkerFeed(onEvent) {
   const workers = new Map();
   const activityIds = new Set();
   const finalItems = new Map();
+  const usageBaselines = new Map();
 
   function update(id, parentThreadId, fields) {
     if (!id || id === parentThreadId) return;
@@ -80,6 +81,18 @@ function createCodexWorkerFeed(onEvent) {
       for (const entry of params.turn?.items ?? []) item(source, entry, true);
     }
     if (!worker) return;
+    if (method === 'thread/tokenUsage/updated') {
+      // Like the parent, a resumed worker reports lifetime thread totals.
+      // Publish only this invocation's delta, separate from the parent receipt.
+      const total = params.tokenUsage?.total?.totalTokens;
+      const last = params.tokenUsage?.last?.totalTokens;
+      if (!Number.isSafeInteger(total) || total < 0) return;
+      if (!usageBaselines.has(source)) {
+        usageBaselines.set(source, Number.isSafeInteger(last) && last >= 0 ? Math.max(0, total - last) : 0);
+      }
+      onEvent({ type: 'native_worker_usage', workerId: source, tokens: Math.max(0, total - usageBaselines.get(source)) });
+      return;
+    }
     if (method === 'turn/started') {
       finalItems.delete(source);
       update(source, worker.parentThreadId, { status: 'running' });

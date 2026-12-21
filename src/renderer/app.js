@@ -2170,7 +2170,7 @@ async function branchConversation(method, payload) {
   if (branch?.id === result?.branchId && branch?.branchOf?.agentId) window.convokeAgentTabs.openAgent(branch.branchOf.agentId);
 }
 
-function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn) {
+function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn, totals) {
   const participant = message?.participant;
   const lead = leadAgent(run) ?? run?.model ?? participant;
   const row = element('article', 'message assistant');
@@ -2185,7 +2185,7 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   const heading = element('div', 'message-heading');
   heading.append(providerIcon(lead?.provider), element('strong', '', participant?.name || appearance.name));
   if (lead?.model) heading.append(element('span', 'message-model', [appearance.model, appearance.reasoning].filter(Boolean).join(' · ')));
-  const metadata = window.convokeResponseActivity.metadata({ run, agentId, text, key: activityKey,
+  const metadata = window.convokeResponseActivity.metadata({ run, agentId, text, totals, key: activityKey,
     live: run?.status === 'running' });
   if (metadata) heading.append(metadata);
   row.append(heading);
@@ -2403,13 +2403,16 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     }
     return modelAppearances.get(key);
   }
+  const conversationTokens = window.convokeTokenTotals.conversation(chat);
   function addAssistant(key, message, run, needsInput) {
+    const totals = conversationTokens.get(run?.id);
+    const tokenFields = totals ? [totals.main, totals.workers, totals.mainApproximate, totals.workersApproximate] : [];
     const lead = leadAgent(run);
     const appearance = describeModel(lead ?? run?.model ?? message?.participant);
     const steers = steersByRun.get(run?.id) ?? [];
     const canContinueUsageLimitedTurn = Boolean(run?.usageLimit && run.id === lastRunId && !run.inherited && !chat?.archived);
     const inputs = [message, run, needsInput, canContinueUsageLimitedTurn, appearance.icon, appearance.name,
-      appearance.model, appearance.reasoning, ...steers];
+      appearance.model, appearance.reasoning, ...tokenFields, ...steers];
     if (run?.status === 'running') {
       liveKey = key;
       // Stream patches retain the unchanged event objects. Comparing the visible
@@ -2417,16 +2420,16 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
       const liveStatus = run.pendingQuestion ? '' : window.convokeResponseStatus.inlineLabel(run, lead?.id, run.status, message?.text);
       const fields = assistantRowData(message?.id ? message : message?.text, run, needsInput, lead, liveStatus, steers);
       addRow(key, null,
-        () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn),
+        () => renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn, totals),
         message?.id, run.id, [appearance.icon, appearance.name, appearance.model, appearance.reasoning,
-          ...fields, ...window.convokeResponseActivity.signature(run, lead?.id)]);
+          ...fields, ...tokenFields, ...window.convokeResponseActivity.signature(run, lead?.id)]);
       return;
     }
     addRow(key, () =>
       [assistantRowData(message, run, needsInput, lead, '', steers), appearance.icon, message?.participant?.name || appearance.name,
-        appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn,
+        appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn, ...tokenFields,
         window.convokeResponseActivity.signature(run, lead?.id)],
-      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, '', steers, canContinueUsageLimitedTurn),
+      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, '', steers, canContinueUsageLimitedTurn, totals),
       message?.id, run?.id, inputs);
   }
 

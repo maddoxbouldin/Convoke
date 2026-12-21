@@ -5593,3 +5593,52 @@ test('a model draft stays separate from streamed and saved answers through a res
     assert.equal(saved.suggestion, suggestion);
   } finally { await reopened.workspace.close(); }
 });
+
+test('desktop turn starts use a durable journal without waiting for a full history checkpoint', async t => {
+  const dir = tempDir(t);
+  const store = createSessionStore(dir, { journalQueues:true });
+  const checkpoint = store.saveCheckpoint;
+  const output = gate();
+  const {workspace,calls} = await open(dir, async () => { await output.promise; return {text:'done'}; }, undefined, catalog, {store});
+  const options = {saveAsync:true,compactReceipt:true};
+  const append = store.appendTurn;
+  const release = gate();
+  store.appendTurn = async (...args) => { await release.promise; return append(...args); };
+  let checkpointCount = 0;
+  store.saveCheckpoint = (...args) => { checkpointCount++; return checkpoint(...args); };
+  try {
+    const pending = workspace.sendMessage({id:null,lead,text:'First on disk',workers:[worker],autoDelegate:false},null,null,options);
+    assert.equal(calls.length,0);
+    release.release();
+    const {conversationId:id} = await pending;
+    assert.equal(checkpointCount,0);
+    const snapshot = createSessionStore(dir).load();
+    assert.equal(snapshot.conversations[0].id,id);
+    assert.equal(snapshot.conversations[0].messages[0].text,'First on disk');
+    assert.equal(snapshot.conversations[0].runs[0].status,'running');
+    await store.appendTurn(snapshot.conversations[0], worker,
+      {id:'worker-message',role:'user',text:'Second on disk',runId:'worker-run'},
+      {id:'worker-run',status:'running',agents:[],events:[],model:worker}, false);
+    const restored = await createSessionStore(dir).loadAsync();
+    const chat = restored.conversations.find(c=>c.id===id);
+    assert.equal(chat.messages.length,1);
+    assert.equal(chat.agentChats[0].messages[0].text,'Second on disk');
+    assert.equal(chat.agentChats[0].runs.length,1);
+    await checkpoint(restored);
+    assert.equal(createSessionStore(dir).load().conversations[0].messages.length,1);
+  } finally {
+    release.release();output.release();await workspace.close();
+  }
+});
+
+test('a failed turn journal write rolls back the new conversation and never calls a provider', async t => {
+  const dir=tempDir(t);
+  const store=createSessionStore(dir,{journalQueues:true});
+  const {workspace,calls}=await open(dir,undefined,undefined,catalog,{store});
+  try {
+    store.appendTurn=async()=>{throw Error('No disk space')};
+    await assert.rejects(workspace.sendMessage({id:null,lead,text:'not sent'},null,null,{saveAsync:true,compactReceipt:true}),/No disk space/);
+    assert.equal(workspace.getState().conversations.length,0);
+    assert.equal(calls.length,0);
+  } finally { await workspace.close(); }
+});
