@@ -882,9 +882,11 @@ test('phone timelines preserve the public event order, checklist and completed t
   assert.equal(unchanged.messages, undefined);
   assert.equal(unchanged.turns, undefined);
 
-  chat.runs.push({ id: 'failed', status: 'failed', createdAt: DATE, finishedAt: DATE, error: 'private-error', events: [] });
+  chat.runs.push({ id: 'failed', status: 'failed', createdAt: DATE, finishedAt: DATE, error: 'private-error', events: [],
+    usage: { totalTokens: 17 } });
   const failed = await read(completed.historyVersion);
   assert.equal(failed.turn.status, 'failed');
+  assert.deepEqual(failed.turn.tokenTotals, { main: 17, workers: 0, mainApproximate: false, workersApproximate: false });
 });
 
 test('remote completion clears activity before the send job settles and shows a real successor', async t => {

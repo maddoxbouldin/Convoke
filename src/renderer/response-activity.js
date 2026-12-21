@@ -501,12 +501,13 @@ window.convokeResponseActivity = (() => {
           legacyReasoning = event.sectionId == null ? id ?? 'legacy/' + index : null;
         }
         const row = previous?.section === section ? previous : {
-          key: 'reasoning/' + index, type: 'reasoning', section, text: '', provider: event.provider, phase: event.phase,
+          key: 'reasoning/' + index, type: 'reasoning', section, parts: [],
         };
         if (row !== previous) rows.push(row);
         if (event.type === 'reasoning_delta') {
-          row.text += event.text ?? '';
-          section.hasText ||= Boolean(row.text.trim());
+          // Keep references only. Collapsed history never assembles or formats summaries.
+          row.parts.push(event);
+          section.hasText = true;
         } else if (event.text) row.status = event.text;
         continue;
       }
@@ -573,7 +574,7 @@ window.convokeResponseActivity = (() => {
       }
     }
     if (run?.status !== 'running') finishReasoning(activeReasoning, run?.finishedAt);
-    const visibleRows = rows.filter(row => row.type === 'reasoning' ? row.text.trim() || !row.section.hasText :
+    const visibleRows = rows.filter(row => row.type === 'reasoning' ? row.parts.length || !row.section.hasText :
       row.type !== 'commentary' && row.type !== 'reply' || row.text.trim());
     const worker = agentId != null && agentId !== 'lead';
     const firstCall = entries.find(event => event.type === 'provider_call_started');
@@ -675,53 +676,26 @@ window.convokeResponseActivity = (() => {
     return text && !/^[*_\x60\s]*(?:thinking|reasoning)[.*_\x60…\s]*$/i.test(text) ? text : '';
   }
 
-  function claudeProgress(rows) {
-    const updates = new Map();
-    const sections = new Set();
-    const maxLength = 320;
-    let sawAction = false;
-    for (const row of rows) {
-      if (row.type === 'commentary') {
-        // Native commentary takes priority when it already introduces the work.
-        if (!sawAction) updates.clear();
-        break;
-      }
-      if (['reply', 'steer', 'question', 'peer'].includes(row.type)) break;
-      if (row.type !== 'reasoning') {
-        sawAction = true;
-        continue;
-      }
-      if (updates.size >= 2 || row.provider !== 'claude' || row.phase === 'planning' ||
-          row.phase === 'review' || sections.has(row.section)) continue;
-      const text = readableReasoning(row.text);
-      if (!/\p{L}/u.test(text)) continue;
-      const paragraph = text.split(/\r?\n[ \t]*\r?\n/, 1)[0];
-      const prefix = paragraph.slice(0, maxLength + 1);
-      const lastSpace = prefix.search(/\s+\S*$/u);
-      const excerpt = prefix.length <= maxLength ? paragraph :
-        prefix.slice(0, lastSpace > maxLength / 2 ? lastSpace : maxLength).replace(/[\uD800-\uDBFF]$/u, '').trimEnd();
-      updates.set(row, excerpt + (excerpt.length < text.length ? '…' : ''));
-      sections.add(row.section);
-    }
-    return updates;
-  }
-
   function reasoningRow(key, row, live, formatMarkup) {
     const { finished, elapsed } = row.section;
     const thinking = live && !finished;
-    const text = readableReasoning(row.text) || readableReasoning(row.status);
     const completedLabel = elapsed >= 1000 ? 'Thought for ' + durationLabel(elapsed) : 'Thought';
-    if (!text) {
-      const label = node('p', 'response-thinking-label', thinking ? 'Thinking' : completedLabel);
-      if (thinking) {
-        label.dataset.active = '';
-        label.setAttribute('role', 'status');
-      }
-      return label;
-    }
-    const { details } = disclosure({ key, label: thinking ? 'Thinking' : completedLabel, glyph: 'brain', body: formatMarkup(text) });
+    const { details, text } = disclosure({
+      key, label: thinking ? 'Thinking' : completedLabel, glyph: 'brain',
+      body() {
+        const summary = readableReasoning(row.parts.map(part => part.text).join('')) || readableReasoning(row.status);
+        if (summary) return formatMarkup(summary);
+        return node('p', 'markdown response-work-empty', thinking
+          ? 'Waiting for a reasoning summary…' : 'No reasoning summary was provided for this step.');
+      },
+    });
     details.classList.add('response-reasoning');
-    if (thinking) details.dataset.thinking = 'true';
+    if (thinking) {
+      details.dataset.thinking = 'true';
+      text.classList.add('response-thinking-label');
+      text.dataset.active = '';
+      text.setAttribute('role', 'status');
+    }
     return details;
   }
 
@@ -829,7 +803,7 @@ window.convokeResponseActivity = (() => {
   }
 
   function drawRows(box, rows, options) {
-    const { key, live, formatMarkup, reveal, makeChatLink, makeSteerMessage = window.convokeMessageActions?.user } = options;
+    const { key, live, reveal, makeChatLink, makeSteerMessage = window.convokeMessageActions?.user } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
     const visible = rows.filter(row => {
@@ -837,13 +811,12 @@ window.convokeResponseActivity = (() => {
       return row.type !== 'reply' && row.type !== 'commentary' || row.text.trim();
     });
     const currentThinking = live && visible.findLast(row => row.type === 'reasoning' && !row.section.finished);
-    const progress = live && claudeProgress(visible);
     let start = 0;
     let after = 'start';
     function flushActivity(end) {
       if (start === end) return;
       const batch = visible.slice(start, end);
-      if (!live) {
+      if (!live || batch.length === 1 && batch[0].type === 'reasoning') {
         drawActivityRows(box, batch, options);
         return;
       }
@@ -877,16 +850,6 @@ window.convokeResponseActivity = (() => {
         } else {
           box.append(node('p', 'response-question-prompt', row.question.prompt));
         }
-        start = index + 1;
-        after = row.key;
-        continue;
-      }
-      const excerpt = progress && progress.get(row);
-      if (excerpt) {
-        flushActivity(index + 1);
-        const markup = reveal(row.key, formatMarkup(excerpt));
-        markup.classList.add('response-commentary', 'response-reasoning-preview');
-        box.append(markup);
         start = index + 1;
         after = row.key;
         continue;

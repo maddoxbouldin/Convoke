@@ -119,6 +119,7 @@ function server() {
       return reply({ thread, ...permissions });
     }
     if (mode === 'native-worker-steer' && msg.method === 'turn/steer') {
+      if (msg.params.clientUserMessageId === 'wrong-receipt') return reply({ turnId: 'turn' });
       reply({ turnId: 'worker-turn' });
       return emit('turn/completed', { turn: { id: 'turn', status: 'completed', items: [
         { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Main answer.' },
@@ -487,16 +488,20 @@ test('Codex steers only a confirmed active descendant on the owning app server',
   const active = id.slice(0, -2) + '11';
   const idle = id.slice(0, -2) + '12';
   assert.deepEqual([...handlers.keys()], [active, idle]);
-  const input = { id: 'user-follow-up', text: 'Please check the labels.' };
+  const input = { id: 'user-follow-up', images: [{ mime: 'image/png', base64: 'cG5n' }] };
   assert.equal(await handlers.get(idle)(input), false);
+  assert.equal(await handlers.get(active)({ id: 'raw', attachments: [{ mime: 'application/pdf' }] }), false);
+  await assert.rejects(handlers.get(active)({ id: 'wrong-receipt', text: 'Check the labels.' }), /Unexpected Codex worker steering receipt/);
   assert.equal(await handlers.get(active)(input), true);
   assert.equal((await answer).text, 'Main answer.');
   assert.deepEqual(released, [active, idle]);
   assert.equal(await handlers.get(active)(input), false);
   const requests = await f.requests();
   assert.deepEqual(requests.filter(request => request.method === 'turn/steer').map(request => request.params), [
+    { threadId: active, expectedTurnId: 'worker-turn', clientUserMessageId: 'wrong-receipt',
+      input: [{ type: 'text', text: 'Check the labels.', text_elements: [] }] },
     { threadId: active, expectedTurnId: 'worker-turn', clientUserMessageId: input.id,
-      input: [{ type: 'text', text: input.text, text_elements: [] }] },
+      input: [{ type: 'text', text: '', text_elements: [] }, { type: 'image', url: 'data:image/png;base64,cG5n' }] },
   ]);
   assert.equal(requests.filter(request => request.method === 'turn/start').length, 1);
 });

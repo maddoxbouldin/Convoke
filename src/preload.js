@@ -21,7 +21,7 @@ const methods = [
   'selectMessageVersion',
   'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'openOriginalConversation', 'syncNativeConversation', 'reorderQueuedMessage', 'resumeQueue', 'removeQueuedMessage',
   'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
-  'listCodexWorkers', 'readCodexWorker', 'sendCodexWorkerMessage',
+  'listCodexWorkers', 'readCodexWorker',
   'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'retryAgentMessage', 'answerQuestion',
   'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   'exportConversation', 'exportAllConversations', 'exportUsage', 'importUsage', 'openExternal', 'copyText', 'prepareDictation', 'transcribeAudio', 'cancelDictationAudio', 'readAloud', 'stopReadAloud',

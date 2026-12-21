@@ -268,8 +268,8 @@ async function run(command, options) {
   const receiveWorkerEvent = createCodexWorkerFeed(onEvent, (workerId, activeTurn) => {
     if (!options.registerNativeWorkerSteer || !callWorker) return;
     const available = deliverySignal => !turnFinished && !signal?.aborted && !deliverySignal?.aborted && Boolean(callWorker);
-    const release = options.registerNativeWorkerSteer(workerId, async ({ id, text, attachments }, deliverySignal) => {
-      if (!available(deliverySignal) || attachments?.length || !text?.trim()) return false;
+    const release = options.registerNativeWorkerSteer(workerId, async ({ id, text = '', images = [], attachments }, deliverySignal) => {
+      if (!available(deliverySignal) || attachments?.length || (!text.trim() && !images.length)) return false;
       let expectedTurnId = activeTurn();
       if (!expectedTurnId) {
         const page = await callWorker('thread/turns/list', { threadId: workerId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
@@ -280,7 +280,7 @@ async function run(command, options) {
       if (!available(deliverySignal)) return false;
       try {
         const receipt = await callWorker('turn/steer', { threadId: workerId, expectedTurnId,
-          clientUserMessageId: id, input: turnInput(text, []) });
+          clientUserMessageId: id, input: turnInput(text, images) });
         if (receipt.turnId !== expectedTurnId) throw new Error('Unexpected Codex worker steering receipt.');
         return true;
       } catch (error) {

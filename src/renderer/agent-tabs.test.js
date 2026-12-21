@@ -5,12 +5,16 @@ const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
 const test = require('node:test');
 const vm = require('node:vm');
+const { insertTranscript } = require('./dictation');
 
 function setup() {
   const elements = new Map();
   const documentListeners = new Map();
   const timers = new Map();
+  const savedDrafts = [];
+  const dictationFinishes = [];
   let timerId = 0;
+  let followUpMode = 'steer';
   const document = {
     createElement: node,
     createElementNS: (_namespace, tag) => node(tag),
@@ -22,21 +26,48 @@ function setup() {
     const attributes = new Map();
     let text = '';
     return {
-      tag, children: [], dataset: {}, classList: { toggle() {} },
+      tag, children: [], dataset: {}, classList: { add() {}, toggle() {} },
       value: '', scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+      selectionStart: 0, selectionEnd: 0, selectionDirection: 'none',
       get textContent() { return text + this.children.map(child => child.textContent).join(''); },
       set textContent(value) { this.replaceChildren(); text = value; },
       get firstElementChild() { return this.children[0]; },
+      get form() { return this.closest('form'); },
       setAttribute(name, value) { attributes.set(name, value); },
       getAttribute(name) { return attributes.get(name); },
       removeAttribute(name) { attributes.delete(name); },
       scrollIntoView() {}, hidePopover() {}, contains() { return false; },
-      setSelectionRange() {},
+      matches(selector) { return this.tag === selector || selector.startsWith('.') && this.className?.split(' ').includes(selector.slice(1)); },
+      closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector); },
+      setSelectionRange(start, end, direction = 'none') {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+        this.selectionDirection = direction;
+      },
+      setRangeText(value, start, end) {
+        this.value = this.value.slice(0, start) + value + this.value.slice(end);
+        this.setSelectionRange(start + value.length, start + value.length);
+      },
       focus() { document.activeElement = this; },
-      addEventListener(type, callback) { listeners.set(type, callback); },
-      dispatch(type) { listeners.get(type)?.({ preventDefault() {}, stopPropagation() {} }); },
-      before() {},
-      remove() { this.parentElement?.children.splice(this.parentElement.children.indexOf(this), 1); },
+      addEventListener(type, callback) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(callback);
+      },
+      removeEventListener(type, callback) { listeners.get(type)?.delete(callback); },
+      dispatchEvent(event) { for (const callback of listeners.get(event.type) ?? []) callback(event); },
+      dispatch(type, extra) {
+        this.dispatchEvent({ type, currentTarget: this, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra });
+      },
+      click() { this.dispatch('click'); },
+      before(...children) { for (const child of children) this.parentElement?.insertBefore(child, this); },
+      after(...children) {
+        const next = this.parentElement?.children[this.parentElement.children.indexOf(this) + 1];
+        for (const child of children) this.parentElement?.insertBefore(child, next);
+      },
+      remove() {
+        this.parentElement?.children.splice(this.parentElement.children.indexOf(this), 1);
+        this.parentElement = null;
+      },
       append(...children) { for (const child of children) this.insertBefore(child, null); },
       replaceChildren(...children) {
         for (const child of this.children) child.parentElement = null;
@@ -69,18 +100,55 @@ function setup() {
   }
   const browser = { label: 'Browser', panel: node('section'), icon: () => node('svg') };
   const window = {
+    convoke: {
+      async saveComposerDraft(draft) { savedDrafts.push({ ...draft }); },
+      async beginAttachment() { return { id: 'attachment-1' }; },
+      async finishAttachment({ id }) { return { id, name: 'notes.txt', mime: 'text/plain' }; },
+    },
     convokeComposerError: error => text => { error.hidden = !text; error.textContent = text; },
     convokeTabUnderline: () => () => {},
-    convokeTranscriptPagination: { pageSize: 20, create: () => ({ jumpToBottom() {}, sync() {} }) },
+    convokeTranscriptPagination: { pageSize: 20, create: () => ({ jumpToBottom() {}, sync() {}, cancel() {} }) },
     convokeStreamUpdates: { sameSnapshotValue: isDeepStrictEqual },
     convokeMessageActions: {
       user: ({ message }) => Object.assign(node('article'), { textContent: message.text }),
       assistant: () => node('div'),
+      crossChatSender: () => null,
     },
     convokeResponseStatus: { inlineLabel: () => '' },
     convokeResponseActivity: {
+      completedAnswer: (_run, _agentId, text) => text,
       metadata: () => null,
       render: ({ text }) => ({ activity: Object.assign(node('div'), { textContent: text }), leadingSteers: [] }),
+    },
+    convokeConversationWork: { create: () => ({}), renderLive: () => node('div') },
+    convokeSlashCommands: { attach: () => ({ dismiss() {}, refresh() {} }) },
+    convokeSuggestions: { update() {} },
+    convokeAppShortcuts: {
+      composerShortcut: (event, busy) => event.key === 'Enter' && (busy && event.ctrlKey
+        ? followUpMode === 'queue' ? 'steer' : 'queue' : followUpMode),
+    },
+    convokeDictation: {
+      insertTranscript,
+      attach({ button, key, onState, onTranscript }) {
+        let recording = false;
+        const start = () => {
+          recording = true;
+          onState('recording');
+        };
+        button.addEventListener('click', start);
+        return {
+          get busy() { return recording; },
+          get recording() { return recording; },
+          refresh() {},
+          dispose() { button.removeEventListener('click', start); },
+          async finish({ append }) {
+            dictationFinishes.push({ key: key(), append });
+            recording = false;
+            onTranscript('Dictated follow-up', key());
+            onState('idle');
+          },
+        };
+      },
     },
     ConvokeChecklist: { render: () => null },
     convokeWorkbench: { getTool: id => id === 'browser' ? browser : undefined, setDockedTools() {}, syncBrowserViewport() {} },
@@ -94,16 +162,24 @@ function setup() {
     },
     clearTimeout: id => timers.delete(id),
   };
-  for (const script of ['./agent-question', './agent-tabs']) {
+  for (const script of ['./agent-question', './attachments', './composer-history', './follow-up-queue', './agent-tabs']) {
     vm.runInNewContext(fs.readFileSync(require.resolve(script), 'utf8'), sandbox);
   }
   const tabs = window.convokeAgentTabs;
   const rail = elements.get('agent-tabs');
   let choices;
   return {
-    tabs,
+    tabs, savedDrafts, dictationFinishes,
+    setFollowUpMode: mode => { followUpMode = mode; },
     render: (conversation, state, context) => tabs.render({ conversation, state, checklistFor() {},
-      updateComposerAction(button, { disabled }) { button.disabled = disabled; }, ...context,
+      describeAgentModel() { return ''; }, providerIcon: () => node('svg'),
+      getFollowUpMode: () => followUpMode,
+      composerSendLabel: busy => busy ? followUpMode === 'queue' ? 'Queue follow-up' : 'Steer current response' : 'Send message',
+      updateComposerAction(button, { disabled, label, stopTurn }) {
+        button.disabled = disabled;
+        button.type = stopTurn ? 'button' : 'submit';
+        button.setAttribute('aria-label', label);
+      }, ...context,
       onContextMenu(_id, _label, _button, _event, next) { choices = next; } }),
     openMenu(id = 'main') {
       rail.children.find(button => button.dataset.agentTab === id).dispatch('contextmenu');
@@ -175,7 +251,7 @@ test('close finished tabs rechecks whether agents resumed work while the menu wa
   assert.deepEqual(visible(), ['main', 'resumed']);
 });
 
-const nativeWorkerId = 'worker-id';
+const nativeWorkerId = '0193a4cd-3c3a-7064-9011-26bc7bba2912';
 const nativeTabId = 'codex/' + nativeWorkerId;
 const assistant = (id, text) => ({ id, role: 'assistant', text });
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -199,7 +275,7 @@ test('a visible native Codex worker refreshes its own transcript and status whil
     runs: [], messages: [assistant('lane-old-answer', 'Old direct reply')] }] });
   render(conversation, {}, {
     readCodexWorker(id) { requests.push(id); return history; },
-    sendCodexWorkerMessage() {},
+    onSend() {},
   });
   assert.deepEqual(visible(), ['main', nativeTabId]);
   tabs.openAgent(nativeTabId);
@@ -227,19 +303,21 @@ test('a visible native Codex worker refreshes its own transcript and status whil
   assert.equal(runTimer(5000), false);
 });
 
-test('native Codex sends use the child ID, reconcile the receipt, and retain failed drafts', async () => {
-  const { tabs, render, pane, status } = setup();
+test('native Codex sends reconcile the child message and restore a failed draft with its attachment', async () => {
+  const { tabs, render, pane, status, savedDrafts } = setup();
   const sends = [];
   let resolveSend;
   let rejectSend;
   let history = { status: 'completed', messages: [] };
-  render(nativeConversation(), {}, {
+  const conversation = nativeConversation();
+  const context = {
     readCodexWorker: () => history,
-    sendCodexWorkerMessage(id, text) {
-      sends.push([id, text]);
+    onSend(id, text, attachmentIds, mode, messageId, draft, reply) {
+      sends.push({ id, text, attachmentIds: Array.from(attachmentIds), mode, messageId, draft, reply });
       return new Promise((resolve, reject) => { resolveSend = resolve; rejectSend = reject; });
     },
-  });
+  };
+  render(conversation, {}, context);
   tabs.openAgent(nativeTabId);
   await flush();
   const input = pane().querySelector('textarea');
@@ -247,27 +325,101 @@ test('native Codex sends use the child ID, reconcile the receipt, and retain fai
   input.value = '  Follow up with me  ';
   input.dispatch('input');
   form.dispatch('submit');
-  assert.equal(status(nativeTabId), 'running');
-  assert.deepEqual(sends, [[nativeWorkerId, 'Follow up with me']]);
-  assert.equal(input.readOnly, true);
-  assert.equal(pane().querySelector('.native-worker-progress').textContent, 'Sending message…');
-
-  const receipt = { id: 'sent-1', text: 'Follow up with me', createdAt: '2026-12-04T16:01:00.000Z', status: 'running' };
-  history = { status: 'running', messages: [{ ...receipt, role: 'user' }] };
-  resolveSend(receipt);
   await flush();
+  assert.equal(status(nativeTabId), 'running');
+  assert.equal(status('main'), 'completed');
+  assert.equal(sends.length, 1);
+  const { messageId, ...first } = sends[0];
+  assert.ok(messageId);
+  assert.deepEqual(first, { id: nativeTabId, text: 'Follow up with me', attachmentIds: [], mode: 'steer', draft: '  Follow up with me  ', reply: undefined });
   assert.equal(input.value, '');
   assert.equal(input.readOnly, false);
+  assert.equal(pane().querySelector('.native-worker-progress').textContent, 'Sending message…');
+
+  const receipt = { id: messageId, text: 'Follow up with me', createdAt: '2026-12-04T16:01:00.000Z', status: 'running' };
+  history = { status: 'running', messages: [{ ...receipt, role: 'user' }] };
+  resolveSend({});
+  await flush();
+  assert.equal(input.value, '');
   assert.equal(pane().textContent.match(/Follow up with me/g)?.length, 1);
   assert.equal(pane().querySelector('.native-worker-progress').textContent, 'Thinking…');
+
+  const attach = pane().querySelector('.add-attachment');
+  const picker = pane().querySelector('input');
+  assert.equal(attach.getAttribute('aria-label'), 'Add files');
+  let pickerOpened = false;
+  picker.addEventListener('click', () => { pickerOpened = true; });
+  attach.click();
+  assert.equal(pickerOpened, true);
+  picker.files = [{ name: 'notes.txt', size: 0 }];
+  picker.dispatch('change');
+  await flush();
+  assert.equal(pane().querySelector('.attachment-name').textContent, 'notes.txt');
 
   input.value = 'Keep my draft';
   input.dispatch('input');
   form.dispatch('submit');
+  await flush();
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].id, nativeTabId);
+  assert.deepEqual(sends[1].attachmentIds, ['attachment-1']);
   rejectSend(new Error('The worker is unavailable.'));
   await flush();
   assert.equal(input.value, 'Keep my draft');
   assert.equal(input.readOnly, false);
+  assert.equal(pane().querySelector('.attachment-name').textContent, 'notes.txt');
   assert.match(pane().querySelector('.error-banner').textContent, /The worker is unavailable/);
   assert.doesNotMatch(pane().querySelector('.agent-conversation-messages').textContent, /Keep my draft/);
+  assert.deepEqual(savedDrafts.at(-1), { conversationId: 'chat', agentId: nativeTabId, text: 'Keep my draft' });
+  render({ id: 'other-chat' });
+  assert.equal(pane(), undefined);
+  render(conversation, {}, context);
+  await flush();
+  assert.equal(pane().querySelector('textarea').value, 'Keep my draft');
+  assert.equal(pane().querySelector('.attachment-name').textContent, 'notes.txt');
+});
+
+test('a running native Codex child queues dictation and can steer with the alternate send shortcut', async () => {
+  const { tabs, render, pane, setFollowUpMode, dictationFinishes } = setup();
+  const sends = [];
+  const conversation = nativeConversation();
+  const context = {
+    readCodexWorker: () => ({ status: 'running', messages: [] }),
+    onSend(id, text, _attachments, mode, messageId) {
+      sends.push({ id, text, mode, messageId });
+      if (mode === 'queue') {
+        conversation.agentChats = [{ id: nativeTabId, nativeWorkerId, label: 'Beauvoir', runs: [],
+          queuedMessages: [{ id: messageId, text }] }];
+        render(conversation, {}, context);
+      }
+      return { followUpResult: { mode } };
+    },
+  };
+  setFollowUpMode('queue');
+  render(conversation, {}, context);
+  tabs.openAgent(nativeTabId);
+  await flush();
+  const input = pane().querySelector('textarea');
+  const form = pane().querySelector('form');
+  const mic = pane().querySelector('.dictation-button');
+  assert.equal(input.placeholder, 'Queue a follow-up…');
+  assert.equal(mic.hidden, false);
+  assert.equal(mic.disabled, false);
+  mic.click();
+  form.dispatch('submit');
+  await flush();
+  assert.equal(sends.length, 1);
+  assert.deepEqual(dictationFinishes, [{ key: JSON.stringify(['chat', nativeTabId]), append: true }]);
+  assert.deepEqual(sends.map(({ id, text, mode }) => [id, text, mode]), [[nativeTabId, 'Dictated follow-up', 'queue']]);
+  assert.equal(pane().querySelector('.composer-queue-text').textContent, 'Dictated follow-up');
+  assert.doesNotMatch(pane().querySelector('.agent-conversation-messages').textContent, /Dictated follow-up/);
+
+  input.value = 'Steer the child now';
+  input.dispatch('input');
+  input.dispatch('keydown', { key: 'Enter', ctrlKey: true });
+  await flush();
+  assert.deepEqual(sends.map(({ id, text, mode }) => [id, text, mode]), [
+    [nativeTabId, 'Dictated follow-up', 'queue'],
+    [nativeTabId, 'Steer the child now', 'steer'],
+  ]);
 });

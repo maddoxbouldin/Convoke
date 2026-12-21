@@ -5662,18 +5662,77 @@ test('live Codex sub-agent sends use only the registered child connection and pr
     workspace.updateSettings({ id, lead });
     workspace.sendMessage({ id, text: 'Parent only' });
     await until(state => state.conversations[0].runs[0]?.nativeWorkers?.[0]?.status === 'running');
-    const patch = { id, workerId, text: 'Child only' };
-    const first = await workspace.sendCodexWorkerMessage(patch);
-    const second = await workspace.sendCodexWorkerMessage(patch);
-    assert.equal(first.status, 'sent');
+    const patch = { id, agentId: 'codex/' + workerId, followUpMode: 'steer', text: 'Child only' };
+    const first = { id: '1c991678-ffee-4a1f-af15-2627c900af41' };
+    const second = { id: '1c991678-ffee-4a1f-af15-2627c900af42' };
+    const image = { id: 'image', name: 'preview.png', mime: 'image/png' };
+    const options = { saveAsync: true, compactReceipt: true };
+    const receipt = await workspace.sendAgentMessage({ ...patch, clientMessageId: first.id, attachments: [image] }, null, null, options);
+    await workspace.sendAgentMessage({ ...patch, clientMessageId: second.id }, null, null, options);
+    assert.equal(receipt.followUpResult.mode, 'steering');
+    await until(state => state.conversations[0].agentChats?.[0].messages.length === 2);
     assert.deepEqual(sent.map(entry => entry.id), [first.id, second.id]);
+    assert.deepEqual(sent[0].attachments, [image]);
     const view = await workspace.readCodexWorker({ id, workerId });
     assert.deepEqual(view.messages.filter(row => row.role === 'user').map(row => row.id), [first.id, second.id]);
+    assert.deepEqual(view.messages.find(row => row.id === first.id).attachments, [image]);
     assert.ok(view.messages.some(row => row.text === 'Checking assets'));
     assert.ok(!JSON.stringify(view).includes('Parent only'));
     assert.deepEqual(workspace.getState().conversations[0].messages.map(row => row.text), ['Parent only']);
-    await assert.rejects(workspace.sendCodexWorkerMessage({ ...patch, workerId: workerId.replace(/6$/, '7') }), /confirm/);
+    await assert.rejects(workspace.sendAgentMessage({ ...patch, agentId: patch.agentId.replace(/6$/, '7') }), /confirm/);
     assert.equal(calls.length, 1);
+  } finally { gateTurn.release(); await workspace.close(); }
+});
+
+test('native Codex worker queue waits for its writer and can steer a later message directly to the child', { timeout: 12000 }, async t => {
+  const parentId = '1c991678-ffee-4a1f-af15-2627c900af35';
+  const workerId = '1c991678-ffee-4a1f-af15-2627c900af36';
+  const worker = { id: workerId, label: 'Reviewer', model: 'default', status: 'running', messages: [] };
+  const gateTurn = gate();
+  const sent = [];
+  const { workspace, until, calls } = await open(tempDir(t), async ({ onEvent, registerNativeWorkerSteer }, n) => {
+    onEvent({ type: 'native_session', sessionId: n === 1 ? parentId : workerId });
+    if (n === 1) {
+      onEvent({ type: 'codex_worker', worker: { ...worker } });
+      const release = registerNativeWorkerSteer(workerId, async entry => { sent.push(entry.text); return true; });
+      await gateTurn.promise;
+      release();
+      worker.status = 'completed';
+      onEvent({ type: 'codex_worker', worker: { ...worker } });
+    }
+    return { text: n === 1 ? 'Parent done' : 'Child done', usage: {} };
+  }, undefined, catalog, { getNativePreferences: () => ({ nativeSessions: true }), providerImport: { async codexWorkers(parent, selected) {
+    return parent.id === parentId && selected === workerId ? [worker] : [];
+  } } });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead });
+    workspace.sendMessage({ id, text: 'Parent only' });
+    await until(state => state.conversations[0].runs[0]?.nativeWorkers?.[0]?.status === 'running');
+    const patch = { id, agentId: 'codex/' + workerId, followUpMode: 'queue' };
+    const options = { saveAsync: true, compactReceipt: true };
+    const file = { id: 'notes', name: 'notes.txt', mime: 'text/plain' };
+    const receipt = await workspace.sendAgentMessage({ ...patch, text: 'Read after', attachments: [file] }, null, null, options);
+    assert.equal(receipt.followUpResult.mode, 'queue');
+    await workspace.sendAgentMessage({ ...patch, text: 'Review now' }, null, null, options);
+    const lane = () => workspace.getState().conversations[0].agentChats[0];
+    assert.deepEqual(lane().queuedMessages.map(entry => entry.text), ['Read after', 'Review now']);
+    assert.equal(lane().messages.length, 0);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(sent, []);
+    workspace.steerQueuedMessage({ id, agentId: patch.agentId, messageId: lane().queuedMessages[1].id });
+    await until(state => state.conversations[0].agentChats[0].messages.some(entry => entry.text === 'Review now'));
+    assert.deepEqual(sent, ['Review now']);
+    assert.equal(lane().queuedMessages.length, 1);
+    assert.equal(calls.length, 1);
+    gateTurn.release();
+    await until(state => state.conversations[0].agentChats[0].runs.at(-1)?.finishedAt);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].nativeSession.id, workerId);
+    assert.match(calls[1].prompt, /Read after/);
+    assert.ok(calls[1].attachments.some(entry => entry.id === file.id));
+    assert.equal(lane().queuedMessages.length, 0);
+    assert.deepEqual(workspace.getState().conversations[0].messages.map(entry => entry.text), ['Parent only', 'Parent done']);
   } finally { gateTurn.release(); await workspace.close(); }
 });
 
@@ -5693,7 +5752,10 @@ test('idle Codex worker resumes its own native thread, isolated from the main co
     workspace.updateSettings({ id, lead });
     workspace.sendMessage({ id, text: 'Parent only' });
     await finished(id);
-    const receipt = await workspace.sendCodexWorkerMessage({ id, workerId, text: 'Child only' });
+    const receipt = { id: '1c991678-ffee-4a1f-af15-2627c900af43' };
+    const image = { id: 'preview', mime: 'image/png', name: 'preview.png' };
+    await workspace.sendAgentMessage({ id, agentId: 'codex/' + workerId, clientMessageId: receipt.id,
+      text: 'Child only', attachments: [image] }, null, null, { saveAsync: true, compactReceipt: true });
     await until(state => state.conversations[0].agentChats?.[0]?.runs[0]?.finishedAt);
     const chat = workspace.getState().conversations[0];
     assert.equal(chat.agentChats[0].runs[0].error, undefined);
@@ -5706,6 +5768,8 @@ test('idle Codex worker resumes its own native thread, isolated from the main co
     const view = await workspace.readCodexWorker({ id, workerId });
     assert.deepEqual(view.messages.map(row => row.text), ['Child only', 'Child answer']);
     assert.equal(view.messages[0].id, receipt.id);
+    assert.deepEqual(view.messages[0].attachments, [image]);
+    assert.ok(calls[1].attachments.some(file => file.id === image.id));
     assert.equal(view.status, 'completed');
   } finally { await workspace.close(); }
 });

@@ -74,6 +74,58 @@ const run = { status: 'running', createdAt: startedAt, agents: [{ id: 'lead', st
 const steer = { id: 'steer', role: 'user', text: 'Check the other folder too.', createdAt: steeredAt };
 const formatMarkup = text => Object.assign(element(), { textContent: text });
 
+test('collapsed thoughts do not read or format summary fragments when loading long chats', () => {
+  let reads = 0;
+  const formatted = [];
+  const events = Array.from({ length: 5000 }, (_, index) => ({
+    type: 'reasoning_delta', at: startedAt, sectionId: 'a', provider: 'claude',
+    get text() { reads++; return index === 0 ? 'Checking' : ' a'; },
+  }));
+  events.push({ type: 'reasoning_status', sectionId: 'a', status: 'completed', at: finishedAt });
+  const options = { run: { ...run, events, status: 'completed', finishedAt }, key: 'long-summary',
+    agentId: 'lead', text: 'Done', steers: [], formatMarkup(value) { formatted.push(value); return formatMarkup(value); } };
+  const activity = window.convokeResponseActivity;
+  assert.ok(activity.historyInfo(options).hasWork);
+  const { body } = activity.history(options);
+  const thought = body.firstElementChild;
+  assert.equal(thought.tagName, 'details');
+  assert.equal(thought.open, false);
+  assert.equal(thought.firstElementChild.tagName, 'summary');
+  assert.deepEqual(labels(body), ['Thought for 2s']);
+  assert.equal(reads, 0);
+  assert.deepEqual(formatted, []);
+  thought.expand();
+  assert.equal(reads, 5000);
+  assert.deepEqual(formatted, ['Checking' + ' a'.repeat(4999)]);
+  thought.open = false;
+  thought.dispatch('toggle');
+  thought.expand();
+  assert.equal(formatted.length, 1);
+  assert.equal(reads, 5000);
+  assert.equal(activity.history({ ...options, key: 'other-turn' }).body.firstElementChild.open, false);
+  assert.equal(reads, 5000);
+});
+
+test('live summaries stay collapsed and status-only thoughts explain unavailable summaries on demand', () => {
+  const events = [{ type: 'reasoning_status', status: 'started', text: 'Thinking…', at: startedAt }];
+  const options = { run: { ...run, events }, key: 'live-summary', agentId: 'lead', text: '', steers: [], formatMarkup };
+  const activity = window.convokeResponseActivity;
+  const live = activity.render({ ...options, live: true }).activity;
+  assert.deepEqual(labels(live), ['Thinking']);
+  live.firstElementChild.expand();
+  assert.deepEqual(labels(live), ['Thinking', 'Waiting for a reasoning summary…']);
+  events.push({ type: 'reasoning_delta', provider: 'claude', text: 'Checking the settings.' });
+  assert.deepEqual(labels(activity.render({ ...options, live: true }).activity), ['Thinking', 'Checking the settings.']);
+  const hidden = activity.render({ ...options, key: 'fresh', live: true }).activity;
+  assert.deepEqual(labels(hidden), ['Thinking']);
+  events.pop();
+  events.push({ type: 'reasoning_status', status: 'completed', at: startedAt });
+  const { body } = activity.history({ ...options, key: 'status-only' });
+  assert.deepEqual(labels(body), ['Thought']);
+  body.firstElementChild.expand();
+  assert.deepEqual(labels(body), ['Thought', 'No reasoning summary was provided for this step.']);
+});
+
 test('live and archived progress use the reply media renderer for ordinary image links', () => {
   const text = '[Here’s the garage marker preview](WreckHunters/GarageOwner/GarageOwner.png).';
   const update = { type: 'assistant_commentary_delta', agentId: 'lead', sectionId: 'update', text };
@@ -714,7 +766,7 @@ test('token badges use provisional counts until OpenCode reports its cumulative 
   assert.equal(label('provider_call_finished',{totalTokens:51}),'51 tokens');
 });
 
-test('conversation badge counts each main and worker call once and exposes the full split', () => {
+test('turn badge resets between replies and counts each main and worker call once', () => {
   const receipt = (agentId, totalTokens, phase) => ({ type: 'provider_call_finished', agentId, callId: 'same', phase, usage: { totalTokens } });
   const first = { id: 'one', events: [receipt('lead', 1000, 'planning'), receipt('worker', 300)], usage: { totalTokens: 1300 } };
   const run = { id: 'two', status: 'running', events: [
@@ -722,16 +774,19 @@ test('conversation badge counts each main and worker call once and exposes the f
     { type: 'native_worker_usage', workerId: 'child', tokens: 2 },
     { type: 'native_worker_usage', workerId: 'child', tokens: 35 },
   ], nativeWorkers: [{ id: 'child', text: 'Already included.' }] };
-  const chat = { runs: [first,run], agentChats: [{ runs: [first, { id: 'side', usage: { totalTokens: 25 } }] }] };
+  const { turn } = window.convokeTokenTotals;
+  assert.equal(turn(first).main, 1000);
+  assert.equal(turn(first).workers, 300);
+  assert.equal(turn({ status: 'running', events: [] }), null);
   const badge = () => window.convokeResponseActivity.metadata({
-    run, key: 'two', agentId: 'lead', totals: window.convokeTokenTotals.conversation(chat).get('two'),
+    run, key: 'two', agentId: 'lead', totals: turn(run),
   }).firstElementChild;
-  assert.equal(badge().textContent, '~1,500 tokens');
+  assert.equal(badge().textContent, '~175 tokens');
   run.events.push(receipt('worker', 60));
-  assert.equal(badge().textContent, '1,520 tokens');
-  assert.equal(badge().title, '1,520 tokens total | 1,100 tokens main agent | 420 tokens subagents');
+  assert.equal(badge().textContent, '195 tokens');
+  assert.equal(badge().title, '195 tokens total | 100 tokens main agent | 95 tokens subagents');
   assert.equal(badge().getAttribute('aria-label'), badge().title);
-  assert.equal(window.convokeTokenTotals.conversation(chat).get('one').workers, 300);
+  assert.equal(turn(first).workers, 300);
   const sub = window.convokeResponseActivity.metadata({ run, key: 'worker', agentId: 'worker' }).firstElementChild;
   assert.equal(sub.textContent, '60 tokens');
 });

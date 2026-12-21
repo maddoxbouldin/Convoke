@@ -316,23 +316,38 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       if (!(await fs.stat(root)).isDirectory()) throw new Error('The linked folder is unavailable.');
       const command = commands.get(provider) || await locate(provider);
       if (!command) throw new Error(`Install the ${labels[provider]} CLI and refresh.`);
-      const registerSteer = provider === 'codex' && registerNativeSteer
-        ? handler => registerNativeSteer(async (entry, deliverySignal) => {
+      const workerModels = new Map();
+      function withSteerImages(handler, targetModel, unsupported) {
+        return async (entry, deliverySignal) => {
           deliverySignal?.throwIfAborted();
           if (!entry.attachments?.length) return handler(entry, deliverySignal);
-          if (!attachmentStore || selected.supportsImageInput === false) return 'deferred';
+          if (!attachmentStore || targetModel()?.supportsImageInput === false ||
+              entry.attachments.some(file => !file.mime?.startsWith('image/'))) return unsupported;
           if (runSignal.aborted) return false;
           const { media: images } = await attachmentStore.forProvider(entry.attachments.map(file => ({ ...file, current: true })));
-          if (images.length !== entry.attachments.length || images.some(image => !image.mime.startsWith('image/'))) return 'deferred';
+          if (images.length !== entry.attachments.length || images.some(image => !image.mime.startsWith('image/'))) return unsupported;
           deliverySignal?.throwIfAborted();
           if (runSignal.aborted) return false;
           return handler({ id: entry.id, text: entry.text, images }, deliverySignal);
-        }) : registerNativeSteer;
+        };
+      }
+      const registerSteer = provider === 'codex' && registerNativeSteer
+        ? handler => registerNativeSteer(withSteerImages(handler, () => selected, 'deferred')) : registerNativeSteer;
+      const registerWorkerSteer = provider === 'codex' && registerNativeWorkerSteer && ((workerId, handler) => {
+        const targetModel = () => {
+          const model = workerModels.get(workerId);
+          return model ? catalog.models.find(row => row.id === model || row.resolvedModel === model) : selected;
+        };
+        return registerNativeWorkerSteer(workerId, withSteerImages(handler, targetModel, false));
+      });
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
         ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false }),
-        registerNativeSteer: registerSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
-        onEvent: event => onEvent(event.type === 'native_session' ? { ...event, inputHash: event.inputHash || digest(prompt.trim()) } : event) });
+        registerNativeSteer: registerSteer, registerNativeWorkerSteer: registerWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
+        onEvent: event => {
+          if (registerWorkerSteer && event.type === 'codex_worker' && event.worker.model) workerModels.set(event.worker.id, event.worker.model);
+          onEvent(event.type === 'native_session' ? { ...event, inputHash: event.inputHash || digest(prompt.trim()) } : event);
+        } });
     } finally {
       try { await mcpTurn?.close(); } finally { lifetime.abort(); }
     }

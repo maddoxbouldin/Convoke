@@ -264,6 +264,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           ...(lane !== chat && !lane.messages.length && !lane.runs.length && { emptyLane: {
             id: lane.id, label: lane.label, provider: lane.provider, model: lane.model,
             instructions: lane.instructions, title: lane.title, messages: [], runs: [],
+            ...(lane.nativeWorkerId && { nativeWorkerId: lane.nativeWorkerId }),
           } }) })) }),
       ...(pendingAddedConversations.size && { addedConversationIds: [...pendingAddedConversations] }),
       pendingApprovals: approvals.pending(),
@@ -618,8 +619,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     for (const lane of [conversation, ...(conversation.agentChats ?? [])]) {
       const run = lane.runs.at(-1);
       const live = liveRuns.get(run?.id);
-      const handler = live?.nativeSteers?.get(workerId);
-      if (handler && !live.finishing && !live.controller.signal.aborted) return { live, handler };
+      if (!live || live.finishing || live.controller.signal.aborted || !live.steer.has('codex/' + workerId)) continue;
+      const worker = run.nativeWorkers?.find(item => item.id === workerId);
+      if (worker && ACTIVE_AGENT_STATES.has(worker.status)) return { run, worker };
     }
   }
 
@@ -655,8 +657,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         if (child.directMessages) direct.push(...child.directMessages);
       }
     }
-    const local = [...direct, ...(lane?.messages ?? []), ...(lane?.queuedMessages ?? []).map(entry =>
-      ({ id: entry.id, text: entry.text, role: 'user', createdAt: entry.createdAt }))];
+    // The queue has its own controls. Only acknowledged sends belong in history.
+    const local = [...direct, ...(lane?.messages ?? [])];
     if (latest && (latest.status === 'running' || !result.updatedAt || latest.finishedAt >= result.updatedAt)) {
       result.status = latest.status;
       result.updatedAt = latest.finishedAt ?? latest.createdAt;
@@ -671,7 +673,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           Math.abs(Date.parse(item.createdAt) - Date.parse(message.createdAt)) < 60000)));
       if (match) {
         unmatched.delete(match);
-        messages[messages.indexOf(match)] = { ...match, id: message.id };
+        messages[messages.indexOf(match)] = { ...match, id: message.id,
+          ...(message.attachments?.length && { attachments: message.attachments }) };
       } else {
         const before = message.createdAt ? messages.findIndex(item => item.createdAt > message.createdAt) : -1;
         messages.splice(before >= 0 ? before : messages.length, 0, message);
@@ -687,58 +690,27 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return result;
   }
 
-  async function sendCodexWorkerMessage({ id, workerId, text } = {}) {
-    const conversation = conversationFor(id);
-    if (typeof workerId !== 'string' || !nativeIdPattern.test(workerId)) throw new Error('Invalid Codex sub-agent.');
-    workerId = workerId.toLowerCase();
-    const message = { id: randomUUID(), role: 'user', text: requiredString(text, 'Message', 200_000), createdAt: new Date().toISOString() };
-    function check() {
-      if (closing || conversationFor(id) !== conversation || conversation.archived || isShared(conversation)) {
-        throw new Error('This sub-agent requires an active private conversation.');
+  async function prepareNativeWorkerLane(conversation, agentId) {
+    const workerId = agentId.slice('codex/'.length);
+    if (!nativeIdPattern.test(workerId) || workerId !== workerId.toLowerCase()) throw new Error('Invalid Codex sub-agent.');
+    // A registered live child may not have reached the native history index
+    // yet. Otherwise require a provider-confirmed edge to this specific chat.
+    let worker = nativeWorkerConnection(conversation, workerId)?.worker;
+    if (!worker) {
+      const parent = codexSideParent(conversation);
+      if (parent && workerId !== parent.id && providerImport.codexWorkers) {
+        [worker] = await providerImport.codexWorkers(parent, workerId);
       }
     }
-    check();
-    const connection = nativeWorkerConnection(conversation, workerId);
-    if (connection) {
-      const { live, handler } = connection;
-      const signal = AbortSignal.any([live.controller.signal, AbortSignal.timeout(15000)]);
-      if (await handler(message, signal)) {
-        const record = nativeWorkerRecord(conversation, workerId);
-        if (record) {
-          (record.directMessages ??= []).push(message);
-          delete conversation.sidebarUpdatedAt;
-          conversation.updatedAt = message.createdAt;
-          checkpoint();
-          announce(false, conversation);
-        }
-        return { ...message, status: 'sent' };
-      }
+    if (!worker || worker.id !== workerId) throw new Error('Codex could not confirm this sub-agent belongs to the conversation.');
+    if (closing || conversationFor(conversation.id) !== conversation || conversation.archived || isShared(conversation)) {
+      throw new Error('This sub-agent requires an active private conversation.');
     }
-    // Only resume a durable child confirmed by the provider's spawn graph.
-    // A renderer-provided UUID or an imported transcript alone is not proof.
-    const parent = codexSideParent(conversation);
-    const [worker] = parent && providerImport.codexWorkers ? await providerImport.codexWorkers(parent, workerId) : [];
-    if (!worker || worker.id !== workerId || workerId === parent.id) {
-      throw new Error('Codex could not confirm this sub-agent belongs to the conversation.');
-    }
-    check();
-    const agentId = 'codex/' + workerId;
-    let lane = conversation.agentChats?.find(chat => chat.id === agentId);
-    if (lane && lane.nativeWorkerId !== workerId) throw new Error('This sub-agent tab is no longer available.');
-    if (lane?.runs.at(-1)?.status === 'running') {
-      await submitFollowUp(conversation, lane, lane.runs.at(-1), 'steer', message.text, { clientMessageId: message.id, saveAsync: true });
-    } else {
-      const selection = readySelection({ provider: 'codex', model: worker.model, reasoningMode: worker.reasoningMode });
-      if (!lane) {
-        lane = { id: agentId, nativeWorkerId: workerId, label: worker.label, title: worker.label, ...selection,
-          instructions: '', messages: [], runs: [] };
-        (conversation.agentChats ??= []).push(lane);
-      }
-      const directWorker = { id: agentId, label: worker.label, ...selection };
-      await startTurn(conversation, lane, { text: message.text, userMessageId: message.id, attachments: [],
-        cwd: workingDirectory(conversation), directWorker, saveAsync: true, compactReceipt: true });
-    }
-    return { ...message, status: 'running' };
+    if (conversation.agentChats?.some(chat => chat.id === agentId)) return;
+    const label = worker.label || 'Codex sub-agent';
+    (conversation.agentChats ??= []).push({ id: agentId, nativeWorkerId: workerId, label, title: label,
+      provider: 'codex', model: worker.model, ...(worker.reasoningMode && { reasoningMode: worker.reasoningMode }),
+      instructions: '', messages: [], runs: [] });
   }
 
   async function recoveredClaudeWorkers(conversation, workerId) {
@@ -1972,9 +1944,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         ...(!details.collaboration && {
           registerNativeWorkerSteer(parentAgentId, workerId, handler) {
             if (!nativeIdPattern.test(workerId) || !parentAgentId || typeof handler !== 'function') return () => {};
-            const handlers = live.nativeSteers ??= new Map();
-            handlers.set(workerId, handler);
-            return () => { if (handlers.get(workerId) === handler) handlers.delete(workerId); };
+            const agentId = 'codex/' + workerId;
+            // A child steer can never fall through to the parent's handler.
+            // A negative receipt is a safe deferral. An uncertain write must
+            // instead use the normal review-before-retry path.
+            const steer = async (entry, signal) => (await handler(entry, signal)) === true ? true : 'deferred';
+            live.steer.set(agentId, steer);
+            void scheduleSteers(conversation, run, agentId);
+            return () => { if (live.steer.get(agentId) === steer) live.steer.delete(agentId); };
           },
           ...(!lane.nativeWorkerId && { withWorkerWorktree }), getWorkerCatalog: () => descriptions,
           requestQuestion: (question, signal) => requestQuestion(conversation, lane, run, live, question, signal),
@@ -2097,7 +2074,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         conversation.updatedAt = run.finishedAt;
       }
       liveRuns.get(run.id).finishing = true;
-      const lanes = lane === conversation ? [conversation, ...(conversation.agentChats || [])] : [lane, conversation];
+      const lanes = lane === conversation ? [conversation, ...(conversation.agentChats || [])] :
+        [lane, conversation, ...(conversation.agentChats ?? []).filter(child => child !== lane && child.nativeWorkerId &&
+          child.queuedMessages?.some(entry => entry.afterRunId === run.id))];
       for (const target of lanes) {
         for (const entry of target.queuedMessages ?? []) {
           if (entry.participant?.id === CONVOKE_AGENT && entry.steeringRunId === run.id) clearPendingSteer(entry);
@@ -2138,7 +2117,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function activeLaneRun(conversation, lane, agentId) {
     return lane?.runs.findLast(run => run.status === 'running') ||
-      (lane !== conversation ? busyAssignment(conversation, agentId) : undefined);
+      (lane?.nativeWorkerId ? nativeWorkerConnection(conversation, lane.nativeWorkerId)?.run :
+        lane !== conversation ? busyAssignment(conversation, agentId) : undefined);
   }
 
   function followUpResult(mode, reason) {
@@ -2291,7 +2271,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       entry.deliveryStatus = 'steering';
       updateAgentReceipt(entry, 'steering');
     }
-    const provider = run && (lane === conversation || lane.runs.includes(run)
+    const provider = lane.nativeWorkerId ? 'codex' : run && (lane === conversation || lane.runs.includes(run)
       ? run.model?.provider : run.agents.find(agent => agent.id === lane.id)?.provider);
     const deferAttachment = Boolean(run && entry.attachments?.length &&
       (provider !== 'codex' || !entry.attachments.every(file => file.mime?.startsWith('image/'))));
@@ -2382,7 +2362,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const steeredAt = new Date().toISOString();
     const boundary = { type: 'user_steer_pending', agentId, messageId: id, at: steeredAt };
     run.events.push(boundary);
-    const runLane = lane.runs.includes(run) ? lane : conversation;
+    const runLane = lane.runs.includes(run) ? lane : conversation.agentChats?.find(chat => chat.runs.includes(run)) ?? conversation;
     announceRecordedEvent(conversation, runLane, run, null, boundary, false, undefined, false);
     let delivered;
     // Claude acknowledges stream input at a tool boundary, which may follow a long command or approval.
@@ -2493,7 +2473,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     // A queued main turn may dispatch any worker, including one selected during
     // planning. Let a parent and direct worker finish before reusing their checkout.
     const otherLanes = lane === conversation ? conversation.agentChats || [] : [conversation];
-    const blockingRun = otherLanes.map(other => other.runs.findLast(run => run.status === 'running')).find(Boolean);
+    const nativeOwner = lane.nativeWorkerId && nativeWorkerConnection(conversation, lane.nativeWorkerId)?.run;
+    const blockingRun = nativeOwner || otherLanes.map(other => other.runs.findLast(run => run.status === 'running')).find(Boolean);
     if (blockingRun) {
       next.afterRunId = blockingRun.id;
       return;
@@ -2741,6 +2722,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     function receivingTurn(chat, agentId = 'lead') {
       const lane = agentId === 'lead' ? chat : chat.agentChats?.find(item => item.id === agentId);
       const turn = activeLaneRun(chat, lane, agentId);
+      if (lane?.nativeWorkerId && !lane.runs.includes(turn)) return;
       const live = liveRuns.get(turn?.id);
       if (live && !live.finishing && !live.collaboration && !live.controller.signal.aborted && !queuedSteerBlock(chat, lane ?? chat)) return turn;
     }
@@ -3168,6 +3150,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (isShared(conversation)) throw new Error('Use the main conversation or Live Room to message collaborators.');
     const message = attachments.length && !text?.trim() ? '' : requiredString(text, 'Message', 200_000);
     let lane = conversation.agentChats?.find(chat => chat.id === agentId);
+    if (typeof agentId === 'string' && agentId.startsWith('codex/')) {
+      if (!lane) {
+        if (edit || remoteAccess || onQueueFailure) throw new Error('This Codex sub-agent is no longer available.');
+        return prepareNativeWorkerLane(conversation, agentId).then(() =>
+          sendAgentMessage(patch, edit, remoteAccess, { saveAsync, compactReceipt, checkSignIn, onQueueFailure }));
+      }
+      if (agentId !== 'codex/' + lane.nativeWorkerId || lane.provider !== 'codex') {
+        throw new Error('This sub-agent tab is no longer available.');
+      }
+    }
     const worker = edit?.worker ?? workerFor(conversation, agentId);
     if (!worker) throw new Error('This sub-agent could not be found.');
     const running = activeLaneRun(conversation, lane, agentId);
@@ -4034,7 +4026,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,
     listCodexSideConversations, readCodexSideConversation, listRecoveredClaudeWorkers, readRecoveredClaudeWorker,
-    listCodexWorkers, readCodexWorker, sendCodexWorkerMessage,
+    listCodexWorkers, readCodexWorker,
     renameConversation, renameProject, deleteProject, setConversationPinned, updateSettings, updateAccessSettings, sendMessage, sendAgentMessage,
     forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, reorderQueuedMessage, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
     editQueuedMessage, steerQueuedMessage, retryAgentMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,

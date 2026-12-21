@@ -95,43 +95,17 @@ const convokeTokenTotals = (() => {
     return seen ? total : null;
   }
 
-  function conversation(chat) {
-    const runs = chat?.runs ?? [];
-    const seen = new Set(runs.map(run => run.id));
-    const extra = [];
-    for (const lane of chat?.agentChats ?? []) {
-      for (const run of lane.runs ?? []) {
-        if (seen.has(run.id)) continue;
-        seen.add(run.id);
-        extra.push(run);
-      }
-    }
-    const end = run => Date.parse(run.finishedAt) || Infinity;
-    extra.sort((a, b) => end(a) - end(b));
-    const totals = new Map();
-    const rolling = empty();
-    let any = false, index = 0;
-    function include(run, worker) {
-      const live = run.status === 'running';
-      let result = live ? undefined : completed.get(run);
-      if (result === undefined) {
-        result = summarize(run, null, live);
-        if (!live && run.finishedAt) completed.set(run, result);
-      }
-      if (!result) return;
-      any = true;
-      add(rolling, worker ? 'workers' : 'main', result.main, result.mainApproximate);
-      add(rolling, 'workers', result.workers, result.workersApproximate);
-    }
-    for (const run of runs) {
-      include(run, false);
-      while (index < extra.length && (run === runs.at(-1) ||
-        end(extra[index]) <= Date.parse(run.finishedAt))) include(extra[index++], true);
-      if (any) totals.set(run.id, { ...rolling });
-    }
-    return totals;
+  // Only calls owned by this turn contribute. Other direct chat lanes have
+  // their own receipts, even when they run alongside a lead response.
+  function turn(run) {
+    if (!run) return null;
+    if (completed.has(run)) return completed.get(run);
+    const live = run.status === 'running';
+    const result = summarize(run, null, live);
+    if (!live && run.finishedAt) completed.set(run, result);
+    return result;
   }
-  return { summarize, conversation };
+  return { summarize, turn };
 })();
 
 if (typeof module !== 'undefined') module.exports = convokeTokenTotals;

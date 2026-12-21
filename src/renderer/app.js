@@ -2405,9 +2405,8 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     }
     return modelAppearances.get(key);
   }
-  const conversationTokens = window.convokeTokenTotals.conversation(chat);
   function addAssistant(key, message, run, needsInput) {
-    const totals = conversationTokens.get(run?.id);
+    const totals = window.convokeTokenTotals.turn(run);
     const tokenFields = totals ? [totals.main, totals.workers, totals.mainApproximate, totals.workersApproximate] : [];
     const lead = leadAgent(run);
     const appearance = describeModel(lead ?? run?.model ?? message?.participant);
@@ -2650,7 +2649,6 @@ function render() {
   window.convokeAgentTabs.render({
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider,
     openSource: viewExternal, makeChatLink,
-    sendCodexWorkerMessage: api.sendCodexWorkerMessage && ((workerId, text) => api.sendCodexWorkerMessage({ id: chat?.id, workerId, text })),
     readCodexWorker: api.readCodexWorker && (workerId => api.readCodexWorker({ id: chat?.id, workerId })),
     onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft, reply) => mutate('sendAgentMessage',
       { id: chat?.id, agentId, text, reply, attachmentIds, followUpMode, clientMessageId, composerDraft }),

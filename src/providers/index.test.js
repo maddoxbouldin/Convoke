@@ -661,26 +661,35 @@ test('Codex live steering resolves stored images and preserves text-only input',
   await fs.writeFile(cli, '', { mode: 0o700 });
   setTestEnv(t, 'CONVOKE_CODEX_PATH', cli);
   t.mock.method(codex, 'discover', async () => ({ status: 'ready', authenticated: true,
-    models: [{ id: 'fixture', isDefault: true, supportsImageInput: true }] }));
+    models: [{ id: 'fixture', isDefault: true, supportsImageInput: true }, { id: 'text-only', supportsImageInput: false }] }));
   const attachmentStore = createAttachmentStore(dataDir);
   const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/tS8AAAAASUVORK5CYII=';
   const draft = await attachmentStore.stage({ name: 'reference.png', bytes: Buffer.from(base64, 'base64') });
   const [attachment] = await attachmentStore.persist([draft.id]);
   attachmentStore.sent([draft.id]);
   let sendSteer;
+  let sendWorkerSteer;
   const received = [];
-  t.mock.method(codex, 'run', async (_cli, { registerNativeSteer }) => {
+  t.mock.method(codex, 'run', async (_cli, { registerNativeSteer, registerNativeWorkerSteer, onEvent }) => {
     registerNativeSteer(entry => { received.push(entry); return true; });
     assert.equal(await sendSteer({ id: 'first', text: 'Use this image', attachments: [attachment] }), true);
     assert.equal(await sendSteer({ id: 'second', text: 'Keep the lighting' }), true);
+    registerNativeWorkerSteer('worker', entry => { received.push(entry); return true; });
+    const childInput = { id: 'third', text: '', attachments: [attachment] };
+    assert.equal(await sendWorkerSteer(childInput), true);
+    assert.equal(await sendWorkerSteer({ ...childInput, attachments: [attachment, { mime: 'application/pdf' }] }), false);
+    onEvent({ type: 'codex_worker', worker: { id: 'worker', model: 'text-only' } });
+    assert.equal(await sendWorkerSteer(childInput), false);
     return { text: 'Done' };
   });
   const providers = createProviders({ dataDir, attachmentStore });
   await providers.run({ provider: 'codex', model: 'fixture', prompt: 'Original',
+    registerNativeWorkerSteer: (id, handler) => { assert.equal(id, 'worker'); sendWorkerSteer = handler; },
     registerNativeSteer: handler => { sendSteer = handler; } });
   assert.deepEqual(received, [
     { id: 'first', text: 'Use this image', images: [{ name: 'reference.png', mime: 'image/png', base64 }] },
     { id: 'second', text: 'Keep the lighting' },
+    { id: 'third', text: '', images: [{ name: 'reference.png', mime: 'image/png', base64 }] },
   ]);
 });
 

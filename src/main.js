@@ -343,7 +343,7 @@ function registerIpc() {
     'selectMessageVersion',
     'listProviderConversations', 'importProviderConversations', 'linkImportedConversation', 'reorderQueuedMessage', 'resumeQueue', 'removeQueuedMessage',
     'listCodexSideConversations', 'readCodexSideConversation', 'listRecoveredClaudeWorkers', 'readRecoveredClaudeWorker',
-    'listCodexWorkers', 'readCodexWorker', 'sendCodexWorkerMessage',
+    'listCodexWorkers', 'readCodexWorker',
     'beginQueuedMessageEdit', 'cancelQueuedMessageEdit', 'editQueuedMessage', 'steerQueuedMessage', 'retryAgentMessage', 'answerQuestion',
     'setUsageLimitAutoContinue', 'continueUsageLimitedTurn',
   ];
