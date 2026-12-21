@@ -86,12 +86,67 @@ function processIsRunning(pid) {
   }
 }
 
+let processApi;
+function windowsCreationTime(pid) {
+  if (process.platform !== 'win32') return null;
+  try {
+    if (!processApi) {
+      const kernel = require('koffi').load('kernel32.dll');
+      processApi = {
+        open: kernel.func('uintptr_t __stdcall OpenProcess(uint32_t, int, uint32_t)'),
+        times: kernel.func('int __stdcall GetProcessTimes(uintptr_t, void *, void *, void *, void *)'),
+        close: kernel.func('int __stdcall CloseHandle(uintptr_t)'),
+      };
+    }
+    const handle = processApi.open(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if (!handle) return null;
+    try {
+      const creation = Buffer.alloc(8);
+      if (processApi.times(handle, creation, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) {
+        return creation.readBigUInt64LE();
+      }
+    } finally {
+      processApi.close(handle);
+    }
+  } catch {
+    // Keep the PID-only check when native process information is unavailable.
+  }
+  return null;
+}
+
+async function markerIsActive(file, pid) {
+  if (!processIsRunning(pid)) return false;
+  const creation = windowsCreationTime(pid);
+  if (creation === null) return true;
+  let marker;
+  try {
+    marker = await fsp.open(file, 'r');
+    const info = await marker.stat();
+    if (info.size === 0) {
+      // Older versions wrote empty markers. Allow for coarse filesystem timestamps.
+      const startedMs = Number(creation / 10000n - 11644473600000n);
+      return startedMs <= Math.max(info.birthtimeMs, info.mtimeMs) + 2000;
+    }
+    if (info.size !== 16) return true;
+    const token = Buffer.alloc(16);
+    const { bytesRead } = await marker.read(token);
+    const recorded = token.toString('latin1');
+    return bytesRead !== 16 || !/^[0-9a-f]{16}$/.test(recorded) ||
+      recorded === creation.toString(16).padStart(16, '0');
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  } finally {
+    await marker?.close();
+  }
+}
+
 async function assertUnlocked(folder, ownedName) {
   const entries = await fsp.readdir(folder, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.name === ownedName || !entry.isFile()) continue;
     const match = lockName.exec(entry.name);
-    if (match && processIsRunning(Number(match[1]))) {
+    if (match && await markerIsActive(path.join(folder, entry.name), Number(match[1]))) {
       throw new Error('Another Convoke instance is using this conversation storage folder.');
     }
   }
@@ -115,8 +170,14 @@ function createConversationStorage(dataDir) {
       if (pathKey(folder) !== pathKey(directory)) throw new Error('The conversation storage folder now points to a different location.');
       const name = lockPrefix + process.pid + '-' + randomUUID();
       const lock = path.join(folder, name);
-      await fsp.writeFile(lock, '', { flag: 'wx', mode: 0o600 });
+      const creation = windowsCreationTime(process.pid);
+      const marker = await fsp.open(lock, 'wx', 0o600);
       try {
+        try {
+          if (creation !== null) await marker.writeFile(creation.toString(16).padStart(16, '0'));
+        } finally {
+          await marker.close();
+        }
         // Publish a unique marker first. Simultaneous attempts cannot both miss each other.
         await assertUnlocked(folder, name);
         ownedLock = lock;

@@ -116,11 +116,21 @@
   function featuredModels(providerId, options) {
     let featured = options.filter(model => model.featured === true);
     if (!featured.length && providerId === 'claude') {
+      // Aliases, explicit versions and older releases may arrive in any order.
+      const latest = new Map();
+      for (const model of options) {
+        const version = /\b(opus|sonnet|haiku)[\s._-]*(\d+)(?:[\s._-]+(\d{1,3})\b)?/i
+          .exec([model.resolvedModel, model.label, model.id].join(' '));
+        if (!version) continue;
+        const family = version[1].toLowerCase();
+        const major = Number(version[2]), minor = Number(version[3] || 0);
+        const prior = latest.get(family);
+        if (!prior || major > prior.major || (major === prior.major && minor > prior.minor)) {
+          latest.set(family, { major, minor, model });
+        }
+      }
       for (const family of ['opus', 'sonnet', 'haiku']) {
-        const pattern = new RegExp(family + '[\\s._-]*5[\\s._-]+5(?:[^0-9]|$)', 'i');
-        const matches = options.filter(model => pattern.test([model.label, model.id, model.resolvedModel].join(' ')));
-        const match = matches[0];
-        if (match) featured.push(match);
+        if (latest.has(family)) featured.push(latest.get(family).model);
       }
     }
     if (providerId === 'codex') {

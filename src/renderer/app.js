@@ -1457,7 +1457,6 @@ function revealSidebarChat(id) {
 }
 
 function renderSidebar(agentsByChat) {
-  const pinnedProjectList = byId('pinned-project-list');
   const projectList = byId('project-list');
   const chatList = byId('chat-list');
   const sorted = sortSidebarChats(state.conversations.filter(chat => !chat.archived));
@@ -1465,11 +1464,11 @@ function renderSidebar(agentsByChat) {
   const unpinned = sorted.filter(chat => !chat.pinned);
   const loose = unpinned.filter(chat => !chat.projectId || !state.projects.some(project => project.id === chat.projectId));
   const makeRow = chat => makeChatRow(chat, agentsByChat?.get(chat.id));
+  const pinnedIds = new Set(sidebarProjects.pinned);
   const pinnedProjectRows = [];
   const projectRows = [];
   for (const project of orderedSidebarProjects()) {
-    const pinnedProject = sidebarProjects.pinned.includes(project.id);
-    const list = pinnedProject ? pinnedProjectList : projectList;
+    const pinnedProject = pinnedIds.has(project.id);
     const group = element('div', 'sidebar-project-group');
     const row = element('div', 'sidebar-row');
     const expanded = projectIsExpanded(project.id);
@@ -1477,7 +1476,7 @@ function renderSidebar(agentsByChat) {
       if (expanded) projectChatLimits.delete(project.id);
       projectExpansion.set(project.id, !expanded);
       render();
-      const groupButton = [...list.querySelectorAll('[data-project-id]')].find(candidate => candidate.dataset.projectId === project.id);
+      const groupButton = [...projectList.querySelectorAll('[data-project-id]')].find(candidate => candidate.dataset.projectId === project.id);
       groupButton?.focus();
     }, false);
     button.firstChild.setAttribute('class', 'project-chevron');
@@ -1485,6 +1484,10 @@ function renderSidebar(agentsByChat) {
     button.dataset.projectId = project.id;
     if (project.folder) button.title = project.folder;
     button.append(icon('folder'), element('span', 'row-label', project.name));
+    if (pinnedProject) {
+      button.append(icon('pin', 'project-pin'));
+      button.setAttribute('aria-label', project.name + ', pinned project');
+    }
     const actions = element('div', 'row-actions');
     const context = makeButton('Project actions for ' + project.name, 'icon-button compact', 'ellipsis', () => openProjectContext(project, context), false);
     context.setAttribute('aria-expanded', 'false');
@@ -1508,7 +1511,7 @@ function renderSidebar(agentsByChat) {
           projectChatLimits.set(project.id, shown + projectChatPageSize);
           render();
           if (event.detail === 0) {
-            const firstNew = [...list.querySelectorAll('.sidebar-row[data-chat-id]')]
+            const firstNew = [...projectList.querySelectorAll('.sidebar-row[data-chat-id]')]
               .find(item => item.dataset.chatId === associated[shown].id && !item.dataset.agentId);
             firstNew?.querySelector('.row-main')?.focus();
           }
@@ -1521,11 +1524,10 @@ function renderSidebar(agentsByChat) {
     (pinnedProject ? pinnedProjectRows : projectRows).push(group);
   }
   closeChatContext();
-  byId('pinned-project-section').hidden = !pinnedProjectRows.length;
-  pinnedProjectList.replaceChildren(...pinnedProjectRows);
   byId('pinned-section').hidden = !pinned.length;
   byId('pinned-list').replaceChildren(...pinned.map(makeRow));
-  projectList.replaceChildren(...(projectRows.length ? projectRows : [element('p', 'list-empty', 'No projects yet')]));
+  if (!state.projects.length) projectRows.push(element('p', 'list-empty', 'No projects yet'));
+  projectList.replaceChildren(...pinnedProjectRows, ...projectRows);
   chatList.replaceChildren(...(loose.length ? loose.map(makeRow) : [element('p', 'list-empty', 'No chats yet')]));
   configureChatDrop(chatList, null);
 }

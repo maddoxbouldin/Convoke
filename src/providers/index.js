@@ -16,6 +16,7 @@ const { withWorkerLaunchTool } = require('./worker-launch-tool');
 const { withWebSearch } = require('./web-search');
 const { withUserQuestionTool } = require('../user-question');
 const claude = require('./claude');
+const { createClaudeQuota } = require('./claude-quota');
 const { realpath } = require('./workspace');
 const { knownImageModel } = require('./capabilities');
 const { commandAvailable } = require('./command');
@@ -32,6 +33,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
   const commands = new Map();
   const nativeViews = new Map();
   const nativeDiscoveries = new Map();
+  const claudeQuota = createClaudeQuota(dataDir);
   let pendingUsage;
   // Model discovery and quota checks can start together. Run one CLI per
   // subscription at a time to avoid competing startup and credential checks.
@@ -145,7 +147,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     for await (const command of usageCommands(id)) {
       let result;
       try {
-        result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal });
+        result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal, ...(id === 'claude' && { claudeQuota }) });
       } catch (error) {
         const timedOut = signal.aborted || error.code === 'ETIMEDOUT' || error.killed === true;
         result = { status: 'unavailable', windows: [], timedOut, message: timedOut
@@ -342,6 +344,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       });
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
+        ...(provider === 'claude' && { claudeQuota }),
         ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false }),
         registerNativeSteer: registerSteer, registerNativeWorkerSteer: registerWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
         onEvent: event => {

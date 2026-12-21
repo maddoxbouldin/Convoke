@@ -81,6 +81,19 @@ function modelCatalog(initialized) {
       resolvedModel: resolved, source: 'Claude Code supportedModels', supportsImageInput: imageInputCapability(m) ?? knownImageModel('claude', resolved), isDefault: m.value === 'default',
       reasoningModes: reasoningModes(levels), defaultReasoningMode: levels.includes(defaultMode) ? defaultMode : '' });
   }
+  // Claude Code 2.1.354 can report an older Sonnet default and omit Opus
+  // on first-party Pro, even though the exact Opus 5.6 ID works at launch.
+  // Never override an explicit catalog entry (including credit-only entries).
+  if (initialized.account?.apiProvider === 'firstParty' && /^Claude Pro$/i.test(plan) &&
+      catalog.some(m => m.isDefault && m.resolvedModel === 'claude-sonnet-5-5') &&
+      catalog.some(m => m.resolvedModel === 'claude-sonnet-5-6') &&
+      !initialized.models.some(m => /opus/i.test([m.value, m.displayName, m.resolvedModel].join(' ')))) {
+    const id = 'claude-opus-5-6';
+    catalog.push({ id, resolvedModel: id, label: 'Opus 5.6', source: 'Claude Pro direct model ID',
+      description: 'Opus 5.6 via Claude Code', supportsImageInput: knownImageModel('claude', id),
+      isDefault: false, reasoningModes: reasoningModes(['low', 'medium', 'high', 'xhigh', 'max']),
+      defaultReasoningMode: '' });
+  }
   return catalog;
 }
 
@@ -153,7 +166,9 @@ function reportedUsage(report, text) {
       const mins = row.kind === 'session' ? 300 : row.group === 'weekly' ? 10080 : null;
       const base = mins === 300 ? '5h' : mins === 10080 ? 'Weekly' : row.kind;
       const scope = [row.scope?.model?.display_name, row.scope?.surface?.display_name].filter(Boolean).join(' · ');
-      return usageWindow(scope ? base + ' · ' + scope : base, mins, row.percent, row.resets_at);
+      const resetMs = Number.isFinite(row.resets_at) && row.resets_at * 1000;
+      const reset = resetMs > 0 && resetMs < 1e13 ? new Date(resetMs).toISOString() : row.resets_at;
+      return usageWindow(scope ? base + ' · ' + scope : base, mins, row.percent, reset);
     });
     if (windows.some(Boolean)) return usageSummary(windows);
   }
@@ -161,7 +176,13 @@ function reportedUsage(report, text) {
 }
 
 async function accountUsage(command, options) {
-  if (!await account(command, options)) return { windows: [], status: 'sign_in', message: loginMessage };
+  const auth = await account(command, options);
+  if (!auth) return { windows: [], status: 'sign_in', message: loginMessage };
+  const request = () => requestUsage(command, options);
+  return options.claudeQuota ? options.claudeQuota.read(auth, request) : request();
+}
+
+async function requestUsage(command, options) {
   let resolveReport;
   const completed = new Promise(resolve => { resolveReport = resolve; });
   const onMessage = m => {
@@ -170,7 +191,11 @@ async function accountUsage(command, options) {
       const summary = reportedUsage(m.usage_report, text);
       if (summary.status === 'ready') resolveReport(summary);
     }
-    if (m.type === 'result') resolveReport(reportedUsage(null, m.is_error ? null : m.result));
+    if (m.type === 'result') {
+      const summary = reportedUsage(m.usage_report, m.is_error ? null : m.result);
+      if (summary.status !== 'ready') summary.transient = true;
+      resolveReport(summary);
+    }
   };
   return communicate(command, [...ephemeralArgs, '--tools', ''], { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
@@ -411,6 +436,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     }
     if (msg.type === 'rate_limit_event') {
       const info = msg.rate_limit_info;
+      runOptions.claudeQuota?.observe(auth, info);
       const key = info?.rateLimitType ?? '';
       if (info?.status === 'rejected' && !info.isUsingOverage && !/^allowed/.test(info.overageStatus || '')) {
         rejectedWindows.set(key, { remainingPercent: 0, resetAt: info.resetsAt });

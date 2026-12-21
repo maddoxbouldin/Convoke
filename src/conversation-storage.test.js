@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -141,4 +143,50 @@ test('separate profiles cannot mount the same custom conversation directory at o
   await second.acquire();
   await second.release();
   assert.deepEqual(await fs.readdir(target), []);
+});
+
+test('Windows checks the process creation token as well as the PID', { skip: process.platform !== 'win32' }, async t => {
+  const { profile } = await fixture(t);
+  const owner = createConversationStorage(profile);
+  await owner.acquire();
+  const [name] = await fs.readdir(profile);
+  const marker = path.join(profile, name);
+  const token = await fs.readFile(marker, 'utf8');
+  assert.match(token, /^[0-9a-f]{16}$/);
+  const contender = createConversationStorage(profile);
+  await assert.rejects(contender.acquire(), /Another Convoke instance/);
+  await fs.writeFile(marker, 'partial');
+  await assert.rejects(contender.acquire(), /Another Convoke instance/);
+  await fs.writeFile(marker, '');
+  await assert.rejects(contender.acquire(), /Another Convoke instance/);
+  const previousCreation = BigInt('0x' + token) - 1n;
+  await fs.writeFile(marker, previousCreation.toString(16).padStart(16, '0'));
+  await contender.acquire();
+  await contender.release();
+  await owner.release();
+});
+
+test('Windows ignores a legacy marker that predates the live process using its PID', { skip: process.platform !== 'win32' }, async t => {
+  const { profile } = await fixture(t);
+  const storage = createConversationStorage(profile);
+  await storage.acquire();
+  const [name] = await fs.readdir(profile);
+  await storage.release();
+  const legacy = path.join(profile, 'old-marker');
+  await fs.writeFile(legacy, '');
+  // Ensure the filesystem age difference exceeds the legacy timestamp precision allowance.
+  await new Promise(resolve => setTimeout(resolve, 2200));
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
+  await once(child, 'spawn');
+  try {
+    const recycledName = name.replace('-' + process.pid + '-', '-' + child.pid + '-');
+    await fs.rename(legacy, path.join(profile, recycledName));
+    await storage.acquire();
+    await storage.release();
+    assert.deepEqual(await fs.readdir(profile), [recycledName]);
+  } finally {
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+  }
 });

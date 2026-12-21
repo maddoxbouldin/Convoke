@@ -321,6 +321,57 @@ test('subscription limits refresh through private CLIs with both desktop clients
   assert.deepEqual((await refresh('missing')).map(row => row.status), ['missing', 'missing']);
 });
 
+test('Claude throttles usage reads across restarts, backs off on empty reports and expires stale windows', async t => {
+  const { createClaudeQuota } = require('./claude-quota');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-quota-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const auth = { email: 'test@example.invalid', orgId: 'org', subscriptionType: 'pro' };
+  const minute = 60000;
+  let now = Date.UTC(2026, 11, 21);
+  let calls = 0;
+  const rows = [6, 18].map((mins, i) => ({ label: i ? 'Weekly' : '5h', remainingPercent: 35,
+    windowMinutes: i ? 10080 : 300, resetAt: new Date(now + mins * minute).toISOString() }));
+  const request = async () => ++calls === 1 ? { status: 'ready', windows: rows }
+    : { status: 'unavailable', transient: true, message: 'empty', windows: [] };
+  const first = createClaudeQuota(dir, () => now);
+  assert.deepEqual((await first.read(auth, request)).windows, rows);
+  const quota = createClaudeQuota(dir, () => now);
+  assert.equal((await quota.read(auth, request)).status, 'ready');
+  assert.equal(calls, 1);
+  now += 5 * minute;
+  assert.equal((await quota.read(auth, request)).status, 'stale');
+  now += 2 * minute;
+  assert.deepEqual((await quota.read(auth, request)).windows, [rows[1]]);
+  assert.equal(calls, 2);
+  now += 3 * minute;
+  assert.equal((await quota.read(auth, request)).status, 'stale');
+  now += 9 * minute;
+  assert.equal((await quota.read(auth, request)).status, 'unavailable');
+  assert.equal(calls, 3);
+  assert.ok(!(await fs.readFile(path.join(dir, 'claude-usage-cache.json'), 'utf8')).includes(auth.email));
+});
+
+test('Claude uses real turn limits during quota outages without mixing accounts or guessing missing percentages', async () => {
+  const { createClaudeQuota } = require('./claude-quota');
+  const auth = { email: 'a@example.invalid' };
+  let now = Date.UTC(2026, 11, 21);
+  const quota = createClaudeQuota(null, () => now);
+  const empty = async () => ({ status: 'unavailable', windows: [] });
+  const info = { rateLimitType: 'five_hour', resetsAt: now / 1000 + 120, status: 'allowed' };
+  quota.observe(auth, info);
+  quota.observe(auth, { ...info, utilization: 95 });
+  assert.deepEqual((await quota.read(auth, empty)).windows, []);
+  quota.observe(auth, { ...info, utilization: 0.32 });
+  assert.deepEqual((await quota.read(auth, empty)).windows, [
+    { label: '5h', windowMinutes: 300, remainingPercent: 68, resetAt: new Date(now + 120000).toISOString() },
+  ]);
+  assert.deepEqual((await quota.read({ email: 'b@example.invalid' }, empty)).windows, []);
+  quota.observe(auth, { ...info, status: 'rejected' });
+  assert.equal((await quota.read(auth, empty)).windows[0].remainingPercent, 0);
+  now += 120000;
+  assert.deepEqual((await quota.read(auth, empty)).windows, []);
+});
+
 test('Codex quota prioritizes an independent installation and reuses a signed-in bundled CLI as needed', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-quota-install-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -498,6 +549,24 @@ test('linked Claude steers the running CLI at its next tool boundary and confirm
       assert.equal(handler, undefined);
     } finally { controller.abort(); resume.resolve(); finish.resolve(); await run.catch(() => {}); }
   }
+});
+
+test('Claude Pro can launch the exact Opus 5.6 ID when the 5.6 catalog still defaults to Sonnet 5.5', () => {
+  const account = { apiProvider: 'firstParty', subscriptionType: 'Claude Pro' };
+  const models = [{ value: 'default', resolvedModel: 'claude-sonnet-5-5' },
+    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6' }];
+  const opus = (user, rows) => claude.modelCatalog({ account: user, models: rows })
+    .filter(row => row.resolvedModel === 'claude-opus-5-6');
+  const [direct] = opus(account, models);
+  assert.equal(direct.id, 'claude-opus-5-6');
+  assert.equal(direct.isDefault, false);
+  assert.ok(direct.reasoningModes.some(mode => mode.id === 'high'));
+  assert.deepEqual(opus({ ...account, subscriptionType: 'Free' }, models), []);
+  assert.deepEqual(opus({ ...account, apiProvider: 'other' }, models), []);
+  assert.deepEqual(opus(account, models.slice(0, 1)), []);
+  const native = { value: 'opus', resolvedModel: direct.id };
+  assert.deepEqual(opus(account, [...models, native]).map(m => m.id), ['opus']);
+  assert.deepEqual(opus(account, [...models, { ...native, requiresUsageCredits: true }]), []);
 });
 
 test('the Claude CLI Haiku alias exposes visual control with its pinned image model and respects explicit text-only metadata', () => {
