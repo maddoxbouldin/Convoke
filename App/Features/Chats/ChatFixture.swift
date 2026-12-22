@@ -4,6 +4,13 @@ import UIKit
 
 struct ChatFixture: ConvokeClient, ApprovalService, ArtifactService, AttachmentService {
     @MainActor private static var seeded = false
+    @MainActor static func seedClipboard() {
+        if !seeded, let png = UIImage(systemName: "photo")?.pngData() {
+            UIPasteboard.general.setItems([["public.png": png]], options: [.localOnly: true])
+            seeded = true
+        }
+    }
+
     let capabilities = Capabilities(version: 1, advertised: ["listChats", "readChat", "sendMessage"])
     let summary = ChatSummary(id: "gallery", title: "Preview check", status: "completed", updatedAt: "2026-01-01T00:00:00Z")
     func listChats() async throws -> [ChatSummary] { [summary] }
@@ -36,12 +43,7 @@ struct ChatFixture: ConvokeClient, ApprovalService, ArtifactService, AttachmentS
             ])
         }
         if ProcessInfo.processInfo.arguments.contains("-PasteFixture") {
-            await MainActor.run {
-                if !Self.seeded, let png = UIImage(systemName: "photo")?.pngData() {
-                    UIPasteboard.general.setItems([["public.png": png]], options: [.localOnly: true])
-                    Self.seeded = true
-                }
-            }
+            await Self.seedClipboard()
             return ChatDetail(summary: summary, messages: [], canSend: true)
         }
         var messages = (0..<80).map {

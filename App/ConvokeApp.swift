@@ -5,6 +5,7 @@ import ConvokeRemote
 @main @MainActor
 struct ConvokeApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("convoke.appearance") private var appearance = "system"
     @State private var hub = DeviceHub()
 
     private func observePath() async {
@@ -27,42 +28,29 @@ struct ConvokeApp: App {
     }
 
     private func connected(_ session: ActiveDesktop) -> some View {
-        @Bindable var binding = hub
-        return TabView(selection: $binding.tab) {
-            if session.controls {
-                FullRemote(session: session, ended: { expired in
-                    hub.disconnect(session, expired: expired)
-                })
-                .tabItem { Label("Remote", systemImage: "display") }.tag(DeviceHub.Tab.remote)
-            }
-            NavigationStack {
-                DesktopChats(client: session.bridge) { hub.disconnect(session, expired: true) }
-            }
-            .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }.tag(DeviceHub.Tab.chats)
-            NavigationStack {
-                WorkspaceView(client: session.bridge) { hub.disconnect(session, expired: true) }
-            }
-            .tabItem { Label("Workspace", systemImage: "folder") }.tag(DeviceHub.Tab.workspace)
-            devices.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag(DeviceHub.Tab.devices)
-        }
-        .id(session.id)
+        NativeChatShell(desktop: session, hub: hub).id(session.id)
+    }
+
+    @ViewBuilder private var content: some View {
+        if let session = hub.session { connected(session) }
+        else { devices }
     }
 
     var body: some Scene {
         WindowGroup {
             ZStack {
                 ConvokeStyle.canvas.ignoresSafeArea()
-                if let session = hub.session { connected(session) }
-                else {
-                    #if DEBUG && targetEnvironment(simulator)
-                    if ProcessInfo.processInfo.arguments.contains("-ChatFixture") {
-                        NavigationStack { DesktopChats(client: ChatFixture()) {} }
-                    } else { devices }
-                    #else
-                    devices
-                    #endif
-                }
+                #if DEBUG && targetEnvironment(simulator)
+                if ProcessInfo.processInfo.arguments.contains("-ChatFixture") {
+                    FixtureRoot()
+                } else if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
+                    SimulatorReview(screen: sample)
+                } else { content }
+                #else
+                content
+                #endif
             }
+            .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .tint(ConvokeStyle.accent)
             .task { await observePath() }
             .onChange(of: scenePhase) { _, phase in
@@ -79,3 +67,18 @@ struct ConvokeApp: App {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+private struct FixtureRoot: View {
+    @State private var session = ChatSession(client: ChatFixture(), onExpired: {})
+    @FocusState private var focused: Bool
+    var body: some View {
+        NavigationStack {
+            NavigationLink("Preview check") {
+                DesktopTranscript(session: session, chat: ChatFixture().summary, focused: $focused,
+                                  manage: {}, agents: {}, jump: nil)
+            }
+        }
+    }
+}
+#endif

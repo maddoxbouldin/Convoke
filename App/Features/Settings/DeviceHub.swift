@@ -36,7 +36,7 @@ struct ActiveDesktop: Identifiable {
 
 @MainActor @Observable
 final class DeviceHub {
-    enum Tab: Hashable { case remote, chats, workspace, devices }
+    enum Tab: Hashable { case chats, workspace, devices }
     private let library = DesktopLibrary()
     private(set) var devices: [SavedDesktop] = []
     private(set) var status: [UUID: DeviceStatus] = [:]
@@ -112,7 +112,7 @@ final class DeviceHub {
         }
         if let session, session.savedID == device.id, session.controls == controls,
            status[device.id] == .online {
-            tab = controls ? .remote : .chats
+            tab = .chats
             return
         }
         let attempt = begin(device.id)
@@ -191,7 +191,7 @@ final class DeviceHub {
             let old = session
             session = ActiveDesktop(bridge: bridge, invite: invite, savedID: deviceID,
                                     name: displayName.isEmpty ? "This computer" : displayName, controls: granted)
-            tab = granted ? .remote : .chats
+            tab = .chats
             if let old { Task { try? await old.bridge.disconnect() } }
         } catch {
             try? await bridge.disconnect()
@@ -236,6 +236,8 @@ final class DeviceHub {
         if opening == device.id { cancelOpening() }
         do {
             try await library.forget(device.id)
+            LastConversation.save(nil, for: device.id)
+            UserDefaults.standard.removeObject(forKey: "desktop.conversationPins.\(device.id.uuidString)")
             if let current = session, current.savedID == device.id { disconnect(current) }
             probeID = UUID()
             devices.removeAll { $0.id == device.id }

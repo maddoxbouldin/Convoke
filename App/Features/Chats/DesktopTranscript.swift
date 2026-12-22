@@ -5,13 +5,22 @@ import SwiftUI
 struct DesktopTranscript: View {
     @Bindable var session: ChatSession
     let chat: ChatSummary
+    @StateObject private var speech = ReplySpeech()
     @State private var fileRequest: ArtifactRequest?
     @State private var nearLatest = true
-    @State private var positioned = false
+    @State private var latestRequest = 0
+    @State private var measuredHeight: CGFloat?
+
+    private struct TailPosition: Equatable {
+        let viewport: CGFloat
+        let visible: Bool
+    }
     @State private var positionedTail: Tail?
-    @State private var showingManagement = false
-    @State private var composerFocused = false
-    @StateObject private var speech = ReplySpeech()
+    let focused: FocusState<Bool>.Binding
+    let manage: () -> Void
+    let agents: () -> Void
+    let jump: MessageJump?
+    @State private var highlight: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum ScrollTarget: Hashable { case latest }
@@ -19,6 +28,7 @@ struct DesktopTranscript: View {
     private struct Tail: Equatable {
         let messageCount: Int
         let lastMessage: ChatMessage?
+        let status: String
         let partial: String?
         let activity: String?
         let question: ChatQuestion?
@@ -36,7 +46,7 @@ struct DesktopTranscript: View {
     private var tail: Tail? {
         guard let current else { return nil }
         let detail = current.detail
-        return Tail(messageCount: detail.messages.count, lastMessage: detail.messages.last,
+        return Tail(messageCount: detail.messages.count, lastMessage: detail.messages.last, status: detail.summary.status,
                     partial: detail.pendingText, activity: detail.pendingUpdate, question: detail.question,
                     approvals: current.approvals, unconfirmed: session.uncertain[chat.id]?.id)
     }
@@ -50,50 +60,11 @@ struct DesktopTranscript: View {
     }
 
     var body: some View {
-        timeline
-            .background(ConvokeStyle.canvas.ignoresSafeArea())
-            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
-            .onDisappear { speech.stop() }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(ConvokeStyle.canvas, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar(.hidden, for: .tabBar)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    VStack(spacing: 2) {
-                        Text(verbatim: title)
-                            .font(.headline)
-                            .foregroundStyle(ConvokeStyle.text)
-                            .lineLimit(1)
-                            .privacySensitive()
-                        if let current {
-                            let status = ChatActivity(current.detail.summary.status)
-                            Label(status.title, systemImage: status.symbol)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(status.color)
-                                .lineLimit(1)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-                if session.management != nil, current != nil {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { showingManagement = true } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                        }
-                        .accessibilityLabel("Chat details")
-                        .disabled(session.busy || fileRequest != nil)
-                    }
-                }
-            }
-            .navigationDestination(isPresented: $showingManagement) {
-                if let management = session.management {
-                    ChatManagementView(client: management, chatID: chat.id, onExpired: session.onExpired)
-                }
-            }
+        VStack(spacing: 0) {
+            timeline
+            bottomBar
+        }
+            .background(ConvokeStyle.canvas)
             .onChange(of: session.notice) { _, notice in
                 if let notice { AccessibilityNotification.Announcement(notice).post() }
             }
@@ -106,6 +77,7 @@ struct DesktopTranscript: View {
             } message: { action in
                 Text(verbatim: action.summary(for: title))
             }
+            .onDisappear { speech.stop() }
             .modifier(ChatPolling(session: session, screen: .chat(chat.id)))
             .modifier(ArtifactExporter(session: session, service: fileService, request: $fileRequest))
     }
@@ -130,57 +102,55 @@ struct DesktopTranscript: View {
                             .frame(minHeight: current == nil ? height : 0)
                         Color.clear.frame(height: 1)
                             .id(ScrollTarget.latest)
-                            .onGeometryChange(for: Bool.self) { marker in
-                                marker.frame(in: .named("chat-timeline")).maxY <= height + 80
-                            } action: { visible in
-                                if visible || positionedTail == tail { nearLatest = visible }
+                            .onGeometryChange(for: TailPosition.self) { marker in
+                                let bottom = marker.frame(in: .named("chat-timeline")).maxY
+                                return TailPosition(viewport: height, visible: bottom <= height + 80)
+                            } action: { position in
+                                // The keyboard and expanding composer shrink the viewport without
+                                // a user scroll. Keep following only if we were already at the end.
+                                let shrinking = measuredHeight.map { $0 > position.viewport } ?? false
+                                measuredHeight = position.viewport
+                                if shrinking && nearLatest {
+                                    scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
+                                } else if position.visible || positionedTail == tail {
+                                    nearLatest = position.visible
+                                }
                             }
                             .accessibilityHidden(true)
                     }
                 }
-                .modifier(TranscriptAnchor())
-                .coordinateSpace(name: "chat-timeline")
+                .defaultScrollAnchor(.bottom)
                 .task(id: current != nil) {
-                    guard current != nil, !positioned else { return }
-                    // The first focus changes the viewport after the transcript arrives.
-                    try? await Task.sleep(for: .milliseconds(450))
-                    guard !Task.isCancelled else { return }
+                    guard let current, jump == nil else { return }
+                    if current.canSend || current.canAnswer { focused.wrappedValue = true }
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard !Task.isCancelled, nearLatest else { return }
                     scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
-                    positioned = true
                 }
+                .coordinateSpace(name: "chat-timeline")
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: tail, initial: true) { _, tail in
                     guard let tail else { return }
                     let followsLatest = nearLatest || positionedTail == nil
-                    if positionedTail == nil, let current, current.canSend || current.canAnswer {
-                        composerFocused = true
-                    }
                     positionedTail = tail
                     if followsLatest { scroll.scrollTo(ScrollTarget.latest, anchor: .bottom) }
                 }
-                .onChange(of: height) { previous, resized in
-                    if resized < previous && nearLatest {
-                        scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
+                .onChange(of: jump) { _, target in
+                    guard let target else { return }
+                    highlight = target.id
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
+                        scroll.scrollTo(target.id, anchor: .top)
                     }
                 }
-                .overlay(alignment: .bottomTrailing) {
-                    if positionedTail != nil && !nearLatest && current != nil {
-                        Button {
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                                scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(ConvokeStyle.text)
-                                .frame(width: 44, height: 44)
-                                .background(ConvokeStyle.raised, in: Circle())
-                                .overlay { Circle().strokeBorder(ConvokeStyle.line) }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Jump to latest message")
-                        .padding(.trailing, 18)
-                        .padding(.bottom, 10)
+                .task(id: jump) {
+                    guard jump != nil else { return }
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { highlight = nil }
+                }
+                .onChange(of: latestRequest) {
+                    nearLatest = true
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
                     }
                 }
             }
@@ -209,8 +179,13 @@ struct DesktopTranscript: View {
 
     private func conversation(_ current: ChatSession.Transcript) -> some View {
         let detail = current.detail
+        let running = detail.summary.status == "running"
+        let hasPartial = detail.pendingText?.isEmpty == false
+        let hasActivity = detail.pendingUpdate?.isEmpty == false
+        let waitingForDesktop = running && detail.question == nil && current.approvals.isEmpty
         return LazyVStack(alignment: .leading, spacing: 24) {
-            if detail.messages.isEmpty && detail.pendingText?.isEmpty != false {
+            if detail.messages.isEmpty && !running && !hasPartial && !hasActivity &&
+                detail.question == nil && current.approvals.isEmpty {
                 ChatEmptyState(symbol: "bubble.left", title: "No messages yet",
                                message: current.canSend
                                ? "Send a message to pick up on your desktop."
@@ -221,7 +196,7 @@ struct DesktopTranscript: View {
                 agentsCard(detail)
             }
             ForEach(detail.messages) { message in
-                TranscriptMessage(message: message, bridge: session.management as? DesktopBridge) {
+                TranscriptMessage(message: message, bridge: session.management as? DesktopBridge, speech: speech) {
                     ForEach(message.artifacts) { item in
                         if item.kind == "image", item.exportFilename != nil, let fileService {
                             ChatImage(request: ArtifactRequest(chatID: chat.id, messageID: message.id, item: item),
@@ -232,26 +207,46 @@ struct DesktopTranscript: View {
                         }
                     }
                 }
-                if message.role == .assistant && !message.text.isEmpty {
-                    ReplyActions(id: message.id, text: message.text, timestamp: message.createdAt ?? message.turn?.finishedAt, speech: speech)
+                .background {
+                    if highlight == message.id {
+                        RoundedRectangle(cornerRadius: 18)
+                            .fill(ConvokeStyle.accent.opacity(0.14))
+                            .padding(-8)
+                            .accessibilityHidden(true)
+                    }
                 }
+                .id(message.id)
             }
             if let update = detail.pendingUpdate, !update.isEmpty {
-                Label(update, systemImage: "waveform")
-                    .font(.footnote)
-                    .foregroundStyle(ConvokeStyle.muted)
-                    .privacySensitive()
+                DisclosureGroup {
+                    Text(verbatim: update)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .padding(.top, 4)
+                } label: {
+                    Label(update, systemImage: "terminal")
+                        .lineLimit(1)
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ConvokeStyle.muted)
+                .tint(ConvokeStyle.muted)
+                .privacySensitive()
             }
             if let partial = detail.pendingText, !partial.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    ReplyHeader(turn: detail.liveTurn)
-                    Text(verbatim: partial)
-                        .font(.body)
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
+                ChatResponseText(source: partial)
+                    .equatable()
+                    .foregroundStyle(ConvokeStyle.text)
+                    .privacySensitive()
+            }
+            if waitingForDesktop && (hasPartial || !hasActivity) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
+                    Text(hasPartial ? "Responding…" : "Working…")
+                        .font(.subheadline)
                 }
-                .foregroundStyle(ConvokeStyle.text)
-                .privacySensitive()
+                .foregroundStyle(ConvokeStyle.muted)
             }
             ForEach(current.approvals) { approval in
                 approvalCard(approval)
@@ -259,6 +254,41 @@ struct DesktopTranscript: View {
             if let question = detail.question {
                 questionCard(question, current: current)
             }
+        }
+    }
+
+    // Keep navigation outside the transcript so it never obstructs Copy or a link.
+    @ViewBuilder private func navigationActions(agentCount: Int) -> some View {
+        let showLatest = positionedTail != nil && !nearLatest
+        if agentCount > 0 || showLatest {
+            HStack(spacing: 8) {
+                if agentCount > 0 {
+                    Button(action: agents) {
+                        Label(agentCount == 1 ? "1 side chat" : "\(agentCount) side chats",
+                              systemImage: "bubble.left.and.bubble.right")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay { Capsule().strokeBorder(ConvokeStyle.line) }
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(session.busy)
+                }
+                if showLatest {
+                    Button { latestRequest += 1 } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(ConvokeStyle.raised, in: Circle())
+                            .overlay { Circle().strokeBorder(ConvokeStyle.line) }
+                    }
+                    .accessibilityLabel("Jump to latest message")
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(ConvokeStyle.text)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -282,8 +312,9 @@ struct DesktopTranscript: View {
                         .padding(.horizontal, 6)
                 }
                 if let current {
+                    navigationActions(agentCount: current.detail.agents.count)
                     if session.management != nil, current.queueCount > 0 || current.queuePaused {
-                        Button { showingManagement = true } label: {
+                        Button(action: manage) {
                             HStack {
                                 Label(current.queuePaused ? "Queue paused" : "\(current.queueCount) queued",
                                       systemImage: current.queuePaused ? "pause.circle" : "tray.full")
@@ -304,7 +335,7 @@ struct DesktopTranscript: View {
                     }
                     if (current.canSend || current.canAnswer) && session.uncertain[chat.id] == nil {
                         ChatComposer(session: session, current: current, chatID: chat.id,
-                                     focused: $composerFocused, review: request)
+                                     focused: focused, review: request)
                     } else if let runID = current.stopRunID {
                         Button(role: .destructive) { request(.stop(runID)) } label: {
                             Label("Stop Run", systemImage: "stop.fill")
@@ -404,7 +435,7 @@ struct DesktopTranscript: View {
                     let option = question.options[index]
                     Button {
                         session.edit(option, in: chat.id, answering: question)
-                        composerFocused = true
+                        focused.wrappedValue = true
                     } label: {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -458,8 +489,13 @@ struct DesktopTranscript: View {
 
     private func request(_ action: ChatSession.Action) {
         guard let current, !session.busy, current.permits(action) else { return }
-        composerFocused = false
-        session.confirmation = action
+        focused.wrappedValue = false
+        switch action {
+        case .send(_, .file), .stop, .decide:
+            session.confirmation = action
+        case .send:
+            session.submit(action, in: chat.id)
+        }
     }
 }
 
@@ -489,15 +525,5 @@ private struct ChatContextCard<Content: View>: View {
         .padding(14)
         .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 16))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(ConvokeStyle.line).allowsHitTesting(false) }
-    }
-}
-
-private struct TranscriptAnchor: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *) {
-            content.defaultScrollAnchor(.bottom).defaultScrollAnchor(.top, for: .alignment)
-        } else {
-            content.defaultScrollAnchor(.bottom)
-        }
     }
 }

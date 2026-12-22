@@ -16,7 +16,7 @@ Clone this repository. With GitHub CLI, run:
 
 This is an Xcode source release, not an App Store download. If the bundle identifier is unavailable, choose a unique one under Signing & Capabilities and use the same identifier on subsequent upgrades.
 
-This beta uses direct Xcode installation on iOS 17 or newer. Version 0.2.0 has a separate bundle ID and automatic signing enabled. Keep your account credentials and certificates in Xcode.
+This beta uses direct Xcode installation on iOS 17 or newer. Version 0.3.0 has a separate bundle ID and automatic signing enabled. Keep your account credentials and certificates in Xcode.
 
 1. Open `Convoke.xcodeproj` in Xcode. In **Xcode → Settings → Apple Accounts**, sign in if needed.
 2. In the project navigator select **Convoke → Targets → Convoke → Signing & Capabilities**. Choose your Apple development team or Personal Team. Leave automatic signing enabled.
@@ -33,7 +33,7 @@ If your phone still has the previous demo app, use the app that Xcode just launc
 2. On each computer, open **Settings → Remote Control** and choose **Tailscale**. Enable **Resume private access** before **Allow phone access**. Keep Convoke running and the computer awake. Review desktop permissions after a restart.
 3. Scan each code, verify the displayed computer address, name the computer, and leave **Remember this desktop** on. The private invitation stays in the unlocked iPhone’s device-only Keychain.
 4. Open **Devices**. The list checks each saved computer on return and every 25 seconds while visible. Pull to refresh. **Offline** means the computer is unreachable. **Pair again** means the saved link lost access. A temporary outage keeps the pairing.
-5. Use **Open Remote** for the full interactive client or **… → View read-only** to browse. Disconnecting keeps the saved computer. **Forget device** removes its key from this phone. Revoke access for all devices by turning off sharing on the desktop.
+5. Use **Open chats** for the interactive native client or **… → View read-only** to browse. Disconnecting keeps the saved computer. **Forget device** removes its key from this phone. Revoke access for all devices by turning off sharing on the desktop.
 
 Internet mode uses a temporary Cloudflare address and requires a new scan when the address changes. LAN is only for trusted local networks. Do not expose the LAN port to the public internet.
 
@@ -46,9 +46,11 @@ Internet mode uses a temporary Cloudflare address and requires a new scan when t
 
 ### Choose a view
 
-**Remote** runs the paired desktop’s browser client in a private WebKit session. It uses the desktop theme and the controls that desktop exposes, including its upload flow, microphone dictation, conversation steering, questions, previews and approvals. Enable desktop controls during HTTPS pairing or from Devices for an existing secure session. The desktop remains responsible for every grant.
+**Chats** opens directly after connecting. Swipe right or tap the menu to see every shared conversation, search by title or project, pin chats on this iPhone, or start a chat. Use **… → Find in chat** to jump to a loaded message. Long-press a message to copy or share it. On a saved computer, Convoke can reopen your last chat if the desktop still shares it. Tap the message field to reveal model and computer access controls. Model settings offer reasoning and speed when the paired desktop and provider support them. Use **… → Settings** to change the appearance or choose Queue or Steer for follow-ups. Access changes apply only to a live run that grants this control.
 
-**Chats** provides native iPhone search, readable transcripts, questions, attachments and a queue or steer composer. **Workspace** handles chat creation, desktop focus, renaming, workers, model choices, queues and access changes. The native inline attachment path supports one file up to 1 MiB. For larger or multiple files, use Remote on a compatible desktop. Native file export uses HTTPS.
+Use **+ → Camera**, **Photos** or **Files** for one attachment. Large still photos from the library are resized on this device to fit the 1 MiB inline limit. Use **Devices → Open browser tools** on a secure, interactive connection for larger videos, originals or multiple files. The microphone uses on-device speech recognition where available.
+
+**Workspace** lets you open a chat, filter to active chats or start a conversation in a project. Tap a chat’s info button for details, workers and queue management. You can also open these from the conversation menu. **Devices** lets you switch computers, pair another desktop or disconnect. The computer controls what the phone can access.
 
 LAN remains read-only and ends on backgrounding or a change of network. The app checks connections in the foreground. It does not keep the phone awake, stream an OS desktop, or wake a sleeping computer.
 

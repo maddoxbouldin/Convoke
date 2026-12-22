@@ -162,7 +162,7 @@ private extension AccessMode {
     }
 }
 
-private struct AccessSection: View {
+struct AccessSection: View {
     let client: any DesktopManagement
     let chatID: String
     let state: DesktopState

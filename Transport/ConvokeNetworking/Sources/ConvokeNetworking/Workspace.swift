@@ -5,8 +5,9 @@ private struct Draft: Encodable {
   let projectId: String?
   let clientMessageId: String
   let selection: DesktopSelection?
+  let attachments: [InlineAttachment]?
 
-  enum Key: CodingKey { case text, projectId, clientMessageId, selection }
+  enum Key: CodingKey { case text, projectId, clientMessageId, selection, attachments }
 
   func encode(to encoder: Encoder) throws {
     var fields = encoder.container(keyedBy: Key.self)
@@ -15,6 +16,7 @@ private struct Draft: Encodable {
     try fields.encode(projectId, forKey: .projectId)
     try fields.encode(clientMessageId, forKey: .clientMessageId)
     try fields.encodeIfPresent(selection, forKey: .selection)
+    try fields.encodeIfPresent(attachments, forKey: .attachments)
   }
 }
 
@@ -67,18 +69,39 @@ extension DesktopClient {
   public func create(
     _ text: String, projectID: String?, selection: DesktopSelection? = nil, operationID: UUID
   ) async throws -> Summary {
+    try await create(text, projectID: projectID, selection: selection, operationID: operationID,
+      attachment: nil)
+  }
+
+  /// A first message with one inline file may carry an empty caption.
+  public func create(
+    _ text: String, projectID: String?, selection: DesktopSelection? = nil, operationID: UUID,
+    attachmentName: String, attachmentData: Data
+  ) async throws -> Summary {
+    try await create(text, projectID: projectID, selection: selection, operationID: operationID,
+      attachment: InlineAttachment(name: attachmentName, data: attachmentData))
+  }
+
+  private func create(
+    _ text: String, projectID: String?, selection: DesktopSelection?, operationID: UUID,
+    attachment: InlineAttachment?
+  ) async throws -> Summary {
     let directory = try workspace()
     if let projectID {
       guard identifier(projectID), directory.projects?.contains(where: { $0.id == projectID }) == true
       else { throw ConnectionError.invalidInput }
     }
     if let selection { try checkSelection(selection, chatID: nil) }
-    guard text.utf16.count <= 20_000, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    guard text.utf16.count <= 20_000,
+      attachment != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { throw ConnectionError.invalidInput }
     let draft = Draft(text: text, projectId: projectID, clientMessageId: operationID.uuidString,
-      selection: selection)
+      selection: selection, attachments: attachment.map { [$0] })
+    let encoder = JSONEncoder()
+    if attachment != nil { encoder.outputFormatting = .withoutEscapingSlashes }
     let result: Created = try await commit("prompt/" + operationID.uuidString, path: "",
-      data: JSONEncoder().encode(draft), success: 201, validate: { identifier($0.chat.id) })
+      data: encoder.encode(draft), success: 201, inlineAttachment: attachment != nil,
+      validate: { identifier($0.chat.id) })
     return result.chat
   }
 

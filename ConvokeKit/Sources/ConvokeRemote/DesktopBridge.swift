@@ -36,6 +36,8 @@ public struct DesktopInvite: Sendable, CustomStringConvertible, CustomReflectabl
 
 public actor DesktopBridge: ConvokeClient, ApprovalService {
     private let client: DesktopClient
+    /// Authorized directory returned by pairing. Use only to choose the initial screen.
+    public nonisolated let initialWorkspace: WorkspaceState
     public nonisolated let isLAN: Bool
     public nonisolated let origin: URL
     private let writes: Bool
@@ -81,16 +83,18 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
         let client = DesktopClient(transport: transport, credentials: SessionOnly(), cacheURL: nil)
         let index = try await client.pair(invite.value, trustedLAN: trustedLAN)
         let profile = try DesktopV1(index: JSONEncoder().encode(index))
-        return DesktopBridge(client, invite: invite, writes: writes, recognized: profile.recognized)
+        return DesktopBridge(client, invite: invite, writes: writes, profile: profile)
     }
 
-    private init(_ client: DesktopClient, invite: DesktopInvite, writes: Bool, recognized: Bool) {
+    private init(_ client: DesktopClient, invite: DesktopInvite, writes: Bool, profile: DesktopV1) {
         self.isLAN = invite.isLAN
         self.origin = invite.origin
         self.client = client
-        let secure = invite.origin.scheme == "https" && recognized
+        let secure = invite.origin.scheme == "https" && profile.recognized
         self.writes = writes && secure
         self.allowsFileDownloads = secure
+        self.initialWorkspace = WorkspaceState(chats: profile.chats, projects: profile.projects,
+                                               isWorkspace: profile.workspace, canWrite: writes && secure)
     }
 
     public func monitorLAN() async {
@@ -261,7 +265,7 @@ public extension ChatArtifact {
     }
 }
 
-extension DesktopBridge: DesktopManagement {
+extension DesktopBridge: DesktopManagement, NewChatAttachmentService {
     private func directory() async throws -> DesktopV1 {
         let index = try await client.refresh()
         try Task.checkCancellation()
@@ -311,13 +315,32 @@ extension DesktopBridge: DesktopManagement {
 
     public func create(_ text: String, projectID: String?, selection: ModelSelection?,
                        operationID: UUID) async throws -> ChatSummary {
+        try await create(text, projectID: projectID, selection: selection, operationID: operationID,
+                         attachment: nil)
+    }
+
+    public func createWithAttachment(_ text: String, name: String, data: Data, projectID: String?,
+                                     selection: ModelSelection?, operationID: UUID) async throws -> ChatSummary {
+        try await create(text, projectID: projectID, selection: selection, operationID: operationID,
+                         attachment: (name, data))
+    }
+
+    private func create(_ text: String, projectID: String?, selection: ModelSelection?,
+                        operationID: UUID, attachment: (name: String, data: Data)?) async throws -> ChatSummary {
         try await action {
             let index = try await directory()
             guard index.workspace, projectID.map({ id in index.projects.contains { $0.id == id } }) ?? true
             else { throw DesktopActionError.rejected }
             var choice: DesktopSelection?
             if let selection { choice = try await client.models(chatID: nil).validate(selection) }
-            let row = try await client.create(text, projectID: projectID, selection: choice, operationID: operationID)
+            let row: Summary
+            if let attachment {
+                row = try await client.create(text, projectID: projectID, selection: choice,
+                                              operationID: operationID, attachmentName: attachment.name,
+                                              attachmentData: attachment.data)
+            } else {
+                row = try await client.create(text, projectID: projectID, selection: choice, operationID: operationID)
+            }
             return ChatSummary(id: row.id, title: row.title, status: row.status, updatedAt: row.updatedAt)
         }
     }

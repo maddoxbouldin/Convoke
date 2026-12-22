@@ -6,112 +6,181 @@ struct ModelEditor: View {
     let chatID: String?
     @Binding var draft: ModelSelection?
     let onExpired: @MainActor () -> Void
+    var draftLabel: Binding<String?>? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var choice: ModelSelection?
+    @State private var reasoning: String?
+    @State private var speed: String?
+    @State private var desktopDefault = false
+    @State private var editingOptions = false
+    @State private var search = ""
 
     var body: some View {
         ManagementForm(client: client, poll: false, onExpired: onExpired,
                        load: { try await client.catalog(chatID: chatID) }) { catalog, monitor in
-            let selected = choice ?? draft ?? catalog.selection
+            let filter = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            let providers = catalog.providers.compactMap { provider -> ModelProvider? in
+                let matches = provider.models.filter { model in
+                    filter.isEmpty || [model.label, model.id, provider.label].contains { $0.localizedStandardContains(filter) }
+                }
+                return matches.isEmpty ? nil : ModelProvider(id: provider.id, label: provider.label, models: matches)
+            }
+            let configured = choice.map {
+                ModelSelection(provider: $0.provider, model: $0.model, reasoningMode: reasoning, serviceTier: speed)
+            }
+            let selected = desktopDefault ? nil : configured ?? (chatID == nil ? draft : catalog.selection)
             let provider = catalog.providers.first { $0.id == selected?.provider }
             let model = provider?.models.first { $0.id == selected?.model }
 
-            ManagementPage {
-                if catalog.providers.isEmpty {
-                    ContentUnavailableView("No models available", systemImage: "cpu",
-                                           description: Text("Check your providers in Convoke on your computer."))
-                } else {
-                    ManagementSection(title: "Lead agent") {
-                        modelPicker("Provider") {
-                            Picker("Provider", selection: Binding(
-                                get: { provider?.id },
-                                set: { id in
-                                    guard let item = catalog.providers.first(where: { $0.id == id }),
-                                          let first = item.models.first else { return }
-                                    choice = ModelSelection(provider: item.id, model: first.id, reasoningMode: first.defaultMode)
-                                }
-                            )) {
-                                if provider == nil { Text("Choose provider").tag(nil as String?) }
-                                ForEach(catalog.providers) {
-                                    Text(verbatim: $0.label).tag(Optional($0.id)).disabled($0.models.isEmpty)
-                                }
-                            }
+            VStack(spacing: 0) {
+                if !editingOptions && catalog.providers.reduce(0, { $0 + $1.models.count }) > 7 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(ConvokeStyle.muted)
+                        TextField("Search models or providers", text: $search)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if !search.isEmpty {
+                            Button("Clear", systemImage: "xmark.circle.fill") { search = "" }
+                                .labelStyle(.iconOnly)
+                                .foregroundStyle(ConvokeStyle.muted)
+                                .frame(width: 44, height: 44)
                         }
-
-                        if let provider {
-                            Divider().padding(.leading, 14)
-                            modelPicker("Model") {
-                                Picker("Model", selection: Binding(
-                                    get: { model?.id },
-                                    set: { id in
-                                        guard let item = provider.models.first(where: { $0.id == id }) else { return }
-                                        choice = ModelSelection(provider: provider.id, model: item.id, reasoningMode: item.defaultMode)
-                                    }
-                                )) {
-                                    if model == nil { Text("Choose model").tag(nil as String?) }
-                                    ForEach(provider.models) { Text(verbatim: $0.label).tag(Optional($0.id)) }
+                    }
+                    .padding(.leading, 14)
+                    .frame(minHeight: 44)
+                    .background(ConvokeStyle.panel, in: Capsule())
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if editingOptions, let model {
+                            Button {
+                                editingOptions = false
+                            } label: {
+                                Label("Choose a different model", systemImage: "chevron.backward")
+                                    .font(.subheadline)
+                                    .frame(minHeight: 44)
+                            }
+                            Text(verbatim: model.label)
+                                .font(.title2.bold())
+                                .padding(.bottom, 12)
+                                .accessibilityAddTraits(.isHeader)
+                            if !model.modes.isEmpty {
+                                optionPicker("Reasoning", options: model.modes.map { ($0.id, $0.label) },
+                                             selection: $reasoning)
+                            }
+                            if !model.serviceTiers.isEmpty {
+                                optionPicker("Speed", options: model.serviceTiers.map { ($0.id, $0.label) },
+                                             selection: $speed)
+                            }
+                        } else {
+                            if chatID == nil && filter.isEmpty {
+                                choiceRow("Desktop default", selected: selected == nil) {
+                                    desktopDefault = true
+                                    choice = nil
                                 }
                             }
-
-                            if let model, !model.modes.isEmpty {
-                                Divider().padding(.leading, 14)
-                                modelPicker("Reasoning") {
-                                    Picker("Reasoning", selection: Binding(
-                                        get: { selected?.reasoningMode },
-                                        set: { choice = ModelSelection(provider: provider.id, model: model.id, reasoningMode: $0) }
-                                    )) {
-                                        Text("Default").tag(nil as String?)
-                                        ForEach(model.modes) { Text(verbatim: $0.label).tag(Optional($0.id)) }
+                            ForEach(providers) { provider in
+                                if !provider.models.isEmpty && catalog.providers.count > 1 {
+                                    Text(verbatim: provider.label)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(ConvokeStyle.muted)
+                                        .padding(.top, 14)
+                                        .accessibilityAddTraits(.isHeader)
+                                }
+                                ForEach(provider.models) { model in
+                                    let checked = selected?.provider == provider.id && selected?.model == model.id
+                                    choiceRow(model.label, selected: checked) {
+                                        desktopDefault = false
+                                        choice = checked ? selected : ModelSelection(
+                                            provider: provider.id, model: model.id,
+                                            reasoningMode: model.defaultMode, serviceTier: model.defaultServiceTier
+                                        )
+                                        reasoning = choice?.reasoningMode
+                                        speed = choice?.serviceTier
+                                        editingOptions = !model.modes.isEmpty || !model.serviceTiers.isEmpty
+                                        search = ""
                                     }
                                 }
+                            }
+                            if providers.isEmpty && !filter.isEmpty {
+                                ContentUnavailableView.search(text: filter)
+                            } else if catalog.providers.allSatisfy({ $0.models.isEmpty }) {
+                                ContentUnavailableView("No models available", systemImage: "cpu",
+                                    description: Text("Check your providers in Convoke on your computer."))
                             }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 12)
+                }
+                .scrollDismissesKeyboard(.immediately)
+                .id(editingOptions)
 
-                    if let selected, catalog.allows(selected) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Button {
-                                if let chatID {
-                                    monitor.submit {
-                                        try await client.changeModel(chatID: chatID, selection: selected, operationID: UUID())
-                                        return "Desktop updated the lead model."
-                                    }
-                                } else {
-                                    draft = selected
-                                    dismiss()
-                                }
-                            } label: {
-                                Text(chatID == nil ? "Use for New Chat" : "Apply to Lead Agent")
-                                    .font(.body.weight(.semibold))
-                                    .padding(.vertical, 7)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                            }
-                            .buttonStyle(.borderedProminent)
-
-                            Text("Model choice can affect provider charges.")
-                                .font(.footnote)
-                                .foregroundStyle(ConvokeStyle.muted)
-                        }
+                if let selected, selected != (chatID == nil ? draft : catalog.selection) {
+                    Text("Model choice can affect provider charges.")
+                        .font(.footnote)
+                        .foregroundStyle(ConvokeStyle.muted)
+                        .padding(.horizontal, 24)
+                }
+                Button("Done") {
+                    if let chatID, let selected, selected != catalog.selection {
+                        monitor.submit {
+                            try await client.changeModel(chatID: chatID, selection: selected, operationID: UUID())
+                            return "Desktop updated the lead model."
+                        } accepted: { dismiss() }
                     } else {
-                        ManagementHint(title: "Choose an available provider and model.")
+                        if chatID == nil {
+                            draft = selected
+                            let mode = model?.modes.first { $0.id == selected?.reasoningMode }?.label
+                            draftLabel?.wrappedValue = model.map { [$0.label, mode].compactMap { $0 }.joined(separator: " ") }
+                        }
+                        dismiss()
                     }
                 }
+                .buttonStyle(PrimaryAction())
+                .disabled(selected.map(catalog.allows) == false || (chatID != nil && selected == nil))
+                .padding(.horizontal, 24)
+                .padding(.vertical, 10)
             }
+            .interactiveDismissDisabled(monitor.sending)
         }
-        .navigationTitle("Model")
+        .navigationTitle(editingOptions ? "Model settings" : "Select model")
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func modelPicker<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.subheadline.weight(.medium)).accessibilityHidden(true)
-            content()
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(minHeight: 44, alignment: .leading)
+    private func choiceRow(_ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(verbatim: label).font(.body.weight(.medium))
+                Spacer()
+                if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+            }
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func optionPicker(_ title: LocalizedStringKey, options: [(id: String, label: String)],
+                              selection: Binding<String?>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Picker(title, selection: selection) {
+                Text("Default").tag(nil as String?)
+                ForEach(options, id: \.id) { option in
+                    Text(verbatim: option.label).tag(Optional(option.id))
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
         }
         .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 4)
+        .frame(minHeight: 52)
+        .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 14))
     }
 }

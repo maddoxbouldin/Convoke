@@ -15,8 +15,8 @@ B00000000000000000000006 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147
 B00000000000000000000007 = {isa = PBXTargetDependency; target = B00000000000000000000008; };
 B00000000000000000000008 = {isa = PBXNativeTarget; buildConfigurationList = B00000000000000000000009; buildPhases = (B00000000000000000000005,); buildRules = (); dependencies = (); name = ConvokeLauncher; productName = ConvokeLauncher; productReference = B00000000000000000000001; productType = "com.apple.product-type.app-extension"; };
 B00000000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (B00000000000000000000010,B00000000000000000000011,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-B00000000000000000000010 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {PRODUCT_NAME = ConvokeLauncher; APPLICATION_EXTENSION_API_ONLY = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = LockScreen/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = Convoke; PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID).launcher"; CURRENT_PROJECT_VERSION = 9; MARKETING_VERSION = 0.2.0; CODE_SIGN_STYLE = Automatic; TARGETED_DEVICE_FAMILY = "1,2"; SKIP_INSTALL = YES; }; };
-B00000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSettings = {PRODUCT_NAME = ConvokeLauncher; APPLICATION_EXTENSION_API_ONLY = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = LockScreen/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = Convoke; PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID).launcher"; CURRENT_PROJECT_VERSION = 9; MARKETING_VERSION = 0.2.0; CODE_SIGN_STYLE = Automatic; TARGETED_DEVICE_FAMILY = "1,2"; SKIP_INSTALL = YES; }; };
+B00000000000000000000010 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {PRODUCT_NAME = ConvokeLauncher; APPLICATION_EXTENSION_API_ONLY = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = LockScreen/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = Convoke; PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID).launcher"; CURRENT_PROJECT_VERSION = 10; MARKETING_VERSION = 0.3.1; CODE_SIGN_STYLE = Automatic; TARGETED_DEVICE_FAMILY = "1,2"; SKIP_INSTALL = YES; }; };
+B00000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSettings = {PRODUCT_NAME = ConvokeLauncher; APPLICATION_EXTENSION_API_ONLY = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = LockScreen/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = Convoke; PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID).launcher"; CURRENT_PROJECT_VERSION = 10; MARKETING_VERSION = 0.3.1; CODE_SIGN_STYLE = Automatic; TARGETED_DEVICE_FAMILY = "1,2"; SKIP_INSTALL = YES; }; };
 
 
 /* Begin PBXBuildFile section */
@@ -281,8 +281,9 @@ B00000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSet
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Transcribe dictated messages on this device.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record dictation when you tap the microphone in Remote.";
                 INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose photos and videos to attach to messages in Remote.";
                 INFOPLIST_KEY_NSCameraUsageDescription = "Scan a desktop pairing code or take a photo to attach to a chat.";
@@ -292,7 +293,7 @@ B00000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSet
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -304,8 +305,9 @@ B00000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSet
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Transcribe dictated messages on this device.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record dictation when you tap the microphone in Remote.";
                 INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose photos and videos to attach to messages in Remote.";
                 INFOPLIST_KEY_NSCameraUsageDescription = "Scan a desktop pairing code or take a photo to attach to a chat.";
@@ -315,7 +317,7 @@ B00000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSet
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TARGETED_DEVICE_FAMILY = "1,2";

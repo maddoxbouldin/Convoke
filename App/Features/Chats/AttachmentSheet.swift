@@ -59,38 +59,3 @@ struct AttachmentSheet: View {
         .presentationCornerRadius(32)
     }
 }
-
-struct DraftAttachment: View {
-    let file: ChatSession.Attachment
-    let remove: () -> Void
-    @State private var thumbnail: CGImage?
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Group {
-                if let thumbnail {
-                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
-                } else {
-                    Image(systemName: "doc.fill").foregroundStyle(ConvokeStyle.accent)
-                }
-            }
-            .frame(width: 56, height: 56)
-            .background(.secondary.opacity(0.1)).clipShape(.rect(cornerRadius: 12))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: file.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                Text(file.data.count.formatted(.byteCount(style: .file))).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-            Button(action: remove) {
-                Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.secondary).frame(width: 44, height: 44)
-            }.accessibilityLabel("Remove attachment")
-        }
-        .padding(7).background(.secondary.opacity(0.1), in: .rect(cornerRadius: 19))
-        .privacySensitive()
-        .task(id: file) {
-            thumbnail = nil
-            let image = try? await PreviewDecoder.decode(file.data, limit: 200)
-            if !Task.isCancelled { thumbnail = image }
-        }
-    }
-}

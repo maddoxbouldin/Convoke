@@ -8,8 +8,25 @@ permissions:
   contents: read
 
 jobs:
+  snapshots:
+    if: contains(github.event.head_commit.message, '[ui-check]') || contains(github.event.head_commit.message, '[ui-snapshots]')
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash Scripts/review-ios.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: phone-layout
+          path: screenshots/*.png
+          if-no-files-found: error
+          retention-days: 5
+
   build:
-    if: github.ref == 'refs/heads/ios-release'
+    if: github.ref == 'refs/heads/ios-release' && !contains(github.event.head_commit.message, '[ui-check]')
     runs-on: macos-15-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer

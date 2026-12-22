@@ -62,3 +62,36 @@ struct MessageEditor: UIViewRepresentable {
         return CGSize(width: width, height: min(height, (uiView.font?.lineHeight ?? 22) * 5 + 18))
     }
 }
+
+struct ComposerEditor: View {
+    @Binding var text: String
+    let focused: FocusState<Bool>.Binding
+    let placeholder: String
+    let acceptsImage: Bool
+    let attach: (ChatSession.Attachment) -> Void
+    @State private var pasteFailed = false
+
+    private func stageImage(_ image: UIImage?) {
+        guard let image, let file = ComposerCamera.attachment(from: image) else {
+            pasteFailed = true
+            return
+        }
+        attach(file)
+    }
+
+    var body: some View {
+        MessageEditor(text: $text,
+                      focused: Binding(get: { focused.wrappedValue }, set: { focused.wrappedValue = $0 }),
+                      placeholder: placeholder, pasteImage: acceptsImage ? { image in stageImage(image) } : nil)
+            .focused(focused)
+            .overlay(alignment: .leading) {
+                if text.isEmpty {
+                    Text(LocalizedStringKey(placeholder)).foregroundStyle(ConvokeStyle.muted)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .alert("Unable to paste image", isPresented: $pasteFailed) {
+                Button("OK", role: .cancel) {}
+            }
+    }
+}
