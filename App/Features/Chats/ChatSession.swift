@@ -78,6 +78,7 @@ final class ChatSession {
     var supportsFiles: Bool { client is any AttachmentService }
     var management: (any DesktopManagement)? { client as? any DesktopManagement }
     let onExpired: @MainActor () -> Void
+    let canCreateChat: Bool
     private(set) var sections: [ChatSection]?
     private(set) var transcript: Transcript?
     private(set) var failed = false
@@ -92,8 +93,11 @@ final class ChatSession {
     private var screen: Screen?
     @ObservationIgnored private var work: Task<Void, Never>?
 
-    init(client: any ConvokeClient & ApprovalService, onExpired: @escaping @MainActor () -> Void) {
+    init(client: any ConvokeClient & ApprovalService, directory: WorkspaceState? = nil,
+         onExpired: @escaping @MainActor () -> Void) {
         self.client = client
+        self.canCreateChat = directory?.canCreateChat == true
+        self.sections = directory.map { ChatSection.grouped($0.chats) }
         self.onExpired = onExpired
     }
 

@@ -5,6 +5,7 @@ import ConvokeRemote
 @main @MainActor
 struct ConvokeApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("convoke.appearance") private var appearance = "system"
     @State private var hub = DeviceHub()
 
     private func observePath() async {
@@ -47,6 +48,7 @@ struct ConvokeApp: App {
                 content
                 #endif
             }
+            .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .tint(ConvokeStyle.accent)
             .task { await observePath() }
             .onChange(of: scenePhase) { _, phase in

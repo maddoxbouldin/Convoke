@@ -11,15 +11,42 @@ struct ModelEditor: View {
     @State private var choice: ModelSelection?
     @State private var desktopDefault = false
     @State private var editingOptions = false
+    @State private var search = ""
 
     var body: some View {
         ManagementForm(client: client, poll: false, onExpired: onExpired,
                        load: { try await client.catalog(chatID: chatID) }) { catalog, monitor in
+            let filter = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            let providers = catalog.providers.compactMap { provider -> ModelProvider? in
+                let matches = provider.models.filter { model in
+                    filter.isEmpty || [model.label, model.id, provider.label].contains { $0.localizedStandardContains(filter) }
+                }
+                return matches.isEmpty ? nil : ModelProvider(id: provider.id, label: provider.label, models: matches)
+            }
             let selected = desktopDefault ? nil : choice ?? (chatID == nil ? draft : catalog.selection)
             let provider = catalog.providers.first { $0.id == selected?.provider }
             let model = provider?.models.first { $0.id == selected?.model }
 
             VStack(spacing: 0) {
+                if !editingOptions && catalog.providers.reduce(0, { $0 + $1.models.count }) > 7 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(ConvokeStyle.muted)
+                        TextField("Search models or providers", text: $search)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if !search.isEmpty {
+                            Button("Clear", systemImage: "xmark.circle.fill") { search = "" }
+                                .labelStyle(.iconOnly)
+                                .foregroundStyle(ConvokeStyle.muted)
+                                .frame(width: 44, height: 44)
+                        }
+                    }
+                    .padding(.leading, 14)
+                    .frame(minHeight: 44)
+                    .background(ConvokeStyle.panel, in: Capsule())
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
                         if editingOptions, let selected, let model {
@@ -49,13 +76,13 @@ struct ModelEditor: View {
                                 }
                             }
                         } else {
-                            if chatID == nil {
+                            if chatID == nil && filter.isEmpty {
                                 choiceRow("Desktop default", selected: selected == nil) {
                                     desktopDefault = true
                                     choice = nil
                                 }
                             }
-                            ForEach(catalog.providers) { provider in
+                            ForEach(providers) { provider in
                                 if !provider.models.isEmpty && catalog.providers.count > 1 {
                                     Text(verbatim: provider.label)
                                         .font(.subheadline.weight(.semibold))
@@ -72,10 +99,13 @@ struct ModelEditor: View {
                                             reasoningMode: model.defaultMode, serviceTier: model.defaultServiceTier
                                         )
                                         editingOptions = !model.modes.isEmpty || !model.serviceTiers.isEmpty
+                                        search = ""
                                     }
                                 }
                             }
-                            if catalog.providers.allSatisfy({ $0.models.isEmpty }) {
+                            if providers.isEmpty && !filter.isEmpty {
+                                ContentUnavailableView.search(text: filter)
+                            } else if catalog.providers.allSatisfy({ $0.models.isEmpty }) {
                                 ContentUnavailableView("No models available", systemImage: "cpu",
                                     description: Text("Check your providers in Convoke on your computer."))
                             }
@@ -85,6 +115,8 @@ struct ModelEditor: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 12)
                 }
+                .scrollDismissesKeyboard(.immediately)
+                .id(editingOptions)
 
                 if let selected, selected != (chatID == nil ? draft : catalog.selection) {
                     Text("Model choice can affect provider charges.")
@@ -133,7 +165,7 @@ struct ModelEditor: View {
     }
 
     private func optionPicker(_ title: LocalizedStringKey, options: [(id: String, label: String)],
-                              selection: String?, set: @escaping (String?) -> Void) -> some View {
+                              selection: String?, set: @escaping @MainActor @Sendable (String?) -> Void) -> some View {
         HStack {
             Text(title)
             Spacer()

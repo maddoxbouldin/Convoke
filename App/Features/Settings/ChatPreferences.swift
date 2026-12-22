@@ -4,11 +4,20 @@ struct ChatPreferences: View {
     let device: String
     let manageDevices: () -> Void
     @AppStorage("convoke.followUp") private var followUp = "queue"
+    @AppStorage("convoke.appearance") private var appearance = "system"
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("Appearance", selection: $appearance) {
+                        Text("System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }
+                    .pickerStyle(.menu)
+                }
                 Section {
                     Picker("Follow-up behavior", selection: $followUp) {
                         Text("Queue").tag("queue")
@@ -16,7 +25,7 @@ struct ChatPreferences: View {
                     }
                     .pickerStyle(.menu)
                 } footer: {
-                    Text("Queue sends your message after the current turn. Steer adds it to the running turn when supported. Attachments use the queue.")
+                    Text("Queue waits for the current turn to finish. Steer sends your follow-up right away when supported. Attachments always queue.")
                 }
                 Section("Connected computer") {
                     Button(action: manageDevices) {

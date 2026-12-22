@@ -36,6 +36,8 @@ public struct DesktopInvite: Sendable, CustomStringConvertible, CustomReflectabl
 
 public actor DesktopBridge: ConvokeClient, ApprovalService {
     private let client: DesktopClient
+    /// Authorized directory returned by pairing. Use only to choose the initial screen.
+    public nonisolated let initialWorkspace: WorkspaceState
     public nonisolated let isLAN: Bool
     public nonisolated let origin: URL
     private let writes: Bool
@@ -81,16 +83,18 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
         let client = DesktopClient(transport: transport, credentials: SessionOnly(), cacheURL: nil)
         let index = try await client.pair(invite.value, trustedLAN: trustedLAN)
         let profile = try DesktopV1(index: JSONEncoder().encode(index))
-        return DesktopBridge(client, invite: invite, writes: writes, recognized: profile.recognized)
+        return DesktopBridge(client, invite: invite, writes: writes, profile: profile)
     }
 
-    private init(_ client: DesktopClient, invite: DesktopInvite, writes: Bool, recognized: Bool) {
+    private init(_ client: DesktopClient, invite: DesktopInvite, writes: Bool, profile: DesktopV1) {
         self.isLAN = invite.isLAN
         self.origin = invite.origin
         self.client = client
-        let secure = invite.origin.scheme == "https" && recognized
+        let secure = invite.origin.scheme == "https" && profile.recognized
         self.writes = writes && secure
         self.allowsFileDownloads = secure
+        self.initialWorkspace = WorkspaceState(chats: profile.chats, projects: profile.projects,
+                                               isWorkspace: profile.workspace, canWrite: writes && secure)
     }
 
     public func monitorLAN() async {
