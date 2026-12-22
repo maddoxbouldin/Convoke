@@ -30,12 +30,22 @@ struct ConvokeApp: App {
         NativeChatShell(desktop: session, hub: hub).id(session.id)
     }
 
+    @ViewBuilder private var content: some View {
+        if let session = hub.session { connected(session) }
+        else { devices }
+    }
+
     var body: some Scene {
         WindowGroup {
             ZStack {
                 ConvokeStyle.canvas.ignoresSafeArea()
-                if let session = hub.session { connected(session) }
-                else { devices }
+                #if DEBUG && targetEnvironment(simulator)
+                if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
+                    SimulatorReview(screen: sample)
+                } else { content }
+                #else
+                content
+                #endif
             }
             .tint(ConvokeStyle.accent)
             .task { await observePath() }

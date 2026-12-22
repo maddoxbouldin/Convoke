@@ -41,6 +41,14 @@ struct NativeChatShell: View {
             hub.disconnect(desktop, expired: true)
         })
         _drawerOpen = State(initialValue: !desktop.controls)
+        #if DEBUG && targetEnvironment(simulator)
+        if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
+            _drawerOpen = State(initialValue: sample == "drawer")
+            if ["chat", "compose", "drawer"].contains(sample) {
+                _chat = State(initialValue: ChatSummary(id: "chat0", title: "Map design", status: "idle", updatedAt: ""))
+            }
+        }
+        #endif
     }
 
     private var pinScope: String { (desktop.savedID ?? desktop.id).uuidString }
@@ -85,6 +93,14 @@ struct NativeChatShell: View {
             }
         }
         .background(ConvokeStyle.canvas.ignoresSafeArea())
+        #if DEBUG && targetEnvironment(simulator)
+        .task {
+            if ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] == "compose" {
+                try? await Task.sleep(for: .seconds(1))
+                focused = true
+            }
+        }
+        #endif
         .onChange(of: drawerOpen) { _, open in
             if open { focused = false }
         }
