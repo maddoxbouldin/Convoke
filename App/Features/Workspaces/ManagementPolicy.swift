@@ -25,8 +25,9 @@ extension ModelCatalog {
     func allows(_ choice: ModelSelection) -> Bool {
         guard let provider = providers.first(where: { $0.id == choice.provider }),
               let model = provider.models.first(where: { $0.id == choice.model }) else { return false }
-        guard let mode = choice.reasoningMode else { return true }
-        return model.modes.contains { $0.id == mode }
+        if let mode = choice.reasoningMode, !model.modes.contains(where: { $0.id == mode }) { return false }
+        if let tier = choice.serviceTier, !model.serviceTiers.contains(where: { $0.id == tier }) { return false }
+        return true
     }
 }
 
