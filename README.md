@@ -4,11 +4,11 @@
 
 Open Convoke.xcodeproj with Xcode 26 or later for native Liquid Glass styling on supported OS versions. Choose Convoke and an installed iOS simulator. Convoke opens to Devices. Pair your first computer with a QR code or an invitation link, then use the device list to switch between saved computers.
 
-[Desktop companion](https://github.com/maddoxbouldin/Convoke) · Preview. LAN verified with Simulator. Live Tailscale testing was not run. Cloudflare could not complete its HTTPS readiness check on the test network.
+[Desktop companion](https://github.com/maddoxbouldin/Convoke) · Preview. LAN verified with Simulator. Live Tailscale testing was not run. Cloudflare HTTPS pairing passed with a temporary workspace and the iOS QR decoder and networking client running on macOS. A physical camera scan was not part of that test.
 
 ## Run on your iPhone
 
-Clone this repository. With GitHub CLI, run:
+Clone the iOS branch with Git. To test [the pending iOS changes](https://github.com/maddoxbouldin/Convoke/pull/3) before they merge, run `gh pr checkout 3` inside the cloned folder before opening Xcode. The DNS and recorded diff fixes require [the companion desktop changes](https://github.com/maddoxbouldin/Convoke/pull/2).
 
     git clone --branch ios-release --single-branch https://github.com/maddoxbouldin/Convoke.git Convoke-iOS
     cd Convoke-iOS
@@ -16,7 +16,7 @@ Clone this repository. With GitHub CLI, run:
 
 This is an Xcode source release, not an App Store download. If the bundle identifier is unavailable, choose a unique one under Signing & Capabilities and use the same identifier on subsequent upgrades.
 
-This beta uses direct Xcode installation on iOS 17 or newer. Version 0.3.0 has a separate bundle ID and automatic signing enabled. Keep your account credentials and certificates in Xcode.
+This beta uses direct Xcode installation on iOS 17 or newer. Version 0.3.1 has a separate bundle ID and automatic signing enabled. Keep your account credentials and certificates in Xcode.
 
 1. Open `Convoke.xcodeproj` in Xcode. In **Xcode → Settings → Apple Accounts**, sign in if needed.
 2. In the project navigator select **Convoke → Targets → Convoke → Signing & Capabilities**. Choose your Apple development team or Personal Team. Leave automatic signing enabled.
@@ -40,7 +40,7 @@ Internet mode uses a temporary Cloudflare address and requires a new scan when t
 ## Pair a Mac or Windows PC
 
 1. On the computer, open Convoke **Settings → Remote Control**. Choose Tailscale, Internet or Local network. Review the workspace permissions before enabling **Allow phone access**. To share fewer chats, use the individual chat Remote Control panel instead.
-2. Wait for desktop to start the listener and show a ready invitation. Internet uses the desktop's Cloudflare Quick Tunnel to its loopback TCP listener. Leave the desktop running. No manual port forwarding is required.
+2. Wait for the QR code. In Internet mode, Cloudflare can take several minutes to publish the address. Keep Convoke open while it checks DNS and HTTPS. Turning phone access off cancels the request. Starting again creates a different address and restarts the wait. No manual port forwarding is required.
 3. On iPhone, choose **Scan QR Code** on the first screen or under **Devices → Add a computer**, or paste the current link and tap **Review Invitation**. Camera access is optional. Keep the link and QR private.
 4. Review the address and consent before connecting. Local HTTP exposes the invitation and content on the network. Use it only on a trusted network. Cloudflare terminates HTTPS for internet connections. No ATS exceptions are configured.
 
