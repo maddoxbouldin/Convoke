@@ -16,3 +16,14 @@
 .composer-answer-mode { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; padding-inline: 6px; color: var(--ink); font-size: 12px; font-weight: 600; }
 .composer-answer-mode .tool-button { min-height: 24px; }
 .composer-queue:has(~ .composer-answering) { display: none; }
+
+.agent-question-prompt:has(.reply-media) {
+  min-width: 0;
+  overflow: auto;
+  white-space: normal;
+  max-height: min(30vh, 206px);
+}
+.agent-question:has(.reply-media) { max-height: min(54vh, 410px); }
+.agent-question-prompt .markdown { font-size: inherit; line-height: inherit; }
+.agent-question-prompt .reply-media { max-width: min(100%, 260px); }
+.agent-question-prompt .reply-media img { max-height: min(18vh, 140px); }

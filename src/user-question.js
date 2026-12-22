@@ -3,7 +3,7 @@
 const questionToolName = 'ask_user_question';
 const questionTool = {
   type: 'function', name: questionToolName,
-  description: 'Show the user a question immediately. For a choice, include two or three distinct options and the zero-based index of your recommendation. For an open-ended question, omit options. Set blocking to false if you have independent work to continue. When all remaining work needs the answer, set blocking to true to end the turn.',
+  description: 'Show the user a question immediately. For visual feedback, save the image in the workspace and include ![Preview](<relative/path.png>) in the question. For a choice, include two or three distinct options and the zero-based index of your recommendation. For an open-ended question, omit options. Set blocking to false if you have independent work to continue. When all remaining work needs the answer, set blocking to true to end the turn.',
   inputSchema: { type: 'object', properties: {
     question: { type: 'string', minLength: 1, maxLength: 1500 },
     options: { type: 'array', minItems: 2, maxItems: 3, items: { type: 'string', minLength: 1, maxLength: 160 } },

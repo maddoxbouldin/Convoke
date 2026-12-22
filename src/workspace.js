@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
 const path = require('node:path');
 const { makeBranch } = require('./conversation-branch');
-const { topicTitle, firstMessageTitle, titleIsUnset } = require('./renderer/chat-title');
+const { topicTitle, firstMessageTitle, titleIsUnset, vagueOpening } = require('./renderer/chat-title');
 const { savedVersions, allRuns, splitHistory, versionGroup, withVersionMetadata } = require('./message-versions');
 const { liveRuns: liveUsageRuns, usageCatalog } = require('./renderer/usage-data');
 const { buildUsageArchive, describeChatUsage, pickRun } = require('./usage-archive');
@@ -11,7 +11,10 @@ const { prepareConversationLogRemoval } = require('./conversation-logs');
 const { createProviderImport } = require('./provider-import');
 const { claudeWorkerCandidates, recoverClaudeWorker } = require('./recovered-claude-workers');
 const { canArchiveImportedCodexArtifact } = require('./imported-artifacts');
-const { containsReplyMediaReference } = require('./reply-media');
+const { hasReference, imagePathMarkup, imageSuffix } = require('./renderer/markdown');
+function containsReplyMediaReference(text, reference) {
+  return hasReference(imageSuffix.test(reference) ? imagePathMarkup(text) : text, reference);
+}
 const { archivedMediaLocation } = require('./conversation-transfer-media');
 const { convokeSessionRoot, providerIdPattern } = require('./providers/session-paths');
 const { accessModes, createActionApprovals } = require('./action-approvals');
@@ -80,12 +83,27 @@ function codexImportPromptTitle(chat) {
   return original && topicTitle(original.text);
 }
 
-function nameUntitledChat(chat, oldAutomaticTitle) {
-  if (!titleIsUnset(chat) && (chat.titleEdited || !oldAutomaticTitle || chat.title !== oldAutomaticTitle)) return false;
+// Only upgrade names that Convoke can identify as its own provisional titles.
+function provisionalTitle(chat, oldAutomaticTitle) {
+  if (chat.titleEdited || chat.localTitleEdited || chat.titleGenerated) return;
   const first = firstTitleMessage(chat);
-  if (!first) return false;
-  const title = firstMessageTitle(first.text, first.attachments);
-  if (chat.title === title) return false;
+  if (!first) return;
+  let title = firstMessageTitle(first.text, first.attachments);
+  if (!titleIsUnset(chat) && (chat.importedFrom || (chat.title !== title &&
+      chat.title !== oldAutomaticTitle && chat.title !== topicTitle(first.text)))) return;
+  if (vagueOpening.test(title)) {
+    for (const message of chat.messages) {
+      if (message.role !== 'user' || message === first || message.participant?.id === CONVOKE_AGENT) continue;
+      const topic = firstMessageTitle(message.text, message.attachments);
+      if (!vagueOpening.test(topic)) { title = topic; break; }
+    }
+  }
+  return title;
+}
+
+function nameUntitledChat(chat, oldAutomaticTitle) {
+  const title = provisionalTitle(chat, oldAutomaticTitle);
+  if (!title || chat.title === title) return false;
   chat.title = title;
   return true;
 }
@@ -105,7 +123,7 @@ function stopAgents(run, status, error) {
   }
 }
 
-async function deliverSteer(handler, entry, signal, waitForToolBoundary) {
+async function deliverSteer(handler, entry, signal, waitForToolBoundary, transport) {
   const deadline = waitForToolBoundary ? signal : AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
   deadline.throwIfAborted();
   let stop;
@@ -113,7 +131,7 @@ async function deliverSteer(handler, entry, signal, waitForToolBoundary) {
     stop = () => reject(deadline.reason);
     deadline.addEventListener('abort', stop, { once: true });
   });
-  try { return await Promise.race([handler(entry, deadline), interrupted]); }
+  try { return await Promise.race([handler(entry, deadline, transport), interrupted]); }
   finally { deadline.removeEventListener('abort', stop); }
 }
 
@@ -141,6 +159,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let discovery;
   let catalogRefresh;
   let usageDiscovery;
+  const modelResetTimers = new Map();
   let providerUsage = Object.keys(PROVIDER_LABELS).map(id => ({ id, status: 'checking', windows: [] }));
   let updateTimer;
   let providerUpdateTimer;
@@ -169,6 +188,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   const remoteQueueAccess = new WeakMap();
   const agentDeliveries = new WeakMap();
   const heldAgentReceipts = new WeakMap();
+  const awaitingClaude = new WeakSet();
   const activeWorkerCheckouts = new Set();
   const openingNative = new Set();
   const pendingForks = new Set();
@@ -460,6 +480,48 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (pending.length) return Promise.all(pending.map(row => refreshNativeCatalog(row.id)));
   }
 
+  // Reset deadlines may pass while Convoke is in the background. Refresh
+  // just that provider's models, without bypassing the quota API's backoff.
+  function watchModelResets(rows) {
+    if (!providers.refreshNativeCatalog) return;
+    for (const id of Object.keys(PROVIDER_LABELS)) {
+      const usage = rows.find(row => row.id === id);
+      const tracked = modelResetTimers.get(id);
+      clearTimeout(tracked?.timer);
+      modelResetTimers.delete(id);
+      if (!usage || !descriptions.some(row => row.id === id && row.authenticated)) continue;
+      const windows = usage.windows || [];
+      const previous = providerUsage.find(row => row.id === id)?.windows || [];
+      const now = Date.now();
+      const refresh = () => {
+        if (!closing && descriptions.some(row => row.id === id && row.authenticated)) {
+          void refreshNativeCatalog(id).catch(reportError);
+        }
+      };
+      // Text-only usage reports can show a refill without a reset timestamp.
+      const refilled = usage.status === 'ready' && windows.some(window => {
+        const old = previous.find(item => item.label === window.label);
+        return old && !old.resetAt && window.remainingPercent > old.remainingPercent;
+      });
+      if (tracked?.at <= now || refilled) refresh();
+      const deadlines = [...new Set(windows.map(item => Date.parse(item.resetAt))
+        .filter(at => at > now))].sort((a, b) => a - b);
+      function schedule() {
+        const time = Date.now();
+        const at = deadlines.find(value => value > time);
+        if (closing || !at) return;
+        const timer = setTimeout(() => {
+          modelResetTimers.delete(id);
+          if (Date.now() >= at) refresh();
+          schedule();
+        }, Math.min(at - time, 2_147_483_647));
+        timer.unref();
+        modelResetTimers.set(id, { at, timer });
+      }
+      schedule();
+    }
+  }
+
   function refreshUsage({ refresh = true, returnState = true } = {}) {
     if (closing || typeof providers.usage !== 'function') return Promise.resolve(returnState ? getState() : undefined);
     if (!usageDiscovery) {
@@ -474,6 +536,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       }
       function update(rows) {
         if (!closing && !isDeepStrictEqual(providerUsage, rows)) {
+          watchModelResets(rows);
           providerUsage = rows;
           announceProviderState({ providerUsage });
           fillUsageResetTimes(rows);
@@ -1692,7 +1755,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const laneAgentId = match.lane === conversation ? run.agents.find(item => item.role === 'lead')?.id : match.lane.id;
     const message = agentId === laneAgentId
       ? match.history.messages.find(item => item.id === messageId && item.role === 'assistant' && item.runId === runId) : null;
-    if (!containsReplyMediaReference(agent.text, reference) && !containsReplyMediaReference(message?.text, reference) &&
+    // A question may be visible while the answering turn is still running.
+    // Only its author can supply a preview, using that agent's working directory.
+    const inQuestion = question => question && (question.askedByAgentId ?? question.agentId ?? laneAgentId) === agentId &&
+      containsReplyMediaReference(question.prompt, reference);
+    const questionImage = imageSuffix.test(reference) && (inQuestion(run.pendingQuestion) ||
+      run.events?.some(event => event.type === 'user_question' && inQuestion(event.question)) ||
+      match.history.messages.some(item => item.role === 'assistant' && item.runId === runId && inQuestion(item.question)));
+    if (!questionImage && !containsReplyMediaReference(agent.text, reference) && !containsReplyMediaReference(message?.text, reference) &&
         !commentaryReferences(run, agentId, reference)) return null;
     const generated = typeof reference === 'string' && /^generated_images\/([a-f\d-]+)\/[a-z0-9_-]{1,240}\.(?:png|gif)$/i.exec(reference);
     if (generated && nativeIdPattern.test(generated[1]) && run.events?.some(event => event.type === 'image_generation_activity' &&
@@ -2010,9 +2080,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             }
             return;
           }
-          if (event.type === 'chat_title' && details.requestTitle && !conversation.titleEdited) {
+          if (event.type === 'chat_title') {
+            if (!details.requestTitle || conversation.titleEdited || conversation.titleGenerated) return;
             const title = topicTitle(event.text);
-            if (title) conversation.title = title;
+            if (!title || vagueOpening.test(title)) return;
+            conversation.title = title;
+            conversation.titleGenerated = true;
           }
           record(conversation, run, event, lane);
         },
@@ -2025,6 +2098,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           }
         }
         await Promise.allSettled([...live.steerPumps.values()].map(pump => pump.promise));
+        if (live.claudeReceipts) await Promise.allSettled(live.claudeReceipts);
       });
       if (run.status !== 'running') return;
       const pendingQuestion = live.question;
@@ -2244,7 +2318,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     let firstQueued;
     for (const entry of lane.queuedMessages ?? []) {
       const fromAgent = entry.participant?.id === CONVOKE_AGENT;
-      if (!runId && fromAgent) continue;
+      if (runId ? awaitingClaude.has(entry) : fromAgent) continue;
       firstQueued ??= entry;
       const prioritized = runId ? entry.sending && entry.steeringRunId === runId : entry.sending || entry.steerDeferred;
       if (!prioritized) continue;
@@ -2333,7 +2407,25 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
               change(conversation);
               continue;
             }
-            if (!await attemptSteer(conversation, lane, run, live, agentId, handler, entry)) break;
+            const provider = lane.runs.includes(run) ? run.model?.provider : run.agents.find(agent => agent.id === agentId)?.provider;
+            if (provider !== 'claude') {
+              if (!await attemptSteer(conversation, lane, run, live, agentId, handler, entry)) break;
+              continue;
+            }
+            // Claude can accept more input while a previous message waits for
+            // a tool boundary. Serialize writes, not the independent receipts.
+            const written = Promise.withResolvers();
+            const delivery = attemptSteer(conversation, lane, run, live, agentId, handler, entry, () => {
+              awaitingClaude.add(entry);
+              written.resolve(true);
+            });
+            (live.claudeReceipts ??= new Set()).add(delivery);
+            const settled = () => {
+              awaitingClaude.delete(entry);
+              live.claudeReceipts.delete(delivery);
+            };
+            delivery.then(settled, error => { settled(); reportError(error); });
+            if (!await Promise.race([delivery, written.promise])) break;
           }
         }
       } finally { live.steerPumps.delete(agentId); }
@@ -2343,7 +2435,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return pump.promise;
   }
 
-  async function attemptSteer(conversation, lane, run, live, agentId, handler, entry) {
+  async function attemptSteer(conversation, lane, run, live, agentId, handler, entry, onClaudeWrite) {
     const { id, text, createdAt } = entry;
     const fromConvokeAgent = entry.participant?.id === CONVOKE_AGENT;
     const attempt = agentDeliveries.get(entry);
@@ -2365,10 +2457,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const runLane = lane.runs.includes(run) ? lane : conversation.agentChats?.find(chat => chat.runs.includes(run)) ?? conversation;
     announceRecordedEvent(conversation, runLane, run, null, boundary, false, undefined, false);
     let delivered;
-    // Claude acknowledges stream input at a tool boundary, which may follow a long command or approval.
-    const waitForToolBoundary = agentId === 'lead' && run.model?.provider === 'claude' && Boolean(run.nativeSession);
-    async function sendTracked(payload, signal) {
-      const result = await handler(payload, signal);
+    function submitted() {
+      // The dispatch deadline protects unsent messages. Once Claude owns a
+      // write, wait for its receipt or disconnect, never offer a duplicate.
+      if (attempt) clearTimeout(attempt.timer);
+      onClaudeWrite();
+    }
+    async function sendTracked(payload, signal, transport) {
+      const result = await handler(payload, signal, transport);
       // The transport may already have written the message before cancellation.
       // A late receipt acknowledges that write without invoking the provider again.
       if (result === true && !closing && heldAgentReceipts.get(entry) === attempt &&
@@ -2383,7 +2479,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (attempt) attempt.inFlight = true;
       delivered = await deliverSteer(attempt ? sendTracked : handler, { id, text: steerText,
         ...(entry.attachments?.length && { attachments: entry.attachments }), ...(fromConvokeAgent && { fromConvokeAgent }) },
-        attempt ? AbortSignal.any([live.controller.signal, attempt.controller.signal]) : live.controller.signal, Boolean(attempt) || waitForToolBoundary);
+        attempt ? AbortSignal.any([live.controller.signal, attempt.controller.signal]) : live.controller.signal, Boolean(attempt) || Boolean(onClaudeWrite),
+        onClaudeWrite && { onSubmitted: submitted, answeringQuestion: Boolean(question) });
     }
     catch {
       if (attempt) {
@@ -2858,7 +2955,6 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const lead = readySelection(settings.lead);
     const { workers, cwd } = prepareLeadTurn(conversation, text, settings, lead, shared, participant);
     if (!edit && (!participant || fresh)) conversation.settings = { ...settings, lead, workers };
-    const requestTitle = !edit && titleIsUnset(conversation) && !conversation.messages.some(message => message.role === 'user');
     const previous = saved.activeConversationId;
     if (fresh) {
       saved.conversations.unshift(conversation);
@@ -2873,7 +2969,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     try {
       const started = startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant, userMessageId, saveAsync, compactReceipt,
-        collaboration: shared, autoDelegate: !participant && settings.autoDelegate, requestTitle: !participant && requestTitle, newConversation: fresh,
+        collaboration: shared, autoDelegate: !participant && settings.autoDelegate, newConversation: fresh,
         ...(edit && { runSettings: { ...settings, lead, workers } }) }, onQueueFailure);
       return started instanceof Promise ? started.catch(restoreNewChat) : started;
     } catch (error) {
@@ -3453,7 +3549,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       ...(details.participant && { participant: details.participant }),
       ...(details.attachments?.length && { attachments: details.attachments }) };
     lane.messages.push(message);
-    nameUntitledChat(conversation);
+    // Desktop and phone sends share this boundary, including queued turns.
+    // Request a topic on the normal lead call, even when planning is skipped.
+    const provisional = provisionalTitle(conversation);
+    if (provisional) conversation.title = provisional;
+    details.requestTitle = Boolean(provisional && lane === conversation && !details.chatMessage &&
+      (!details.participant || details.remotePhone));
     const startedTitle = conversation.title;
     lane.runs.push(run);
     const controller = new AbortController();
@@ -3925,7 +4026,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function recoverConversations(conversations) {
     let changed = false;
     for (const conversation of conversations) {
-      const oldAutomaticTitle = !conversation.titleEdited && topicTitle(firstTitleMessage(conversation)?.text, true);
+      const oldAutomaticTitle = !conversation.titleEdited && !conversation.titleGenerated && topicTitle(firstTitleMessage(conversation)?.text, true);
       for (const lane of [conversation, ...(conversation.agentChats || [])]) {
         if (removeStoredCodexContext(lane, conversation.importedFrom?.providerId)) changed = true;
         const userFollowUps = lane.queuedMessages?.filter(entry => entry.participant?.id !== CONVOKE_AGENT);
@@ -4007,6 +4108,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   async function close() {
     closing = true;
+    for (const { timer } of modelResetTimers.values()) clearTimeout(timer);
+    modelResetTimers.clear();
     clearTimeout(providerUpdateTimer);
     clearTimeout(nativeSyncTimer);
     clearTimeout(nativeSelectionTimer);

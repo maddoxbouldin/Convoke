@@ -30,11 +30,14 @@
     return [model?.id, model?.label].some(value => typeof value === 'string' && alias.test(value.trim()));
   }
 
+  function requiresCredits(model) {
+    return model.creditOnly || model.requiresCredits || model.requiresUsageCredits || model.requiresExtraUsage ||
+      /credits?[ -]only|requires (?:extra usage|(?:usage )?credits)/i.test(
+        [model.id, model.label, model.resolvedModel, model.description].filter(Boolean).join(' '));
+  }
+
   function isSelectableModel(model) {
-    if (!model?.id || isDefaultAlias(model) || model.creditOnly || model.requiresCredits || model.requiresUsageCredits || model.requiresExtraUsage) return false;
-    return !/fable|credit[s]?[ -]only|requires (?:extra usage|(?:usage )?credits)/i.test(
-      [model.id, model.label, model.resolvedModel, model.description].filter(Boolean).join(' ')
-    );
+    return Boolean(model?.id && !isDefaultAlias(model) && !requiresCredits(model));
   }
 
   function isLocalProvider(provider) {
@@ -51,8 +54,11 @@
     const known = availableModels.get(provider);
     if (known) return known;
     const local = isLocalProvider(provider);
+    const models = provider.models || [];
+    const key = model => String(model.resolvedModel || model.id).toLowerCase();
+    const restricted = new Set(models.filter(model => model && requiresCredits(model)).map(key));
     const result = local && !providerReady(provider) ? empty :
-      (provider.models || []).filter(model => isSelectableModel(model) && (!local || model.installed !== false));
+      models.filter(model => model?.id && !isDefaultAlias(model) && !restricted.has(key(model)) && (!local || model.installed !== false));
     availableModels.set(provider, result);
     return result;
   }
@@ -63,6 +69,15 @@
     if (!gpt) return label || id;
     const suffix = gpt[2].replace(/-([a-z][a-z0-9]*)/gi, (_, word) => ' ' + word[0].toUpperCase() + word.slice(1));
     return 'GPT-' + gpt[1] + suffix;
+  }
+
+  // Catalog aliases and resolved IDs can name the same visible model.
+  function modelChanged(previous, next, label) {
+    if (!previous?.model || !next?.model) return false;
+    if (previous.provider !== next.provider) return true;
+    if (previous.model === next.model) return false;
+    const visible = selection => label(selection).trim().replace(/\s+/g, ' ').toLowerCase();
+    return visible(previous) !== visible(next);
   }
 
   function providerIcon(provider) {
@@ -119,7 +134,7 @@
       // Aliases, explicit versions and older releases may arrive in any order.
       const latest = new Map();
       for (const model of options) {
-        const version = /\b(opus|sonnet|haiku)[\s._-]*(\d+)(?:[\s._-]+(\d{1,3})\b)?/i
+        const version = /\b(fable|opus|sonnet|haiku)[\s._-]*(\d+)(?:[\s._-]+(\d{1,3})\b)?/i
           .exec([model.resolvedModel, model.label, model.id].join(' '));
         if (!version) continue;
         const family = version[1].toLowerCase();
@@ -129,7 +144,7 @@
           latest.set(family, { major, minor, model });
         }
       }
-      for (const family of ['opus', 'sonnet', 'haiku']) {
+      for (const family of ['fable', 'opus', 'sonnet', 'haiku']) {
         if (latest.has(family)) featured.push(latest.get(family).model);
       }
     }
@@ -451,5 +466,5 @@
     if (opening) scrollToSelection(host, local, options);
   }
 
-  window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, reasoningModeClass, providerReady, modelOptions, displayModelLabel, providerIcon, providerGroups };
+  window.convokePickers = { render, prepare, cancelPreparation, isSelectableModel, isDefaultAlias, isLocalProvider, reasoningModes, effectiveReasoningMode, reasoningModeClass, providerReady, modelOptions, displayModelLabel, modelChanged, providerIcon, providerGroups };
 })();

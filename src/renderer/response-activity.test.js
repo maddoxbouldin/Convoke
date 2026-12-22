@@ -433,6 +433,28 @@ test('restores the newest queue state after dismiss fails and leaves focus in th
   assert.equal(list.children[0].children[2].children[1].getAttribute('aria-disabled'), 'false');
 });
 
+test('a visual question keeps its preview, worker identity and answer actions across updates', async () => {
+  const host = element('div');
+  const update = window.convokeAgentQuestion.create(host);
+  const question = { id: 'visual', prompt: 'Is `renders/preview.png` right?', askedByAgentId: 'artist', options: ['Yes', 'No'] };
+  const lane = { id: 'chat', runs: [{ ...run, id: 'run', pendingQuestion: question }] };
+  const calls = [], answers = [];
+  const options = { id: 'chat', lane, onError: assert.fail, onAnswer: payload => answers.push({ ...payload }),
+    formatReplyMarkup(text, turn) { calls.push([text, { ...turn }]); return element('img'); } };
+  update(options);
+  update(options);
+  const card = host.firstElementChild;
+  assert.equal(card.firstElementChild.firstElementChild.tagName, 'img');
+  lane.runs[0].status = 'waiting_for_input';
+  lane.messages = [{ role: 'assistant', runId: 'run', question }];
+  update(options);
+  assert.equal(host.firstElementChild, card);
+  assert.deepEqual(calls, [[question.prompt, { id: 'chat', runId: 'run', agentId: 'artist' }]]);
+  card.children[1].firstElementChild.dispatch('click');
+  await Promise.resolve();
+  assert.deepEqual(answers, [{ runId: 'run', questionId: 'visual', text: 'Yes' }]);
+});
+
 test('keeps the custom answer and controls when a live question becomes an end-of-turn question', async () => {
   const host = element('div');
   const update = window.convokeAgentQuestion.create(host);
@@ -691,6 +713,19 @@ test('cancels answer dictation when leaving a question and discards its attachme
   await sending;
   assert.equal(input.value, 'Existing draft');
   delete questionDocument.activeElement;
+});
+
+test('model dividers ignore identical display labels but preserve real model and provider changes', () => {
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./pickers'), 'utf8'), context);
+  const { modelChanged } = context.window.convokePickers;
+  const opus = { provider: 'claude', model: 'opus', label: 'Opus 5.6' };
+  const label = selection => selection.label;
+  assert.equal(modelChanged(null, opus, label), false);
+  assert.equal(modelChanged(opus, { ...opus, model: 'claude-opus-5-6' }, label), false);
+  assert.equal(modelChanged(opus, { ...opus, model: 'default', label: ' Opus  5.6 ' }, label), false);
+  assert.equal(modelChanged(opus, { ...opus, model: 'sonnet', label: 'Sonnet 5.5' }, label), true);
+  assert.equal(modelChanged(opus, { ...opus, provider: 'other' }, label), true);
 });
 
 test('provider footer uses live connections, never cached usage or placeholder providers', () => {

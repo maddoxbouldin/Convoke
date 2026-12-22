@@ -1335,7 +1335,8 @@ test('phone model changes are scoped to the enabled idle chat and its safe provi
     { id: 'claude', label: 'Claude', installed: true, authenticated: true, credentials: 'fixture-secret',
       models: [{ id: 'opus', label: 'Opus 5.5', defaultReasoningMode: 'medium', reasoningModes: [
         { id: 'medium', label: 'Medium', description: 'fixture-private-reasoning' }, { id: 'high', label: 'High' }
-      ] }, { id: 'fable', label: 'Fable' }, { id: 'credit-flag', requiresExtraUsage: true }, { id: 'default', label: 'Provider default' }] },
+      ] }, { id: 'fable', label: 'Fable 5.2' }, { id: 'credit-flag', resolvedModel: 'claude-fable-5-1', requiresExtraUsage: true },
+        { id: 'claude-fable-5-1' }, { id: 'default', label: 'Provider default' }] },
     { id: 'external', label: 'Disconnected', installed: true, authenticated: false, models: [{ id: 'unavailable' }] },
   ];
   let writes = 0;
@@ -1359,21 +1360,22 @@ test('phone model changes are scoped to the enabled idle chat and its safe provi
   assert.equal((await api(origin, API + '/second/model', key)).status, 404);
   const response = await api(origin, route, key);
   const json = await response.text();
-  assert.doesNotMatch(json, /fixture-|Fable|credit-flag|Provider default|Disconnected/);
+  assert.doesNotMatch(json, /fixture-|claude-fable-5-1|credit-flag|Provider default|Disconnected/);
   assert.deepEqual(JSON.parse(json), {
     providers: [{ id: 'claude', label: 'Claude', models: [{ id: 'opus', label: 'Opus 5.5', defaultMode: 'medium',
-      modes: [{ id: 'medium', label: 'Medium' }, { id: 'high', label: 'High' }] }] }],
+      modes: [{ id: 'medium', label: 'Medium' }, { id: 'high', label: 'High' }] },
+      { id: 'fable', label: 'Fable 5.2', defaultMode: '', modes: [] }] }],
     selection: chat.settings.lead
   });
-  const choice = { provider: 'claude', model: 'opus', reasoningMode: 'high' };
-  for (const invalid of [{ ...choice, model: 'fable' }, { ...choice, reasoningMode: 'ultra' }, { ...choice, serviceTier: 'fast' }]) {
+  const choice = { provider: 'claude', model: 'fable', reasoningMode: '' };
+  for (const invalid of [{ ...choice, model: 'claude-fable-5-1' }, { ...choice, reasoningMode: 'ultra' }, { ...choice, serviceTier: 'fast' }]) {
     assert.equal((await update(invalid)).status, 400);
   }
   chat.runs.push({ status: 'running', model: chat.settings.lead });
   assert.equal((await update(choice)).status, 409);
   assert.equal(writes, 0);
   chat.runs[0].status = 'completed';
-  assert.deepEqual(await (await update(choice)).json(), { model: { provider: 'Claude', model: 'Opus 5.5', reasoning: 'High' } });
+  assert.deepEqual(await (await update(choice)).json(), { model: { provider: 'Claude', model: 'Fable 5.2', reasoning: '' } });
   assert.deepEqual(chat.settings.lead, choice);
   assert.equal(writes, 1);
 });
@@ -1416,6 +1418,18 @@ test('phone files stream only a signed artifact of a still-shared message, with 
   const { origin, key } = credentials(await remote.setEnabled({ enabled: true, id: 'first' }));
   await remote.setEnabled({ enabled: true, id: 'second' });
   const getMessages = async () => (await (await api(origin, API + '/first', key)).json()).chat.messages;
+  const liveRun = { id: 'visual-run', status: 'running', pendingQuestion: {
+    id: 'visual-question', prompt: 'Does `still.png` look good? [File](setup.exe)', options: ['Yes', 'No'],
+  } };
+  conversations[0].runs.push(liveRun);
+  const details = (await (await api(origin, API + '/first', key)).json()).chat;
+  assert.equal(details.question.artifacts.length, 1);
+  const liveImage = details.question.artifacts[0];
+  assert.equal(liveImage.name, 'still.png');
+  assert.deepEqual(Buffer.from(await (await api(origin, liveImage.url)).arrayBuffer()), png);
+  liveRun.pendingQuestion.id = 'replacement';
+  assert.equal((await api(origin, liveImage.url)).status, 404);
+  conversations[0].runs.pop();
   const [upload, reply] = await getMessages();
   assert.equal(upload.artifacts[0].name, 'my image.png');
   assert.equal(upload.artifacts[0].url.includes(attachment.id), false);

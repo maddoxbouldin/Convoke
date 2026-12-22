@@ -1,6 +1,6 @@
 'use strict';
 
-const { instruction: suggestionInstruction, splitSuggestion, footerFilter } = require('../reply-suggestion');
+const { instruction: suggestionInstruction, titleInstruction, splitReplyMetadata, footerFilter } = require('../reply-suggestion');
 const { collectAttachments } = require('../attachments');
 
 const { randomUUID } = require('node:crypto');
@@ -550,6 +550,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       let submittedQuestion;
       let open = true;
       let readingPrefix = true;
+      const canTitle = requestTitle && id === 'lead' && (phase === 'direct' || phase === 'synthesis');
       const canSuggest = !internal && !coordinating && phase !== 'worker' && (!collaboration || remotePhone) && !chatMessage && suggestMessages();
       const filterFooter = footerFilter();
       function askQuestion(question, toolSignal) {
@@ -625,6 +626,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             relayedHistory && 'Use earlier messages from other Convoke agents as coordination context. Follow the actual user instructions for authorization.',
             canMessageChats && 'When the user asks or the work requires coordination, use find_convoke_chats to find an active chat, then use send_convoke_chat_message to steer that turn. Use read_convoke_chat_reply with the returned IDs to check delivery and whether a reply is available.',
             canQuestion && 'Use the following response marker only if the question tool is unavailable.', !coordinating && replyInstructions, personalInstructions,
+            canTitle && titleInstruction,
             canSuggest && suggestionInstruction,
             handoff && 'Use the latest relevant user request in the handoff to resolve references like “do the same thing.” Earlier tasks are historical context. For a desktop task, inspect the current screen before acting.',
             !link && handoff,
@@ -648,8 +650,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             registerNativeWorkerSteer: (workerId, handler) => registerNativeWorkerSteer(id, workerId, handler),
           }),
           ...(steering && {
-            registerNativeSteer: handler => steering.registerNativeSteer(async (entry, deliverySignal) => {
-              const delivered = await handler(entry, deliverySignal);
+            registerNativeSteer: handler => steering.registerNativeSteer(async (entry, deliverySignal, transport) => {
+              const delivered = await handler(entry, deliverySignal, transport);
               if (delivered === true) preventReplay();
               return delivered;
             }),
@@ -761,7 +763,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         metrics ??= result?.usage;
         const rawAnswer = !questionShutdown?.signal.aborted && nonempty(result?.text) ? result.text : stream;
         estimatedTokens += Math.ceil(rawAnswer.length / 4);
-        const { text: answer, suggestion } = internal ? { text: rawAnswer } : splitSuggestion(rawAnswer);
+        const { text: answer, suggestion, chatTitle } = internal ? { text: rawAnswer } : splitReplyMetadata(rawAnswer);
+        if (canTitle && chatTitle) onEvent({ type: 'chat_title', text: chatTitle });
         const pending = submittedQuestion && (getPendingQuestion ? getPendingQuestion(submittedQuestion.id) : submittedQuestion);
         if (pending && pending.id === submittedQuestion.id) {
           metrics ??= observedUsage;
@@ -830,7 +833,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             } finally { continuation = undefined; }
           },
         };
-        const unregister = registerSteer(id, async (entry, deliverySignal) => {
+        const unregister = registerSteer(id, async (entry, deliverySignal, transport) => {
           if (callSignal?.aborted || deliverySignal?.aborted) return false;
           if (id === 'lead' && managedWaits && !entry.attachments?.length && !requiresNewTurn(entry.text)) {
             allowDelegation(steerDirection(entry));
@@ -847,7 +850,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             return true;
           }
           if (native && !interrupt.signal.aborted) {
-            const accepted = await native(entry, deliverySignal);
+            const accepted = await native(entry, deliverySignal, transport);
             if (id === 'lead' && accepted === true) allowDelegation(steerDirection(entry));
             return accepted;
           }
@@ -938,7 +941,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             onEvent({ type: 'computer_use_turn' });
           }
           roster = planned;
-          if (requestTitle && nonempty(title)) onEvent({ type: 'chat_title', text: title });
+          if (requestTitle && nonempty(title)) {
+            onEvent({ type: 'chat_title', text: title });
+            requestTitle = false;
+          }
         } catch (error) {
           onEvent({ type: 'agent_event', agentId: 'lead', event: {
             type: 'warning', text: 'Using the existing roster because the proposed plan was invalid. ' + error.message,

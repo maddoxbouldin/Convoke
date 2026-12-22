@@ -26,6 +26,63 @@ test('reply media recognizes the exact assistant Markdown reference including es
   }
 });
 
+test('Claude image paths are recognized without treating code examples or network locations as previews', () => {
+  const { imagePathMarkup, visitReferences } = require('./renderer/markdown');
+  const windows = 'C:\\Game Art\\Shots\\map (1).PNG';
+  const preview = 'shots/hero_01.webp';
+  const references = text => {
+    const items = [];
+    visitReferences(imagePathMarkup(text), item => { items.push(item); });
+    return items;
+  };
+  assert.deepEqual(references('Review ' + windows + '?'), [windows]);
+  assert.deepEqual(references('See `' + windows + '` and **' + preview + '**?'), [windows, preview]);
+  assert.deepEqual(references('Look at "gallery/Front view.jpeg" or /Users/me/view.gif.'), ['gallery/Front view.jpeg', '/Users/me/view.gif']);
+  assert.deepEqual(references('![Preview](<' + windows + '>) or [map](' + preview + ')'), [windows, preview]);
+  for (const example of ['`[Example](shot.png)`', '```js\nconst path = "demo.png"\n```', 'https://example.org/demo.png',
+    'data:image/png,shot.png', '\\\\server\\share\\shot.png', '../outside.png', 'foo.png.txt', '`report.pdf`']) {
+    assert.deepEqual(references(example), [], example);
+  }
+});
+
+test('question previews use the actual asking agent and the current or recorded question, with workspace checks', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const folder = path.join(dataDir, 'project');
+  const worker = path.join(dataDir, 'checkout');
+  const reference = 'map preview.png';
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  await fs.mkdir(folder);
+  await fs.mkdir(worker);
+  await fs.writeFile(path.join(worker, reference), png);
+  await fs.writeFile(path.join(worker, 'unrelated.png'), png);
+  await fs.writeFile(path.join(dataDir, 'outside.png'), png);
+  const store = createSessionStore(dataDir);
+  const saved = store.load();
+  saved.projects.push({ id: 'project', folder });
+  const question = { id: 'q', agentId: 'lead', askedByAgentId: 'artist', prompt: 'Does `map preview.png` look good?' };
+  const run = { id: 'run', agents: [{ id: 'lead', role: 'lead' }, { id: 'artist', role: 'worker' }],
+    events: [{ type: 'provider_call_started', agentId: 'artist', cwd: worker }] };
+  saved.conversations.push({ id: 'chat', projectId: 'project', messages: [], runs: [run] });
+  const workspace = createWorkspace({ store, dataDir, savedState: saved });
+  const media = createReplyMedia({ directory: workspace.replyMediaDirectory });
+  const scope = { id: 'chat', runId: run.id, agentId: 'artist', reference };
+  assert.equal(await media.resolve(scope), null);
+  run.pendingQuestion = question;
+  const item = await media.resolve(scope);
+  assert.equal(item.mime, 'image/png');
+  assert.deepEqual(Buffer.from(await (await media.serve(new Request(item.url))).arrayBuffer()), png);
+  assert.equal(await media.resolve({ ...scope, agentId: 'lead' }), null);
+  assert.equal(await media.resolve({ ...scope, runId: 'different' }), null);
+  assert.equal(await media.resolve({ ...scope, reference: 'unrelated.png' }), null);
+  run.pendingQuestion = { ...question, prompt: '![outside](../outside.png)' };
+  assert.equal(await media.resolve({ ...scope, reference: '../outside.png' }), null);
+  delete run.pendingQuestion;
+  assert.equal(await media.resolve(scope), null);
+  run.events.push({ type: 'user_question', agentId: 'lead', question });
+  assert.equal((await media.resolve(scope)).mime, 'image/png');
+  await workspace.close();
+});
+
 test('progress previews require an exact public commentary link in the requested agent and section', async t => {
   const dataDir = await temporaryDirectory(t);
   const project = path.join(dataDir, 'project');

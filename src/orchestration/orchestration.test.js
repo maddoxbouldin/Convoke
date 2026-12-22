@@ -1132,6 +1132,27 @@ test('suggestions obey opt-out and never replace a user question', async () => {
   }
 });
 
+test('title and draft metadata stay out of streamed replies and native history in either order', () => {
+  const { splitReplyMetadata, splitSuggestion, footerFilter } = require('../reply-suggestion');
+  const lines = ['<!--convoke-title: Harbor design -->', '<!--convoke-next: show the harbor -->'];
+  const links = '\n\n![Generated image](harbor.png)';
+  for (const rows of [lines, [...lines].reverse()]) {
+    const raw = 'Answer\n  ' + rows.join('\r\n  ') + links;
+    const saved = { text: 'Answer' + links, suggestion: 'show the harbor' };
+    assert.deepEqual(splitReplyMetadata(raw), { ...saved, chatTitle: 'Harbor design' });
+    assert.deepEqual(splitSuggestion(raw), saved);
+    for (let i = 0; i <= raw.length; i++) {
+      const filter = footerFilter();
+      const visible = filter(raw.slice(0, i)) + filter(raw.slice(i));
+      assert.doesNotMatch(visible, /convoke-|Harbor design|show the harbor/);
+      assert.ok(visible.endsWith(links));
+    }
+  }
+  const example = 'Example:\n' + lines[0] + '\nMore prose.';
+  assert.deepEqual(splitReplyMetadata(example), { text: example });
+  assert.deepEqual(splitReplyMetadata('Answer\n<!--convoke-title: TITLE -->'), { text: 'Answer' });
+});
+
 test('generated image links survive a suggested reply and every split of the footer', () => {
   const { splitSuggestion, footerFilter } = require('../reply-suggestion');
   const suggestion = 'show the bridge from the harbor';

@@ -1,5 +1,7 @@
 'use strict';
 
+const { splitSuggestion } = require('../reply-suggestion');
+
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -40,7 +42,8 @@ async function readCopilotHistory({ id, home: reportedHome }, { openHistory, rec
       const size = Buffer.byteLength(text);
       if (size > 256 * 1024 || (bytes += size) > 4 * 1024 * 1024 || messages.length >= 50000) return null;
       seen.add(itemId);
-      messages.push({ itemId, role: user ? 'user' : 'assistant', text, createdAt: new Date(timestamp).toISOString(),
+      messages.push({ itemId, role: user ? 'user' : 'assistant',
+        ...(user ? { text } : splitSuggestion(text)), createdAt: new Date(timestamp).toISOString(),
         ...(!user && typeof data.model === 'string' && { model: data.model.slice(0, 300) }) });
     }
   } finally { await handle.close(); }

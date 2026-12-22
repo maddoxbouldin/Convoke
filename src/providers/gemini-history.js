@@ -1,5 +1,7 @@
 'use strict';
 
+const { splitSuggestion } = require('../reply-suggestion');
+
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -96,7 +98,8 @@ async function conversationRows(records, id) {
     const bytes = Buffer.byteLength(text);
     total += bytes;
     if (bytes > 256 * 1024 || total > 4 * 1024 * 1024) return null;
-    messages.push({ itemId: row.id, role: row.type === 'user' ? 'user' : 'assistant', text,
+    messages.push({ itemId: row.id, role: row.type === 'user' ? 'user' : 'assistant',
+      ...(row.type === 'user' ? { text } : splitSuggestion(text)),
       createdAt: Number.isFinite(Date.parse(row.timestamp)) ? new Date(row.timestamp).toISOString() : undefined,
       ...(row.type === 'gemini' && typeof row.model === 'string' && { model: row.model.slice(0, 300) }) });
   }

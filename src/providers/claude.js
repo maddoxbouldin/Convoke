@@ -12,7 +12,7 @@ const { digest } = require('../native-conversations');
 const { createReasoningFeed } = require('./reasoning');
 const { createChecklistFeed, taskTools } = require('./claude-checklist');
 const { capture, communicate } = require('./process');
-const { reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel } = require('./capabilities');
+const { subscriptionModels, reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel } = require('./capabilities');
 const { scopedPath } = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
 const { questionToolName } = require('../user-question');
@@ -58,14 +58,12 @@ async function initialize(ask) {
 function modelCatalog(initialized) {
   const catalog = [];
   const plan = initialized.account?.subscriptionType || '';
-  for (const m of initialized.models || []) {
+  for (const m of subscriptionModels(initialized.models || [])) {
     if (typeof m.value !== 'string' || !m.value) continue;
     // Pin even 'default' and family aliases to the exact catalog ID before a
     // prompt can run. A changing alias must not select a hidden model.
     let resolved = m.resolvedModel || (/^claude-[a-z0-9.-]+(?:\[1m\])?$/i.test(m.value) ? m.value : '');
-    if (!resolved || /fable/i.test([resolved, m.value, m.displayName].join(' '))) continue;
-    const creditLabel = [m.displayName, m.description].join(' ');
-    if (m.creditOnly === true || m.requiresUsageCredits === true || /\brequires (?:usage credits|extra usage)\b|\busage credits only\b/i.test(creditLabel)) continue;
+    if (!resolved) continue;
     const extended = /\[1m\]/i.test(m.value) || /\[1m\]/i.test(resolved);
     if (extended && !/\[1m\]/i.test(resolved)) resolved += '[1m]';
     if (extended && /sonnet-4-6/i.test(resolved)) continue;
@@ -97,6 +95,14 @@ function modelCatalog(initialized) {
   return catalog;
 }
 
+// A quota read already initializes the signed-in CLI. Use the exact same
+// subscription filters as discovery, even when the cached plan name lags.
+function catalogResult(initialized) {
+  const models = modelCatalog(initialized);
+  return { authenticated: true, models, status: models.length ? 'ready' : 'unavailable',
+    message: models.length ? 'Models reported by your signed-in Claude Code CLI.' : 'Claude Code returned no model choices.' };
+}
+
 async function discover(command, options) {
   if (!await account(command, options)) return { authenticated: false, models: [], status: 'sign_in', message: loginMessage };
   const { onCatalogUpdate } = options;
@@ -107,9 +113,9 @@ async function discover(command, options) {
   return new Promise((resolve, reject) => {
     void communicate(command, baseArgs, { ...options, onMessage }, async ({ ask, send }) => {
       const result = await initialize(ask);
-      let models = modelCatalog(result);
-      resolve({ authenticated: true, models, status: models.length ? 'ready' : 'unavailable',
-        message: models.length ? 'Models reported by your signed-in Claude Code CLI.' : 'Claude Code returned no model choices.' });
+      const catalog = catalogResult(result);
+      let { models } = catalog;
+      resolve(catalog);
       if (!onCatalogUpdate || !result.commands?.some(command => command.name === 'effort' && command.builtin === true)) return;
 
       const candidates = models.filter(model => model.reasoningModes.length && (model.isDefault || model.defaultReasoningMode));
@@ -199,6 +205,7 @@ async function requestUsage(command, options) {
   };
   return communicate(command, [...ephemeralArgs, '--tools', ''], { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
+    if (init.models?.length) options.onUsageCatalog?.(catalogResult(init));
     if (!init.commands?.some(c => c.name === 'usage' && c.builtin === true)) {
       return { status: 'unavailable', windows: [], message: 'This Claude Code CLI does not offer the built-in usage report. Update Claude Code and refresh.' };
     }
@@ -324,12 +331,12 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   if (!toolsDisabled) tools.push('--allowedTools', [builtIns, ...bridgeTools.map(tool => 'mcp__convoke__' + tool.name)].join(','));
   if (bridgeTools.length) tools.push('--mcp-config', JSON.stringify({ mcpServers: { convoke: { type: 'sdk', name: 'convoke' } } }));
   const args = [...sessionArgs, ...tools, '--disable-slash-commands', '--model', model, '--fallback-model', model, '--settings', JSON.stringify(settings)];
-  const streamSteers = sessionId && runOptions.registerNativeSteer;
+  const streamSteers = runOptions.registerNativeSteer;
   if (streamSteers) args.push('--replay-user-messages');
   if (!sessionId && !toolsDisabled && runOptions.mcp?.computerInstructions) args.push('--append-system-prompt', runOptions.mcp.computerInstructions);
   // Older Claude 3.7 thinking blocks could contain full reasoning. Only opt
   // into the documented display channel on Claude 4+ model families.
-  const family = /^claude-(?:haiku|sonnet|opus)-(\d+)/i.exec(model);
+  const family = /^claude-(?:haiku|sonnet|opus|fable)-(\d+)/i.exec(model);
   const summariesRequested = reasoningMode !== 'off' && Number(family?.[1]) >= 4;
   if (summariesRequested) args.push('--thinking-display=summarized');
   const reasoning = createReasoningFeed(onEvent);
@@ -340,20 +347,55 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   let resolveResult, rejectResult;
   const completed = new Promise((resolve, reject) => { resolveResult = resolve; rejectResult = reject; });
   let releaseSteer;
-  let lastSteerId;
-  let receipt;
+  const steers = new Map();
+  let streamSession;
+  let supportsImmediate = false;
   let nextResultTimer;
   let finished = false;
   const turnUsage = {};
-  function sendSteer(send, { id, text, fromConvokeAgent }) {
-    if (finished || signal?.aborted || receipt) return false;
-    lastSteerId = id;
-    return new Promise((resolve, reject) => {
-      receipt = { resolve, reject };
-      send({ type: 'user', uuid: id, session_id: sessionId, parent_tool_use_id: null,
-        priority: 'next', ...(fromConvokeAgent ? {} : { origin: { kind: 'human' } }),
+  function sendSteer(send, { id, text, fromConvokeAgent }, { answeringQuestion, onSubmitted } = {}) {
+    if (finished || signal?.aborted || !streamSession || steers.has(id)) return false;
+    // An immediate human reply can move Claude's backgroundable work aside.
+    // Never cancel an in-progress Convoke tool or impersonate a user for a peer.
+    const immediate = !fromConvokeAgent && supportsImmediate && !pendingCommands.size &&
+      (answeringQuestion || steers.size > 0);
+    const receipt = Promise.withResolvers();
+    steers.set(id, { ...receipt, immediate });
+    try {
+      send({ type: 'user', uuid: id, session_id: streamSession, parent_tool_use_id: null,
+        priority: immediate ? 'now' : 'next', ...(fromConvokeAgent ? { isSynthetic: true } : { origin: { kind: 'human' } }),
         client_composed: true, message: { role: 'user', content: text } });
-    });
+      onSubmitted?.();
+    } catch (error) {
+      steers.delete(id);
+      receipt.reject(error);
+    }
+    return receipt.promise;
+  }
+
+  function observeSteers(msg) {
+    if (!steers.size || msg.session_id !== streamSession) return;
+    const lifecycle = msg.type === 'command_lifecycle' || msg.type === 'system' && msg.subtype === 'command_lifecycle';
+    const answered = ['assistant', 'stream_event', 'result'].includes(msg.type) ||
+      msg.type === 'system' && msg.subtype === 'thinking_tokens';
+    const ids = answered ? new Set([msg.user_message_uuid, ...(Array.isArray(msg.user_message_uuids) ? msg.user_message_uuids : [])]) : null;
+    for (const [id, receipt] of steers) {
+      const state = lifecycle && msg.command_uuid === id ? msg.state : undefined;
+      if (['cancelled', 'discarded', 'refused'].includes(state)) {
+        steers.delete(id);
+        receipt.reject(new Error('Claude Code stopped the steering message before confirming it.'));
+        continue;
+      }
+      // A folded synthetic input may be absent from the result's human
+      // UUID list. Its lifecycle completes just before the consuming result.
+      if (state === 'completed') receipt.completed = true;
+      if (state === 'started' || receipt.completed || ids?.has(id) ||
+          msg.type === 'user' && msg.isReplay === true && msg.uuid === id) {
+        receipt.resolve(true);
+        clearTimeout(nextResultTimer);
+      }
+      if (msg.type === 'result' && (receipt.completed || ids?.has(id))) steers.delete(id);
+    }
   }
   let messageText = '';
   let messageNumber = 0;
@@ -423,17 +465,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
       return;
     }
     if (msg.parent_tool_use_id || msg.agent_id) return;
-    if (lastSteerId && msg.type === 'result' && msg.session_id && msg.session_id !== sessionId) return;
-    const answeredSteer = lastSteerId && msg.session_id === sessionId &&
-      (['assistant', 'stream_event', 'result'].includes(msg.type) || msg.type === 'system' && msg.subtype === 'thinking_tokens') &&
-      (msg.user_message_uuid === lastSteerId || Array.isArray(msg.user_message_uuids) && msg.user_message_uuids.includes(lastSteerId));
-    const replayedSteer = lastSteerId && msg.session_id === sessionId && msg.type === 'user' &&
-      msg.isReplay === true && msg.uuid === lastSteerId;
-    if (answeredSteer || replayedSteer) {
-      receipt?.resolve(true);
-      receipt = undefined;
-      clearTimeout(nextResultTimer);
-    }
+    if (steers.size && msg.type === 'result' && msg.session_id && msg.session_id !== streamSession) return;
+    observeSteers(msg);
     if (msg.type === 'rate_limit_event') {
       const info = msg.rate_limit_info;
       runOptions.claudeQuota?.observe(auth, info);
@@ -470,8 +503,16 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
           const home = path.resolve(cwd, auth.configDirectory || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
           onEvent({ type: 'native_session', sessionId, cwd, home,
             ...(sentPrompt !== prompt && { inputHash: digest(sentPrompt.trim()) }) });
-          if (streamSteers) releaseSteer = runOptions.registerNativeSteer(entry => sendSteer(send, entry));
         }
+      }
+      if (streamSteers && !streamSession && uuid.test(msg.session_id || '')) {
+        streamSession = msg.session_id;
+        const version = /^(\d+)\.(\d+)\.(\d+)/.exec(msg.claude_code_version || '');
+        if (version) {
+          const [, major, minor, patch] = version.map(Number);
+          supportsImmediate = major > 2 || major === 2 && (minor > 1 || minor === 1 && patch >= 286);
+        }
+        releaseSteer = streamSteers((entry, _signal, transport) => sendSteer(send, entry, transport));
       }
       onEvent({ type: 'status', text: `Connected to ${msg.model || 'Claude'}.` });
     }
@@ -508,7 +549,11 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     }
     if (msg.type === 'result' && !finished) {
       for (const [key, value] of Object.entries(normalizedUsage(msg.usage))) turnUsage[key] = (turnUsage[key] || 0) + value;
-      if (lastSteerId && !answeredSteer && !msg.is_error && msg.subtype === 'success') {
+      // A 'now' answer may interrupt the old generation. Its cancellation
+      // result precedes the answer's own started frame on the same process.
+      const crossing = msg.subtype === 'error_during_execution' && msg.queued_turn_count > 0 &&
+        [...steers.values()].some(receipt => receipt.immediate);
+      if (steers.size && (crossing || !msg.is_error && msg.subtype === 'success')) {
         // The last input can cross the CLI's result on the wire and start a new
         // provider turn on this same stream. Keep its tools and response alive.
         clearTimeout(nextResultTimer);
@@ -535,7 +580,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     signal?.throwIfAborted();
     sentPrompt += formatSteerDirections(directions);
     send({ type: 'user', parent_tool_use_id: null, session_id: sessionId || '',
-      ...(runOptions.nativeSession?.messageId && { uuid: runOptions.nativeSession.messageId }),
+      ...((streamSteers || runOptions.nativeSession?.messageId) && { uuid: runOptions.nativeSession?.messageId ?? randomUUID() }),
       message: { role: 'user', content: anthropicContent(sentPrompt, runOptions.media) } });
     const result = await completed;
     await Promise.all(confirmations);
@@ -548,6 +593,9 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     onEvent({ type: 'usage', usage });
     if (result.is_error || result.subtype !== 'success' || quotaNotice && (!result.result || quotaNotice === result.result)) {
       const err = new Error(quotaNotice || result.errors?.join('\n') || result.result || messageText || `Claude turn ${result.subtype}.`);
+      if (/model.{0,100}(?:not (?:available|included|enabled) (?:on|for|with) (?:your|this) (?:plan|subscription|account)|requires (?:a |the )?(?:max|pro) plan)|(?:do not|don't) have access to (?:the |this )?model/i.test(err.message)) {
+        err.message += ' Claude listed this model but denied access. Refresh Providers after checking the subscription in Claude Code, or select another model.';
+      }
       err.usage = usage;
       const limit = detectUsageLimit(err, { windows: [...rejectedWindows.values()] });
       if (limit) err.usageLimit = limit;
@@ -565,7 +613,10 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     finished = true;
     clearTimeout(nextResultTimer);
     releaseSteer?.();
-    receipt?.reject(new Error('Claude Code closed before confirming delivery of the steering message.'));
+    for (const receipt of steers.values()) {
+      receipt.reject(new Error('Claude Code closed before confirming delivery of the steering message.'));
+    }
+    steers.clear();
   });
 }
 

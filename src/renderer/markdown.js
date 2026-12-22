@@ -111,6 +111,49 @@ const markdown = (() => {
     return false;
   }
 
+  // Agents often give a screenshot path as prose or inline code. Convert only
+  // complete local image paths. The renderer and file resolver share this pass.
+  const imageSuffix = /\.(?:png|jpe?g|webp|gif)$/i;
+  // Skip existing links, URLs and examples before recognizing a path. Paths
+  // with spaces need a drive, a directory, quotes, or inline-code delimiters.
+  const existingLink = /!?\[[^\]\n]*\]\\?\((?:\\?<[^>\n]*>|[^)\n]*)\\?\)|(?:https?|data|blob):\S+/;
+  const delimitedPath = /(?<ticks>`+)(?<code>.+?)\k<ticks>|["'“‘](?<quoted>[^"'“”‘’\n]+?\.(?:png|jpe?g|webp|gif))["'”’]/;
+  const pathStart = /(?:file:\/\/(?:localhost)?\/|\/?[a-z]:[\\/]|\/(?![\/\s])|(?:\.|[\p{L}\p{N}_@%+-]+)[\\/])/u;
+  const filename = /[\p{L}\p{N}_@%+.-]+/u;
+  const barePath = String.raw`(?<![^\s(<*])(?<path>(?:${pathStart.source}[^<>"\x60|?*\n]{1,1024}?|${filename.source})\.(?:png|jpe?g|webp|gif))(?=$|[\s,;:!?)>\]*。]|[.](?:\s|$))`;
+  const imageToken = new RegExp([existingLink.source, delimitedPath.source, barePath].join('|'), 'giu');
+
+  function imagePathMarkup(source) {
+    if (typeof source !== 'string' || !/\.(?:png|jpe?g|webp|gif)\b/i.test(source)) return source;
+    let closing, count = 0;
+    return source.split('\n').map(line => {
+      const block = line.replace(/^(?: {0,3}> ?)+/, '');
+      if (closing) {
+        if (closing.test(block)) closing = undefined;
+        return line;
+      }
+      const opener = block.match(fence)?.[1];
+      if (opener) closing = new RegExp('^ {0,3}' + opener[0] + '{' + opener.length + ',}\\s*$');
+      if (closing || count >= 24) return line;
+      return line.replace(imageToken, (token, ...args) => {
+        const { code, quoted, path } = args.at(-1);
+        // Do not turn the trailing half of a split Markdown link into a
+        // standalone file reference in an unrelated streamed section.
+        const offset = args.at(-3);
+        if (path && line[offset + token.length] === ')' && line[offset - 1] !== '(') return token;
+        const ref = (code ?? quoted ?? path)?.trim();
+        if (!ref || count >= 24 || !imageSuffix.test(ref) || ref.length > 4096 ||
+            /[<>"`|?*\x00-\x1f]|^[\\/]{2}|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(ref) ||
+            /:/.test(ref.replace(/^file:\/\/(?:localhost)?\//i, '').replace(/^\/?[a-z]:[\\/]/i, '')) ||
+            /^file:\/\/(?!\/|localhost\/)/i.test(ref)) return token;
+        const name = ref.split(/[\\/]/).at(-1);
+        if (!name || /[\[\]]/.test(name)) return token;
+        count++;
+        return '![' + name + '](<' + ref + '>)';
+      });
+    }).join('\n');
+  }
+
   function hasReference(source, reference) {
     return visitReferences(source, value => value === reference);
   }
@@ -216,7 +259,7 @@ const markdown = (() => {
     return root;
   }
 
-  return { render, hasReference, visitReferences, localLink, portableFileExtensions };
+  return { render, imagePathMarkup, imageSuffix, hasReference, visitReferences, localLink, portableFileExtensions };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = markdown;

@@ -1216,7 +1216,8 @@ function messageBody(message) {
   const used = new Set();
   let body;
   if (message.role === "assistant" && typeof markdown !== "undefined") {
-    body = markdown.render(message.text, url => window.open(url, "_blank", "noopener,noreferrer"), 0,
+    const text = artifacts.length ? markdown.imagePathMarkup(message.text) : message.text;
+    body = markdown.render(text, url => window.open(url, "_blank", "noopener,noreferrer"), 0,
       (reference, label, local) => {
         const artifact = byReference.get(reference);
         if (artifact) {
@@ -1704,9 +1705,13 @@ function renderQuestion(submitting) {
   heading.textContent = question.answerPending ? "Answer queued" : "Needs your input";
   ui.phoneQuestion.append(heading);
   if (question.prompt && !chat.messages?.at(-1)?.text.includes(question.prompt)) {
-    const prompt = document.createElement("p");
-    prompt.textContent = question.prompt;
-    ui.phoneQuestion.append(prompt);
+    if (question.artifacts?.length) {
+      ui.phoneQuestion.append(messageBody({ role: "assistant", text: question.prompt, artifacts: question.artifacts }));
+    } else {
+      const prompt = document.createElement("p");
+      prompt.textContent = question.prompt;
+      ui.phoneQuestion.append(prompt);
+    }
   }
   const addChoice = (text, choose, recommended = false) => {
     const button = document.createElement("button");

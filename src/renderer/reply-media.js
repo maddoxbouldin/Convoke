@@ -13,7 +13,7 @@ window.convokeReplyMedia = {
   format(source, openExternal, turn) {
     if (!(turn?.runId || turn?.messageId) || !window.convoke?.replyMedia) return markdown.render(source, openExternal);
     const images = [];
-    const markup = markdown.render(source, openExternal, 0, (reference, label, localLink) => {
+    const markup = markdown.render(markdown.imagePathMarkup(source), openExternal, 0, (reference, label, localLink) => {
       const local = !/^[a-z][a-z0-9+.-]*:/i.test(reference) || /^(?:[a-z]:[\\/]|file:\/\/)/i.test(reference);
       if (!local || !reference || /^(?:#|\?|[\\/]{2})/.test(reference)) return null;
       const name = reference.split(/[\\/]/).filter(Boolean).at(-1);

@@ -1,6 +1,7 @@
 'use strict';
 
 const genericChatTitle = /^(?:new (?:chat|conversation)|untitled(?: chat| conversation)?)$/i;
+const vagueOpening = /^(?:(?:hi|hello|hey|okay|ok|yeah|thanks|test|continue|help|try again|fix (?:it|this)|new request|review attachments|review selected text|code snippet)[.!?, ]*)+$/i;
 const codeFence = /^(`{3,}|~{3,})/;
 function topicTitle(text, legacy = false) {
   if (typeof text !== 'string') return '';
@@ -33,9 +34,16 @@ function topicTitle(text, legacy = false) {
 }
 
 function firstMessageTitle(text, attachments = []) {
-  const title = topicTitle(text);
-  if (title) return title;
-  if (!attachments.length) return codeFence.test(text?.trimStart() ?? '') ? 'Code snippet' : 'New request';
+  // Keep the instant title useful while the first answer is being generated.
+  const request = typeof text === 'string' ? text.trim()
+    .replace(/^(?:(?:hi|hey|hello|okay|ok|yeah|so|well|um|uh|please)[,.! ]+|(?:can|could|would) you )+/i, '')
+    .replace(/^(?:i (?:really )?(?:want|need)(?: you)? to |i(?:'m| am|’m) (?:trying|looking) to |go ahead and |help me )+/i, '') : '';
+  let title = topicTitle(request || text);
+  if (title.split(' ').length === 8) {
+    title = title.replace(/(?:\s+(?:a|an|the|to|with|in|at|on|for|of|and|or|that|my|this|from|into|is))+$/i, '');
+  }
+  if (!attachments.length) return title || (codeFence.test(request) ? 'Code snippet' : 'New request');
+  if (title && !vagueOpening.test(title)) return title;
   if (attachments.every(item => item.kind === 'selection')) return 'Review selected text';
   return topicTitle(attachments[0]?.name) || 'Review attachments';
 }
@@ -44,6 +52,6 @@ function titleIsUnset(chat) {
   return !chat?.titleEdited && (!chat?.title?.trim() || genericChatTitle.test(chat.title.trim()));
 }
 
-const chatTitle = { topicTitle, firstMessageTitle, titleIsUnset };
+const chatTitle = { topicTitle, firstMessageTitle, titleIsUnset, vagueOpening };
 if (typeof module === 'object' && module.exports) module.exports = chatTitle;
 else window.convokeChatTitle = chatTitle;

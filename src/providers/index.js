@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const { isDeepStrictEqual } = require('node:util');
 const { digest } = require('../native-conversations');
 const { binaryMime } = require('../attachments');
 const path = require('node:path');
@@ -141,13 +142,30 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     }
   }
 
+  function acceptClaudeCatalog(catalog) {
+    const previous = nativeViews.get('claude')?.row;
+    if (!previous?.authenticated || nativeDiscoveries.has('claude')) return;
+    // /usage has no effort-status query. Keep overrides for unchanged models
+    // only while the newly reported model still supports that effort level.
+    const models = catalog.models.map(model => {
+      const prior = previous.models.find(m => m.id === model.id && m.resolvedModel === model.resolvedModel);
+      const mode = prior?.defaultReasoningMode;
+      return mode && model.reasoningModes.some(level => level.id === mode)
+        ? { ...model, defaultReasoningMode: mode } : model;
+    });
+    const row = { ...previous, ...catalog, models };
+    if (isDeepStrictEqual(previous, row)) return;
+    nativeViews.set('claude', { row, at: Date.now() });
+    onTurnCatalog?.(row);
+  }
+
   async function subscriptionLimits(id) {
     const signal = AbortSignal.timeout(60000);
     let failure;
     for await (const command of usageCommands(id)) {
       let result;
       try {
-        result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal, ...(id === 'claude' && { claudeQuota }) });
+        result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal, ...(id === 'claude' && { claudeQuota, onUsageCatalog: acceptClaudeCatalog }) });
       } catch (error) {
         const timedOut = signal.aborted || error.code === 'ETIMEDOUT' || error.killed === true;
         result = { status: 'unavailable', windows: [], timedOut, message: timedOut

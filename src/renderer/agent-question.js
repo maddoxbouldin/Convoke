@@ -161,10 +161,10 @@
     };
   }
 
-  function view(question, asker, key, composer, host) {
+  function view(question, asker, key, composer, host, markup) {
     const section = document.createElement('section');
     const attribution = document.createElement('span');
-    const prompt = document.createElement('p');
+    const prompt = document.createElement(markup ? 'div' : 'p');
     const choices = document.createElement('div');
     const form = composer ? null : document.createElement('form');
     const input = composer?.input ?? document.createElement('textarea');
@@ -185,7 +185,8 @@
     attribution.textContent = asker ? 'From ' + asker : '';
     prompt.className = 'agent-question-prompt';
     prompt.id = 'agent-question-prompt-' + id;
-    prompt.textContent = question.prompt;
+    if (markup) prompt.append(markup);
+    else prompt.textContent = question.prompt;
     choices.className = 'agent-question-choices';
     if (form) {
       form.className = 'agent-question-custom';
@@ -287,7 +288,7 @@
 
   function create(host, composer) {
     let current;
-    return function update({ id, lane, archived, describeAsker, onAnswer, onError }) {
+    return function update({ id, lane, archived, describeAsker, onAnswer, onError, formatReplyMarkup }) {
       const entry = archived || !onAnswer ? null : composer ? unanswered(lane) : questionForLane(lane);
       if (!entry) {
         if (current) {
@@ -299,10 +300,13 @@
         return;
       }
       const { runId, question } = entry;
-      const key = JSON.stringify([id, runId, question.id]);
+      const agentId = question.askedByAgentId ?? question.agentId ?? (lane.id && lane.id !== id ? lane.id : 'lead');
+      const key = JSON.stringify([id, runId, question.id, agentId, question.prompt]);
       if (current?.key !== key) {
         current?.dispose();
-        current = { key, ...view(question, question.askedByAgentId && describeAsker?.(question.askedByAgentId), key, composer, host) };
+        const markup = /\.(?:png|jpe?g|webp|gif)\b/i.test(question.prompt) &&
+          formatReplyMarkup?.(question.prompt, { id, runId, agentId });
+        current = { key, ...view(question, question.askedByAgentId && describeAsker?.(question.askedByAgentId), key, composer, host, markup) };
         host.replaceChildren(current.section);
       }
       current.update(question, (text, attachments) => onAnswer({ runId, questionId: question.id, text,

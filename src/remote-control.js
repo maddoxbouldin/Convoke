@@ -12,6 +12,7 @@ const { startQuickTunnel, QuickTunnelError } = require('./quick-tunnel');
 const { label: responseStatus } = require('./renderer/response-status');
 const { questionForLane } = require('./renderer/agent-question');
 const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
+const { subscriptionModels } = require('./providers/capabilities');
 const { providerIdPattern } = require('./providers/session-paths');
 const { createPhoneArtifacts } = require('./phone-artifacts');
 const tokenTotals = require('./renderer/token-totals');
@@ -307,10 +308,7 @@ function archivedTurns(runs, assistantRuns, providers, agentId) {
 
 function phoneSelectableModel(model) {
   return typeof model?.id === 'string' && model.id.trim() === model.id && model.id.length > 0 && model.id.length <= 300 &&
-    model.installed !== false && ![model.id, model.label].some(value => typeof value === 'string' && MODEL_ALIAS.test(value.trim())) &&
-    !model.creditOnly && !model.requiresCredits && !model.requiresUsageCredits && !model.requiresExtraUsage &&
-    !/fable|credit[s]?[ -]only|requires (?:extra usage|(?:usage )?credits)/i.test(
-      [model.id, model.label, model.resolvedModel, model.description].filter(Boolean).join(' '));
+    model.installed !== false && ![model.id, model.label].some(value => typeof value === 'string' && MODEL_ALIAS.test(value.trim()));
 }
 
 function phoneModelCatalog(providers, lead) {
@@ -324,7 +322,7 @@ function phoneModelCatalog(providers, lead) {
     if (!budget || catalog.length >= MODEL_PROVIDER_LIMIT) break;
     if (typeof provider?.id !== 'string' || !providerIdPattern.test(provider.id) || !provider.installed || provider.authenticated === false ||
         UNAVAILABLE_PROVIDERS.has(String(provider.status || '').toLowerCase())) continue;
-    const models = (provider.models || []).filter(phoneSelectableModel);
+    const models = subscriptionModels(provider.models || []).filter(phoneSelectableModel);
     if (provider.id === lead?.provider) {
       const stored = (provider.models || []).find(item => item.id === lead.model ||
         (!lead.model && item.isDefault));
@@ -1183,7 +1181,7 @@ function createPhoneSession({
         if (!allowRequest(current.assetReads, 600)) return reject(res, 429, 'Try opening the file again in a moment.');
         const chat = visibleConversations().find(chat => chat.id === id);
         if (chat && await current.artifacts.serve(req, res, chat, grant, phoneAccess(current, id), HEADERS,
-          index => visibleConversations().find(item => item.id === id)?.messages?.[index])) return;
+          () => visibleConversations().find(item => item.id === id))) return;
       }
       return reject(res, 404, 'This file is unavailable.');
     }
@@ -1246,6 +1244,10 @@ function createPhoneSession({
       const activity = publicActivity(run, state.status);
       const queue = publicQueue(chat);
       const question = publicQuestion(chat);
+      if (question) {
+        const images = current.artifacts.questionImages(chat);
+        if (images.length) question.artifacts = images;
+      }
       const controls = run && workspace.remoteLeadControls?.({ id, active: () => true, allowDesktopActions: () => hasActions(id) });
       return respond(res, 200, { chat: {
         ...state, ...transcript,

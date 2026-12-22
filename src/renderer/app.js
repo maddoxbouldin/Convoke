@@ -2185,7 +2185,7 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   const text = run?.status === 'completed' ? window.convokeResponseActivity.completedAnswer(run, agentId, message?.text) : message?.text;
   const activityKey = JSON.stringify([chatId, 'main', run?.id ?? message?.id]);
   const turn = { id: chatId, runId: run?.id, agentId, messageId: message?.id };
-  const formatAnswer = text => formatReplyMarkup(text, turn);
+  const formatAnswer = (text, asker) => formatReplyMarkup(text, asker ? { ...turn, agentId: asker } : turn);
   const heading = element('div', 'message-heading');
   heading.append(providerIcon(lead?.provider), element('strong', '', participant?.name || appearance.name));
   if (lead?.model) heading.append(element('span', 'message-model', [appearance.model, appearance.reasoning].filter(Boolean).join(' · ')));
@@ -2241,8 +2241,11 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   return row;
 }
 
+function showModelChange(previous, next) {
+  return window.convokePickers.modelChanged(previous, next, modelLabel);
+}
+
 function modelDivider(previous, next) {
-  if (!previous?.model || !next?.model || previous.provider === next.provider && previous.model === next.model) return null;
   const divider = element('div', 'model-divider');
   divider.setAttribute('role', 'separator');
   divider.setAttribute('aria-label', 'Model changed from ' + modelLabel(previous) + ' to ' + modelLabel(next));
@@ -2452,7 +2455,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     const run = runById.get(message.runId);
     if (message.role === 'user') {
       const model = run?.model || leadAgent(run);
-      if (priorModel?.model && model?.model && (priorModel.provider !== model.provider || priorModel.model !== model.model)) {
+      if (showModelChange(priorModel, model)) {
         const previousModel = priorModel;
         const before = describeModel(previousModel);
         const after = describeModel(model);
@@ -2637,6 +2640,7 @@ function render() {
   renderOnce('composer', [chat?.id, project, state.projects, currentSettings(), catalog, state.providerDiscoveryPending,
     Boolean(running), chat?.archived, chat?.runs?.at(-1)?.status, followUpBehavior], renderComposer);
   renderLeadQuestion({
+    formatReplyMarkup,
     id: chat?.id,
     lane: chat,
     archived: chat?.archived,
@@ -2649,7 +2653,7 @@ function render() {
   });
   paintLeadFollowUps(chat);
   window.convokeAgentTabs.render({
-    state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, modelDivider,
+    state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, showModelChange, modelDivider,
     openSource: viewExternal, makeChatLink,
     readCodexWorker: api.readCodexWorker && (workerId => api.readCodexWorker({ id: chat?.id, workerId })),
     onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft, reply) => mutate('sendAgentMessage',

@@ -1370,7 +1370,8 @@ window.convokeAgentTabs = (() => {
       article.append(prompt);
     }
     const turn = { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id };
-    const formatAnswer = tab.recovered ? context.formatMarkup : text => context.formatReplyMarkup(text, turn);
+    const formatAnswer = tab.recovered ? context.formatMarkup
+      : (text, asker) => context.formatReplyMarkup(text, asker ? { ...turn, agentId: asker } : turn);
     const workRecord = { run, agentId: tab.id, report: Boolean(reportAgent), text, steers, formatAnswer };
     if (run && (status === 'running' || status === 'planning')) {
       article.append(window.convokeConversationWork.renderLive(workRecord));
@@ -1607,6 +1608,7 @@ window.convokeAgentTabs = (() => {
     if (!tab.nativeWorkerId || lane) context.renderAgentSpeed?.(record.speed, selection);
     const answerQuestion = context.onAnswerQuestion;
     record.renderQuestion({
+      formatReplyMarkup: context.formatReplyMarkup,
       id: chatKey,
       lane: tab.questionLane ?? lane,
       archived: context.conversation?.archived,
@@ -1677,7 +1679,7 @@ window.convokeAgentTabs = (() => {
     let priorModel;
     for (const row of rows.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0))) {
       const previous = priorModel;
-      if (previous?.model && row.model?.model && (previous.provider !== row.model.provider || previous.model !== row.model.model)) {
+      if (context.showModelChange?.(previous, row.model)) {
         children.push({ draw: () => context.modelDivider(previous, row.model) });
       }
       if (row.model) priorModel = row.model;

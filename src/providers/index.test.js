@@ -551,6 +551,72 @@ test('linked Claude steers the running CLI at its next tool boundary and confirm
   }
 });
 
+test('Claude handles a priority question answer and a folded agent steer independently on the same stream', { timeout: 20000 }, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-receipts-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const file = path.join(cwd, 'fixture.cjs');
+  function fixture() {
+    const assert = require('node:assert/strict');
+    const args = process.argv.slice(2);
+    const send = frame => console.log(JSON.stringify(frame));
+    if (args[0] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
+    assert.ok(args.includes('--replay-user-messages'));
+    const session_id = args.includes('--session-id') ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
+    const lifecycle = (command_uuid, state) => send({ type: 'command_lifecycle', session_id, command_uuid, state });
+    let initial, agent;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const frame = JSON.parse(line);
+      if (frame.type === 'control_request') return send({ type: 'control_response', response: {
+        subtype: 'success', request_id: frame.request_id, response: { models: [{ value: 'claude-haiku-5-5' }] } } });
+      if (!initial) {
+        initial = frame.uuid;
+        assert.ok(initial);
+        return send({ type: 'system', subtype: 'init', session_id, claude_code_version: '2.1.354' });
+      }
+      assert.equal(frame.session_id, session_id);
+      if (!agent) {
+        assert.equal(frame.isSynthetic, true);
+        assert.equal(frame.origin, undefined);
+        assert.equal(frame.priority, 'next');
+        agent = frame.uuid;
+        lifecycle(agent, 'queued');
+        send({ type: 'command_lifecycle', session_id: 'other', command_uuid: agent, state: 'started' });
+        return;
+      }
+      assert.equal(frame.origin.kind, 'human');
+      assert.equal(frame.priority, 'now');
+      lifecycle(frame.uuid, 'queued');
+      send({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id, user_message_uuid: initial, queued_turn_count: 1 });
+      lifecycle(frame.uuid, 'started');
+      lifecycle(agent, 'started');
+      lifecycle(agent, 'completed');
+      // Actual CLI omits a synthetic mid-tool steer from user_message_uuids.
+      send({ type: 'result', subtype: 'success', session_id, result: 'Handled both.', user_message_uuids: [frame.uuid] });
+    });
+  }
+  await fs.writeFile(file, '(' + fixture.toString() + ')();');
+  for (const linked of [true, false]) {
+    const controller = new AbortController();
+    const ready = Promise.withResolvers();
+    const run = claude.run({ file: process.execPath, prefix: [file] }, {
+      cwd, model: 'claude-haiku-5-5', prompt: 'Draft a reply.', signal: controller.signal,
+      ...(linked && { nativeSession: {} }), onEvent() {},
+      registerNativeSteer(send) { ready.resolve(send); return () => {}; },
+    });
+    try {
+      const send = await Promise.race([ready.promise, run]);
+      const order = [];
+      const first = send({ id: require('node:crypto').randomUUID(), text: 'Coordinate', fromConvokeAgent: true })
+        .then(delivered => { order.push('agent'); return delivered; });
+      const second = send({ id: require('node:crypto').randomUUID(), text: 'Yes' }, undefined, { answeringQuestion: true })
+        .then(delivered => { order.push('user'); return delivered; });
+      const [agent, human, reply] = await Promise.all([first, second, run]);
+      assert.deepEqual(order, ['user', 'agent']);
+      assert.deepEqual([agent, human, reply.text], [true, true, 'Handled both.']);
+    } finally { controller.abort(); await run.catch(() => {}); }
+  }
+});
+
 test('Claude Pro can launch the exact Opus 5.6 ID when the 5.6 catalog still defaults to Sonnet 5.5', () => {
   const account = { apiProvider: 'firstParty', subscriptionType: 'Claude Pro' };
   const models = [{ value: 'default', resolvedModel: 'claude-sonnet-5-5' },
@@ -567,6 +633,24 @@ test('Claude Pro can launch the exact Opus 5.6 ID when the 5.6 catalog still def
   const native = { value: 'opus', resolvedModel: direct.id };
   assert.deepEqual(opus(account, [...models, native]).map(m => m.id), ['opus']);
   assert.deepEqual(opus(account, [...models, { ...native, requiresUsageCredits: true }]), []);
+});
+
+test('Fable aliases use the pinned CLI model and all credit-only declarations exclude its aliases', () => {
+  const { validateModel, workerModels } = require('../orchestration/model-selection');
+  const id = 'claude-fable-5-2';
+  const rows = [{ value: 'fable', displayName: 'Fable 5.2', resolvedModel: id },
+    { value: 'default', resolvedModel: id }, { value: 'claude-fable-5-1' }];
+  const models = claude.modelCatalog({ models: rows });
+  const providers = [{ id: 'claude', models }];
+  for (const name of ['fable', 'Fable 5.2', id]) {
+    assert.equal(validateModel(providers, { provider: 'claude', model: name }, true).resolvedModel, id);
+  }
+  assert.ok(workerModels(providers)[0].models.some(model => model.id === 'fable'));
+  for (const restriction of [{ creditOnly: true }, { requiresCredits: true }, { requiresUsageCredits: true },
+    { requiresExtraUsage: true }, { description: 'Requires usage credits' }, { displayName: 'Credits-only' }]) {
+    const restricted = claude.modelCatalog({ models: [...rows, { value: id, ...restriction }] });
+    assert.deepEqual(restricted.map(model => model.id), ['claude-fable-5-1']);
+  }
 });
 
 test('the Claude CLI Haiku alias exposes visual control with its pinned image model and respects explicit text-only metadata', () => {
@@ -689,6 +773,46 @@ test('parallel Claude workers recheck cached sign-out after an external login', 
   assert.equal((await providers.run(worker(4))).text, 'claude-opus-5-5');
   assert.equal(discovery.mock.callCount(), 2);
   assert.equal(dispatch.mock.callCount(), 4);
+});
+
+test('Claude usage checks discover plan changes and a new catalog even with a stale plan label', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-plan-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const fixture = path.join(dataDir, 'claude.cjs');
+  const config = path.join(dataDir, 'account.json');
+  await fs.writeFile(fixture, `
+    const { plan, fable } = require('./account.json');
+    const send = value => console.log(JSON.stringify(value));
+    if (process.argv[2] === 'auth') {
+      send({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: plan, email: 'user@example.invalid' });
+    } else require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const m = JSON.parse(line);
+      if (m.type === 'control_request') return send({ type:'control_response', response: {
+        subtype:'success', request_id:m.request_id, response:{
+          commands:[{ name:'usage', builtin:true }],
+          models:[{value:'sonnet', resolvedModel:'claude-sonnet-5-6'},
+            {value:'fable', resolvedModel:'claude-fable-5-2', requiresCredits:!fable}]
+        }
+      }});
+      if (m.message.content !== '/usage') process.exit(1);
+      send({ type:'result', result:'Current session: 25% used' });
+    });
+  `, { mode: 0o700 });
+  setTestEnv(t, 'CONVOKE_CLAUDE_PATH', fixture);
+  setTestEnv(t, 'CONVOKE_CODEX_PATH', path.join(dataDir, 'missing'));
+  const updates = [];
+  const providers = createProviders({ dataDir, onTurnCatalog: row => updates.push(row.models.map(model => model.id)) });
+  const setPlan = (plan, fable) => fs.writeFile(config, JSON.stringify({ plan, fable }));
+  await setPlan('pro', false);
+  assert.equal((await providers.describe('claude')).models.length, 1);
+  await setPlan('pro', true);
+  await providers.usage();
+  assert.deepEqual((await providers.describe('claude')).models.map(m => m.id), ['sonnet', 'fable']);
+  await providers.usage();
+  assert.equal(updates.length, 1);
+  await setPlan('max', false);
+  await providers.usage();
+  assert.deepEqual(updates, [['sonnet', 'fable'], ['sonnet']]);
 });
 
 test('native providers keep their verified models through failed checks and confirm a real logout', async t => {

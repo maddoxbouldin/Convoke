@@ -69,6 +69,39 @@ function gate() {
   return { promise, release };
 }
 
+test('usage resets refresh only the affected model picker and stop when the workspace closes', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const calls = [];
+  let remainingPercent = 10;
+  const providers = {
+    list: async () => catalog,
+    async refreshNativeCatalog(id) {
+      calls.push(id);
+      return catalog.find(row => row.id === id);
+    },
+    async usage() {
+      return [
+        { id: 'claude', status: 'ready', windows: [1000, 1000, 3000].map((delay, i) =>
+          ({ label: String(i), remainingPercent, resetAt: new Date(now + delay).toISOString() })) },
+        { id: 'codex', status: 'ready', windows: [{ label: '5h', remainingPercent }] },
+      ];
+    },
+  };
+  const { workspace } = await open(tempDir(t), undefined, undefined, catalog, { providers });
+  await workspace.refreshUsage();
+  await workspace.refreshUsage();
+  assert.deepEqual(calls, []);
+  t.mock.timers.tick(1001);
+  assert.deepEqual(calls, ['claude']);
+  remainingPercent = 100;
+  await workspace.refreshUsage();
+  assert.deepEqual(calls, ['claude', 'codex']);
+  await workspace.close();
+  t.mock.timers.tick(5000);
+  assert.deepEqual(calls, ['claude', 'codex']);
+});
+
 test('a desktop roster can save and dispatch more than twelve workers and retain their full assignments', async t => {
   const { workspace, calls, finished } = await open(tempDir(t), async () => ({ text: 'Done.' }));
   const instructions = 'Review this fixture. '.repeat(1100).trim();
@@ -664,6 +697,64 @@ test('same-project agent delivery expires without a handler and can be sent to t
     assert.equal(outgoing().status, 'sent');
     assert.deepEqual(sourceCall.chatMessaging.read(receipt), { status: 'completed', text: 'Reply to the agent.' });
   } finally {
+    receiver.release();
+    sender.release();
+    await workspace.close();
+  }
+});
+
+test('a Claude question answer bypasses an earlier agent receipt and a written steer survives the dispatch deadline', { timeout: 8000 }, async t => {
+  const sender = gate(), receiver = gate(), asked = gate(), written = gate(), acknowledge = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  const writes = [];
+  let source;
+  const { workspace, until } = await open(tempDir(t), async input => {
+    if (input.provider !== 'claude') {
+      source = input;
+      await sender.promise;
+    } else {
+      input.registerNativeSteer(async (entry, _signal, transport) => {
+        writes.push({ ...entry, answeringQuestion: transport.answeringQuestion });
+        transport.onSubmitted();
+        if (entry.fromConvokeAgent) {
+          written.release();
+          await acknowledge.promise;
+        }
+        return true;
+      });
+      await input.requestQuestion({ prompt: 'Add them to the game?', options: ['Yes', 'No'], blocking: false }, input.signal);
+      asked.release();
+      await receiver.promise;
+    }
+    return { text: 'Done.' };
+  }, undefined, catalog, { agentSteerTimeoutMs: 150, getNativePreferences: () => ({ nativeSessions: true }) });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const projectId = workspace.createProject({ name: 'Studio' }).projects.at(-1).id;
+    const id = workspace.createConversation({ projectId }).activeConversationId;
+    const from = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.sendMessage({ id, text: 'Receive', lead: { ...lead, provider: 'claude' } });
+    workspace.sendMessage({ id: from, text: 'Send', lead });
+    await asked.promise;
+    await until(() => Boolean(source));
+    const sent = await source.chatMessaging.send({ agent, conversationId: id, message: 'Agent note' });
+    await written.promise;
+    await new Promise(resolve => setTimeout(resolve, 225));
+    assert.deepEqual(source.chatMessaging.read(sent), { status: 'steering' });
+    const chat = workspace.exportData({ id }).conversation;
+    const run = chat.runs[0];
+    workspace.answerQuestion({ id, runId: run.id, questionId: run.pendingQuestion.id, text: 'Yes' });
+    await until(() => !run.pendingQuestion);
+    assert.equal(writes[1].answeringQuestion, true);
+    assert.match(writes[1].text, /Add them to the game.*\nYes/s);
+    assert.equal(chat.messages.at(-1).inReplyToQuestion, 'Add them to the game?');
+    assert.equal(chat.queuedMessages.length, 1);
+    acknowledge.release();
+    await until(() => !chat.queuedMessages.length);
+    assert.deepEqual(source.chatMessaging.read(sent), { status: 'steered' });
+    assert.equal(writes.length, 2);
+  } finally {
+    acknowledge.release();
     receiver.release();
     sender.release();
     await workspace.close();
@@ -4575,6 +4666,85 @@ test('agent turns cancel individually and recover from an interrupted checkpoint
     assert.deepEqual(restored.agentChats.map(lane => lane.runs[0].agents[0].text), ['Partial', 'Partial']);
     await reopened.workspace.close();
   }
+});
+
+test('direct desktop and phone replies name chats without a planner, even with composer suggestions off', async t => {
+  const dir = tempDir(t);
+  const { workspace, calls, finished } = await open(dir, (input, index) => {
+    const instructions = input.nativeSession?.instructions || input.prompt;
+    assert.match(instructions, /<!--convoke-title:/);
+    const raw = 'Answer ' + index + '\n<!--convoke-title: Harbor bridge design ' + index + ' -->';
+    for (const text of raw) input.onEvent({ type: 'text_delta', text });
+    return { text: raw };
+  }, undefined, catalog, { getNativePreferences: () => ({ nativeSessions: true }) });
+  const ids = [];
+  try {
+    for (const provider of ['codex', 'claude', 'phone']) {
+      const id = workspace.createConversation().activeConversationId;
+      ids.push(id);
+      const text = 'Okay I want you to redesign the bridge in the harbor for the new map';
+      if (provider === 'phone') {
+        await workspace.sendRemoteText({ id, text, active: () => true }).finished;
+      } else {
+        await workspace.sendMessage({ id, text, lead: { ...lead, provider }, autoDelegate: false },
+          undefined, undefined, { saveAsync: true, compactReceipt: true });
+      }
+      await finished(id);
+      const chat = workspace.exportData({ id }).conversation;
+      assert.equal(chat.title, 'Harbor bridge design ' + ids.length);
+      assert.equal(chat.messages.at(-1).text, 'Answer ' + ids.length);
+      assert.doesNotMatch(JSON.stringify(chat.runs), /convoke-title/);
+    }
+    assert.equal(calls.length, 3);
+  } finally { await workspace.close(); }
+  const reopened = await open(dir, () => ({ text: 'Another answer\n<!--convoke-title: Wrong topic -->' }));
+  try {
+    for (const [index, id] of ids.entries()) {
+      assert.equal(reopened.workspace.exportData({ id }).conversation.title, 'Harbor bridge design ' + (index + 1));
+    }
+    reopened.workspace.sendMessage({ id: ids[0], text: 'Change the color' });
+    await reopened.finished(ids[0]);
+    assert.doesNotMatch(reopened.calls[0].nativeSession?.instructions || reopened.calls[0].prompt, /<!--convoke-title:/);
+    assert.equal(reopened.workspace.exportData({ id: ids[0] }).conversation.title, 'Harbor bridge design 1');
+  } finally { await reopened.workspace.close(); }
+});
+
+test('legacy automatic titles improve on reopen and only provisional chats accept a model name', async t => {
+  const dir = tempDir(t);
+  const initial = await open(dir, () => ({ text: 'Done' }));
+  const id = initial.workspace.sendMessage({ id: null, lead, text: 'Okay I want you to repair the lighthouse' }).activeConversationId;
+  await initial.finished(id);
+  await initial.workspace.close();
+  const store = createSessionStore(dir);
+  const data = store.load();
+  data.conversations[0].title = 'Okay I want you to repair the lighthouse';
+  store.save(data);
+  const reply = gate();
+  const { workspace, finished, calls } = await open(dir, (_, index) => index === 1 ?
+    { text: 'Done\n<!--convoke-title: Lighthouse repairs -->' } : reply.promise);
+  try {
+    assert.equal(workspace.exportData({ id }).conversation.title, 'Repair the lighthouse');
+    workspace.sendMessage({ id, text: 'Add a light' });
+    await finished(id);
+    assert.equal(workspace.exportData({ id }).conversation.title, 'Lighthouse repairs');
+    const next = workspace.sendMessage({ id: null, lead, text: 'Fix this' }).activeConversationId;
+    workspace.renameConversation({ id: next, title: 'My project' });
+    reply.release({ text: 'Done\n<!--convoke-title: Unwanted title -->' });
+    await finished(next);
+    assert.equal(workspace.exportData({ id: next }).conversation.title, 'My project');
+    assert.equal(calls.length, 2);
+  } finally { await workspace.close(); }
+});
+
+test('a greeting does not lock the topic when a model omits naming metadata', async t => {
+  const { workspace, finished } = await open(tempDir(t), () => ({ text: 'Done' }));
+  try {
+    const id = workspace.sendMessage({ id: null, lead, text: 'hey' }).activeConversationId;
+    await finished(id);
+    workspace.sendMessage({ id, text: 'Can you fix the airport gates?' });
+    await finished(id);
+    assert.equal(workspace.exportData({ id }).conversation.title, 'Fix the airport gates');
+  } finally { await workspace.close(); }
 });
 
 test('automatic titles use a short fallback and preserve a manual rename while the planner runs', { timeout: 5000 }, async t => {

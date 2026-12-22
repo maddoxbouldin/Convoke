@@ -856,7 +856,9 @@ window.convokeResponseActivity = (() => {
         } else if (row.type === 'peer') {
           box.append(peerMessage(row.event));
         } else {
-          box.append(node('p', 'response-question-prompt', row.question.prompt));
+          const prompt = node('div', 'response-question-prompt');
+          prompt.append(options.formatAnswer(row.question.prompt, row.question.askedByAgentId));
+          box.append(prompt);
         }
         start = index + 1;
         after = row.key;

@@ -361,6 +361,7 @@ svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke:
 .queued-message-dialog .queued-message-error, .queued-message-dialog[data-action="remove"] .queued-message-confirm { color: var(--red); }
 .queued-message-actions { display: flex; justify-content: flex-end; gap: 7px; }
 .phone-question { display: grid; gap: 6px; max-height: calc(var(--phone-viewport-height, 100dvh) * .32); overflow: auto; margin-block-end: 7px; padding: 9px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+.phone-question .reply-file-preview img { max-height: min(20dvh, 160px); }
 .phone-question h2 { color: var(--ink); font-size: 13px; }
 .phone-question p { color: var(--dim); font-size: 13px; }
 .phone-question button { min-height: 40px; text-align: start; white-space: normal; }

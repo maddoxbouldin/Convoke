@@ -6,6 +6,22 @@ function reasoningModes(ids) {
     .map(id => ({ id, label: labels[id] || id.charAt(0).toUpperCase() + id.slice(1) }));
 }
 
+// A family or default alias can point at the same billed model as an explicit ID.
+function subscriptionModels(models) {
+  const restricted = new Set();
+  const key = model => {
+    const id = String(model.resolvedModel || model.id || model.value || '').toLowerCase();
+    return /\[1m\]$/i.test(model.value || model.id) && !id.endsWith('[1m]') ? id + '[1m]' : id;
+  };
+  for (const model of models) {
+    if (!model) continue;
+    const label = [model.id, model.value, model.resolvedModel, model.label, model.displayName, model.description].join(' ');
+    if (model.creditOnly || model.requiresCredits || model.requiresUsageCredits || model.requiresExtraUsage ||
+        /credits?[ -]only|requires (?:extra usage|(?:usage )?credits)/i.test(label)) restricted.add(key(model));
+  }
+  return models.filter(model => model && !restricted.has(key(model)));
+}
+
 function imageInputCapability(model) {
   const inputs = model.architecture?.input_modalities ?? model.input_modalities ?? model.inputModalities;
   if (Array.isArray(inputs)) return inputs.some(value => String(value).toLowerCase() === 'image');
@@ -17,7 +33,7 @@ function imageInputCapability(model) {
 // Some first-party catalogs list model IDs without modality metadata. Limit
 // these fallbacks to recognized image-capable IDs on the issuing service.
 function knownImageModel(kind, id) {
-  if (kind === 'anthropic' || kind === 'claude') return /^claude-(?:(?:opus|sonnet|haiku)-[45]|3-)/i.test(id);
+  if (kind === 'anthropic' || kind === 'claude') return /^claude-(?:(?:opus|sonnet|haiku|fable)-[45]|3-)/i.test(id);
   if (kind === 'gemini' || kind === 'vertex') return /^gemini-\d+(?:\.\d+)?-(?:pro|flash(?:-lite)?|carbon|argon|neon|hydrogen)(?:-preview(?:-\d{2}-\d{2})?|-\d{3})?$/i.test(id);
   if (kind !== 'codex' && kind !== 'openai') return false;
   const model = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
@@ -39,4 +55,4 @@ function usageSummary(rows) {
     : { windows: [], status: 'unavailable', message: 'The signed-in CLI did not report subscription usage windows.' };
 }
 
-module.exports = { reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel };
+module.exports = { subscriptionModels, reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel };

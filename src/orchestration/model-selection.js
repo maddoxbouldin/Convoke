@@ -1,7 +1,9 @@
 'use strict';
 
+const { subscriptionModels } = require('../providers/capabilities');
+
 function claudeModelName(value) {
-  const match = typeof value === 'string' && /^(?:claude[\s-]+)?(opus|sonnet|haiku)[\s-]+(\d+(?:[.\s-]\d+)?)(?:\s*(\[1m\]))?$/i.exec(value.trim());
+  const match = typeof value === 'string' && /^(?:claude[\s-]+)?(fable|opus|sonnet|haiku)[\s-]+(\d+(?:[.\s-]\d+)?)(?:\s*(\[1m\]))?$/i.exec(value.trim());
   return match ? [match[1], match[2].replace(/[.\s]/, '-')].join('-').toLowerCase() + (match[3] ? '[1m]' : '') : '';
 }
 
@@ -15,12 +17,11 @@ function plannedClaudeModel(models, requested) {
   if (typeof requested !== 'string') return undefined;
   const key = requested.trim().toLowerCase();
   if (!key) return undefined;
-  const available = models.filter(model => !model.creditOnly);
-  const exact = available.filter(model => typeof model.resolvedModel === 'string' && model.resolvedModel.toLowerCase() === key);
+  const exact = models.filter(model => typeof model.resolvedModel === 'string' && model.resolvedModel.toLowerCase() === key);
   if (exact.length) return singleClaudeMatch(exact);
   const name = claudeModelName(requested);
   if (!name) return undefined;
-  const matches = available.filter(model =>
+  const matches = models.filter(model =>
     (claudeModelName(model.resolvedModel) || claudeModelName(model.id) || claudeModelName(model.label)) === name);
   return singleClaudeMatch(matches);
 }
@@ -30,10 +31,10 @@ function validateModel(catalog, selection, allowClaudeNames = false) {
   if (!provider) throw new Error(`Unknown provider '${selection?.provider ?? ''}'.`);
   if (provider.installed === false) throw new Error(`Provider '${provider.id}' is not installed.`);
   if (provider.authenticated === false) throw new Error(`Sign in to provider '${provider.id}'.`);
-  const models = provider.models ?? [];
+  const models = subscriptionModels(provider.models ?? []);
   const model = models.find(item => item.id === selection.model) ??
     (allowClaudeNames && provider.id === 'claude' ? plannedClaudeModel(models, selection.model) : undefined);
-  if (!model || model.creditOnly) {
+  if (!model) {
     throw new Error(`Model '${selection.model ?? ''}' is unavailable for provider '${provider.id}'.`);
   }
   if (selection.serviceTier && !model.serviceTiers?.some(tier => tier.id === selection.serviceTier)) {
@@ -49,7 +50,7 @@ function workerModels(catalog) {
   return catalog.filter(provider => provider.installed !== false && provider.authenticated !== false && provider.models?.length)
     .map(provider => ({
       provider: provider.id,
-      models: provider.models.filter(model => !model.creditOnly).map(model => ({
+      models: subscriptionModels(provider.models).map(model => ({
         id: model.id,
         reasoningModes: (model.reasoningModes ?? []).map(mode => mode.id),
         ...(provider.id === 'claude' && { label: model.label, resolvedModel: model.resolvedModel }),
