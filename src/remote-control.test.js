@@ -1611,3 +1611,42 @@ test('phone transcripts carry model drafts only on assistant messages', async t 
   assert.equal(chat.messages[0].suggestion,undefined);
   assert.equal(chat.messages[1].suggestion,suggestion);
 });
+
+test('recorded diffs require authenticated internet access, a shared turn and desktop permissions', async t => {
+  let local;
+  const host = 'review.trycloudflare.com';
+  const { remote, conversations } = createFixture(t, { remote: {
+    startTunnel: async origin => { local = origin; return { url: 'https://' + host, close() {} }; },
+    verifyTunnel: async () => {}
+  } });
+  const chat = conversations[0];
+  chat.messages.push({ role: 'assistant', text: 'Done', runId: 'r1' });
+  const patch = '--- private/a\n+++ private/b\n@@ -1 +1 @@\n-before\n+after';
+  chat.runs.push({ id: 'r1', status: 'completed', events: [
+    { type: 'command_activity', files: [{ action: 'edited', path: 'private/b', patch },
+      { action: 'read', path: 'ignored', patch }] },
+    { type: 'command_activity', agentId: 'other', files: [{ action: 'edited', path: 'worker', patch }] }
+  ] });
+  const lan = credentials(await remote.setWorkspaceEnabled({ enabled: true, useDesktopPermissions: true }));
+  const route = API + '/first/changes/r1';
+  assert.equal((await api(lan.origin, route, lan.key)).status, 409);
+  await remote.setWorkspaceEnabled({ enabled: false });
+  const { key } = credentials(await remote.setWorkspaceEnabled({ enabled: true, mode: 'internet', useDesktopPermissions: true }));
+  function get(path, auth = key) {
+    return new Promise((resolve, reject) => {
+      http.get(local + path, { headers: { Host: host, Authorization: 'Bearer ' + auth } }, res => {
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => resolve({ code: res.statusCode, data }));
+      }).on('error', reject);
+    });
+  }
+  assert.equal((await get(route, 'invalid')).code, 401);
+  assert.equal((await get(API + '/first')).data.includes('before'), false);
+  const reply = await get(route);
+  assert.equal(reply.code, 200);
+  assert.deepEqual(JSON.parse(reply.data).changes, [{ path: 'b', action: 'edited', patch: '@@ -1 +1 @@\n-before\n+after', truncated: false }]);
+  assert.equal((await get(API + '/second/changes/r1')).code, 404);
+  remote.setWorkspaceChatActions({ id: 'first', enabled: false });
+  assert.equal((await get(route)).code, 409);
+});

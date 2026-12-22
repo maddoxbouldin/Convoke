@@ -16,7 +16,7 @@ const { subscriptionModels } = require('./providers/capabilities');
 const { providerIdPattern } = require('./providers/session-paths');
 const { createPhoneArtifacts } = require('./phone-artifacts');
 const tokenTotals = require('./renderer/token-totals');
-const { phoneTurn } = require('./phone-activity');
+const { phoneTurn, phoneChanges } = require('./phone-activity');
 
 const REMOTE_PATH = '/remote/';
 const API_PATH = REMOTE_PATH + 'api/chats';
@@ -1233,6 +1233,19 @@ function createPhoneSession({
     const snapshot = workspace.getState();
     const chat = CHAT_ID.test(id) && shares(id) && visibleConversations(snapshot).find(chat => chat.id === id);
     if (!chat) return reject(res, 404, 'This conversation is unavailable.', { Connection: 'close' });
+    if (segments.length === 3 && resource === 'changes' && req.method === 'GET') {
+      const runId = segments[2];
+      if (current.mode === 'lan' || !hasActions(id)) return reject(res, 409, 'Desktop permissions required.');
+      const run = CHAT_ID.test(runId) && chat.runs?.find(item => item.id === runId);
+      if (!run || run.status === 'running' || !chat.messages?.some(m => m.role === 'assistant' && m.runId === runId)) {
+        return reject(res, 404, 'No changes available.');
+      }
+      const { assistantRuns, transcript } = readTranscript(chat, null, snapshot.providers);
+      if (!assistantRuns.has(runId) || !Object.hasOwn(transcript.turns ?? {}, runId)) {
+        return reject(res, 404, 'Turn no longer shared.');
+      }
+      return respond(res, 200, { runId, changes: phoneChanges(run) });
+    }
     if (segments.length === 1 && req.method === 'GET') {
       const state = summary(chat, snapshot.pendingApprovals);
       const run = state.status === 'running' ? chat.runs?.at(-1) : undefined;

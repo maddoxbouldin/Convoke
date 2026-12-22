@@ -54,14 +54,15 @@ function basename(value) {
   return name && name !== '.' && name !== '..' && !/[\x00-\x1f]/.test(name) ? name : undefined;
 }
 
-function files(value) {
+function files(value, includePatch) {
   if (!Array.isArray(value)) return undefined;
   return value.slice(0, MAX_FILES).flatMap(file => {
     if (!fileActions.has(file?.action)) return [];
     const path = basename(file.path);
     if (!path) return [];
     return [{ action: file.action, path, from: file.action === 'renamed' ? basename(file.from) : undefined,
-      kind: file.kind === 'directory' ? 'directory' : 'file', added: number(file.added), removed: number(file.removed) }];
+      kind: file.kind === 'directory' ? 'directory' : 'file', added: number(file.added), removed: number(file.removed),
+      ...(includePatch && { patch: typeof file.patch === 'string' ? file.patch : undefined, truncated: file.truncated === true }) }];
   });
 }
 
@@ -73,7 +74,7 @@ function checklist(value) {
   });
 }
 
-function safeEvents(run, agentId, live) {
+function safeEvents(run, agentId, live, includePatch = false) {
   const ids = new Map();
   // These identifiers are meaningful only for grouping. Native adapters can use
   // arbitrary strings, so use locally generated aliases rather than echo them.
@@ -139,7 +140,7 @@ function safeEvents(run, agentId, live) {
     if (!activityTypes.has(type)) continue;
     reasoning = undefined;
     const activityId = groupId(entry.commandId ?? entry.searchId ?? entry.activityId ?? entry.id ?? entry.messageId);
-    if (type === 'command_activity') events.push({ ...event, commandId: activityId, exitCode: number(entry.exitCode), files: files(entry.files) });
+    if (type === 'command_activity') events.push({ ...event, commandId: activityId, exitCode: number(entry.exitCode), files: files(entry.files, includePatch) });
     else if (type === 'workspace_file') {
       const path = basename(entry.path);
       if (path) events.push({ ...event, path, kind: entry.kind === 'directory' ? 'directory' : 'file' });
@@ -177,4 +178,25 @@ function phoneTurn(run, agentId = 'lead', { live = run?.status === 'running', mo
   };
 }
 
-module.exports = { phoneTurn };
+// Only called after authentication, active chat scope and desktop permission checks.
+function phoneChanges(run) {
+  let budget = 256 * 1024;
+  const changes = [];
+  const seen = new Set();
+  for (const event of safeEvents(run, 'lead', false, true).reverse()) {
+    if (!event.files?.length || seen.has(event.commandId)) continue;
+    if (event.commandId != null) seen.add(event.commandId);
+    for (const file of [...event.files].reverse()) {
+      if (file.action === 'read' || file.kind === 'directory') continue;
+      const raw = file.patch || '';
+      const start = raw.search(/^@@ -[0-9]/m);
+      const hunk = start < 0 ? '' : raw.slice(start, start + budget);
+      budget -= hunk.length;
+      changes.push({ path: file.path, action: file.action, patch: hunk,
+        truncated: file.truncated || (start >= 0 && start + hunk.length < raw.length) });
+    }
+  }
+  return changes.reverse();
+}
+
+module.exports = { phoneTurn, phoneChanges };
