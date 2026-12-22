@@ -18,16 +18,26 @@ struct NativeNewChat: View {
     @State private var draft = ""
     @State private var projectID: String?
     @State private var selection: ModelSelection?
+    @State private var selectedLabel: String?
     @State private var attachment: ChatSession.Attachment?
     @State private var importingAttachment = false
     @State private var reviewing = false
     @State private var reviewedMessage: FirstMessage?
     @State private var showingModel = false
+    @Environment(\.chatCovered) private var chatCovered
     @State private var dictation = ComposerDictation()
 
     private let yellow = Color(red: 1, green: 0.79, blue: 0.08)
     private var firstMessage: FirstMessage {
         FirstMessage(text: draft, projectID: projectID, model: selection, attachment: attachment)
+    }
+
+    private var greeting: LocalizedStringKey {
+        switch Calendar.current.component(.hour, from: Date()) {
+        case 5..<12: "Good morning"
+        case 12..<18: "Good afternoon"
+        default: "Good evening"
+        }
     }
 
     var body: some View {
@@ -37,12 +47,15 @@ struct NativeNewChat: View {
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
                     ViewThatFits(in: .vertical) {
-                        Text("What are we working on?")
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(ConvokeStyle.text)
-                            .multilineTextAlignment(.center)
-                            .accessibilityAddTraits(.isHeader)
-                            .padding(.vertical, 16)
+                        VStack(spacing: 6) {
+                            Text(greeting).foregroundStyle(ConvokeStyle.text)
+                            Text("What are we working on?").foregroundStyle(ConvokeStyle.muted)
+                        }
+                        .font(.title3.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.vertical, 16)
                         Color.clear.frame(height: 0).accessibilityHidden(true)
                     }
                     Spacer(minLength: 0)
@@ -60,7 +73,8 @@ struct NativeNewChat: View {
         }
         .sheet(isPresented: $showingModel) {
             NavigationStack {
-                ModelEditor(client: client, chatID: nil, draft: $selection, onExpired: onExpired)
+                ModelEditor(client: client, chatID: nil, draft: $selection, onExpired: onExpired,
+                            onDraftLabel: { selectedLabel = $0 })
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Cancel") { showingModel = false }
@@ -69,14 +83,20 @@ struct NativeNewChat: View {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("Use Desktop Default") {
                                     selection = nil
+                                    selectedLabel = nil
                                     showingModel = false
                                 }
                             }
                         }
                     }
             }
+            .presentationDragIndicator(.visible)
+            .presentationDetents([.fraction(0.65), .large])
         }
         .onDisappear { dictation.cancel() }
+        .onChange(of: chatCovered) { _, covered in
+            if covered { dictation.cancel() }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { dictation.cancel() }
         }
@@ -115,8 +135,9 @@ struct NativeNewChat: View {
                         SendFileButton(onImportingChange: { importingAttachment = $0 }) { attachment in
                             self.attachment = attachment
                         }
+                        .disabled(!dictation.isIdle)
                     }
-                    projectPicker(state)
+                    projectPicker(state).disabled(!dictation.isIdle)
                     modelButton
                     Spacer(minLength: 0)
                     microphone
@@ -243,7 +264,7 @@ struct NativeNewChat: View {
     }
 
     private var modelButton: some View {
-        let title = selection.map { Text(verbatim: $0.model) } ?? Text("Desktop default")
+        let title = selectedLabel.map { Text(verbatim: $0) } ?? Text("Desktop default")
         return Button {
             dictation.cancel()
             focused.wrappedValue = false

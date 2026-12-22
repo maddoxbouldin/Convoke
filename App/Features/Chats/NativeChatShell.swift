@@ -2,6 +2,17 @@ import ConvokeDomain
 import ConvokeRemote
 import SwiftUI
 
+private struct ChatCoveredKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var chatCovered: Bool {
+        get { self[ChatCoveredKey.self] }
+        set { self[ChatCoveredKey.self] = newValue }
+    }
+}
+
 struct NativeChatShell: View {
     let desktop: ActiveDesktop
     let hub: DeviceHub
@@ -48,6 +59,7 @@ struct NativeChatShell: View {
                 DesktopConversationDrawerContainer(isOpen: $drawerOpen) {
                     NavigationStack {
                         thread
+                            .environment(\.chatCovered, drawerOpen || showingSettings || panel != nil || renaming)
                             .toolbar(.hidden, for: .navigationBar)
                             .safeAreaInset(edge: .top, spacing: 0) { header }
                     }

@@ -10,6 +10,7 @@ struct ChatComposer: View {
 
     @AppStorage("convoke.followUp") private var followUp = "queue"
     @State private var importing = false
+    @Environment(\.chatCovered) private var chatCovered
     @State private var dictation = ComposerDictation()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -105,6 +106,9 @@ struct ChatComposer: View {
         }
         .disabled(session.busy)
         .onDisappear { dictation.cancel() }
+        .onChange(of: chatCovered) { _, covered in
+            if covered { dictation.cancel() }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { dictation.cancel() }
         }
@@ -132,8 +136,10 @@ struct ChatComposer: View {
                 SendFileButton(onImportingChange: { importing = $0 }) { attachment in
                     session.setAttachment(attachment, in: chatID)
                 }
+                .disabled(!dictation.isIdle)
             }
             ComposerModelControls(session: session, current: current, chatID: chatID)
+                .disabled(!dictation.isIdle)
                 .frame(width: isExpanded ? nil : 0)
                 .clipped()
                 .opacity(isExpanded ? 1 : 0)
@@ -141,9 +147,7 @@ struct ChatComposer: View {
                 .accessibilityHidden(!isExpanded)
             Spacer(minLength: 0)
             microphone
-            if importing {
-                ProgressView().frame(width: 44, height: 44)
-            } else if canSubmit {
+            if canSubmit {
                 primaryButton(send, icon: "arrow.up", label: sendLabel)
             } else if let runID = current.stopRunID {
                 primaryButton(.stop(runID), icon: "stop.fill", label: "Stop Run")

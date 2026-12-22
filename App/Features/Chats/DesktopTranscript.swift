@@ -418,10 +418,11 @@ struct DesktopTranscript: View {
     private func request(_ action: ChatSession.Action) {
         guard let current, !session.busy, current.permits(action) else { return }
         focused.wrappedValue = false
-        if case .send = action {
-            session.submit(action, in: chat.id)
-        } else {
+        switch action {
+        case .send(_, .file), .stop, .decide:
             session.confirmation = action
+        case .send:
+            session.submit(action, in: chat.id)
         }
     }
 }

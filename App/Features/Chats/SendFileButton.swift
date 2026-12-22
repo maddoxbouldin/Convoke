@@ -31,8 +31,13 @@ struct SendFileButton: View {
                 showingFiles = true
             }
         } label: {
-            Label("Add attachment", systemImage: "plus")
-                .labelStyle(.iconOnly)
+            Group {
+                if selectedFile != nil || selectedPhoto != nil {
+                    ProgressView().accessibilityLabel("Preparing attachment")
+                } else {
+                    Label("Add attachment", systemImage: "plus").labelStyle(.iconOnly)
+                }
+            }
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(ConvokeStyle.text)
                 .frame(width: 44, height: 44)

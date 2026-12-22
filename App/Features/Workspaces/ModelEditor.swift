@@ -6,6 +6,7 @@ struct ModelEditor: View {
     let chatID: String?
     @Binding var draft: ModelSelection?
     let onExpired: @MainActor () -> Void
+    var onDraftLabel: ((String?) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var choice: ModelSelection?
     @State private var desktopDefault = false
@@ -98,7 +99,11 @@ struct ModelEditor: View {
                             return "Desktop updated the lead model."
                         } accepted: { dismiss() }
                     } else {
-                        if chatID == nil { draft = selected }
+                        if chatID == nil {
+                            draft = selected
+                            let mode = model?.modes.first { $0.id == selected?.reasoningMode }?.label
+                            onDraftLabel?(model.map { [$0.label, mode].compactMap { $0 }.joined(separator: " ") })
+                        }
                         dismiss()
                     }
                 }
