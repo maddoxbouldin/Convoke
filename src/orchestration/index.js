@@ -570,6 +570,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const contextWindow = observedWindows.get(modelKey) || model?.contextWindow;
       let canReplay = !link;
       const call = { callId: randomUUID(), provider: agent.provider, model: agent.model, phase };
+      // Save the identity at call time. Family and default aliases can move later.
+      if (model?.resolvedModel && model.resolvedModel !== agent.model) call.resolvedModel = model.resolvedModel;
       if (agent.serviceTier) call.serviceTier = agent.serviceTier;
       if (reasoningMode) call.reasoningMode = reasoningMode;
       if (callSignal?.aborted) throw abortError();

@@ -24,7 +24,8 @@ function pickRun(run) {
   const { id, status, createdAt, finishedAt } = run;
   const events = (run.events ?? []).filter(event => event.type === 'provider_call_finished').map(event => {
     const { type, callId, agentId, phase, status, at } = event;
-    return { type, callId, agentId, phase, status, at, ...selectionFor(event), usage: summarize(event.usage) };
+    return { type, callId, agentId, phase, status, at, ...selectionFor(event),
+      ...(event.resolvedModel && { resolvedModel: event.resolvedModel }), usage: summarize(event.usage) };
   });
   const agents = (run.agents ?? []).map(agent => ({ id: agent.id, role: agent.role, ...selectionFor(agent), usage: summarize(agent.usage) }));
   const usage = summarize(run.usage);
@@ -116,7 +117,7 @@ function validateArchive(value) {
       if (!selection(agent) || !string(agent.id) || !string(agent.role) || !usage(agent.usage)) invalid();
     }
     for (const event of run.events) {
-      if (!selection(event) || event.type !== 'provider_call_finished' || !date(event.at) || !string(event.callId) ||
+      if (!selection(event) || !string(event.resolvedModel) || event.type !== 'provider_call_finished' || !date(event.at) || !string(event.callId) ||
           !string(event.agentId) || !string(event.phase) || !string(event.status) || !usage(event.usage)) invalid();
     }
     const normalized = pickRun(run);

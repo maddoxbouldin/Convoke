@@ -443,5 +443,6 @@
     return { section, update };
   }
 
-  window.convokeAnalyticsChart = { mount };
+  if (typeof module === 'object') module.exports = { chartData };
+  else window.convokeAnalyticsChart = { mount };
 })();

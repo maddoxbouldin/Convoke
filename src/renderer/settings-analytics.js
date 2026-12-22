@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const { usageRuns, usageCatalog } = window.convokeUsageData;
+  const { usageRuns, usageCatalog } = typeof module === 'object' ? require('./usage-data') : window.convokeUsageData;
   const dayMs = 24 * 60 * 60 * 1000;
   const periods = [['lifetime', 'Lifetime'], ['30', '30 days'], ['7', '7 days'], ['this-month', 'This month'], ['last-month', 'Last month']];
   const number = new Intl.NumberFormat();
@@ -56,19 +56,83 @@
     return dailyMetrics.some(([key]) => record[key] != null);
   }
 
-  function readHistory(snapshot) {
+  // Resolve saved IDs before any chart, ranking or legacy-run aggregation. Keep
+  // the index local to this snapshot so a provider refresh cannot stale it.
+  function analyticsModelIds(catalog) {
+    const providers = new Map(catalog.map(provider => [provider.id, provider.models]));
+    const indexes = new Map();
+    function index(provider, models) {
+      const names = new Map();
+      const preferred = new Map();
+      const cache = new Map();
+      // Older Claude archives kept the display name but not resolvedModel.
+      // Keep context variants and dated snapshots distinct.
+      function versioned(value) {
+        if (provider !== 'claude') return;
+        const match = /^(?:claude[ -]+)?([a-z]+)[ -]+(\d+)(?:[. -](\d{1,2}))?(\s*\[1m\])?$/i.exec(value.trim());
+        if (!match) return;
+        const family = match[1][0].toUpperCase() + match[1].slice(1).toLowerCase();
+        return family + ' ' + match[2] + (match[3] ? '.' + match[3] : '') + (match[4] ? ' [1m]' : '');
+      }
+      const key = value => (versioned(value) || value).trim().toLowerCase().replace(/[\s_-]+/g, '-');
+      for (const model of models) {
+        if (!model.id) continue;
+        const { id, label, resolvedModel } = model;
+        const legacy = provider === 'claude' && label && versioned(label);
+        const family = id.replace(/\[1m\]$/i, '').toLowerCase();
+        const alias = legacy && legacy.toLowerCase().startsWith(family + ' ') &&
+          /\[1m\]$/i.test(id) === legacy.endsWith('[1m]');
+        const target = resolvedModel || (alias && legacy) || id;
+        const identity = versioned(target) || target.trim().toLowerCase();
+        const score = (model.isDefault || id === 'default' ? -4 : 0) +
+          (label && label !== id ? 2 : 0) + (resolvedModel ? 1 : 0);
+        if (!preferred.has(identity) || preferred.get(identity).score < score) preferred.set(identity, {
+          id: score < 0 ? versioned(target) || target : id, score,
+        });
+        cache.set(id, identity);
+        // A shared label alone is not proof that two catalog IDs are aliases.
+        for (const value of [id, resolvedModel, label]) {
+          if (!value) continue;
+          const name = key(value);
+          names.set(name, names.has(name) && names.get(name) !== identity ? null : identity);
+        }
+      }
+      const resolve = raw => {
+        if (!raw || typeof raw !== 'string') return raw;
+        if (!cache.has(raw)) {
+          const name = key(raw);
+          const identity = names.has(name) ? names.get(name) : versioned(raw) || name;
+          if (!identity) return raw;
+          if (!preferred.has(identity)) preferred.set(identity, { id: versioned(raw) || raw });
+          cache.set(raw, identity);
+        }
+        return preferred.get(cache.get(raw)).id;
+      };
+      indexes.set(provider, resolve);
+      return resolve;
+    }
+    return (provider, model) => (indexes.get(provider) ?? index(provider, providers.get(provider) ?? []))(model);
+  }
+
+  function readHistory(snapshot, catalog = usageCatalog(snapshot)) {
+    const modelId = analyticsModelIds(catalog);
+    function readRecord(entry, day, call) {
+      const record = recordFor(entry, day, call);
+      record.model = modelId(record.provider, entry.resolvedModel || record.model);
+      return record;
+    }
     const records = [];
     for (const run of usageRuns(snapshot)) {
       const runDay = localDay(run.finishedAt) ?? localDay(run.createdAt);
       const calls = (run.events ?? []).filter(event => event.type === 'provider_call_finished');
       if (calls.length) {
-        for (const call of calls) records.push(recordFor(call, localDay(call.at) ?? runDay, true));
+        for (const call of calls) records.push(readRecord(call, localDay(call.at) ?? runDay, true));
       } else if (run.status !== 'running') {
         const roster = run.agents ?? [];
-        const agents = roster.map(agent => recordFor(agent, runDay)).filter(hasUsage);
+        const agents = roster.map(agent => readRecord(agent, runDay)).filter(hasUsage);
         const selections = [run.model, ...roster];
         const providers = new Set(selections.map(selection => selection?.provider).filter(Boolean));
-        const models = new Set(selections.map(selection => selection?.model).filter(Boolean));
+        const models = new Set(selections.map(selection => modelId(selection?.provider, selection?.model)).filter(Boolean));
         const provider = providers.size === 1 ? providers.values().next().value : undefined;
         const model = provider && models.size === 1 ? models.values().next().value : undefined;
         const aggregate = recordFor({ provider, model, usage: run.usage }, runDay);
@@ -547,9 +611,9 @@
     const archive = snapshot?.usageArchive;
     if (view.conversationSource === conversations && view.providerSource === providers && view.usageSource === archive && view.today === today) return;
 
-    const records = readHistory(snapshot);
-    const messages = readMessages(snapshot);
     const catalog = usageCatalog(snapshot);
+    const records = readHistory(snapshot, catalog);
+    const messages = readMessages(snapshot);
     const historySignature = JSON.stringify([today, records]);
     const messagesSignature = JSON.stringify([...messages]);
     const catalogSignature = JSON.stringify(catalog.map(provider => [provider.id, provider.label,
@@ -579,5 +643,6 @@
     dashboards.get(host)?.hideCalendarTooltip?.();
   }
 
-  window.convokeAnalytics = { render, hide };
+  if (typeof module === 'object') module.exports = { readHistory, tally, add, grouped };
+  else window.convokeAnalytics = { render, hide };
 })();
