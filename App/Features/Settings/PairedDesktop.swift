@@ -1,70 +1,38 @@
-import ConvokeRemote
 import SwiftUI
 
 struct PairedDesktop: View {
-    let session: DesktopBridge
-    let controls: Bool
-    let ended: (_ expired: Bool) -> Void
-
-    @Environment(\.scenePhase) private var phase
-    @State private var checking = false
-    @State private var failure: String?
-    @State private var lastCheck: Date?
-    @State private var retry = 0
-    @State private var confirmingDisconnect = false
+    let session: ActiveDesktop
+    let hub: DeviceHub
+    @State private var confirmControls = false
 
     var body: some View {
-        Section("Paired desktop") {
-            Text(verbatim: session.origin.absoluteString)
-            LabeledContent("Connection", value: session.isLAN ? "Local network" : (session.origin.host?.hasSuffix(".ts.net") == true ? "Tailscale HTTPS" : "Cloudflare HTTPS"))
-            LabeledContent("Access", value: controls ? "Controls enabled" : "Read only")
-            if checking {
-                ProgressView("Checking connection…")
-            } else if let failure {
-                Text(failure)
-                Button("Reconnect") { retry += 1 }
-            } else if let lastCheck {
-                LabeledContent("Connected") { Text(lastCheck, style: .time) }
-                Button("Check Connection") { retry += 1 }
-            }
-        }
-        .task(id: phase == .active ? retry : nil) {
-            guard phase == .active else { return }
-            await check()
-        }
-
-        Section {
-            Button("Disconnect", role: .destructive) { confirmingDisconnect = true }
-                .confirmationDialog("Forget this desktop on this device?", isPresented: $confirmingDisconnect,
-                                    titleVisibility: .visible) {
-                    Button("Disconnect", role: .destructive) {
-                        ended(false)
-                        Task { try? await session.disconnect() }
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Current session", systemImage: "link").font(.caption.weight(.semibold))
+                .foregroundStyle(ConvokeStyle.muted)
+            Text(verbatim: hub.devices.first { $0.id == session.savedID }?.name ?? session.name)
+                .font(.headline).privacySensitive()
+            Text(session.controls ? "Desktop controls enabled" : "Read only")
+                .font(.subheadline).foregroundStyle(ConvokeStyle.muted)
+            if !session.invite.isLAN && !session.controls {
+                Button("Enable desktop controls", systemImage: "display") { confirmControls = true }
+                    .frame(minHeight: 44).disabled(hub.isBusy)
+                    .confirmationDialog("Open the full Remote?", isPresented: $confirmControls, titleVisibility: .visible) {
+                        Button("Open Remote") { Task { await hub.enableRemote(session) } }
+                    } message: {
+                        Text("Allow messages and approvals within your desktop permissions for this session. Messages may use paid credits.")
                     }
-                } message: {
-                    Text("You’ll need to scan or paste a current link to reconnect. Phone access stays on at the desktop.")
-                }
-        } footer: {
-            Text("Disconnect to switch desktops. To revoke the link for everyone, turn off phone access in Convoke’s Remote Control settings on the desktop. For a chat link, disable it in the chat’s Remote Control panel.")
-        }
-    }
-
-    // Check only the paired origin, never replay a command or migrate a tunnel.
-    private func check() async {
-        checking = true
-        defer { checking = false }
-        do {
-            _ = try await session.listChats()
-            guard !Task.isCancelled else { return }
-            lastCheck = .now
-            failure = nil
-        } catch {
-            let capabilities = await session.capabilities
-            if !capabilities.supports(.listChats) {
-                ended(true)
-            } else if !Task.isCancelled {
-                failure = PairingFlow.message(for: error, isLAN: session.isLAN)
             }
+            HStack {
+                Button(session.controls ? "Return to Remote" : "View chats") {
+                    hub.tab = session.controls ? .remote : .chats
+                }.foregroundStyle(ConvokeStyle.accent)
+                Spacer()
+                Button("Disconnect") { hub.disconnect(session) }
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 44)
         }
+        .padding(16)
+        .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 20))
     }
 }

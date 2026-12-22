@@ -2,91 +2,71 @@ import SwiftUI
 import Network
 import ConvokeRemote
 
-@main
+@main @MainActor
 struct ConvokeApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var desktop: DesktopBridge?
-    @State private var controlSession = false
-    @State private var expired = false
-    @State private var networkRevision = 0
+    @State private var hub = DeviceHub()
 
-    private func expire(_ session: DesktopBridge) {
-        guard desktop === session else { return }
-        try? DesktopInvite.forget()
-        desktop = nil
-        expired = true
-        Task { try? await session.disconnect() }
-    }
-
-    // Start before invitation review. A path change also invalidates an in-flight LAN confirmation.
     private func observePath() async {
-        let paths = AsyncStream<Void> { events in
+        let paths = AsyncStream<Bool> { events in
             let monitor = NWPathMonitor()
-            monitor.pathUpdateHandler = { _ in events.yield(()) }
+            monitor.pathUpdateHandler = { path in events.yield(path.status == .satisfied) }
             events.onTermination = { _ in monitor.cancel() }
             monitor.start(queue: DispatchQueue(label: "Convoke.pairing.path"))
         }
         var initial = true
         for await _ in paths {
             defer { initial = false }
-            guard !initial else { continue }
-            if let desktop {
-                if desktop.isLAN { expire(desktop) }
-            } else {
-                networkRevision += 1
-            }
+            guard !initial, !Task.isCancelled else { continue }
+            hub.networkChanged()
         }
     }
 
-    private var settings: some View {
-        NavigationStack {
-            DesktopSettings(desktop: $desktop, controlSession: $controlSession,
-                            onExpired: { expired = true })
-                .id(networkRevision)
+    private var devices: some View {
+        NavigationStack { DesktopSettings(hub: hub) }
+    }
+
+    private func connected(_ session: ActiveDesktop) -> some View {
+        @Bindable var binding = hub
+        return TabView(selection: $binding.tab) {
+            if session.controls {
+                FullRemote(session: session, ended: { expired in
+                    hub.disconnect(session, expired: expired)
+                })
+                .tabItem { Label("Remote", systemImage: "display") }.tag(DeviceHub.Tab.remote)
+            }
+            NavigationStack {
+                DesktopChats(client: session.bridge) { hub.disconnect(session, expired: true) }
+            }
+            .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }.tag(DeviceHub.Tab.chats)
+            NavigationStack {
+                WorkspaceView(client: session.bridge) { hub.disconnect(session, expired: true) }
+            }
+            .tabItem { Label("Workspace", systemImage: "folder") }.tag(DeviceHub.Tab.workspace)
+            devices.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag(DeviceHub.Tab.devices)
         }
+        .id(session.id)
     }
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let desktop {
-                    TabView {
-                        NavigationStack {
-                            DesktopChats(client: desktop) { expire(desktop) }
-                        }
-                        .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
-                        NavigationStack {
-                            WorkspaceView(client: desktop, onExpired: { expire(desktop) })
-                        }
-                        .tabItem { Label("Workspace", systemImage: "folder") }
-                        settings
-                            .tabItem { Label("Settings", systemImage: "gearshape") }
-                    }
-                } else {
-                    settings
-                }
+            ZStack {
+                ConvokeStyle.canvas.ignoresSafeArea()
+                if let session = hub.session { connected(session) }
+                else { devices }
             }
-            .tint(Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark ? UIColor(red: 0.35, green: 0.86, blue: 0.79, alpha: 1) : UIColor(red: 0.01, green: 0.40, blue: 0.43, alpha: 1)
-            }))
-            .id(desktop.map(ObjectIdentifier.init))
+            .tint(ConvokeStyle.accent)
             .task { await observePath() }
-            .onChange(of: desktop.map(ObjectIdentifier.init)) { _, id in
-                if id == nil { controlSession = false }
-            }
             .onChange(of: scenePhase) { _, phase in
-                guard phase == .background, let current = desktop, current.isLAN else { return }
-                expire(current)
+                if phase == .background {
+                    hub.cancelOpening()
+                    if hub.session?.invite.isLAN == true { hub.networkChanged() }
+                }
             }
             .overlay {
                 if scenePhase != .active {
-                    Color(uiColor: .systemBackground).ignoresSafeArea()
+                    ConvokeStyle.canvas.ignoresSafeArea().overlay { ConvokeMark(size: 52) }
                 }
-            }
-            .alert("Desktop access ended", isPresented: $expired) {
-                Button("OK") {}
-            } message: {
-                Text("Use a fresh invitation to reconnect.")
             }
         }
     }

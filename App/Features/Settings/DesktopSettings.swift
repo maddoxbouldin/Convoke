@@ -1,194 +1,228 @@
-import ConvokeRemote
 import SwiftUI
+import ConvokeRemote
 
 struct DesktopSettings: View {
+    let hub: DeviceHub
     @Environment(\.scenePhase) private var phase
-    @Binding var desktop: DesktopBridge?
-    @Binding var controlSession: Bool
-    let onExpired: () -> Void
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var pairing: PairDestination?
+    @State private var rename: SavedDesktop?
+    @State private var newName = ""
+    @State private var removing: SavedDesktop?
+    @State private var showSetup = false
 
-    @State private var remember = false
-    @State private var restoring = false
-    @State private var storageFailure = false
-    @State private var input = ""
-    @State private var flow = PairingFlow()
-    @State private var scanning = false
-    @AccessibilityFocusState private var failureFocused: Bool
+    private var active: Bool { phase == .active && (hub.session == nil || hub.tab == .devices) }
+    private var firstRun: Bool { hub.devices.isEmpty && hub.session == nil }
+    private var connectedCount: Int {
+        hub.devices.filter { hub.status[$0.id] == .online }.count
+    }
 
     var body: some View {
-        Form {
-            if let desktop {
-                PairedDesktop(session: desktop, controls: controlSession) { expired in
-                    guard self.desktop === desktop else { return }
-                    do { try DesktopInvite.forget() } catch { storageFailure = true }
-                    self.desktop = nil
-                    controlSession = false
-                    if expired { onExpired() }
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 24) {
+                    if let notice = hub.notice { banner(notice) }
+                    if !hub.loaded {
+                        ProgressView("Checking devices…")
+                    } else if firstRun {
+                        onboarding
+                    } else {
+                        dashboard
+                    }
                 }
-            } else if let invite = flow.invite {
-                review(invite)
+                .frame(maxWidth: 590)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 22)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: firstRun ? .center : .top)
+            }
+            .refreshable { await hub.refresh() }
+        }
+        .background(ConvokeStyle.canvas.ignoresSafeArea())
+        .foregroundStyle(ConvokeStyle.text)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 6) {
+                    ConvokeMark(size: 23)
+                    Text("Convoke").font(.headline)
+                }
+            }
+            if !firstRun {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Refresh devices", systemImage: "arrow.clockwise") { Task { await hub.refresh() } }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Add a computer", systemImage: "plus") { pairing = PairDestination() }
+                }
             } else {
-                PairingHero()
-                entry
-            }
-        }
-        .navigationTitle(desktop == nil ? "Convoke" : "Settings")
-        .alert("Couldn’t update Keychain", isPresented: $storageFailure) {
-            Button("OK") {}
-        } message: { Text("Replace the link on your desktop to revoke any saved access.") }
-        .task {
-            guard desktop == nil, flow.invite == nil, input.isEmpty else { return }
-            do {
-                if let saved = try DesktopInvite.remembered() {
-                    remember = true
-                    restoring = true
-                    flow = PairingFlow(restoring: saved)
-                }
-            } catch { storageFailure = true }
-        }
-        .sheet(isPresented: $scanning) {
-            InvitationScanner { value in
-                guard scanning, phase == .active, desktop == nil else { return }
-                flow.review(value)
-            }
-        }
-        .task(id: flow.attempt?.id) {
-            if let attempt = flow.attempt { await connect(attempt) }
-        }
-        .onChange(of: phase) { _, state in
-            if state == .background { clear() }
-        }
-        .onDisappear { clear() }
-    }
-
-    @ViewBuilder
-    private var entry: some View {
-        Section("Pair a desktop") {
-            Text("On your Mac or PC, open Convoke Settings → Remote Control. Choose Tailscale for private remote access, Internet for Cloudflare or Local network for Wi-Fi, then turn on Allow phone access.")
-            Button("Scan QR Code", systemImage: "qrcode.viewfinder") {
-                clear()
-                scanning = true
-            }
-        }
-        Section {
-            SecureField("Desktop invitation link", text: $input)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onSubmit(reviewInput)
-            Button("Review Invitation", action: reviewInput).disabled(input.isEmpty)
-            if let failure = flow.failure {
-                Text(failure)
-                    .accessibilityFocused($failureFocused)
-                    .onAppear { failureFocused = true }
-            }
-        } header: {
-            Text("Or paste a link")
-        } footer: {
-            Text("Copy the workspace link or use a chat’s Remote Control panel. Anyone with the link can access shared chats. Keep it private.")
-        }
-    }
-
-    private func reviewInput() {
-        flow.review(input)
-        input = ""
-    }
-
-    private func review(_ invite: DesktopInvite) -> some View {
-        Section("Check this address on your desktop") {
-            Text(verbatim: invite.origin.absoluteString)
-            Text(invite.isLAN
-                ? "Local network traffic is unencrypted. Others on this network could read your link and chats. Access is read only and ends when you leave the app or change networks."
-                : invite.isPrivateNetwork ? "Check the Tailscale device name. Both devices must be on your private network."
-                : "Cloudflare handles this encrypted connection and can see its contents.")
-            if flow.canRequestActions {
-                Toggle("Enable desktop controls", isOn: $flow.requestActions)
-                    .disabled(flow.attempt != nil)
-                Text("Controls affect all shared chats. Messages can use paid credits. Desktop permissions determine which actions and approvals you can use.")
-                    .font(.footnote)
-            }
-            if invite.isPrivateNetwork {
-                Toggle("Remember this desktop", isOn: $remember).disabled(flow.attempt != nil)
-                Text("Reconnects read-only from Keychain when you open Convoke. Disconnect to forget.").font(.footnote)
-            } else { Text("Disconnecting or quitting forgets the link.") }
-            if flow.attempt != nil {
-                ProgressView("Connecting…")
-            } else {
-                Button(invite.isLAN ? "Trust Network and Connect" : "Connect") {
-                    flow.confirm(trustedLAN: invite.isLAN)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Setup guide", systemImage: "questionmark.circle") { showSetup = true }
                 }
             }
-            Button("Cancel", role: .cancel, action: clear)
+        }
+        .sheet(item: $pairing) { destination in
+            PairComputer(hub: hub, destination: destination)
+                .id(hub.networkRevision)
+        }
+        .sheet(isPresented: $showSetup) { SetupGuide() }
+        .alert("Rename computer", isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } }),
+               presenting: rename) { device in
+            TextField("Name", text: $newName)
+            Button("Save") { Task { await hub.rename(device, to: newName) } }
+                .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Forget this computer?", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }
+        ), titleVisibility: .visible, presenting: removing) { device in
+            Button("Forget \(device.name)", role: .destructive) { Task { await hub.forget(device) } }
+        } message: { _ in
+            Text("This removes the link from this iPhone. To revoke access everywhere, turn off sharing on the computer.")
+        }
+        .task(id: "\(active)-\(hub.networkRevision)") {
+            guard active else { return }
+            repeat {
+                if !hub.isBusy { await hub.refresh() }
+                do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            } while !Task.isCancelled
         }
     }
 
-    private func connect(_ attempt: PairingFlow.Attempt) async {
-        guard !Task.isCancelled, phase != .background, desktop == nil else { return }
-        do {
-            let session = try await DesktopBridge.connect(
-                attempt.invite, trustedLAN: attempt.invite.isLAN, enableActions: attempt.enableActions
-            )
-            let capabilities = await session.capabilities
-            guard !Task.isCancelled, phase != .background, desktop == nil,
-                  attempt.id == flow.attempt?.id else {
-                try? await session.disconnect()
-                return
-            }
-            do {
-                if remember && attempt.invite.isPrivateNetwork { try attempt.invite.remember() }
-                else { try DesktopInvite.forget() }
-            } catch { storageFailure = true }
-            clear()
-            controlSession = capabilities.supports(.sendMessage)
-            desktop = session
-        } catch {
-            guard !Task.isCancelled else { return }
-            if restoring {
-                switch error as? DesktopConnectionError {
-                case .expired, .forbidden, .disconnected: try? DesktopInvite.forget()
-                default: break
+    private var onboarding: some View {
+        VStack(spacing: 18) {
+            DeviceIllustration().aspectRatio(1.64, contentMode: .fit).frame(maxWidth: 320)
+            Text("Your desktop,\nin your pocket")
+                .font(.largeTitle.bold()).tracking(-0.7)
+                .multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
+            Text("Follow your agents, answer questions, and pick up any shared chat from your iPhone.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(ConvokeStyle.muted)
+                .frame(maxWidth: 350)
+            Button("Set up a lasting connection", systemImage: "arrow.up.right.circle") { showSetup = true }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ConvokeStyle.accent)
+                .frame(minHeight: 44)
+            VStack(spacing: 6) {
+                Button { pairing = PairDestination(scan: true) } label: {
+                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
                 }
-                restoring = false
+                .buttonStyle(PrimaryAction())
+                Button("Paste a link", systemImage: "link") { pairing = PairDestination(paste: true) }
+                    .font(.body.weight(.medium)).frame(minHeight: 48)
             }
-            remember = false
-            flow.failed(error, id: attempt.id)
+            .frame(maxWidth: 380)
         }
+        .padding(.vertical, 14)
     }
 
-    private func clear() {
-        input = ""
-        remember = false
-        restoring = false
-        flow = PairingFlow()
-        scanning = false
-    }
-}
-
-private struct PairingHero: View {
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @Environment(\.dynamicTypeSize) private var size
-    @State private var pulse = false
-
-    var body: some View {
-        let layout = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 18))
-        layout {
-            ZStack {
-                Circle().fill(.white.opacity(0.12))
-                Circle().stroke(.mint.opacity(reduced || !pulse ? 0.65 : 0), lineWidth: 1.5)
-                    .scaleEffect(reduced || !pulse ? 0.94 : 1.34)
-                    .animation(reduced ? nil : .easeOut(duration: 2.6).repeatForever(autoreverses: false), value: pulse)
-                Image(systemName: "desktopcomputer.and.iphone").font(.title2).foregroundStyle(.white, .mint)
+    @ViewBuilder private var dashboard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Devices").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+            if !hub.devices.isEmpty {
+                Text("\(connectedCount) of \(hub.devices.count) online")
+                    .font(.subheadline).foregroundStyle(ConvokeStyle.muted)
             }
-            .frame(width: 56, height: 56).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Pair your desktop").font(.title3.bold()).accessibilityAddTraits(.isHeader)
-                Text("Scan a code or paste an invitation to open your chats.").font(.subheadline)
-            }.fixedSize(horizontal: false, vertical: true)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+
+        if let current = hub.session {
+            PairedDesktop(session: current, hub: hub)
         }
-        .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        .foregroundStyle(.white)
-        .background(LinearGradient(colors: [Color(red: 0.02, green: 0.37, blue: 0.39), Color(red: 0.17, green: 0.16, blue: 0.42)], startPoint: .topLeading, endPoint: .bottomTrailing))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-        .onAppear { pulse = true }
+        VStack(spacing: 12) {
+            ForEach(hub.devices) { device in
+                tile(device)
+            }
+            if !hub.devices.isEmpty {
+                Text("Open Remote to use the controls your computer allows. Messages may use provider credits. For read-only access, use the device menu.")
+                    .foregroundStyle(ConvokeStyle.muted)
+                    .font(.footnote).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }
+        }
+        .disabled(hub.isBusy)
+        VStack(spacing: 10) {
+            Button { pairing = PairDestination() } label: {
+                Label("Add a computer", systemImage: "plus")
+            }.buttonStyle(PrimaryAction())
+            Button("Connection guide", systemImage: "questionmark.circle") { showSetup = true }
+                .frame(minHeight: 44).font(.subheadline)
+        }.disabled(hub.isBusy)
+    }
+
+    private func tile(_ device: SavedDesktop) -> some View {
+        let state = hub.status[device.id] ?? .checking
+        let progress = hub.opening == device.id
+        let isLaptop = device.name.range(of: "book|laptop|notebook", options: [.regularExpression, .caseInsensitive]) != nil
+        let action = state == .needsLink ? "Pair again" : "Open Remote"
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: isLaptop ? "laptopcomputer" : "desktopcomputer")
+                    .font(.system(size: 25, weight: .medium)).frame(width: 50, height: 50)
+                    .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 15))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: device.name).font(.headline).lineLimit(2)
+                    HStack(spacing: 6) {
+                        if state == .checking { ProgressView().controlSize(.mini) }
+                        else {
+                            Circle().fill(state == .online ? ConvokeStyle.online :
+                                            state == .needsLink ? ConvokeStyle.attention : ConvokeStyle.muted)
+                                .frame(width: 8, height: 8)
+                        }
+                        Text(state.label).font(.subheadline)
+                            .foregroundStyle(state == .online ? ConvokeStyle.online : ConvokeStyle.muted)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 0)
+                Menu {
+                    Button("View read-only", systemImage: "eye") { Task { await hub.open(device, controls: false) } }
+                        .disabled(state == .needsLink)
+                    Button("Rename", systemImage: "pencil") { newName = device.name; rename = device }
+                    Button("Replace link", systemImage: "qrcode") { pairing = PairDestination(replacing: device) }
+                    Button("Forget device", systemImage: "trash", role: .destructive) { removing = device }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Manage \(device.name)")
+            }
+            if state == .offline {
+                Text("Wake the computer and check that Convoke and Tailscale are running.")
+                    .font(.subheadline).foregroundStyle(ConvokeStyle.muted)
+            }
+            let layout = textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+            layout {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: device.origin.host ?? "").font(.caption).lineLimit(2).privacySensitive()
+                    if state == .offline, let seen = hub.lastSeen[device.id] {
+                        Text("Last online \(seen, style: .relative) ago").font(.caption)
+                    }
+                }
+                .foregroundStyle(ConvokeStyle.muted)
+                if !textSize.isAccessibilitySize { Spacer(minLength: 6) }
+                Button {
+                    if state == .needsLink { pairing = PairDestination(replacing: device) }
+                    else { Task { await hub.open(device, controls: true) } }
+                } label: {
+                    HStack(spacing: 5) {
+                        if progress { ProgressView().controlSize(.small) }
+                        Text(progress ? "Opening…" : action)
+                        if !progress { Image(systemName: "arrow.right").font(.caption) }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14).frame(minHeight: 44)
+                    .background(ConvokeStyle.raised, in: Capsule())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 22))
+        .overlay { RoundedRectangle(cornerRadius: 22).stroke(ConvokeStyle.line).allowsHitTesting(false) }
+    }
+
+    private func banner(_ text: String) -> some View {
+        HStack(alignment: .top) {
+            Text(text).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+            Button("Dismiss", systemImage: "xmark") { hub.notice = nil }.labelStyle(.iconOnly)
+        }
+        .padding().background(ConvokeStyle.attention.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
     }
 }
