@@ -5,7 +5,12 @@ struct ChatComposer: View {
     let session: ChatSession
     let current: ChatSession.Transcript
     let chatID: String
-    let focused: FocusState<Bool>.Binding
+    @Binding var focused: Bool
+    @State private var incoming: UIImage?
+    @State private var preparing = false
+    @State private var pasteFailed = false
+    @State private var replacement: ChatSession.Attachment?
+    @Environment(\.accessibilityReduceTransparency) private var solid
     let review: (ChatSession.Action) -> Void
 
     private enum DeliveryMode { case queue, steer(String?) }
@@ -62,18 +67,9 @@ struct ChatComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             if let attachment {
-                attachmentChip(attachment)
+                DraftAttachment(file: attachment) { session.setAttachment(nil, in: chatID) }
             }
-            TextField(question == nil ? "Message Convoke" : "Write your answer", text: draft, axis: .vertical)
-                .font(.body)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .foregroundStyle(ConvokeStyle.text)
-                .tint(ConvokeStyle.accent)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .focused(focused)
-                .privacySensitive()
+            if preparing || incoming != nil { ProgressView("Preparing attachment…").font(.footnote).padding(.horizontal) }
             if draft.wrappedValue.utf16.count > 20_000 {
                 Label("Message too long. Shorten it to send.", systemImage: "exclamationmark.circle")
                     .font(.footnote)
@@ -81,12 +77,31 @@ struct ChatComposer: View {
                     .padding(.horizontal, 10)
             }
             HStack(spacing: 5) {
-                if current.canSend && session.supportsFiles && question == nil && attachment == nil {
-                    SendFileButton { attachment in
-                        session.setAttachment(attachment, in: chatID)
-                        delivery = .queue
+                let accepts = current.canSend && session.supportsFiles && question == nil
+                if accepts {
+                    SendFileButton(incoming: $incoming, preparing: $preparing) { file in
+                        if attachment != nil { replacement = file }
+                        else { session.setAttachment(file, in: chatID); focused = true }
                     }
+                    .alert("Replace attachment?", isPresented: Binding(
+                        get: { replacement != nil }, set: { if !$0 { replacement = nil } }
+                    ), presenting: replacement) { file in
+                        Button("Replace") { session.setAttachment(file, in: chatID); focused = true }
+                        Button("Cancel", role: .cancel) {}
+                    } message: { _ in Text("One attachment per message. Your text will stay in the draft.") }
                 }
+                let placeholder = question != nil ? "Your answer" : attachment == nil ? "Message Convoke" : "Add a message"
+                MessageEditor(text: draft, focused: $focused, placeholder: placeholder,
+                              pasteImage: accepts ? { image in
+                                  if let image { incoming = image } else { pasteFailed = true }
+                              } : nil)
+                    .overlay(alignment: .leading) {
+                        if draft.wrappedValue.isEmpty {
+                            Text(placeholder).foregroundStyle(.secondary).lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+                    .alert("Couldn’t paste this image", isPresented: $pasteFailed) { Button("OK") {} }
+                    .privacySensitive()
                 if canChooseSteering {
                     deliveryMode
                 } else if isQueueing {
@@ -98,7 +113,6 @@ struct ChatComposer: View {
                     .foregroundStyle(ConvokeStyle.muted)
                     .accessibilityLabel("Queue message")
                 }
-                Spacer(minLength: 0)
                 if let runID = current.stopRunID {
                     Button(role: .destructive) { review(.stop(runID)) } label: {
                         Image(systemName: "stop.fill")
@@ -112,7 +126,7 @@ struct ChatComposer: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop Run")
                 }
-                let canSubmit = current.permits(send) && !session.busy
+                let canSubmit = current.permits(send) && !session.busy && !preparing && incoming == nil
                 Button { review(send) } label: {
                     Image(systemName: isSteering ? "bolt.fill" : "arrow.up")
                         .font(.system(size: 16, weight: .bold))
@@ -128,12 +142,7 @@ struct ChatComposer: View {
             }
         }
         .padding(7)
-        .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 22))
-        .overlay {
-            RoundedRectangle(cornerRadius: 22)
-                .strokeBorder(focused.wrappedValue ? ConvokeStyle.accent : ConvokeStyle.line)
-                .allowsHitTesting(false)
-        }
+        .modifier(ComposerSurface(solid: solid))
         .disabled(session.busy)
         .onChange(of: canChooseSteering) { _, enabled in
             if !enabled { delivery = .queue }
@@ -171,28 +180,20 @@ struct ChatComposer: View {
         .accessibilityValue(isSteering ? "Steer" : "Queue")
     }
 
-    private func attachmentChip(_ attachment: ChatSession.Attachment) -> some View {
-        HStack(spacing: 8) {
-            Label(attachment.name, systemImage: "doc")
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .foregroundStyle(ConvokeStyle.text)
-                .padding(.leading, 11)
-                .privacySensitive()
-            Button {
-                session.setAttachment(nil, in: chatID)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ConvokeStyle.muted)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Remove attachment")
+}
+
+private struct ComposerSurface: ViewModifier {
+    let solid: Bool
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+        if solid {
+            content.background(ConvokeStyle.raised, in: shape)
+        } else if #available(iOS 26, *) {
+            content.glassEffect(.regular, in: shape)
+        } else {
+            content.background(.regularMaterial, in: shape)
+                .overlay(shape.stroke(.quaternary))
         }
-        .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 11))
-        .padding(.horizontal, 4)
     }
 }
 

@@ -18,6 +18,7 @@ struct PairComputer: View {
     @State private var remember = true
     @State private var name = ""
     @State private var scanning = false
+    @State private var pendingScan: String?
     @State private var hasStarted = false
     @State private var showingGuide = false
     @State private var issue: String?
@@ -51,11 +52,11 @@ struct PairComputer: View {
                     }.disabled(hub.saving)
                 }
             }
-            .sheet(isPresented: $scanning) {
-                InvitationScanner { value in
-                    guard scanning, phase == .active else { return }
-                    reviewInput(value)
-                }
+            .sheet(isPresented: $scanning, onDismiss: {
+                defer { pendingScan = nil }
+                if let pendingScan, phase != .background { reviewInput(pendingScan) }
+            }) {
+                InvitationScanner(scanned: $pendingScan)
             }
             .sheet(isPresented: $showingGuide) { SetupGuide() }
             .onAppear {
@@ -83,6 +84,7 @@ struct PairComputer: View {
             .onChange(of: phase) { _, value in
                 if value == .background {
                     hub.cancelOpening()
+                    pendingScan = nil
                     scanning = false
                     input = ""
                     flow = PairingFlow()

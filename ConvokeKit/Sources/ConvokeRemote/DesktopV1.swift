@@ -45,6 +45,7 @@ public struct DesktopV1: Sendable {
         struct Message: Decodable {
             let id, text: String
             let role: ChatMessage.Role
+            let runId, createdAt: String?
             let artifacts: [Artifact]?
             let fileNames: [String]?
         }
@@ -63,6 +64,8 @@ public struct DesktopV1: Sendable {
         struct Worker: Decodable { let id, label, status: String }
         let agents: [Worker]?
         let messages: [Message]?
+        let turns: [String: ReplyTurn]?
+        let turn: ReplyTurn?
         let canStop, canSteer, canChangeModel, queuePaused: Bool?
         let pendingText, pendingUpdate: String?
         let stopRunId: String?
@@ -81,7 +84,11 @@ public struct DesktopV1: Sendable {
                 let items = (message.artifacts ?? []).map(\.domain)
                 guard Set(items.map(\.id)).count == items.count else { throw ConvokeError.incompatible }
                 return ChatMessage(id: message.id, chatID: row.id, text: message.text,
-                                   role: message.role, artifacts: items, fileNames: message.fileNames ?? [])
+                                   role: message.role, artifacts: items, fileNames: message.fileNames ?? [],
+                                   turn: message.role == .assistant ? message.runId.flatMap { id in
+                                       guard let turn = row.turns?[id], turn.id == id else { return nil }
+                                       return turn
+                                   } : nil, createdAt: message.createdAt)
             }
         } else if let cached, cached.pairing == pairing, cached.detail.summary.id == row.id,
                   cached.historyVersion == row.historyVersion {
@@ -107,7 +114,7 @@ public struct DesktopV1: Sendable {
         let detail = ChatDetail(summary: summary, messages: messages,
                                 canStop: known && row.canStop == true, stopRunId: row.stopRunId,
                                 agents: agents, canSend: known && row.question == nil, question: question,
-                                pendingText: row.pendingText, pendingUpdate: row.pendingUpdate, canSteer: canSteer)
+                                pendingText: row.pendingText, pendingUpdate: row.pendingUpdate, canSteer: canSteer, liveTurn: row.turn)
         var features: [Capability] = [.listChats, .readChat]
         var approvals: [Approval] = []
         if known {

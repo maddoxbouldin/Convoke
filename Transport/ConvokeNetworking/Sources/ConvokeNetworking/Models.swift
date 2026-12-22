@@ -63,11 +63,23 @@ public struct Lane: Codable, Sendable {
 public struct Turn: Codable, Sendable {
   public let id, status, agentId: String
   public let events: [Activity]
+  public let createdAt, finishedAt: String?
+  public let modelDisplay: DesktopDisplay?
+  public let tokenTotals: Totals?
+  public struct Totals: Codable, Sendable {
+    public let main, workers: Double?
+    public let mainApproximate, workersApproximate: Bool?
+  }
 }
 
 public struct Activity: Codable, Sendable {
   public let type: String
-  public let text, status, title, kind, path: String?
+  public let text, status, title, kind, path, commandId: String?
+  public let files: [Change]?
+  public struct Change: Codable, Sendable {
+    public let path, action: String
+    public let added, removed: Int?
+  }
 }
 
 public struct Message: Codable, Identifiable, Sendable {

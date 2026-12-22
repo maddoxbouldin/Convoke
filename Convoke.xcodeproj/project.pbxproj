@@ -6,6 +6,19 @@
 	objectVersion = 71;
 	objects = {
 
+B00000000000000000000001 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = ConvokeLauncher.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+B00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LockScreen/Launcher.swift; sourceTree = SOURCE_ROOT; };
+B00000000000000000000003 = {isa = PBXBuildFile; fileRef = B00000000000000000000002; };
+B00000000000000000000004 = {isa = PBXBuildFile; fileRef = B00000000000000000000001; settings = {ATTRIBUTES = (RemoveHeadersOnCopy,);}; };
+B00000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000003,); runOnlyForDeploymentPostprocessing = 0; };
+B00000000000000000000006 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = (B00000000000000000000004,); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; };
+B00000000000000000000007 = {isa = PBXTargetDependency; target = B00000000000000000000008; };
+B00000000000000000000008 = {isa = PBXNativeTarget; buildConfigurationList = B00000000000000000000009; buildPhases = (B00000000000000000000005,); buildRules = (); dependencies = (); name = ConvokeLauncher; productName = ConvokeLauncher; productReference = B00000000000000000000001; productType = "com.apple.product-type.app-extension"; };
+B00000000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (B00000000000000000000010,B00000000000000000000011,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+B00000000000000000000010 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {PRODUCT_NAME = ConvokeLauncher; APPLICATION_EXTENSION_API_ONLY = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = LockScreen/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = Convoke; PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID).launcher"; CURRENT_PROJECT_VERSION = 9; MARKETING_VERSION = 0.2.0; CODE_SIGN_STYLE = Automatic; TARGETED_DEVICE_FAMILY = "1,2"; SKIP_INSTALL = YES; }; };
+B00000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSettings = {PRODUCT_NAME = ConvokeLauncher; APPLICATION_EXTENSION_API_ONLY = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = LockScreen/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = Convoke; PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID).launcher"; CURRENT_PROJECT_VERSION = 9; MARKETING_VERSION = 0.2.0; CODE_SIGN_STYLE = Automatic; TARGETED_DEVICE_FAMILY = "1,2"; SKIP_INSTALL = YES; }; };
+
+
 /* Begin PBXBuildFile section */
 		100000000000000000000004 /* ConvokeDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 100000000000000000000002 /* ConvokeDomain */; };
 		100000000000000000000007 /* ConvokeRemote in Frameworks */ = {isa = PBXBuildFile; productRef = 100000000000000000000006 /* ConvokeRemote */; };
@@ -50,6 +63,7 @@
 				000000000000000000000021 /* ConvokeUITests */,
 				000000000000000000000008 /* App */,
 				000000000000000000000004 /* Products */,
+                B00000000000000000000002,
 			);
 			sourceTree = "<group>";
 		};
@@ -57,6 +71,7 @@
 			isa = PBXGroup;
 			children = (
 				000000000000000000000010 /* Convoke.app */,
+                B00000000000000000000001,
 				000000000000000000000022 /* ConvokeUITests.xctest */,
 			);
 			name = Products;
@@ -72,10 +87,12 @@
 				000000000000000000000012 /* Sources */,
 				000000000000000000000013 /* Frameworks */,
 				000000000000000000000014 /* Resources */,
+                B00000000000000000000006,
 			);
 			buildRules = (
 			);
 			dependencies = (
+                B00000000000000000000007,
 			);
 			fileSystemSynchronizedGroups = (
 				000000000000000000000008 /* App */,
@@ -133,6 +150,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+                B00000000000000000000008,
 				000000000000000000000005 /* Convoke */,
 				000000000000000000000020 /* ConvokeUITests */,
 			);
@@ -214,6 +232,7 @@
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 6.0;
+                CONVOKE_ID = app.convoke.ios.beta.beaf166d477c3;
 			};
 			name = Debug;
 		};
@@ -253,6 +272,7 @@
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_VERSION = 6.0;
+                CONVOKE_ID = app.convoke.ios.beta.beaf166d477c3;
 			};
 			name = Release;
 		};
@@ -261,18 +281,19 @@
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the pairing QR code shown on your Convoke desktop.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record dictation when you tap the microphone in Remote.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose photos and videos to attach to messages in Remote.";
+                INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose photos and videos to attach to messages in Remote.";
+                INFOPLIST_KEY_NSCameraUsageDescription = "Scan a desktop pairing code or take a photo to attach to a chat.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save a chat image to Photos when you choose Save to Photos.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to a desktop you choose to view shared Convoke chats.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				MARKETING_VERSION = 0.2.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.convoke.ios.beta.beaf166d477c3;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -283,18 +304,19 @@
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the pairing QR code shown on your Convoke desktop.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record dictation when you tap the microphone in Remote.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose photos and videos to attach to messages in Remote.";
+                INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose photos and videos to attach to messages in Remote.";
+                INFOPLIST_KEY_NSCameraUsageDescription = "Scan a desktop pairing code or take a photo to attach to a chat.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save a chat image to Photos when you choose Save to Photos.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to a desktop you choose to view shared Convoke chats.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				MARKETING_VERSION = 0.2.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.convoke.ios.beta.beaf166d477c3;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CONVOKE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};

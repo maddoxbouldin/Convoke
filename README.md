@@ -54,6 +54,14 @@ LAN remains read-only and ends on backgrounding or a change of network. The app 
 
 See [remote capability boundaries](Docs/ARCHITECTURE.md#desktop-control-boundaries) for scope and permission differences. If the tunnel changes, disconnect and review its new invitation.
 
+### Native attachments and changes
+
+In **Chats**, open a writable desktop conversation and tap **+** to take a photo, choose a photo or file, or paste. You can also paste an image directly in the text field. The preview stays in your draft while you edit the caption. Remove or replace it before sending. Tap the arrow and confirm to send both together. The native client supports one file up to 1 MiB per message and resizes photos. Read-only sessions and answers to desktop questions do not accept attachments.
+
+Open a shared image over HTTPS to zoom, save to Photos or export to Files. The desktop serves original bytes for previews, which can use mobile data. Reply actions let you copy, read aloud, or share. Tap **View changes** for the recorded patch on a compatible desktop with desktop permissions granted to that chat. Red minus lines are deletions and green plus lines are additions. A patch may be partial or unavailable. Cloudflare can see these contents. Only grant permissions to a trusted link.
+
+For local installation, select the same signing team for **Convoke** and **ConvokeLauncher**. If necessary, change the project-level **CONVOKE_ID** setting to a unique identifier. The widget derives its ID from this setting. Once installed, long-press your Lock Screen, choose Customize, then add the Convoke launcher to the widget area.
+
 ## Try the prototype
 
 Use a disposable desktop chat with no sensitive data. Messages can use provider credits. Open the shared chat and send a short message. Check the desktop for delivery and the eventual reply. An accepted message may be queued. If delivery is uncertain, check the desktop before starting another message. The app never automatically resends it.

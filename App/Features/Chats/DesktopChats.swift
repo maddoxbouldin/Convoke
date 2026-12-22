@@ -280,15 +280,16 @@ struct ChatEmptyState: View {
 struct ChatPolling: ViewModifier {
     let session: ChatSession
     let screen: ChatSession.Screen
+    @State private var started = false
     @Environment(\.scenePhase) private var phase
 
     func body(content: Content) -> some View {
         content
             .task(id: phase) {
                 guard !Task.isCancelled else { return }
-                if phase == .active { session.open(screen) }
-                else { session.pause(screen) }
+                if phase == .active && !started { started = true; session.open(screen) }
+                if phase == .background { started = false; session.pause(screen) }
             }
-            .onDisappear { session.pause(screen) }
+            .onDisappear { started = false; session.pause(screen) }
     }
 }

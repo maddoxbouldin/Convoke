@@ -12,7 +12,7 @@ xcrun swift Scripts/AppIcon.swift
 xcodebuild -quiet archive -project Convoke.xcodeproj -scheme Convoke -configuration Release \
   -destination generic/platform=iOS -archivePath "$tmp/Convoke.xcarchive" "${auth[@]}" \
   CURRENT_PROJECT_VERSION="$((GITHUB_RUN_NUMBER + 2))" DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
-  PRODUCT_BUNDLE_IDENTIFIER="$IOS_BUNDLE_ID" ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon
+  CONVOKE_ID="$IOS_BUNDLE_ID" ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon
 cat > "$tmp/export.plist" <<EOF
 <plist version="1.0"><dict>
 <key>method</key><string>app-store-connect</string>

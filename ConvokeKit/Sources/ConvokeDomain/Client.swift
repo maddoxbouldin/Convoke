@@ -49,8 +49,12 @@ public struct ChatMessage: Identifiable, Sendable, Equatable {
     public let role: Role
     public let fileNames: [String]
     public let artifacts: [ChatArtifact]
+    public let createdAt: String?
+    public let turn: ReplyTurn?
     public init(id: String, chatID: String, text: String, role: Role,
-                artifacts: [ChatArtifact] = [], fileNames: [String] = []) {
+                artifacts: [ChatArtifact] = [], fileNames: [String] = [], turn: ReplyTurn? = nil, createdAt: String? = nil) {
+        self.createdAt = createdAt
+        self.turn = turn
         self.fileNames = fileNames
         self.artifacts = artifacts
         self.id = id
@@ -74,13 +78,15 @@ public struct ChatDetail: Sendable, Equatable {
     public let canSend: Bool
     public let question: ChatQuestion?
     public let pendingText, pendingUpdate: String?
+    public let liveTurn: ReplyTurn?
     public let canSteer: Bool
     public var canStop: Bool { stopRunId != nil }
 
     public init(summary: ChatSummary, messages: [ChatMessage], canStop: Bool = false, stopRunId: String? = nil,
                 agents: [AgentSummary] = [], canSend: Bool = false,
                 question: ChatQuestion? = nil, pendingText: String? = nil,
-                pendingUpdate: String? = nil, canSteer: Bool = false) {
+                pendingUpdate: String? = nil, canSteer: Bool = false, liveTurn: ReplyTurn? = nil) {
+        self.liveTurn = liveTurn
         self.question = question
         self.pendingText = pendingText
         self.pendingUpdate = pendingUpdate

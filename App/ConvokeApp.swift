@@ -53,7 +53,15 @@ struct ConvokeApp: App {
             ZStack {
                 ConvokeStyle.canvas.ignoresSafeArea()
                 if let session = hub.session { connected(session) }
-                else { devices }
+                else {
+                    #if DEBUG && targetEnvironment(simulator)
+                    if ProcessInfo.processInfo.arguments.contains("-ChatFixture") {
+                        NavigationStack { DesktopChats(client: ChatFixture()) {} }
+                    } else { devices }
+                    #else
+                    devices
+                    #endif
+                }
             }
             .tint(ConvokeStyle.accent)
             .task { await observePath() }

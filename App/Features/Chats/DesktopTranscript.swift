@@ -7,9 +7,11 @@ struct DesktopTranscript: View {
     let chat: ChatSummary
     @State private var fileRequest: ArtifactRequest?
     @State private var nearLatest = true
+    @State private var positioned = false
     @State private var positionedTail: Tail?
     @State private var showingManagement = false
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
+    @StateObject private var speech = ReplySpeech()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum ScrollTarget: Hashable { case latest }
@@ -40,6 +42,9 @@ struct DesktopTranscript: View {
     }
 
     private var fileService: (any ArtifactService)? {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-ChatFixture") { return ChatFixture() }
+        #endif
         guard let bridge = session.management as? DesktopBridge, bridge.allowsFileDownloads else { return nil }
         return bridge
     }
@@ -48,6 +53,7 @@ struct DesktopTranscript: View {
         timeline
             .background(ConvokeStyle.canvas.ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+            .onDisappear { speech.stop() }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(ConvokeStyle.canvas, for: .navigationBar)
@@ -132,11 +138,23 @@ struct DesktopTranscript: View {
                             .accessibilityHidden(true)
                     }
                 }
+                .modifier(TranscriptAnchor())
                 .coordinateSpace(name: "chat-timeline")
+                .task(id: current != nil) {
+                    guard current != nil, !positioned else { return }
+                    // The first focus changes the viewport after the transcript arrives.
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled else { return }
+                    scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
+                    positioned = true
+                }
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: tail, initial: true) { _, tail in
                     guard let tail else { return }
                     let followsLatest = nearLatest || positionedTail == nil
+                    if positionedTail == nil, let current, current.canSend || current.canAnswer {
+                        composerFocused = true
+                    }
                     positionedTail = tail
                     if followsLatest { scroll.scrollTo(ScrollTarget.latest, anchor: .bottom) }
                 }
@@ -203,10 +221,19 @@ struct DesktopTranscript: View {
                 agentsCard(detail)
             }
             ForEach(detail.messages) { message in
-                TranscriptMessage(message: message) {
+                TranscriptMessage(message: message, bridge: session.management as? DesktopBridge) {
                     ForEach(message.artifacts) { item in
-                        fileRow(item, in: message)
+                        if item.kind == "image", item.exportFilename != nil, let fileService {
+                            ChatImage(request: ArtifactRequest(chatID: chat.id, messageID: message.id, item: item),
+                                      service: fileService, session: session, outgoing: message.role == .user)
+                                .id(item.id)
+                        } else {
+                            fileRow(item, in: message)
+                        }
                     }
+                }
+                if message.role == .assistant && !message.text.isEmpty {
+                    ReplyActions(id: message.id, text: message.text, timestamp: message.createdAt ?? message.turn?.finishedAt, speech: speech)
                 }
             }
             if let update = detail.pendingUpdate, !update.isEmpty {
@@ -217,7 +244,7 @@ struct DesktopTranscript: View {
             }
             if let partial = detail.pendingText, !partial.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    ChatAssistantHeading(inProgress: true)
+                    ReplyHeader(turn: detail.liveTurn)
                     Text(verbatim: partial)
                         .font(.body)
                         .lineSpacing(3)
@@ -462,5 +489,15 @@ private struct ChatContextCard<Content: View>: View {
         .padding(14)
         .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 16))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(ConvokeStyle.line).allowsHitTesting(false) }
+    }
+}
+
+private struct TranscriptAnchor: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.defaultScrollAnchor(.bottom).defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content.defaultScrollAnchor(.bottom)
+        }
     }
 }
