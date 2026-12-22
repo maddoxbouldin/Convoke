@@ -3036,7 +3036,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const previous = conversation.settings.lead;
     const requested = selectionFor(selection, previous.provider);
     const lead = readySelection(requested);
-    if (lead.provider === previous.provider && lead.model === previous.model && previous.serviceTier) {
+    if (selection.serviceTier === undefined && lead.provider === previous.provider && lead.model === previous.model && previous.serviceTier) {
       const provider = descriptions.find(item => item.id === lead.provider);
       const model = provider?.models.find(item => item.id === lead.model);
       if (model?.serviceTiers?.some(tier => tier.id === previous.serviceTier)) lead.serviceTier = previous.serviceTier;

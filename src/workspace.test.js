@@ -4500,7 +4500,8 @@ test('phone model selection persists only on the chosen chat and leaves its runn
   const dataDir = tempDir(t);
   const resume = gate();
   const modelCatalog = [...catalog, { id: 'hosted', installed: true, authenticated: true,
-    models: [{ id: 'model-1', reasoningModes: [{ id: 'high' }] }, { id: 'premium', creditOnly: true }] }];
+    models: [{ id: 'model-1', reasoningModes: [{ id: 'high' }], serviceTiers: [{ id: 'priority' }, { id: 'fast' }] },
+      { id: 'premium', creditOnly: true }] }];
   const { workspace, calls } = await open(dataDir, async () => {
     await resume.promise;
     return { text: 'Phone model reply.' };
@@ -4514,7 +4515,12 @@ test('phone model selection persists only on the chosen chat and leaves its runn
   try {
     assert.throws(() => workspace.setRemoteLeadModel({ id, selection: choice, active: () => false }), /Remote Control is off/);
     assert.throws(() => workspace.setRemoteLeadModel({ ...access, selection: { provider: 'hosted', model: 'premium' } }), /available/);
-    assert.deepEqual(workspace.setRemoteLeadModel({ ...access, selection: choice }), choice);
+    const fast = { ...choice, serviceTier: 'fast' };
+    assert.deepEqual(workspace.setRemoteLeadModel({ ...access, selection: fast }), fast);
+    assert.deepEqual(workspace.setRemoteLeadModel({ ...access, selection: choice }), fast);
+    const priority = { ...choice, serviceTier: 'priority' };
+    assert.deepEqual(workspace.setRemoteLeadModel({ ...access, selection: priority }), priority);
+    assert.deepEqual(workspace.setRemoteLeadModel({ ...access, selection: { ...choice, serviceTier: '' } }), choice);
     const running = workspace.sendRemoteText({ ...access, text: 'Try the chosen model' });
     assert.throws(() => workspace.setRemoteLeadModel({ ...access, selection: lead }), /current turn/);
     resume.release();

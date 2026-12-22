@@ -557,8 +557,9 @@ test('only workspace links can pick a project and create a phone chat on the fir
 });
 
 test('phones can rename their chat, use desktop dictation, and select a model for a workspace draft', async t => {
-  const model = { provider: 'claude', model: 'opus', reasoningMode: 'high' };
-  const providers = [{ id: 'claude', installed: true, models: [{ id: 'opus', reasoningModes: [{ id: 'high' }] }] }];
+  const model = { provider: 'claude', model: 'opus', reasoningMode: 'high', serviceTier: 'fast' };
+  const providers = [{ id: 'claude', installed: true, models: [{ id: 'opus', reasoningModes: [{ id: 'high' }],
+    serviceTiers: [{ id: 'fast', label: 'Fast' }] }] }];
   const recordings = [];
   const { remote, conversations } = createFixture(t, {
     remote: {
@@ -590,6 +591,8 @@ test('phones can rename their chat, use desktop dictation, and select a model fo
   assert.equal((await api(workspace.origin, API + '/models')).status, 401);
   const { providers: draftCatalog } = await (await api(workspace.origin, API + '/models', workspace.key)).json();
   assert.equal(draftCatalog[0].models[0].id, 'opus');
+  assert.deepEqual(draftCatalog[0].models[0].serviceTiers, [{ id: 'fast', label: 'Fast' }]);
+  assert.equal((await post(workspace, '', { text: 'Hello', projectId: null, selection: { ...model, serviceTier: 'ultrafast' } })).status, 400);
   assert.equal((await post(workspace, '', { text: 'Hello', projectId: null, selection: { ...model, reasoningMode: 'invalid' } })).status, 400);
   assert.equal((await post(workspace, '', { text: 'Hello', projectId: null, selection: model })).status, 201);
 
@@ -1335,6 +1338,8 @@ test('phone model changes are scoped to the enabled idle chat and its safe provi
     { id: 'claude', label: 'Claude', installed: true, authenticated: true, credentials: 'fixture-secret',
       models: [{ id: 'opus', label: 'Opus 5.5', defaultReasoningMode: 'medium', reasoningModes: [
         { id: 'medium', label: 'Medium', description: 'fixture-private-reasoning' }, { id: 'high', label: 'High' }
+      ], defaultServiceTier: 'priority', serviceTiers: [
+        { id: 'priority', label: 'Fast', detail: 'fixture-private-tier' }, { id: 'fixture-unavailable' }
       ] }, { id: 'fable', label: 'Fable 5.2' }, { id: 'credit-flag', resolvedModel: 'claude-fable-5-1', requiresExtraUsage: true },
         { id: 'claude-fable-5-1' }, { id: 'default', label: 'Provider default' }] },
     { id: 'external', label: 'Disconnected', installed: true, authenticated: false, models: [{ id: 'unavailable' }] },
@@ -1351,7 +1356,7 @@ test('phone model changes are scoped to the enabled idle chat and its safe provi
     }
   } });
   const [chat] = conversations;
-  chat.settings = { lead: { provider: 'claude', model: 'opus', reasoningMode: 'medium' } };
+  chat.settings = { lead: { provider: 'claude', model: 'opus', reasoningMode: 'medium', serviceTier: 'priority' } };
   const { origin, key } = credentials(await remote.setEnabled({ id: 'first', enabled: true }));
   const route = API + '/first/model';
   const update = body => api(origin, route, key, { method: 'POST',
@@ -1363,6 +1368,7 @@ test('phone model changes are scoped to the enabled idle chat and its safe provi
   assert.doesNotMatch(json, /fixture-|claude-fable-5-1|credit-flag|Provider default|Disconnected/);
   assert.deepEqual(JSON.parse(json), {
     providers: [{ id: 'claude', label: 'Claude', models: [{ id: 'opus', label: 'Opus 5.5', defaultMode: 'medium',
+      serviceTiers: [{ id: 'priority', label: 'Fast' }], defaultServiceTier: 'priority',
       modes: [{ id: 'medium', label: 'Medium' }, { id: 'high', label: 'High' }] },
       { id: 'fable', label: 'Fable 5.2', defaultMode: '', modes: [] }] }],
     selection: chat.settings.lead
@@ -1375,9 +1381,16 @@ test('phone model changes are scoped to the enabled idle chat and its safe provi
   assert.equal((await update(choice)).status, 409);
   assert.equal(writes, 0);
   chat.runs[0].status = 'completed';
+  const previous = chat.settings.lead;
+  assert.equal((await update({ ...previous, serviceTier: null })).status, 400);
+  assert.equal((await update({ ...previous, serviceTier: 'fast' })).status, 400);
+  assert.equal((await update({ ...previous, serviceTier: '' })).status, 200);
+  assert.equal(chat.settings.lead.serviceTier, '');
+  assert.equal((await update(previous)).status, 200);
+  assert.equal(chat.settings.lead.serviceTier, 'priority');
   assert.deepEqual(await (await update(choice)).json(), { model: { provider: 'Claude', model: 'Fable 5.2', reasoning: '' } });
   assert.deepEqual(chat.settings.lead, choice);
-  assert.equal(writes, 1);
+  assert.equal(writes, 3);
 });
 
 test('phone files stream only a signed artifact of a still-shared message, with native image and video ranges', async t => {

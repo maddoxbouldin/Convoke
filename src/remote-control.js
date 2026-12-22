@@ -36,6 +36,7 @@ const MODEL_PROVIDER_LIMIT = 32;
 const MODEL_PER_PROVIDER_LIMIT = 64;
 const MODEL_CATALOG_LIMIT = 384;
 const REASONING_ID = /^[a-z0-9_-]{1,48}$/i;
+const PHONE_SERVICE_TIERS = ['priority', 'fast', 'ultrafast'];
 const MODEL_ALIAS = /^(?:(?:provider|model)\s+)?(?:default|recommended)(?:[\s()\[\]-]+(?:recommended|default)[)\]]*)?$/i;
 const UNAVAILABLE_PROVIDERS = new Set(['unavailable', 'error', 'missing', 'not_installed', 'not_authenticated', 'signed_out']);
 const RATE_WINDOW = 60_000;
@@ -337,7 +338,15 @@ function phoneModelCatalog(providers, lead) {
     const options = models.slice(0, Math.min(budget, MODEL_PER_PROVIDER_LIMIT)).map(model => {
       const modes = (model.reasoningModes ?? []).filter(mode => typeof mode?.id === 'string' && REASONING_ID.test(mode.id) &&
         !MODEL_ALIAS.test(mode.id)).slice(0, 10).map(mode => ({ id: mode.id, label: field(mode.label || mode.id, 60) }));
+      const serviceTiers = PHONE_SERVICE_TIERS.flatMap(id => {
+        const tier = model.serviceTiers?.find(item => item?.id === id);
+        return tier ? [{ id, label: field(tier.label || id, 60) }] : [];
+      });
+      if (selection?.provider === provider.id && selection.model === model.id &&
+          serviceTiers.some(tier => tier.id === lead.serviceTier)) selection.serviceTier = lead.serviceTier;
       return { id: model.id, label: field(model.label || model.id, 140), modes,
+        ...(serviceTiers.length && { serviceTiers }),
+        ...(serviceTiers.some(tier => tier.id === model.defaultServiceTier) && { defaultServiceTier: model.defaultServiceTier }),
         defaultMode: modes.some(mode => mode.id === model.defaultReasoningMode) ? model.defaultReasoningMode : '' };
     });
     if (!options.length) continue;
@@ -348,15 +357,17 @@ function phoneModelCatalog(providers, lead) {
 }
 
 function phoneModelChoice(value, catalog) {
-  const { provider, model, reasoningMode } = value ?? {};
+  const { provider, model, reasoningMode, serviceTier } = value ?? {};
   if (typeof provider !== 'string' || !providerIdPattern.test(provider) || typeof model !== 'string' || !model ||
-      model.length > 300 || Object.keys(value).some(key => !['provider', 'model', 'reasoningMode'].includes(key)) ||
+      model.length > 300 || Object.keys(value).some(key => !['provider', 'model', 'reasoningMode', 'serviceTier'].includes(key)) ||
       (reasoningMode !== undefined && (typeof reasoningMode !== 'string' || (reasoningMode && !REASONING_ID.test(reasoningMode))))) {
     return null;
   }
   const option = catalog.providers.find(item => item.id === provider)?.models.find(item => item.id === model);
   if (!option || (reasoningMode && !option.modes.some(mode => mode.id === reasoningMode))) return null;
-  return { provider, model, reasoningMode };
+  if (serviceTier !== undefined && (!option.serviceTiers || (serviceTier !== '' &&
+      !option.serviceTiers.some(tier => tier.id === serviceTier)))) return null;
+  return { provider, model, reasoningMode, ...(serviceTier !== undefined && { serviceTier }) };
 }
 
 function workspaceDraftModels(snapshot) {
@@ -945,7 +956,7 @@ function createPhoneSession({
       return reject(res, 400, 'Choose an available project or No project.');
     }
     const selection = requested !== undefined && phoneModelChoice(requested, workspaceDraftModels(snapshot));
-    if (requested !== undefined && !selection) return reject(res, 400, 'This model or reasoning mode is unavailable.');
+    if (requested !== undefined && !selection) return reject(res, 400, 'This model, reasoning mode or speed is unavailable.');
     if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before sending again.', { 'Retry-After': '60' });
 
     let createdId;
@@ -1083,7 +1094,7 @@ function createPhoneSession({
     if (!chat) return reject(res, 404, 'This conversation is unavailable.');
     if (chat.runs?.some(run => run.status === 'running')) return reject(res, 409, 'Wait for the current turn to finish.');
     const selection = phoneModelChoice(body, phoneModelCatalog(snapshot.providers, chat.settings?.lead));
-    if (!selection) return reject(res, 400, 'This model or reasoning mode is unavailable.');
+    if (!selection) return reject(res, 400, 'This model, reasoning mode or speed is unavailable.');
     if (!allowRequest(current.writes, SEND_RATE)) return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60' });
     try {
       const lead = workspace.setRemoteLeadModel({ id, selection,
