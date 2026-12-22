@@ -1,5 +1,23 @@
 import ConvokeDomain
+import Observation
 import SwiftUI
+
+@MainActor @Observable
+final class NewChatDraft {
+    var text = ""
+    var projectID: String?
+    var model: ModelSelection?
+    var selectedLabel: String?
+    var attachment: ChatSession.Attachment?
+
+    func reset() {
+        text = ""
+        projectID = nil
+        model = nil
+        selectedLabel = nil
+        attachment = nil
+    }
+}
 
 struct NativeNewChat: View {
     private struct FirstMessage: Equatable {
@@ -13,13 +31,9 @@ struct NativeNewChat: View {
     let focused: FocusState<Bool>.Binding
     let onExpired: @MainActor () -> Void
     let onCreated: @MainActor (ChatSummary) -> Void
+    @Bindable var draftState: NewChatDraft
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var draft = ""
-    @State private var projectID: String?
-    @State private var selection: ModelSelection?
-    @State private var selectedLabel: String?
-    @State private var attachment: ChatSession.Attachment?
     @State private var importingAttachment = false
     @State private var reviewing = false
     @State private var reviewedMessage: FirstMessage?
@@ -29,7 +43,8 @@ struct NativeNewChat: View {
 
     private let yellow = Color(red: 1, green: 0.79, blue: 0.08)
     private var firstMessage: FirstMessage {
-        FirstMessage(text: draft, projectID: projectID, model: selection, attachment: attachment)
+        FirstMessage(text: draftState.text, projectID: draftState.projectID, model: draftState.model,
+                     attachment: draftState.attachment)
     }
 
     private var greeting: LocalizedStringKey {
@@ -73,17 +88,17 @@ struct NativeNewChat: View {
         }
         .sheet(isPresented: $showingModel) {
             NavigationStack {
-                ModelEditor(client: client, chatID: nil, draft: $selection, onExpired: onExpired,
-                            onDraftLabel: { selectedLabel = $0 })
+                ModelEditor(client: client, chatID: nil, draft: $draftState.model, onExpired: onExpired,
+                            onDraftLabel: { draftState.selectedLabel = $0 })
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Cancel") { showingModel = false }
                         }
-                        if selection != nil {
+                        if draftState.model != nil {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("Use Desktop Default") {
-                                    selection = nil
-                                    selectedLabel = nil
+                                    draftState.model = nil
+                                    draftState.selectedLabel = nil
                                     showingModel = false
                                 }
                             }
@@ -101,14 +116,7 @@ struct NativeNewChat: View {
             if phase == .background { dictation.cancel() }
         }
         .onReceive(ComposerDictation.interruptions) { _ in dictation.cancel() }
-        .alert("Dictation unavailable", isPresented: Binding(
-            get: { dictation.problem != nil },
-            set: { if !$0 { dictation.problem = nil } }
-        )) {
-            Button("OK") {}
-        } message: {
-            Text(dictation.problem ?? "")
-        }
+        .modifier(ComposerDictationAlert(dictation: dictation))
     }
 
     private func composer(_ state: WorkspaceState, monitor: ManagementMonitor<WorkspaceState>) -> some View {
@@ -117,10 +125,11 @@ struct NativeNewChat: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
-                if let attachment {
-                    attachmentChip(attachment)
+                if let attachment = draftState.attachment {
+                    ComposerAttachmentPreview(attachment: attachment) { draftState.attachment = nil }
                 }
-                TextField(dictation.isListening ? "Listening…" : "Ask anything", text: $draft, axis: .vertical)
+                ComposerDictationStatus(dictation: dictation)
+                TextField("Ask anything", text: $draftState.text, axis: .vertical)
                     .font(.body)
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)
@@ -131,9 +140,9 @@ struct NativeNewChat: View {
                     .privacySensitive()
                     .accessibilityLabel("First message")
                 HStack(spacing: 2) {
-                    if client is any NewChatAttachmentService && attachment == nil {
+                    if client is any NewChatAttachmentService && draftState.attachment == nil {
                         SendFileButton(onImportingChange: { importingAttachment = $0 }) { attachment in
-                            self.attachment = attachment
+                            draftState.attachment = attachment
                         }
                         .disabled(!dictation.isIdle)
                     }
@@ -141,7 +150,7 @@ struct NativeNewChat: View {
                     modelButton
                     Spacer(minLength: 0)
                     microphone
-                    if !draft.isEmpty || attachment != nil {
+                    if !draftState.text.isEmpty || draftState.attachment != nil {
                         Button {
                             focused.wrappedValue = false
                             reviewedMessage = firstMessage
@@ -166,12 +175,12 @@ struct NativeNewChat: View {
             .overlay {
                 shape.strokeBorder(ConvokeStyle.line.opacity(0.7)).allowsHitTesting(false)
             }
-            if draft.utf16.count > 20_000 {
+            if draftState.text.utf16.count > 20_000 {
                 Text("Shorten the message to 20,000 characters.")
                     .font(.footnote)
                     .foregroundStyle(ConvokeStyle.attention)
             }
-            if !state.hasProject(projectID) {
+            if !state.hasProject(draftState.projectID) {
                 Text("This project is no longer available. Choose another project.")
                     .font(.footnote)
                     .foregroundStyle(ConvokeStyle.attention)
@@ -198,42 +207,20 @@ struct NativeNewChat: View {
     }
 
     private func canCreate(in state: WorkspaceState, monitor: ManagementMonitor<WorkspaceState>) -> Bool {
-        guard monitor.ready, monitor.notice == nil, state.canCreateChat, state.hasProject(projectID),
-              draft.utf16.count <= 20_000, dictation.isIdle, !importingAttachment else { return false }
-        guard let attachment else { return ManagementInput.validMessage(draft) }
+        guard monitor.ready, monitor.notice == nil, state.canCreateChat, state.hasProject(draftState.projectID),
+              draftState.text.utf16.count <= 20_000, dictation.isIdle, !importingAttachment else { return false }
+        guard let attachment = draftState.attachment else { return ManagementInput.validMessage(draftState.text) }
         return client is any NewChatAttachmentService && (1...AttachmentLimits.maxBytes).contains(attachment.data.count)
     }
 
-    private func attachmentChip(_ attachment: ChatSession.Attachment) -> some View {
-        HStack(spacing: 8) {
-            Label(attachment.name, systemImage: "doc")
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .padding(.leading, 11)
-                .privacySensitive()
-            Button {
-                self.attachment = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ConvokeStyle.muted)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Remove attachment")
-        }
-        .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 11))
-        .padding(.horizontal, 4)
-    }
-
     private func projectPicker(_ state: WorkspaceState) -> some View {
+        let projectID = draftState.projectID
         let projectName = state.projects.first { $0.id == projectID }?.name
         let projectLabel = projectName.map { Text(verbatim: $0) }
             ?? (projectID == nil ? Text("No project") : Text("Unavailable"))
 
         return Menu {
-            Picker("Project", selection: $projectID) {
+            Picker("Project", selection: $draftState.projectID) {
                 Text("No project").tag(nil as String?)
                 ForEach(state.projects) { project in
                     Text(verbatim: project.name).tag(Optional(project.id))
@@ -243,14 +230,20 @@ struct NativeNewChat: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: projectID == nil ? "folder" : "folder.fill")
-                    .font(.system(size: 17, weight: .medium))
+            Group {
                 if projectID != nil {
-                    projectLabel
-                        .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "folder.fill")
+                            projectLabel.font(.subheadline.weight(.medium)).lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 17, weight: .medium))
+                    }
+                } else {
+                    Image(systemName: "folder")
+                        .font(.system(size: 17, weight: .medium))
                 }
             }
             .foregroundStyle(ConvokeStyle.text)
@@ -264,7 +257,7 @@ struct NativeNewChat: View {
     }
 
     private var modelButton: some View {
-        let title = selectedLabel.map { Text(verbatim: $0) } ?? Text("Desktop default")
+        let title = draftState.selectedLabel.map { Text(verbatim: $0) } ?? Text("Desktop default")
         return Button {
             dictation.cancel()
             focused.wrappedValue = false
@@ -294,8 +287,8 @@ struct NativeNewChat: View {
                 dictation.stop()
             } else {
                 dictation.start { phrase in
-                    if let last = draft.last, !last.isWhitespace { draft += " " }
-                    draft += phrase
+                    if let last = draftState.text.last, !last.isWhitespace { draftState.text += " " }
+                    draftState.text += phrase
                 }
             }
         } label: {
@@ -325,8 +318,7 @@ struct NativeNewChat: View {
                                                   operationID: operationID)
             }
             try Task.checkCancellation()
-            draft = ""
-            attachment = nil
+            draftState.reset()
             onCreated(created)
             return "Chat created."
         }

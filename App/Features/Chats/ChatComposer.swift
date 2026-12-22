@@ -41,7 +41,6 @@ struct ChatComposer: View {
     private var yellow: Color { Color(red: 1, green: 0.79, blue: 0.08) }
 
     private var placeholder: LocalizedStringKey {
-        if dictation.isListening { return "Listening…" }
         return question == nil ? "Follow up" : "Write your answer"
     }
 
@@ -73,8 +72,11 @@ struct ChatComposer: View {
 
         VStack(alignment: .leading, spacing: 2) {
             if let attachment {
-                attachmentChip(attachment)
+                ComposerAttachmentPreview(attachment: attachment) {
+                    session.setAttachment(nil, in: chatID)
+                }
             }
+            ComposerDictationStatus(dictation: dictation)
             layout {
                 TextField(placeholder, text: draft, axis: .vertical)
                     .font(.body)
@@ -120,14 +122,7 @@ struct ChatComposer: View {
             if busy { dictation.cancel() }
         }
         .onReceive(ComposerDictation.interruptions) { _ in dictation.cancel() }
-        .alert("Dictation unavailable", isPresented: Binding(
-            get: { dictation.problem != nil },
-            set: { if !$0 { dictation.problem = nil } }
-        )) {
-            Button("OK") {}
-        } message: {
-            Text(dictation.problem ?? "")
-        }
+        .modifier(ComposerDictationAlert(dictation: dictation))
     }
 
     private var toolbar: some View {
@@ -196,29 +191,6 @@ struct ChatComposer: View {
         .disabled(!enabled)
     }
 
-    private func attachmentChip(_ attachment: ChatSession.Attachment) -> some View {
-        HStack(spacing: 8) {
-            Label(attachment.name, systemImage: "doc")
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .foregroundStyle(ConvokeStyle.text)
-                .padding(.leading, 11)
-                .privacySensitive()
-            Button {
-                session.setAttachment(nil, in: chatID)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ConvokeStyle.muted)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Remove attachment")
-        }
-        .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 11))
-        .padding(.horizontal, 4)
-    }
 }
 
 extension ChatSession.Action {
