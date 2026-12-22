@@ -98,7 +98,7 @@ struct NativeNewChat: View {
         .sheet(isPresented: $showingModel) {
             NavigationStack {
                 ModelEditor(client: client, chatID: nil, draft: $draftState.model, onExpired: onExpired,
-                            onDraftLabel: { draftState.selectedLabel = $0 })
+                            draftLabel: $draftState.selectedLabel)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Cancel") { showingModel = false }

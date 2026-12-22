@@ -6,9 +6,11 @@ struct ModelEditor: View {
     let chatID: String?
     @Binding var draft: ModelSelection?
     let onExpired: @MainActor () -> Void
-    var onDraftLabel: ((String?) -> Void)? = nil
+    var draftLabel: Binding<String?>? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var choice: ModelSelection?
+    @State private var reasoning: String?
+    @State private var speed: String?
     @State private var desktopDefault = false
     @State private var editingOptions = false
     @State private var search = ""
@@ -23,7 +25,10 @@ struct ModelEditor: View {
                 }
                 return matches.isEmpty ? nil : ModelProvider(id: provider.id, label: provider.label, models: matches)
             }
-            let selected = desktopDefault ? nil : choice ?? (chatID == nil ? draft : catalog.selection)
+            let configured = choice.map {
+                ModelSelection(provider: $0.provider, model: $0.model, reasoningMode: reasoning, serviceTier: speed)
+            }
+            let selected = desktopDefault ? nil : configured ?? (chatID == nil ? draft : catalog.selection)
             let provider = catalog.providers.first { $0.id == selected?.provider }
             let model = provider?.models.first { $0.id == selected?.model }
 
@@ -49,7 +54,7 @@ struct ModelEditor: View {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
-                        if editingOptions, let selected, let model {
+                        if editingOptions, let model {
                             Button {
                                 editingOptions = false
                             } label: {
@@ -63,17 +68,11 @@ struct ModelEditor: View {
                                 .accessibilityAddTraits(.isHeader)
                             if !model.modes.isEmpty {
                                 optionPicker("Reasoning", options: model.modes.map { ($0.id, $0.label) },
-                                             selection: selected.reasoningMode) { mode in
-                                    choice = ModelSelection(provider: selected.provider, model: model.id,
-                                                            reasoningMode: mode, serviceTier: selected.serviceTier)
-                                }
+                                             selection: $reasoning)
                             }
                             if !model.serviceTiers.isEmpty {
                                 optionPicker("Speed", options: model.serviceTiers.map { ($0.id, $0.label) },
-                                             selection: selected.serviceTier) { tier in
-                                    choice = ModelSelection(provider: selected.provider, model: model.id,
-                                                            reasoningMode: selected.reasoningMode, serviceTier: tier)
-                                }
+                                             selection: $speed)
                             }
                         } else {
                             if chatID == nil && filter.isEmpty {
@@ -98,6 +97,8 @@ struct ModelEditor: View {
                                             provider: provider.id, model: model.id,
                                             reasoningMode: model.defaultMode, serviceTier: model.defaultServiceTier
                                         )
+                                        reasoning = choice?.reasoningMode
+                                        speed = choice?.serviceTier
                                         editingOptions = !model.modes.isEmpty || !model.serviceTiers.isEmpty
                                         search = ""
                                     }
@@ -134,7 +135,7 @@ struct ModelEditor: View {
                         if chatID == nil {
                             draft = selected
                             let mode = model?.modes.first { $0.id == selected?.reasoningMode }?.label
-                            onDraftLabel?(model.map { [$0.label, mode].compactMap { $0 }.joined(separator: " ") })
+                            draftLabel?.wrappedValue = model.map { [$0.label, mode].compactMap { $0 }.joined(separator: " ") }
                         }
                         dismiss()
                     }
@@ -165,11 +166,11 @@ struct ModelEditor: View {
     }
 
     private func optionPicker(_ title: LocalizedStringKey, options: [(id: String, label: String)],
-                              selection: String?, set: @escaping @MainActor @Sendable (String?) -> Void) -> some View {
+                              selection: Binding<String?>) -> some View {
         HStack {
             Text(title)
             Spacer()
-            Picker(title, selection: Binding(get: { selection }, set: set)) {
+            Picker(title, selection: selection) {
                 Text("Default").tag(nil as String?)
                 ForEach(options, id: \.id) { option in
                     Text(verbatim: option.label).tag(Optional(option.id))
