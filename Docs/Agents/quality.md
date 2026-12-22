@@ -55,3 +55,6 @@ CONVOKE_DESKTOP_SERVER=/Applications/Convoke.app/Contents/Resources/app/src/remo
 CONVOKE_DESKTOP_QR=1 \
     xcrun swift test --package-path ConvokeKit --jobs 2
 ```
+
+## iOS 0.2.0 remote links
+The macOS 26 run caught two remote root URLs classified as external links. Reject the decoded remote root with or without its trailing slash, plus all descendants. Added coverage for the slashless root. Windows passed the desktop v1 loopback contract against 1.0.41 and git diff --check. Swift and device validation require the Mac build and a signed install.

@@ -28,8 +28,11 @@ public struct RemotePagePolicy: Sendable {
     }
 
     public func permitsExternalLink(_ url: URL) -> Bool {
-        (url.scheme == "https" || url.scheme == "http") && url.host != nil &&
+        // Foundation can report /remote/ as /remote. Reserve both forms and all descendants.
+        let path = url.path(percentEncoded: false)
+        guard path != "/remote", !path.hasPrefix("/remote/") else { return false }
+        return (url.scheme == "https" || url.scheme == "http") && url.host != nil &&
         url.host != origin.host && url.user == nil && url.password == nil &&
-        !url.absoluteString.lowercased().contains("#key=") && !url.path.hasPrefix("/remote/")
+        !url.absoluteString.lowercased().contains("#key=")
     }
 }

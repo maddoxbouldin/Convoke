@@ -16,7 +16,8 @@ private func policy(_ host: String) throws -> RemotePagePolicy {
         host + "/remote/?next=elsewhere", host + "/remote/api/chats", host + "/remote/other",
         "https://studio.example.ts.net/remote/", "https://studio.example.ts.net:8444/remote/",
         "http://studio.example.ts.net:8443/remote/", "https://guest@studio.example.ts.net:8443/remote/",
-        "https://different.example.ts.net:8443/remote/", "https://studio.example.ts.net.evil.invalid:8443/remote/"
+        "https://different.example.ts.net:8443/remote", "https://different.example.ts.net:8443/remote/",
+        "https://studio.example.ts.net.evil.invalid:8443/remote/"
     ] {
         let url = try #require(URL(string: invalid))
         #expect(!trust.permitsPage(url))
