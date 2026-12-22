@@ -13,12 +13,21 @@ private struct Revision: Encodable {
   let text: String?
 }
 
-private struct InlineAttachment: Encodable {
+struct InlineAttachment: Encodable {
   // Keep in sync with ConvokeDomain.AttachmentLimits in the independent app package.
   static let maxBytes = 1_048_576
 
   let name: String
   let base64: Data
+
+  init(name: String, data: Data) throws {
+    guard (1...Self.maxBytes).contains(data.count), name.utf16.count <= 255,
+      !["", ".", ".."].contains(name.trimmingCharacters(in: .whitespacesAndNewlines)),
+      name.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "/\\"))) == nil
+    else { throw ConnectionError.invalidInput }
+    self.name = name
+    self.base64 = data
+  }
 }
 
 private struct Prompt: Encodable {
@@ -61,13 +70,9 @@ extension DesktopClient {
   public func sendAttachment(
     _ text: String, name: String, data: Data, chatID: String, operationID: UUID
   ) async throws {
-    guard (1...InlineAttachment.maxBytes).contains(data.count), name.utf16.count <= 255,
-      !["", ".", ".."].contains(name.trimmingCharacters(in: .whitespacesAndNewlines)),
-      name.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "/\\"))) == nil
-    else { throw ConnectionError.invalidInput }
     try await sendPrompt(
       text, chatID: chatID, operationID: operationID,
-      attachment: InlineAttachment(name: name, base64: data))
+      attachment: InlineAttachment(name: name, data: data))
   }
 
   private func sendPrompt(

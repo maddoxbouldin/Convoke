@@ -9,3 +9,9 @@ Long-press a chat or project to pin it. Pins save only opaque identifiers, scope
 The drawer reveals from the leading edge, tracks horizontal swipes and dismisses by a reverse swipe, tapping outside or the accessibility escape action. Vertical conversation scrolling remains available through a simultaneous gesture. Drawer buttons use the native New and Settings destinations.
 
 Windows validation and integration notes are recorded by the integration lead. Verify gesture arbitration, keyboard focus, VoiceOver and Dynamic Type on the iOS simulator or a device.
+
+## New-chat attachment transport
+
+NewChatAttachmentService uses the same workspace and model checks as text-only creation. It sends one inline file up to 1 MiB in the desktop create request and shares filename validation with existing-chat sends. The operation journal keeps the original intent fenced if the creation response is uncertain.
+
+The focused networking tests cover the maximum file body, explicit null project, invalid input and an ambiguous creation response. Windows syntax and whitespace checks are available locally. Running the Swift tests requires the Mac toolchain.
