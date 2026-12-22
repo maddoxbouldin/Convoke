@@ -7,3 +7,5 @@ Photo Library accepts a single image or video through the system picker. Files u
 The inline microphone transcribes on this device and appends the result to the draft. Convoke stops capture when the composer disappears, moves to the background, loses edit access or receives an audio interruption. Both Xcode configurations need microphone and speech-recognition usage descriptions. On-device recognition availability depends on the device and current language.
 
 Validation on Windows is limited to source checks. Verify picker presentation and selection, keyboard transition and microphone permission and capture in the integrated iPhone build.
+
+The new-chat screen stages its project and model locally. Only the first text message is sent to the existing create route. The existing workspace monitor checks controls and handles uncertain outcomes, and the containing view receives the chat summary after the create succeeds.
