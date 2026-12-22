@@ -49,8 +49,11 @@ extension DesktopCatalog {
         let choices = providers.map { provider in
             let models = provider.models.map { model in
                 let modes = model.modes.map { ReasoningMode(id: $0.id, label: $0.label) }
+                let tiers = (model.serviceTiers ?? []).map { ReasoningMode(id: $0.id, label: $0.label) }
                 return ModelOption(id: model.id, label: model.label, modes: modes,
-                                   defaultMode: modes.first { $0.id == model.defaultMode }?.id)
+                                   defaultMode: modes.first { $0.id == model.defaultMode }?.id,
+                                   serviceTiers: tiers,
+                                   defaultServiceTier: tiers.first { $0.id == model.defaultServiceTier }?.id)
             }
             return ModelProvider(id: provider.id, label: provider.label, models: models)
         }
@@ -58,7 +61,8 @@ extension DesktopCatalog {
             guard let provider = choices.first(where: { $0.id == item.provider }),
                   let model = provider.models.first(where: { $0.id == item.model }) else { return nil }
             return ModelSelection(provider: provider.id, model: model.id,
-                                  reasoningMode: model.modes.first { $0.id == item.reasoningMode }?.id)
+                                  reasoningMode: model.modes.first { $0.id == item.reasoningMode }?.id,
+                                  serviceTier: model.serviceTiers.first { $0.id == item.serviceTier }?.id)
         }
         return ModelCatalog(providers: choices, selection: current)
     }
@@ -66,9 +70,13 @@ extension DesktopCatalog {
     func validate(_ item: ModelSelection) throws -> DesktopSelection {
         guard let provider = providers.first(where: { $0.id == item.provider }),
               let model = provider.models.first(where: { $0.id.utf8.elementsEqual(item.model.utf8) }),
+              item.serviceTier.map({ tier in model.serviceTiers?.contains { $0.id == tier } == true }) ?? true,
               item.reasoningMode.map({ mode in model.modes.contains { $0.id == mode } }) ?? true else {
             throw DesktopActionError.rejected
         }
-        return DesktopSelection(provider: provider.id, model: model.id, reasoningMode: item.reasoningMode)
+        // An empty tier clears an existing override. Legacy desktops expect no key.
+        let speed = model.serviceTiers?.isEmpty == false ? (item.serviceTier ?? "") : nil
+        return DesktopSelection(provider: provider.id, model: model.id,
+                                reasoningMode: item.reasoningMode, serviceTier: speed)
     }
 }

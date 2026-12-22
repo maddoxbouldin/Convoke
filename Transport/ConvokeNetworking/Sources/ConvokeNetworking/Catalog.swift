@@ -11,11 +11,13 @@ public struct DesktopDisplay: Codable, Sendable {
 public struct DesktopSelection: Codable, Equatable, Sendable {
   public let provider, model: String
   public let reasoningMode: String?
+  public let serviceTier: String?
 
-  public init(provider: String, model: String, reasoningMode: String? = nil) {
+  public init(provider: String, model: String, reasoningMode: String? = nil, serviceTier: String? = nil) {
     self.provider = provider
     self.model = model
     self.reasoningMode = reasoningMode
+    self.serviceTier = serviceTier
   }
 }
 
@@ -28,6 +30,8 @@ public struct DesktopCatalog: Codable, Sendable {
   public struct Model: Codable, Identifiable, Sendable {
     public let id, label, defaultMode: String
     public let modes: [Reasoning]
+    public let serviceTiers: [Reasoning]?
+    public let defaultServiceTier: String?
   }
 
   public struct Reasoning: Codable, Identifiable, Sendable {
@@ -41,6 +45,10 @@ public struct DesktopCatalog: Codable, Sendable {
     guard let provider = providers.first(where: { $0.id == choice.provider }),
       let model = provider.models.first(where: { $0.id == choice.model })
     else { return false }
+    if let tier = choice.serviceTier {
+      guard let tiers = model.serviceTiers, !tiers.isEmpty,
+        tier.isEmpty || tiers.contains(where: { $0.id == tier }) else { return false }
+    }
     guard let mode = choice.reasoningMode, !mode.isEmpty else { return true }
     return model.modes.contains { $0.id == mode }
   }
@@ -55,6 +63,7 @@ public struct DesktopCatalog: Codable, Sendable {
       && providers.allSatisfy { provider in
         unique(provider.models, limit: 64) && provider.models.allSatisfy { model in
           model.id.utf16.count <= 300 && unique(model.modes, limit: 10)
+            && unique(model.serviceTiers ?? [], limit: 10)
         }
       }
   }

@@ -151,13 +151,16 @@ public struct ModelSelection: Sendable, Equatable {
     public let provider: String
     public let model: String
     public let reasoningMode: String?
+    public let serviceTier: String?
 
     public init(provider: String,
                 model: String,
-                reasoningMode: String?) {
+                reasoningMode: String?,
+                serviceTier: String? = nil) {
         self.provider = provider
         self.model = model
         self.reasoningMode = reasoningMode
+        self.serviceTier = serviceTier
     }
 }
 
@@ -191,15 +194,21 @@ public struct ModelOption: Sendable, Equatable, Identifiable {
     public let label: String
     public let modes: [ReasoningMode]
     public let defaultMode: String?
+    public let serviceTiers: [ReasoningMode]
+    public let defaultServiceTier: String?
 
     public init(id: String,
                 label: String,
                 modes: [ReasoningMode],
-                defaultMode: String?) {
+                defaultMode: String?,
+                serviceTiers: [ReasoningMode] = [],
+                defaultServiceTier: String? = nil) {
         self.id = id
         self.label = label
         self.modes = modes
         self.defaultMode = defaultMode
+        self.serviceTiers = serviceTiers
+        self.defaultServiceTier = defaultServiceTier
     }
 }
 
