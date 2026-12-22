@@ -162,6 +162,27 @@ test('disk uploads exceed the former per-file, draft-byte and draft-count caps',
   await assert.rejects(reopened.append({ id: unfinished.id, bytes: chunk }), /no longer being written/);
 });
 
+test('Windows phone uploads accept missing path volume IDs but reject conflicting IDs', { skip: process.platform !== 'win32' }, async t => {
+  const data = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-volume-'));
+  const store = createAttachmentStore(data);
+  t.after(async () => { await store.close(); await fs.rm(data, { recursive: true, force: true }); });
+  const lstat = fs.lstat;
+  let volume = 0n;
+  t.mock.method(fs, 'lstat', async (name, options) => {
+    const entry = await lstat(name, options);
+    if (options?.bigint && entry.isFile()) entry.dev = volume;
+    return entry;
+  });
+  const file = await store.stage({ name: 'photo.png', bytes: Buffer.from('89504e470d0a1a0a', 'hex') });
+  await store.persist([file.id]);
+  store.sent([file.id]);
+  const opened = await store.openPreview(file.id, true);
+  assert.equal(opened.mime, 'image/png');
+  await opened.handle.close();
+  volume = -1n;
+  await assert.rejects(store.openPreview(file.id, true), /attachment changed on disk/);
+});
+
 test('discard cleans incomplete drafts and uploads reject a replaced staging path', async t => {
   const data = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-aborted-attachments-'));
   t.after(() => fs.rm(data, { recursive: true, force: true }));

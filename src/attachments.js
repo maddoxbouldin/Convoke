@@ -12,8 +12,11 @@ const binaryMime = 'application/octet-stream';
 const controlCharacters = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const noFollow = constants.O_NOFOLLOW ?? 0;
 
-function sameFile(file, identity) {
-  return file.isFile() && file.dev === identity.dev && file.ino === identity.ino;
+// Some Windows versions of libuv report a zero volume ID for path
+// metadata, even when a handle to the same file reports the real ID.
+function pathMatchesHandle(entry, handle) {
+  const sameVolume = entry.dev === handle.dev || (process.platform === 'win32' && entry.dev === 0n);
+  return entry.isFile() && handle.isFile() && entry.ino === handle.ino && sameVolume;
 }
 
 function imageType(bytes) {
@@ -103,11 +106,14 @@ function createAttachmentStore(dataDir) {
       throw new Error('Attachment is unavailable.');
     }
     const before = await fs.lstat(filename, { bigint: true });
-    if (!sameFile(before, identity ?? before)) throw new Error('An attachment changed on disk.');
+    if (!before.isFile() || (identity && !pathMatchesHandle(before, identity))) throw new Error('An attachment changed on disk.');
     const handle = await fs.open(filename, flags | noFollow);
     try {
       const info = await handle.stat({ bigint: true });
-      if (!sameFile(info, before)) throw new Error('An attachment changed on disk.');
+      // Both handle snapshots must still agree on the full identity.
+      if (!pathMatchesHandle(before, info) || (identity && (info.ino !== identity.ino || info.dev !== identity.dev))) {
+        throw new Error('An attachment changed on disk.');
+      }
       return { handle, size: Number(info.size) };
     } catch (error) {
       await handle.close();
@@ -176,7 +182,7 @@ function createAttachmentStore(dataDir) {
     const filename = entry.committed ? file(id) : entry.draft;
     if (!entry.identity || !await directoryPresent(directory) || filename === entry.draft && !await directoryPresent(drafts)) return;
     const info = await fs.lstat(filename, { bigint: true }).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    if (info && sameFile(info, entry.identity)) await fs.rm(filename, { force: true });
+    if (info && pathMatchesHandle(info, entry.identity)) await fs.rm(filename, { force: true });
   }
 
   async function stage({ name, bytes } = {}) {
