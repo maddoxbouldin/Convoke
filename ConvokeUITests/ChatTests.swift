@@ -88,9 +88,10 @@ final class ChatTests: XCTestCase {
         chat.tap()
         let last = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Last message")).firstMatch
         XCTAssertTrue(last.waitForExistence(timeout: 10), "latest")
-        sleep(1)
-        XCTAssertTrue(last.isHittable, "bottom visible \(last.frame) keyboard \(app.keyboards.firstMatch.frame) screen \(app.frame)")
-        XCTAssertTrue(app.keyboards.firstMatch.exists, "keyboard")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 6), "keyboard")
+        let visible = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: last)
+        wait(for: [visible], timeout: 6)
+        XCTAssertLessThanOrEqual(last.frame.maxY, app.textViews.firstMatch.frame.minY, "latest reply above composer")
         XCTAssertFalse(app.buttons["Save to Files"].exists)
         for name in ["received", "sent"] {
             let image = app.buttons["Open image, " + name + ".png"]

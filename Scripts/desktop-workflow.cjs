@@ -97,6 +97,13 @@ async function workspaceQR() {
 }
 
 async function start() {
+  if (process.argv[2] === '--recorded-patch') {
+    chat.messages.push({ id: 'reply', role: 'assistant', text: 'Changed', runId: 'completed' });
+    chat.runs.push({ id: 'completed', status: 'completed', events: [{
+      type: 'command_activity', files: [{ action: 'edited', path: 'private/example.swift',
+        added: 1, removed: 1, patch: '@@ -2 +2 @@\n-old\n+new' }]
+    }] });
+  }
   if (process.argv[2] === '--workspace-qr') {
     const rotate = require('node:events').once(process.stdin, 'data');
     await workspaceQR();
