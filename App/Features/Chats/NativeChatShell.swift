@@ -20,7 +20,9 @@ struct NativeChatShell: View {
     @State private var chat: ChatSummary?
     @State private var newDraft = NewChatDraft()
     @State private var jump: MessageJump?
-    @AccessibilityFocusState private var headerFocused: Bool
+    private enum ReadingTarget: Hashable { case menu, title }
+    @AccessibilityFocusState private var readingTarget: ReadingTarget?
+    @State private var openedFromDrawer = false
     @State private var drawerOpen: Bool
     @State private var showingSettings = false
     @State private var panel: Panel?
@@ -50,7 +52,7 @@ struct NativeChatShell: View {
         #if DEBUG && targetEnvironment(simulator)
         if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
             _drawerOpen = State(initialValue: sample == "drawer")
-            if ["chat", "compose", "drawer"].contains(sample) {
+            if ["chat", "compose", "drawer", "running"].contains(sample) {
                 _chat = State(initialValue: ChatSummary(id: "chat0", title: "Map design", status: "idle", updatedAt: ""))
             }
         }
@@ -71,13 +73,15 @@ struct NativeChatShell: View {
             switch hub.tab {
             case .chats:
                 DesktopConversationDrawerContainer(isOpen: $drawerOpen) {
-                    NavigationStack {
+                    // Keep the composer and tab bar in separate layout regions.
+                    // An inset outside NavigationStack can overlay an inner inset.
+                    VStack(spacing: 0) {
+                        header
                         thread
                             .environment(\.chatCovered, drawerOpen || showingSettings || panel != nil || renaming)
-                            .toolbar(.hidden, for: .navigationBar)
-                            .safeAreaInset(edge: .top, spacing: 0) { header }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        tabs
                     }
-                    .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
                 } drawer: {
                     DesktopConversationDrawer(session: session, selectedChatID: chat?.id,
                         pinScope: pinScope, isOpen: drawerOpen, onSelect: select,
@@ -87,7 +91,7 @@ struct NativeChatShell: View {
                 NavigationStack {
                     WorkspaceView(client: desktop.bridge, onExpired: session.onExpired,
                                   openChat: select, startChat: { project in
-                        newDraft.projectID = project?.id
+                        if newDraft.delivery == .ready { newDraft.projectID = project?.id }
                         newThread()
                     })
                         .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
@@ -109,7 +113,13 @@ struct NativeChatShell: View {
         }
         #endif
         .onChange(of: drawerOpen) { _, open in
-            if open { focused = false } else { headerFocused = true }
+            if open {
+                focused = false
+                openedFromDrawer = false
+            } else if !showingSettings {
+                readingTarget = openedFromDrawer && chat != nil ? .title : .menu
+                openedFromDrawer = false
+            }
         }
         .task(id: phase == .active && drawerOpen && hub.tab == .chats && !session.busy) {
             guard phase == .active, drawerOpen, hub.tab == .chats, !session.busy else { return }
@@ -197,7 +207,7 @@ struct NativeChatShell: View {
                 .overlay { Circle().strokeBorder(ConvokeStyle.line.opacity(0.7)) }
             }
             .accessibilityLabel("Show conversations")
-            .accessibilityFocused($headerFocused)
+            .accessibilityFocused($readingTarget, equals: .menu)
             if let chat {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: current?.detail.summary.title ?? chat.title)
@@ -209,6 +219,8 @@ struct NativeChatShell: View {
                 .lineLimit(1)
                 .privacySensitive()
                 .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($readingTarget, equals: .title)
             }
             Spacer(minLength: 0)
             HStack(spacing: 0) {
@@ -260,7 +272,7 @@ struct NativeChatShell: View {
         .tint(ConvokeStyle.text)
         .padding(.horizontal, 16)
         .padding(.vertical, 5)
-        .background(.ultraThinMaterial)
+        .background(ConvokeStyle.canvas)
     }
 
     @ViewBuilder private var tabs: some View {
@@ -294,6 +306,7 @@ struct NativeChatShell: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(opening || session.busy)
         .accessibilityLabel(Text(label))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -368,6 +381,7 @@ struct NativeChatShell: View {
     private func select(_ selected: ChatSummary) {
         focused = false
         jump = nil
+        openedFromDrawer = drawerOpen
         chat = selected
         LastConversation.save(selected.id, for: desktop.savedID)
         drawerOpen = false

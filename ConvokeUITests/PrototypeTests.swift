@@ -26,6 +26,24 @@ final class PrototypeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testComposersStayAboveTabs() {
+        let app = launch(layout: "home")
+        let workspace = app.buttons["Workspace"]
+        XCTAssertTrue(workspace.waitForExistence(timeout: 10))
+        let mic = app.buttons["Dictate first message"]
+        XCTAssertTrue(mic.waitForExistence(timeout: 10))
+        XCTAssertTrue(mic.isHittable)
+        XCTAssertLessThanOrEqual(mic.frame.maxY, workspace.frame.minY)
+        app.buttons["Show conversations"].tap()
+        let chat = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Map design")).firstMatch
+        XCTAssertTrue(chat.waitForExistence(timeout: 10))
+        chat.tap()
+        let followUp = app.buttons["Dictate message"]
+        XCTAssertTrue(followUp.waitForExistence(timeout: 10))
+        XCTAssertTrue(followUp.isHittable)
+        XCTAssertLessThanOrEqual(followUp.frame.maxY, workspace.frame.minY)
+    }
+
     func testWorkspaceOpensTranscriptAndSearchesMessages() {
         let app = launch(layout: "home")
         XCTAssertTrue(app.buttons["Workspace"].waitForExistence(timeout: 10))

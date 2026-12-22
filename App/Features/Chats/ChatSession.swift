@@ -84,6 +84,7 @@ final class ChatSession {
     private(set) var failed = false
     private(set) var directoryFailed = false
     private var suspendedChat: String?
+    private var pausedWhileSuspended = false
     private(set) var busy = false
     private(set) var notice: String?
     private(set) var uncertain: [String: SendIntent] = [:]
@@ -129,6 +130,7 @@ final class ChatSession {
     }
 
     func open(_ target: Screen) {
+        pausedWhileSuspended = false
         if suspendedChat != nil && target == screen { return }
         if screen != target { notice = nil }
         screen = target
@@ -140,7 +142,11 @@ final class ChatSession {
     }
 
     func pause(_ target: Screen) {
-        guard screen == target, suspendedChat == nil else { return }
+        guard screen == target else { return }
+        if suspendedChat != nil {
+            pausedWhileSuspended = true
+            return
+        }
         screen = nil
         work?.cancel()
         transcript = nil
@@ -165,7 +171,12 @@ final class ChatSession {
     func endComposerSettings(in id: String) {
         guard suspendedChat == id else { return }
         suspendedChat = nil
-        if screen == .chat(id) { schedule(.chat(id)) }
+        if pausedWhileSuspended {
+            pausedWhileSuspended = false
+            pause(.chat(id))
+        } else if screen == .chat(id) {
+            schedule(.chat(id))
+        }
     }
 
     func refreshDirectory() async {

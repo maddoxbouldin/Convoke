@@ -49,9 +49,11 @@ struct DesktopTranscript: View {
     }
 
     var body: some View {
-        timeline
-            .background(ConvokeStyle.canvas.ignoresSafeArea())
-            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+        VStack(spacing: 0) {
+            timeline
+            bottomBar
+        }
+            .background(ConvokeStyle.canvas)
             .onChange(of: session.notice) { _, notice in
                 if let notice { AccessibilityNotification.Announcement(notice).post() }
             }

@@ -4,6 +4,8 @@ import SwiftUI
 
 @MainActor @Observable
 final class NewChatDraft {
+    enum Delivery: Equatable { case ready, sending(UUID), uncertain(UUID) }
+    var delivery = Delivery.ready
     var text = ""
     var projectID: String?
     var model: ModelSelection?
@@ -11,6 +13,7 @@ final class NewChatDraft {
     var attachment: ChatSession.Attachment?
 
     func reset() {
+        delivery = .ready
         text = ""
         projectID = nil
         model = nil
@@ -74,7 +77,13 @@ struct NativeNewChat: View {
                         Color.clear.frame(height: 0).accessibilityHidden(true)
                     }
                     Spacer(minLength: 0)
+                    if case .uncertain = draftState.delivery {
+                        deliveryWarning
+                    } else if case .sending = draftState.delivery, !monitor.sending {
+                        ProgressView("Creating chat…").padding(.vertical, 8)
+                    }
                     composer(state, monitor: monitor)
+                        .disabled(draftState.delivery != .ready)
                 }
                 .frame(maxWidth: 680)
                 .padding(.horizontal, 14)
@@ -108,15 +117,36 @@ struct NativeNewChat: View {
             .presentationDragIndicator(.visible)
             .presentationDetents([.fraction(0.65), .large])
         }
-        .onDisappear { dictation.cancel() }
+        .onDisappear { dictation.leaveComposer() }
         .onChange(of: chatCovered) { _, covered in
-            if covered { dictation.cancel() }
+            if covered { dictation.leaveComposer() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { dictation.cancel() }
         }
         .onReceive(ComposerDictation.interruptions) { _ in dictation.cancel() }
         .modifier(ComposerDictationAlert(dictation: dictation))
+    }
+
+    private var deliveryWarning: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Check your chats before sending again", systemImage: "exclamationmark.circle")
+                .font(.subheadline.weight(.semibold))
+            Text("Your computer may have created this chat. Swipe right to check your conversations.")
+                .font(.footnote)
+                .foregroundStyle(ConvokeStyle.muted)
+            HStack {
+                Button("I checked, edit draft") { draftState.delivery = .ready }
+                    .frame(minHeight: 44)
+                Spacer()
+                Button("Discard draft", role: .destructive) { draftState.reset() }
+                    .frame(minHeight: 44)
+            }
+            .font(.subheadline.weight(.medium))
+        }
+        .padding(14)
+        .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 20))
+        .padding(.bottom, 8)
     }
 
     private func composer(_ state: WorkspaceState, monitor: ManagementMonitor<WorkspaceState>) -> some View {
@@ -147,7 +177,7 @@ struct NativeNewChat: View {
                         .disabled(!dictation.isIdle)
                     }
                     projectPicker(state).disabled(!dictation.isIdle)
-                    modelButton
+                    modelButton.disabled(!dictation.isIdle)
                     Spacer(minLength: 0)
                     microphone
                     if !draftState.text.isEmpty || draftState.attachment != nil {
@@ -186,7 +216,7 @@ struct NativeNewChat: View {
                     .foregroundStyle(ConvokeStyle.attention)
             }
         }
-        .onDisappear { dictation.cancel() }
+        .onDisappear { dictation.leaveComposer() }
         .confirmationDialog("Create chat and send?", isPresented: $reviewing,
                             titleVisibility: .visible, presenting: reviewedMessage) { message in
             Button("Create Chat and Send") {
@@ -207,7 +237,7 @@ struct NativeNewChat: View {
     }
 
     private func canCreate(in state: WorkspaceState, monitor: ManagementMonitor<WorkspaceState>) -> Bool {
-        guard monitor.ready, monitor.notice == nil, state.canCreateChat, state.hasProject(draftState.projectID),
+        guard draftState.delivery == .ready, monitor.ready, monitor.notice == nil, state.canCreateChat, state.hasProject(draftState.projectID),
               draftState.text.utf16.count <= 20_000, dictation.isIdle, !importingAttachment else { return false }
         guard let attachment = draftState.attachment else { return ManagementInput.validMessage(draftState.text) }
         return client is any NewChatAttachmentService && (1...AttachmentLimits.maxBytes).contains(attachment.data.count)
@@ -305,20 +335,29 @@ struct NativeNewChat: View {
 
     private func create(_ message: FirstMessage, monitor: ManagementMonitor<WorkspaceState>) {
         monitor.submit {
+            guard draftState.delivery == .ready else { throw DesktopActionError.rejected }
             let operationID = UUID()
+            draftState.delivery = .sending(operationID)
             let created: ChatSummary
-            if let file = message.attachment {
-                guard let uploads = client as? any NewChatAttachmentService else { throw DesktopActionError.rejected }
-                created = try await uploads.createWithAttachment(
-                    message.text, name: file.name, data: file.data, projectID: message.projectID,
-                    selection: message.model, operationID: operationID
-                )
-            } else {
-                created = try await client.create(message.text, projectID: message.projectID, selection: message.model,
-                                                  operationID: operationID)
+            do {
+                if let file = message.attachment {
+                    guard let uploads = client as? any NewChatAttachmentService else { throw DesktopActionError.rejected }
+                    created = try await uploads.createWithAttachment(
+                        message.text, name: file.name, data: file.data, projectID: message.projectID,
+                        selection: message.model, operationID: operationID
+                    )
+                } else {
+                    created = try await client.create(message.text, projectID: message.projectID, selection: message.model,
+                                                      operationID: operationID)
+                }
+            } catch {
+                // The monitor belongs to the screen. Keep a lost receipt with
+                // the draft even when the screen disappears during the write.
+                draftState.delivery = (error as? DesktopActionError) == .rejected ? .ready : .uncertain(operationID)
+                throw error
             }
-            try Task.checkCancellation()
             draftState.reset()
+            try Task.checkCancellation()
             onCreated(created)
             return "Chat created."
         }

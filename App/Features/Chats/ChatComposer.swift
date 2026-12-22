@@ -107,9 +107,9 @@ struct ChatComposer: View {
                 .allowsHitTesting(false)
         }
         .disabled(session.busy)
-        .onDisappear { dictation.cancel() }
+        .onDisappear { dictation.leaveComposer() }
         .onChange(of: chatCovered) { _, covered in
-            if covered { dictation.cancel() }
+            if covered { dictation.leaveComposer() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { dictation.cancel() }

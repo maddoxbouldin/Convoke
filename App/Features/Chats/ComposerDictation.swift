@@ -82,6 +82,13 @@ final class ComposerDictation {
         }
     }
 
+    // A tap on Finish already stopped the microphone. Save the recognized
+    // words before the composer loses its current draft binding.
+    func leaveComposer() {
+        if phase == .finishing { complete() }
+        else { cancel() }
+    }
+
     func cancel() {
         guard !isIdle else { return }
         operation = nil

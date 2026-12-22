@@ -40,7 +40,14 @@ private struct LayoutTransport: HTTPTransport {
                 ["id": "m4", "role": "assistant", "text": "Move the ferry stop beside the pier so players can spot it from the station.", "createdAt": now]
             ]
             var chat: [String: Any] = rows[0]
-            chat["messages"] = messages
+            if ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] == "running" {
+                chat["messages"] = Array(messages.prefix(1))
+                chat["status"] = "running"
+                chat["canStop"] = true
+                chat["stopRunId"] = "designRun"
+            } else {
+                chat["messages"] = messages
+            }
             chat["historyVersion"] = "ZeHuYDrhygNumrzMFIQ2gL5rdoPyJVjC9_wH6AEAMZk"
             chat["model"] = ["provider": "Codex", "model": "GPT-6.3 Astra", "reasoning": "High"]
             chat["canChangeModel"] = true
