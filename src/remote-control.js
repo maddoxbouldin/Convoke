@@ -1342,7 +1342,7 @@ function createPhoneSession({
     schedule();
   }
 
-  async function connectRelay(current, local) {
+  async function connectRelay(current, local, retry = false) {
     const relay = { controller: new AbortController(), verified: false };
     current.relay = relay;
     const signal = AbortSignal.any([current.controller.signal, relay.controller.signal]);
@@ -1351,7 +1351,7 @@ function createPhoneSession({
       if (status === 'starting') notify();
     };
     try {
-      advance('starting-relay');
+      advance(retry ? 'retrying-relay' : 'starting-relay');
       relay.tunnel = await startTunnel(local, {
         cacheDir: tunnelCacheDir, signal, retryProvisioning: true, keepConnected: true,
         onExit() {
@@ -1371,7 +1371,13 @@ function createPhoneSession({
       }
       current.origin = origin;
       advance('checking-route');
-      await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS, publicationDelay: 15000, timeout: 95000 });
+      await verifyTunnel(origin.origin, current.readiness, signal, {
+        initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS, publicationDelay: 15000, timeout: 180000,
+        onPending(reason) {
+          if (signal.aborted || session !== current || current.relay !== relay) return;
+          advance(reason === 'dns' ? 'waiting-dns' : reason === 'edge' ? 'waiting-edge' : 'checking-route');
+        }
+      });
       signal.throwIfAborted();
       relay.verified = true;
       if (current.lastRelayOrigin && current.lastRelayOrigin !== origin.origin) {
@@ -1472,7 +1478,15 @@ function createPhoneSession({
           status = 'ready';
           notify();
         } else if (nextMode === 'internet') {
-          await connectRelay(current, local);
+          try {
+            await connectRelay(current, local);
+          } catch (error) {
+            signal.throwIfAborted();
+            // The failed relay is closed and its URL was never shared. Only
+            // replace unpublished links, never an active pairing.
+            if (error.code !== 'CONVOKE_ROUTE_TIMEOUT' || !['dns', 'edge'].includes(error.reason)) throw error;
+            await connectRelay(current, local, true);
+          }
         } else {
           current.origin = new URL(local);
           status = 'ready';
@@ -1487,6 +1501,8 @@ function createPhoneSession({
           : nextMode === 'lan'
           ? 'Convoke could not listen on the selected local network. Check the connection and try again.'
           : cause instanceof QuickTunnelError ? `${cause.message} Try again later or use LAN.`
+            : current.stage === 'waiting-dns' ? 'The Mac could not resolve either Cloudflare address. Check DNS or try another network, then retry.'
+            : current.stage === 'waiting-edge' ? 'Cloudflare has not routed the phone link yet. Try again later or use LAN.'
             : current.stage === 'checking-route' ? 'Convoke could not reach the new HTTPS phone link. Try again or use LAN.'
               : 'Convoke could not start the HTTPS phone link. Check the connection and try again.';
         fail(current, message);

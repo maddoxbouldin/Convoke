@@ -1083,7 +1083,7 @@ test('Internet mode renews a stopped relay while preserving the loopback session
     },
     verifyTunnel: async (origin, readiness, signal, { initialRetryDelays, publicationDelay, timeout }) => {
       assert.equal(publicationDelay, 15000);
-      assert.equal(timeout, 95000);
+      assert.equal(timeout, 180000);
       const publicHost = hosts[launches - 1];
       assert.equal(origin, 'https://' + publicHost);
       assert.equal(signal.aborted, false);
@@ -1659,4 +1659,46 @@ test('recorded diffs require authenticated internet access, a shared turn and de
   assert.equal((await get(API + '/second/changes/r1')).code, 404);
   remote.setWorkspaceChatActions({ id: 'first', enabled: false });
   assert.equal((await get(route)).code, 409);
+});
+
+for (const reason of ['dns', 'edge']) {
+  test('replaces an unpublished phone link once after ' + reason + ' timeout', async t => {
+    const events = [];
+    let launches = 0;
+    const { remote } = createFixture(t, { remote: {
+      startTunnel: async () => {
+        const id = ++launches;
+        events.push('open ' + id);
+        return { url: 'https://test-' + id + '.trycloudflare.com', close() { events.push('close ' + id); } };
+      },
+      verifyTunnel: async (origin, nonce, signal, { onPending }) => {
+        onPending(reason);
+        const snapshot = remote.workspaceState();
+        assert.equal(snapshot.url, '');
+        assert.equal(snapshot.stage, 'waiting-' + reason);
+        if (launches === 1) throw Object.assign(new Error(), {code:'CONVOKE_ROUTE_TIMEOUT', reason});
+      }
+    } });
+    const result = await remote.setWorkspaceEnabled({enabled:true, mode:'internet'});
+    assert.equal(result.status, 'ready');
+    assert.equal(new URL(result.url).hostname, 'test-2.trycloudflare.com');
+    assert.deepEqual(events, ['open 1', 'close 1', 'open 2']);
+  });
+}
+
+test('two DNS timeouts leave no link or relay and give actionable feedback', async t => {
+  let closed = 0;
+  const { remote } = createFixture(t, { remote: {
+    startTunnel: async () => ({url:'https://fixture.trycloudflare.com', close() { closed++; }}),
+    verifyTunnel: async (origin, nonce, signal, { onPending }) => {
+      onPending('dns');
+      throw Object.assign(new Error('private'), {code:'CONVOKE_ROUTE_TIMEOUT', reason:'dns'});
+    }
+  } });
+  const result = await remote.setWorkspaceEnabled({enabled:true, mode:'internet'});
+  assert.equal(result.status, 'error');
+  assert.equal(result.url, '');
+  assert.equal(closed, 2);
+  assert.match(result.error, /DNS/);
+  assert.doesNotMatch(result.error, /private/);
 });

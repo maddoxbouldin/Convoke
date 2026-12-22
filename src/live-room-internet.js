@@ -63,31 +63,45 @@ function connectInternet(hostname) {
   }));
 }
 
-function checkRoute(origin, readiness, signal) {
+function checkRoute(origin, readiness, signal, onPending) {
   return new Promise(resolve => {
     const req = https.request(origin + ROOM_PATH + '/ready', {
       method:'HEAD', agent:false, ca:trustedRoots(), signal:AbortSignal.any([signal, AbortSignal.timeout(4000)])
     }, res => {
-      resolve(res.statusCode === 204 && res.headers['x-convoke-room'] === readiness);
+      const valid = res.statusCode === 204 && res.headers['x-convoke-room'] === readiness;
+      if (!valid && !signal.aborted) onPending?.(res.statusCode === 530 ? 'edge' : 'https');
+      resolve(valid);
       res.destroy();
     });
-    req.on('error', () => resolve(false));
+    req.on('error', error => {
+      if (!signal.aborted) onPending?.(['ENOTFOUND', 'EAI_AGAIN'].includes(error.code) ? 'dns' : 'https');
+      resolve(false);
+    });
     req.end();
   });
 }
 
-async function waitForRoute(origin, readiness, signal, {initialRetryDelays = [], publicationDelay = 0, timeout = 45000} = {}) {
+async function waitForRoute(origin, readiness, signal, {initialRetryDelays = [], publicationDelay = 0, timeout = 45000, onPending} = {}) {
   // Quick Tunnel can register before its DNS record exists. A premature lookup
   // can cache NXDOMAIN for longer than the entire verification window.
   if (publicationDelay) await delay(publicationDelay, undefined, { signal });
   const deadline = Date.now() + timeout;
   let attempt = 0;
+  let reason;
+  const pending = next => {
+    if (next !== reason) onPending?.(next);
+    reason = next;
+  };
   do {
     signal.throwIfAborted();
-    if (await checkRoute(origin, readiness, signal)) return;
+    if (await checkRoute(origin, readiness, signal, pending)) return;
     await delay(initialRetryDelays[attempt++] ?? 1000, undefined, {signal});
   } while (Date.now() < deadline);
-  throw new Error('The Internet room address could not be reached. Try hosting again or choose LAN.');
+  signal.throwIfAborted();
+  const error = new Error('The Internet room address could not be reached. Try hosting again or choose LAN.');
+  error.code = 'CONVOKE_ROUTE_TIMEOUT';
+  error.reason = reason;
+  throw error;
 }
 
 module.exports = { createInternetOrigin, connectInternet, checkRoute, waitForRoute, HOST_PATTERN, ROOM_PATH };

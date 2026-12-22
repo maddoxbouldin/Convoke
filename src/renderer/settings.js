@@ -286,6 +286,9 @@
       listening: 'Opening the phone connection…',
       'starting-relay': 'Connecting to the Internet relay…',
       'checking-route': 'Checking that the phone link is reachable…',
+      'waiting-dns': 'Waiting for the new Cloudflare address to appear in DNS…',
+      'waiting-edge': 'Waiting for Cloudflare to route the phone link…',
+      'retrying-relay': 'The first address did not become available. Requesting a new one…',
     };
     let snapshot;
     let change;
