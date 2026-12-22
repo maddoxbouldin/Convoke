@@ -17,10 +17,11 @@ public struct DesktopInvite: Sendable, CustomStringConvertible, CustomReflectabl
     public var isLAN: Bool { value.mode == .lan }
     public var description: String { "DesktopInvite(redacted)" }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
-    private let link: String
+    let link: String
+    var chatID: String? { value.chatID }
     public var isPrivateNetwork: Bool { origin.host?.hasSuffix(".ts.net") == true }
     public init(_ input: String) throws { value = try Invitation(input); link = input }
-    private static let vault = KeychainStore(service: "Convoke.Tailnet.v1")
+    static let vault = KeychainStore(service: "Convoke.Tailnet.v1")
     public func remember() throws {
         guard isPrivateNetwork else { throw DesktopConnectionError.invalidInvitation }
         try Self.vault.save(Data(link.utf8))
@@ -43,6 +44,31 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
     private enum Operation { case other, polling, download }
     private var active: Operation?
     private var waitingRead: CheckedContinuation<Void, Never>?
+
+    public static func probe(_ invite: DesktopInvite) async throws {
+        try await probe(invite, transport: DesktopTransport())
+    }
+
+    static func probe(_ invite: DesktopInvite, transport: any HTTPTransport,
+                      timeout: Duration = .seconds(4)) async throws {
+        guard invite.isPrivateNetwork else { throw ConnectionError.invalidInvitation }
+        try await withThrowingTaskGroup(of: Void.self) { tasks in
+            tasks.addTask {
+                let client = DesktopClient(transport: transport, credentials: SessionOnly(), cacheURL: nil)
+                let directory = try await client.pair(invite.value)
+                if directory.scope != "workspace", let id = invite.chatID,
+                   !directory.chats.contains(where: { $0.id == id }) {
+                    throw ConnectionError.stale
+                }
+            }
+            tasks.addTask {
+                try await Task.sleep(for: timeout)
+                throw ConnectionError.timeout
+            }
+            defer { tasks.cancelAll() }
+            _ = try await tasks.next()
+        }
+    }
 
     /// Consent applies only to this pairing. Even trusted HTTP invitations remain read-only.
     public static func connect(_ invite: DesktopInvite, trustedLAN: Bool = false,

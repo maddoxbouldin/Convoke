@@ -27,3 +27,11 @@ Reviewed AGENTS, the shared docs, v1 routes and schemas, DesktopV1 and ConvokeNe
 - Mapped workspace choices, worker state, questions, pending updates, opaque artifacts, queue revisions, model labels and approvals. Added the redacted origin and typed error alias for Settings.
 - Block access changes when any current approval is clipped or ambiguous. Auto and Full can immediately approve pending actions on desktop. LAN and unconsented sessions remain read-only.
 - Xcode beta compiled the new mappings and the 15 enabled tests passed. Next wire the bridge operations and add adapter tests.
+
+## Saved desktops
+
+DesktopLibrary stores reviewed Tailscale HTTPS invitations and user labels in one device-only Keychain item. A device row retains its UUID when a fresh invitation has the same origin and chat hint or the user explicitly replaces the row. Legacy migration writes the new item before removing the old one and recognizes an interrupted migration. LAN confirmation and control consent stay session-specific.
+
+Presence uses a fresh authenticated directory GET with the existing transport's redirect, response marker, MIME, mode and identifier checks. Each probe uses transient credentials, disables the disk cache and has a four-second deadline. A removed chat is stale for chat-scoped sharing. Workspace sharing can remain available even when a chat hint disappears. Desktop's current handler records the first authenticated workspace read as a pairing timestamp in memory.
+
+Synthetic tests cover rotation, distinct scopes, replacement collisions, forgotten credentials, migration retry, rejected origins, authenticated denials, stale chat hints, invalid response markers and timeout. The Windows host lacks an Apple Swift toolchain. Running ConvokeKit tests and checking Keychain migration and private-network status on a signed iPhone remain pending.
