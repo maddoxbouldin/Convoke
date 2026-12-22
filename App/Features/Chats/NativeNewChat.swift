@@ -51,6 +51,8 @@ struct NativeNewChat: View {
                 .frame(maxWidth: 680)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
+            } else if !state.isWorkspace, let only = state.chats.first, state.chats.count == 1 {
+                ProgressView("Opening chat…").task { onCreated(only) }
             } else {
                 ContentUnavailableView("Chat creation unavailable", systemImage: "lock",
                                        description: Text("Check workspace sharing and desktop controls."))

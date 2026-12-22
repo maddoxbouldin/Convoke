@@ -242,7 +242,7 @@ struct DesktopTranscript: View {
                         .disabled(session.busy)
                     }
                     if session.management != nil, current.queueCount > 0 || current.queuePaused {
-                        Button(action: manage) { {
+                        Button(action: manage) {
                             HStack {
                                 Label(current.queuePaused ? "Queue paused" : "\(current.queueCount) queued",
                                       systemImage: current.queuePaused ? "pause.circle" : "tray.full")
