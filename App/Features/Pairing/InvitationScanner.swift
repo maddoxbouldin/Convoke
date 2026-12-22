@@ -6,7 +6,7 @@ struct InvitationScanner: View {
     @Environment(\.dismiss) private var dismiss
     @State private var ready = false
     @State private var problem: String?
-    let scanned: (String) -> Void
+    @Binding var scanned: String?
 
     var body: some View {
         NavigationStack {
@@ -22,7 +22,7 @@ struct InvitationScanner: View {
                 } else if ready {
                     QRReader { result in
                         if let result {
-                            scanned(result)
+                            scanned = result
                             dismiss()
                         } else {
                             problem = "Show one Convoke QR code at a time, or enter the link manually."
@@ -42,6 +42,15 @@ struct InvitationScanner: View {
             }
         }
         .task {
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-SimulateInvitationScan") {
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
+                scanned = "https://test-pairing.trycloudflare.com/remote/#key=" + String(repeating: "X", count: 43)
+                dismiss()
+                return
+            }
+            #endif
             guard DataScannerViewController.isSupported else {
                 problem = "This device can’t scan QR codes in Convoke. Paste the desktop link instead."
                 return

@@ -6,7 +6,7 @@ import ConvokeNetworking
 
 private actor ArtifactHTTP: HTTPTransport {
     enum Change {
-        case none, missing, moved, renamed, replaced, unsigned, wrongOrigin, invalidHandle, revoked, unknownScope
+        case none, diff, missing, moved, renamed, replaced, unsigned, wrongOrigin, invalidHandle, revoked, unknownScope
     }
 
     private let lan: Bool
@@ -50,6 +50,11 @@ private actor ArtifactHTTP: HTTPTransport {
             if change == .unknownScope { list["scope"] = "unknown" }
             return try json(list)
         }
+        if change == .diff && url.path == base + "/chat/changes/turn" {
+            return try json(["runId": "turn", "changes": [
+                ["path": "example.swift", "action": "edited", "patch": "@@ -1 +1 @@\n-old\n+new", "truncated": false]
+            ]])
+        }
         guard url.path == base + "/chat" else { throw ConnectionError.invalidInput }
         var item = ["id": change == .invalidHandle ? "invalid" : handle, "kind": "file",
                     "name": change == .renamed ? "changed.txt" : "Report.pdf"]
@@ -57,8 +62,18 @@ private actor ArtifactHTTP: HTTPTransport {
             item["url"] = change == .wrongOrigin ? "https://invalid.example/file" : path
         }
         chat["historyVersion"] = String(repeating: "h", count: 43)
-        let message: [String: Any] = ["id": change == .moved ? "other" : "message",
+        var message: [String: Any] = ["id": change == .moved ? "other" : "message",
                                       "role": "assistant", "text": "", "createdAt": "", "artifacts": [item]]
+        if change == .diff {
+            message["runId"] = "turn"
+            chat["permissions"] = ["accessMode": "ask", "granted": true, "approvals": []]
+            let file: [String: Any] = ["action": "edited", "path": "example.swift", "added": 1, "removed": 1]
+            let event: [String: Any] = ["type": "command_activity", "commandId": "1", "files": [file]]
+            let turn: [String: Any] = ["id": "turn", "agentId": "lead", "status": "completed",
+                "events": [event, event], "modelDisplay": ["provider": "Codex", "model": "Astra", "reasoning": "Medium"],
+                "tokenTotals": ["main": 32, "workers": 4]]
+            chat["turns"] = ["turn": turn]
+        }
         chat["messages"] = change == .missing ? [] : [message]
         return try json(["chat": chat])
     }
@@ -76,6 +91,21 @@ private func paired(lan: Bool = false, initial: ArtifactHTTP.Change = .none) asy
 }
 
 struct ArtifactExportTests {
+    @Test func recordedChanges() async throws {
+        let (bridge, server, _) = try await paired(initial: .diff)
+        let state = try await bridge.desktopState(chatID: "chat", agentID: nil)
+        let turn = try #require(state.detail.messages.first?.turn)
+        #expect(turn.changes.count == 1)
+        #expect(turn.modelDisplay?.provider == "Codex")
+        #expect(turn.tokenTotals?.main == 32)
+        let rows = try await bridge.changes(chatID: "chat", runID: turn.id)
+        #expect(rows.first?.patch == "@@ -1 +1 @@\n-old\n+new")
+        await server.update(.none)
+        await #expect(throws: DesktopActionError.rejected) {
+            try await bridge.changes(chatID: "chat", runID: turn.id)
+        }
+    }
+
     @Test func readOnlyHTTPS() async throws {
         let (bridge, server, item) = try await paired()
         #expect(bridge.allowsFileDownloads)

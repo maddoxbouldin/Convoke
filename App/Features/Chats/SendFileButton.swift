@@ -28,18 +28,33 @@ struct SendFileButton: View {
     @State private var problem = false
     @Environment(\.openURL) private var openURL
 
+    @State private var showSources = false
+    @State private var next: AttachmentSource?
+
+    private func openSource() {
+        defer { next = nil }
+        switch next {
+        case .camera:
+            if UIImagePickerController.isSourceTypeAvailable(.camera) { checkingCamera = true }
+            else { problem = true }
+        case .photos: showingPhotos = true
+        case .files: showingFiles = true
+        case .paste:
+            let clipboard = UIPasteboard.general
+            if let image = clipboard.image, let file = ComposerCamera.attachment(from: image) {
+                attach(file)
+            } else if let url = clipboard.url, url.isFileURL {
+                selectedFile = url
+            } else if let bytes = clipboard.data(forPasteboardType: UTType.pdf.identifier),
+                      (1...AttachmentLimits.maxBytes).contains(bytes.count) {
+                attach(.init(name: "Document.pdf", data: bytes))
+            } else { problem = true }
+        case nil: break
+        }
+    }
+
     var body: some View {
-        Menu {
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("Camera", systemImage: "camera") { checkingCamera = true }
-            }
-            Button("Photos", systemImage: "photo.on.rectangle") {
-                showingPhotos = true
-            }
-            Button("Files", systemImage: "folder") {
-                showingFiles = true
-            }
-        } label: {
+        Button { showSources = true } label: {
             Group {
                 if selectedFile != nil || selectedPhoto != nil {
                     ProgressView().accessibilityLabel("Preparing attachment")
@@ -53,6 +68,9 @@ struct SendFileButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .sheet(isPresented: $showSources, onDismiss: openSource) {
+            AttachmentSheet { next = $0; showSources = false }
+        }
         .disabled(selectedFile != nil || selectedPhoto != nil || checkingCamera)
         .onChange(of: selectedFile != nil || selectedPhoto != nil) { _, importing in
             onImportingChange(importing)

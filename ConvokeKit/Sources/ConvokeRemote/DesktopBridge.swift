@@ -415,3 +415,27 @@ extension DesktopBridge: DesktopManagement, NewChatAttachmentService {
         }
     }
 }
+public struct FilePatch: Sendable {
+    public let name, action, patch: String
+    public let truncated: Bool
+
+    public init(name: String, action: String, patch: String, truncated: Bool) {
+        self.name = name
+        self.action = action
+        self.patch = patch
+        self.truncated = truncated
+    }
+}
+
+extension DesktopBridge {
+    public func changes(chatID: String, runID: String) async throws -> [FilePatch] {
+        try await withSession(kind: .download) {
+            guard allowsFileDownloads else { throw DesktopActionError.rejected }
+            let (_, chat) = try await read(chatID, requireKnownScope: true)
+            guard chat.permissions?.granted == true else { throw DesktopActionError.rejected }
+            return try await client.changes(chatID: chatID, runID: runID).map {
+                FilePatch(name: $0.path, action: $0.action, patch: $0.patch, truncated: $0.truncated)
+            }
+        }
+    }
+}

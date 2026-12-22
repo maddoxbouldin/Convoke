@@ -389,6 +389,7 @@ final class ChatSession {
                     try await management.answer(text, chatID: id, question: question, operationID: intent.id)
                 }
                 clear(intent, in: id)
+                if case .file = destination { notice = "Desktop accepted your message." }
             case .stop(let run):
                 try await client.stop(chatID: id, runID: run)
                 try Task.checkCancellation()

@@ -159,13 +159,11 @@ struct NativeNewChat: View {
                     ComposerAttachmentPreview(attachment: attachment) { draftState.attachment = nil }
                 }
                 ComposerDictationStatus(dictation: dictation)
-                TextField("Ask anything", text: $draftState.text,
-                          prompt: Text("Ask anything").foregroundColor(ConvokeStyle.muted), axis: .vertical)
-                    .font(.body)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...5)
-                    .tint(yellow)
-                    .focused(focused)
+                ComposerEditor(text: $draftState.text, focused: focused, placeholder: "Ask anything",
+                               acceptsImage: client is any NewChatAttachmentService && draftState.attachment == nil
+                                   && !importingAttachment && dictation.isIdle) {
+                    draftState.attachment = $0
+                }
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .padding(.horizontal, 10)
                     .privacySensitive()
@@ -174,6 +172,7 @@ struct NativeNewChat: View {
                     if client is any NewChatAttachmentService && draftState.attachment == nil {
                         SendFileButton(onImportingChange: { importingAttachment = $0 }) { attachment in
                             draftState.attachment = attachment
+                            focused.wrappedValue = true
                         }
                         .disabled(!dictation.isIdle)
                     }

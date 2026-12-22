@@ -19,6 +19,9 @@ struct SimulatorReview: View {
             }
         }
         .task {
+            if ProcessInfo.processInfo.arguments.contains("-PasteFixture") {
+                ChatFixture.seedClipboard()
+            }
             do {
                 let (invite, bridge) = try await DesktopBridge.layoutSample()
                 hub.tab = screen == "workspace" ? .workspace : .chats

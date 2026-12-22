@@ -40,10 +40,6 @@ struct ChatComposer: View {
     private var showsPrimaryAction: Bool { hasContent || current.stopRunID != nil }
     private var yellow: Color { Color(red: 1, green: 0.79, blue: 0.08) }
 
-    private var placeholder: LocalizedStringKey {
-        return question == nil ? "Follow up" : "Write your answer"
-    }
-
     private var send: ChatSession.Action {
         let destination: ChatSession.Destination
         if let question {
@@ -78,14 +74,11 @@ struct ChatComposer: View {
             }
             ComposerDictationStatus(dictation: dictation)
             layout {
-                TextField(placeholder, text: draft,
-                          prompt: Text(placeholder).foregroundColor(ConvokeStyle.muted), axis: .vertical)
-                    .font(.body)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...5)
-                    .foregroundStyle(ConvokeStyle.text)
-                    .tint(yellow)
-                    .focused(focused)
+                ComposerEditor(text: draft, focused: focused,
+                               placeholder: question == nil ? "Follow up" : "Write your answer",
+                               acceptsImage: canAttach && !importing && dictation.isIdle) {
+                    session.setAttachment($0, in: chatID)
+                }
                     .disabled(!canEdit)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .padding(.leading, isExpanded || !canAttach ? 10 : 48)
@@ -131,6 +124,7 @@ struct ChatComposer: View {
             if canAttach {
                 SendFileButton(onImportingChange: { importing = $0 }) { attachment in
                     session.setAttachment(attachment, in: chatID)
+                    focused.wrappedValue = true
                 }
                 .disabled(!dictation.isIdle)
             }

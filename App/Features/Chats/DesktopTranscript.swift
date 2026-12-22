@@ -5,6 +5,7 @@ import SwiftUI
 struct DesktopTranscript: View {
     @Bindable var session: ChatSession
     let chat: ChatSummary
+    @StateObject private var speech = ReplySpeech()
     @State private var fileRequest: ArtifactRequest?
     @State private var nearLatest = true
     @State private var latestRequest = 0
@@ -51,6 +52,9 @@ struct DesktopTranscript: View {
     }
 
     private var fileService: (any ArtifactService)? {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-ChatFixture") { return ChatFixture() }
+        #endif
         guard let bridge = session.management as? DesktopBridge, bridge.allowsFileDownloads else { return nil }
         return bridge
     }
@@ -73,6 +77,7 @@ struct DesktopTranscript: View {
             } message: { action in
                 Text(verbatim: action.summary(for: title))
             }
+            .onDisappear { speech.stop() }
             .modifier(ChatPolling(session: session, screen: .chat(chat.id)))
             .modifier(ArtifactExporter(session: session, service: fileService, request: $fileRequest))
     }
@@ -113,6 +118,14 @@ struct DesktopTranscript: View {
                             }
                             .accessibilityHidden(true)
                     }
+                }
+                .defaultScrollAnchor(.bottom)
+                .task(id: current != nil) {
+                    guard let current, jump == nil else { return }
+                    if current.canSend || current.canAnswer { focused.wrappedValue = true }
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard !Task.isCancelled, nearLatest else { return }
+                    scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
                 }
                 .coordinateSpace(name: "chat-timeline")
                 .scrollDismissesKeyboard(.interactively)
@@ -183,9 +196,15 @@ struct DesktopTranscript: View {
                 agentsCard(detail)
             }
             ForEach(detail.messages) { message in
-                TranscriptMessage(message: message) {
+                TranscriptMessage(message: message, bridge: session.management as? DesktopBridge, speech: speech) {
                     ForEach(message.artifacts) { item in
-                        fileRow(item, in: message)
+                        if item.kind == "image", item.exportFilename != nil, let fileService {
+                            ChatImage(request: ArtifactRequest(chatID: chat.id, messageID: message.id, item: item),
+                                      service: fileService, session: session, outgoing: message.role == .user)
+                                .id(item.id)
+                        } else {
+                            fileRow(item, in: message)
+                        }
                     }
                 }
                 .background {

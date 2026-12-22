@@ -98,6 +98,23 @@ private func withDesktop(_ test: (DesktopBridge, LoopbackRelay) async throws -> 
 
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["CONVOKE_DESKTOP_SERVER"] != nil))
 struct DesktopWorkflowTests {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CONVOKE_DESKTOP_PATCHES"] == "1"))
+    func recordedPatchRoundTrip() async throws {
+        try await withDesktopProcess(["--recorded-patch"]) { _, output in
+            let (invite, port) = try await readInvite(output, qr: false)
+            let relay = LoopbackRelay(port: port)
+            let bridge = try await DesktopBridge.connect(invite, trustedLAN: false, transport: relay, writes: false)
+            let detail = try await bridge.chat(id: "fixture")
+            let turn = try #require(detail.messages.first?.turn)
+            #expect(turn.changes.first?.path == "example.swift")
+            let files = try await bridge.changes(chatID: "fixture", runID: turn.id)
+            #expect(files.first?.name == "example.swift")
+            #expect(files.first?.patch == "@@ -2 +2 @@\n-old\n+new")
+            #expect(await relay.writes == 0)
+            try await bridge.disconnect()
+        }
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CONVOKE_DESKTOP_QR"] == "1"))
     func workspaceQRRevocation() async throws {
         try await withDesktopProcess(["--workspace-qr"]) { input, output in
@@ -178,6 +195,7 @@ struct DesktopWorkflowTests {
                                             chatID: "fixture", operationID: operation)
             let detail = try await bridge.chat(id: "fixture")
             #expect(detail.messages.last?.fileNames == ["note.txt"])
+            #expect(detail.messages.last?.text == "A note")
             await #expect(throws: ConvokeError.duplicate) {
                 try await bridge.sendAttachment("A note", name: "note.txt", data: data,
                                                 chatID: "fixture", operationID: operation)

@@ -26,6 +26,25 @@ final class PrototypeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testFirstMessagePaste() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-PasteFixture"]
+        app.launchEnvironment["CONVOKE_LAYOUT"] = "home"
+        app.launch()
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 15))
+        editor.tap()
+        editor.typeText("Keep this caption")
+        app.buttons["Add attachment"].tap()
+        app.buttons["Paste image or file"].tap()
+        let remove = app.buttons["Remove attachment"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 6))
+        XCTAssertEqual(editor.value as? String, "Keep this caption")
+        remove.tap()
+        XCTAssertEqual(editor.value as? String, "Keep this caption")
+    }
+
     func testAttachmentSources() {
         let app = launch(layout: "home")
         let add = app.buttons["Add attachment"]
@@ -50,7 +69,10 @@ final class PrototypeTests: XCTestCase {
         let followUp = app.buttons["Dictate message"]
         XCTAssertTrue(followUp.waitForExistence(timeout: 10))
         XCTAssertTrue(followUp.isHittable)
-        XCTAssertLessThanOrEqual(followUp.frame.maxY, workspace.frame.minY)
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(followUp.frame.maxY, keyboard.frame.minY)
+        XCTAssertFalse(workspace.exists && workspace.isHittable)
     }
 
     func testWorkspaceOpensTranscriptAndSearchesMessages() {

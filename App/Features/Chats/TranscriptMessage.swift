@@ -1,3 +1,4 @@
+import ConvokeRemote
 import ConvokeDomain
 import Foundation
 import SwiftUI
@@ -5,6 +6,8 @@ import UIKit
 
 struct TranscriptMessage<Artifacts: View>: View {
     let message: ChatMessage
+    let bridge: DesktopBridge?
+    @ObservedObject var speech: ReplySpeech
     @ViewBuilder let artifacts: () -> Artifacts
 
     var body: some View {
@@ -44,24 +47,20 @@ struct TranscriptMessage<Artifacts: View>: View {
 
     private var assistantMessage: some View {
         VStack(alignment: .leading, spacing: 10) {
+            ReplyHeader(turn: message.turn)
             if !message.text.isEmpty {
-                ChatResponseText(source: message.text)
+                ReplyBody(source: message.text)
                     .equatable()
                     .contextMenu { messageActions }
             }
             fileNames
             artifacts()
+            if let turn = message.turn {
+                ChangeCard(turn: turn, chatID: message.chatID, bridge: bridge)
+            }
             if !message.text.isEmpty {
-                HStack(spacing: 0) {
-                    TranscriptCopyButton(text: message.text, title: "Copy reply", compact: true)
-                    ShareLink(item: message.text) {
-                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Share reply")
-                }
-                .font(.footnote)
-                .buttonStyle(.plain)
-                .foregroundStyle(ConvokeStyle.muted)
+                ReplyActions(id: message.id, text: message.text,
+                             timestamp: message.createdAt ?? message.turn?.finishedAt, speech: speech)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

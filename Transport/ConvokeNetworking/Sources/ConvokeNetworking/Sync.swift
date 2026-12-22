@@ -128,3 +128,23 @@ extension DesktopClient {
     return result.data
   }
 }
+
+public struct RecordedPatch: Sendable, Decodable {
+  public let path, action, patch: String
+  public let truncated: Bool
+}
+
+extension DesktopClient {
+  public func changes(chatID: String, runID: String) async throws -> [RecordedPatch] {
+    struct Reply: Decodable { let runId: String; let changes: [RecordedPatch] }
+    guard invitation?.origin.scheme == "https", !isStale, identifier(chatID), identifier(runID),
+      let chat = snapshot?.chat, chat.id == chatID, chat.turns?[runID]?.id == runID,
+      chat.messages?.contains(where: { $0.role == "assistant" && $0.runId == runID }) == true
+    else { throw ConnectionError.invalidInput }
+    let token = try begin()
+    defer { if active == token { active = nil } }
+    let response: Reply = try await json(token, path: "/\(chatID)/changes/\(runID)")
+    guard response.runId == runID else { throw ConnectionError.invalidResponse }
+    return response.changes
+  }
+}

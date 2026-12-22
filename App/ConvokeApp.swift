@@ -41,7 +41,9 @@ struct ConvokeApp: App {
             ZStack {
                 ConvokeStyle.canvas.ignoresSafeArea()
                 #if DEBUG && targetEnvironment(simulator)
-                if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
+                if ProcessInfo.processInfo.arguments.contains("-ChatFixture") {
+                    FixtureRoot()
+                } else if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
                     SimulatorReview(screen: sample)
                 } else { content }
                 #else
@@ -65,3 +67,18 @@ struct ConvokeApp: App {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+private struct FixtureRoot: View {
+    @State private var session = ChatSession(client: ChatFixture(), onExpired: {})
+    @FocusState private var focused: Bool
+    var body: some View {
+        NavigationStack {
+            NavigationLink("Preview check") {
+                DesktopTranscript(session: session, chat: ChatFixture().summary, focused: $focused,
+                                  manage: {}, agents: {}, jump: nil)
+            }
+        }
+    }
+}
+#endif
