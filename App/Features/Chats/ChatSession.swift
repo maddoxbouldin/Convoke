@@ -34,6 +34,8 @@ final class ChatSession {
         let canAnswer: Bool
         let stopRunID: String?
         let approvals: [Approval]
+        let queueCount: Int
+        let queuePaused: Bool
 
         func permits(_ action: Action) -> Bool {
             switch action {
@@ -58,9 +60,15 @@ final class ChatSession {
         let destination: Destination
     }
 
+    struct Attachment: Equatable {
+        let name: String
+        let data: Data
+    }
+
     private struct Drafts {
         var message = ""
         var answer: (question: ChatQuestion, text: String)?
+        var attachment: Attachment?
     }
 
     private let client: any ConvokeClient & ApprovalService
@@ -101,6 +109,16 @@ final class ChatSession {
         }
     }
 
+    func attachment(in id: String) -> Attachment? { drafts[id]?.attachment }
+
+    func setAttachment(_ attachment: Attachment?, in id: String) {
+        guard screen == .chat(id), !busy, uncertain[id] == nil, transcript?.canSend == true, supportsFiles else { return }
+        if let attachment {
+            guard (1...AttachmentLimits.maxBytes).contains(attachment.data.count) else { return }
+        }
+        drafts[id, default: Drafts()].attachment = attachment
+    }
+
     func open(_ target: Screen) {
         if screen != target { notice = nil }
         screen = target
@@ -124,6 +142,14 @@ final class ChatSession {
         guard screen == .chat(id), !busy, transcript?.permits(action) == true else { return }
         if case .send(let text, let destination) = action {
             guard draft(in: id, answering: destination.question) == text, uncertain[id] == nil else { return }
+            switch destination {
+            case .file(let name, let data):
+                guard attachment(in: id) == Attachment(name: name, data: data) else { return }
+            case .lead, .steer:
+                guard attachment(in: id) == nil else { return }
+            case .answer:
+                break
+            }
         }
         confirmation = nil
         busy = true
@@ -143,6 +169,7 @@ final class ChatSession {
             if drafts[id]?.answer?.question == question { drafts[id]?.answer = nil }
         } else {
             drafts[id]?.message = ""
+            if case .file = intent.destination { drafts[id]?.attachment = nil }
         }
     }
 
@@ -215,12 +242,14 @@ final class ChatSession {
         let requests: [Approval]
         let canWrite: Bool
         let queuePaused: Bool
+        let queueCount: Int
         if let management {
             let snapshot = try await management.desktopState(chatID: id, agentID: nil)
             detail = snapshot.detail
             requests = snapshot.approvals
             canWrite = snapshot.canWrite
             queuePaused = snapshot.queuePaused
+            queueCount = snapshot.queue.count
         } else {
             detail = try await client.chat(id: id)
             try Task.checkCancellation()
@@ -228,6 +257,7 @@ final class ChatSession {
             requests = caps.supports(.resolveApproval) ? try await client.pending(chatID: id) : []
             canWrite = true
             queuePaused = false
+            queueCount = 0
         }
         guard detail.summary.id == id else { throw ConvokeError.incompatible }
         try Task.checkCancellation()
@@ -247,7 +277,8 @@ final class ChatSession {
                               && detail.summary.status == "running" && !queuePaused,
                           canAnswer: management != nil && enabled(.answerQuestion) && canAnswer,
                           stopRunID: enabled(.stopRun) ? detail.stopRunId : nil,
-                          approvals: enabled(.resolveApproval) && unique ? requests : [])
+                          approvals: enabled(.resolveApproval) && unique ? requests : [],
+                          queueCount: queueCount, queuePaused: queuePaused)
     }
 
     private func perform(_ action: Action, in id: String) async {

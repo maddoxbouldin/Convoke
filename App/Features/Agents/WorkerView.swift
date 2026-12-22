@@ -1,5 +1,5 @@
-import SwiftUI
 import ConvokeDomain
+import SwiftUI
 
 struct WorkerView: View {
     let client: any DesktopManagement
@@ -13,41 +13,143 @@ struct WorkerView: View {
             try await client.desktopState(chatID: chatID, agentID: agentID)
         }) { state, monitor in
             if let worker = state.worker, worker.id == agentID, state.detail.summary.id == chatID {
-                Section("Assignment") {
-                    Text(verbatim: worker.assignment)
-                    if let model = worker.model { Text(verbatim: model) }
-                    if let activity = worker.activity { Text(verbatim: activity) }
-                    if let update = worker.update { Text(verbatim: update) }
-                }
-                Section("Messages") {
-                    ForEach(worker.messages) { message in
-                        VStack(alignment: .leading) {
-                            Text(message.role == .user ? "You" : "Worker").font(.caption)
-                            Text(verbatim: message.text).textSelection(.enabled)
-                            if !message.fileNames.isEmpty {
-                                Text(verbatim: message.fileNames.joined(separator: ", "))
+                let agent = state.detail.agents.first { $0.id == agentID }
+
+                ManagementPage {
+                    if let agent {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(verbatim: agent.name)
+                                .font(.largeTitle.weight(.semibold))
+                                .accessibilityAddTraits(.isHeader)
+                            ManagementStatus(status: agent.state)
+                        }
+                    }
+                    ManagementSection(title: "Assignment") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !worker.assignment.isEmpty {
+                                Text(verbatim: worker.assignment)
+                                    .textSelection(.enabled)
+                            } else {
+                                Text("No assignment details shared.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(ConvokeStyle.muted)
                             }
-                        }.accessibilityElement(children: .combine)
+                            if let model = worker.model {
+                                Label {
+                                    Text(verbatim: model)
+                                } icon: {
+                                    Image(systemName: "cpu")
+                                }
+                                .font(.subheadline)
+                                .foregroundStyle(ConvokeStyle.muted)
+                            }
+                            if let activity = worker.activity {
+                                Text(verbatim: activity).font(.subheadline).foregroundStyle(ConvokeStyle.muted)
+                            }
+                            if let update = worker.update {
+                                Text(verbatim: update).font(.subheadline).foregroundStyle(ConvokeStyle.muted)
+                            }
+                        }
+                        .padding(14)
+                    }
+
+                    Text("Messages")
+                        .font(.title3.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+
+                    ForEach(worker.messages) { message in
+                        WorkerMessage(text: message.text, files: message.fileNames, fromUser: message.role == .user)
                     }
                     if !worker.text.isEmpty && worker.messages.last?.text != worker.text {
-                        Text(verbatim: worker.text).textSelection(.enabled)
-                    } else if worker.messages.isEmpty { Text("No messages yet.") }
-                }
-                if state.canMessage(agentID) {
-                    Section {
-                        TextField("Message worker", text: $draft, axis: .vertical)
-                        Button("Send to Worker") {
-                            let text = draft
-                            monitor.submit {
-                                try await client.sendToAgent(text, chatID: chatID, agentID: agentID, operationID: UUID())
-                                return "Desktop accepted your message."
-                            } accepted: { draft = "" }
-                        }.disabled(!ManagementInput.validMessage(draft))
+                        WorkerMessage(text: worker.text, files: [], fromUser: false)
+                    } else if worker.messages.isEmpty {
+                        ManagementHint(title: "This worker’s messages will appear here.", icon: "bubble.left")
                     }
                 }
-            } else { Text("Worker unavailable.") }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if state.canMessage(agentID) {
+                        composer(monitor: monitor)
+                    }
+                }
+            } else {
+                ContentUnavailableView("Worker unavailable", systemImage: "person.crop.circle.badge.questionmark",
+                                       description: Text("Check the worker list for this chat."))
+            }
         }
         .privacySensitive()
         .navigationTitle("Worker")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func composer(monitor: ManagementMonitor<DesktopState>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("Message worker", text: $draft, axis: .vertical)
+                    .lineLimit(1...6)
+                    .managementField()
+                Button {
+                    let text = draft
+                    monitor.submit {
+                        try await client.sendToAgent(text, chatID: chatID, agentID: agentID, operationID: UUID())
+                        return "Desktop accepted your message."
+                    } accepted: { draft = "" }
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.body.weight(.semibold))
+                        .frame(minWidth: 32, minHeight: 40)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .disabled(!ManagementInput.validMessage(draft))
+                .accessibilityLabel("Send to Worker")
+            }
+            if draft.utf16.count > 20_000 {
+                Text("Shorten the message to 20,000 characters.")
+                    .font(.footnote)
+                    .foregroundStyle(ConvokeStyle.muted)
+            }
+        }
+        .frame(maxWidth: 680)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background {
+            ConvokeStyle.canvas.ignoresSafeArea(edges: .bottom)
+        }
+        .overlay(alignment: .top) { Divider().allowsHitTesting(false) }
+    }
+}
+
+private struct WorkerMessage: View {
+    let text: String
+    let files: [String]
+    let fromUser: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(fromUser ? "You" : "Worker")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ConvokeStyle.muted)
+            Text(verbatim: text)
+                .textSelection(.enabled)
+            if !files.isEmpty {
+                Label {
+                    Text(verbatim: files.joined(separator: ", "))
+                } icon: {
+                    Image(systemName: "paperclip")
+                }
+                .font(.footnote)
+                .foregroundStyle(ConvokeStyle.muted)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .padding(fromUser ? 13 : 0)
+        .background {
+            if fromUser {
+                RoundedRectangle(cornerRadius: 16).fill(ConvokeStyle.raised)
+            }
+        }
+        .padding(.leading, fromUser ? 28 : 0)
+        .frame(maxWidth: .infinity, alignment: fromUser ? .trailing : .leading)
     }
 }

@@ -116,18 +116,31 @@ struct ManagementForm<Value: Sendable, Content: View>: View {
                     Button("Try Again") { monitor.refresh() }
                 }
             } else if let value = monitor.value {
-                Form { content(value, monitor) }
+                content(value, monitor)
                     .disabled(!monitor.ready)
-                    .overlay {
+                    .safeAreaInset(edge: .top, spacing: 0) {
                         if !monitor.ready {
-                            ProgressView(monitor.sending ? "Sending…" : "Refreshing…")
-                                .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text(monitor.sending ? "Sending…" : "Refreshing…")
+                                    .font(.footnote.weight(.medium))
+                            }
+                            .foregroundStyle(ConvokeStyle.muted)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity)
+                            .background(ConvokeStyle.canvas)
                         }
                     }
             } else {
                 ProgressView("Loading from desktop…")
+                    .foregroundStyle(ConvokeStyle.muted)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ConvokeStyle.canvas.ignoresSafeArea())
+        .foregroundStyle(ConvokeStyle.text)
+        .tint(ConvokeStyle.accent)
+        .toolbarBackground(ConvokeStyle.canvas, for: .navigationBar)
         .alert("Desktop request", isPresented: Binding(
             get: { monitor.notice != nil },
             set: { if !$0 { monitor.notice = nil } }

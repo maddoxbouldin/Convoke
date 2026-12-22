@@ -6,6 +6,9 @@ struct ChatManagementView: View {
     let chatID: String
     let onExpired: @MainActor () -> Void
     @State private var title = ""
+    @State private var renaming = false
+
+    private enum ScrollTarget: Hashable { case overview }
 
     var body: some View {
         ManagementForm(client: client, onExpired: onExpired, load: {
@@ -13,70 +16,131 @@ struct ChatManagementView: View {
             guard state.detail.summary.id == chatID else { throw ConvokeError.incompatible }
             return state
         }) { state, monitor in
-            Section("Chat") {
-                Text(verbatim: state.detail.summary.title)
-                LabeledContent("Status", value: state.detail.summary.status.replacingOccurrences(of: "_", with: " ").capitalized)
-                if state.canWrite {
-                    DisclosureGroup("Rename Chat") {
-                        TextField("New name", text: $title)
-                        if ManagementInput.title(title) == nil && !title.isEmpty {
-                            Text("Use a name between 1 and 120 characters.")
+            ScrollViewReader { scroll in
+                ManagementPage {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: state.detail.summary.title)
+                            .font(.largeTitle.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        ManagementStatus(status: state.detail.summary.status)
+                        if !state.canWrite {
+                            Label("Read only", systemImage: "lock")
+                                .font(.subheadline)
+                                .foregroundStyle(ConvokeStyle.muted)
                         }
-                        Button("Save Name") {
-                            guard let name = ManagementInput.title(title) else { return }
-                            monitor.submit {
-                                try await client.rename(chatID: chatID, title: name, operationID: UUID())
-                                return "Chat renamed."
-                            } accepted: { title = "" }
-                        }
-                        .disabled(ManagementInput.title(title) == nil || ManagementInput.title(title) == state.detail.summary.title)
                     }
-                    if state.canOpen {
-                        Button("Open on Desktop") {
-                            monitor.submit {
-                                try await client.open(chatID: chatID, operationID: UUID())
-                                return "Desktop accepted the request to open this chat."
+                    .id(ScrollTarget.overview)
+
+                    if state.canWrite && renaming {
+                        renameSection(state, monitor: monitor)
+                    }
+
+                    ManagementSection(title: "Lead agent") {
+                        if let model = state.model {
+                            ManagementRow(title: Text("Current model"), detail: Text(verbatim: model), icon: "cpu")
+                        }
+                        if state.canWrite && state.canChangeModel && state.detail.summary.status != "running" {
+                            if state.model != nil { Divider().padding(.leading, 55) }
+                            NavigationLink {
+                                ModelEditor(client: client, chatID: chatID, draft: .constant(nil), onExpired: onExpired)
+                            } label: {
+                                ManagementRow(title: Text("Change Lead Model"), icon: "slider.horizontal.3", destination: true)
                             }
+                            .buttonStyle(.plain)
+                        } else {
+                            ManagementHint(title: "To change the model, wait for the lead to finish and check desktop permissions.")
+                        }
+                        if let update = state.detail.pendingUpdate, !update.isEmpty {
+                            Text(verbatim: update)
+                                .font(.subheadline)
+                                .foregroundStyle(ConvokeStyle.muted)
+                                .padding(14)
+                        }
+                        if let pending = state.detail.pendingText, !pending.isEmpty {
+                            Text(verbatim: pending).textSelection(.enabled).padding(14)
                         }
                     }
-                } else {
-                    Text("Read only. Controls are unavailable for this chat.")
-                }
-            }
-            Section {
-                if let model = state.model { LabeledContent("Model", value: model) }
-                if state.canWrite && state.canChangeModel && state.detail.summary.status != "running" {
-                    NavigationLink("Change Lead Model") {
-                        ModelEditor(client: client, chatID: chatID, draft: .constant(nil), onExpired: onExpired)
+
+                    ManagementSection(title: "Workers") {
+                        if state.detail.agents.isEmpty {
+                            ManagementHint(title: "Workers will appear here when this chat assigns them work.", icon: "person.2")
+                        }
+                        ForEach(state.detail.agents) { agent in
+                            if agent.id != state.detail.agents.first?.id { Divider().padding(.leading, 55) }
+                            NavigationLink {
+                                WorkerView(client: client, chatID: chatID, agentID: agent.id, onExpired: onExpired)
+                            } label: {
+                                ManagementRow(title: Text(verbatim: agent.name),
+                                              detail: Text(verbatim: managementStatusText(agent.state)),
+                                              icon: "person", destination: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                } else {
-                    Text("Model changes require an idle chat with desktop permission.")
+
+                    QueueSection(client: client, chatID: chatID, state: state, monitor: monitor)
+                    AccessSection(client: client, chatID: chatID, state: state, monitor: monitor)
                 }
-                if let update = state.detail.pendingUpdate, !update.isEmpty { Text(verbatim: update) }
-                if let pending = state.detail.pendingText, !pending.isEmpty { Text(verbatim: pending) }
-            } header: {
-                Text("Lead agent")
-            } footer: {
-                Text("Use Chats to send messages, answer questions, review approvals or stop an eligible run.")
-            }
-            Section {
-                if state.detail.agents.isEmpty { Text("No workers in this chat.") }
-                ForEach(state.detail.agents) { agent in
-                    NavigationLink {
-                        WorkerView(client: client, chatID: chatID, agentID: agent.id, onExpired: onExpired)
-                    } label: {
-                        LabeledContent(agent.name, value: agent.state.replacingOccurrences(of: "_", with: " ").capitalized)
+                .toolbar {
+                    if state.canWrite {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Menu {
+                                Button("Rename Chat", systemImage: "pencil") {
+                                    title = state.detail.summary.title
+                                    renaming = true
+                                    scroll.scrollTo(ScrollTarget.overview, anchor: .top)
+                                }
+                                if state.canOpen {
+                                    Button("Open on Desktop", systemImage: "desktopcomputer") {
+                                        monitor.submit {
+                                            try await client.open(chatID: chatID, operationID: UUID())
+                                            return "Desktop accepted the request to open this chat."
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .accessibilityLabel("Chat actions")
+                            }
+                            .disabled(!monitor.ready)
+                        }
                     }
                 }
-            } header: {
-                Text("Workers")
-            } footer: {
-                Text("Creating, configuring, stopping or removing individual workers is unavailable from the phone.")
             }
-            QueueSection(client: client, chatID: chatID, state: state, monitor: monitor)
-            AccessSection(client: client, chatID: chatID, state: state, monitor: monitor)
         }
         .navigationTitle("Manage Chat")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func renameSection(_ state: DesktopState, monitor: ManagementMonitor<DesktopState>) -> some View {
+        ManagementSection(title: "Rename chat") {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("New name", text: $title)
+                    .managementField()
+                if ManagementInput.title(title) == nil && !title.isEmpty {
+                    Text("Use a name between 1 and 120 characters.")
+                        .font(.footnote)
+                        .foregroundStyle(ConvokeStyle.muted)
+                }
+                Button("Save Name") {
+                    guard let name = ManagementInput.title(title) else { return }
+                    monitor.submit {
+                        try await client.rename(chatID: chatID, title: name, operationID: UUID())
+                        return "Chat renamed."
+                    } accepted: {
+                        renaming = false
+                        title = ""
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .frame(minHeight: 44, alignment: .leading)
+                .disabled(ManagementInput.title(title) == nil || ManagementInput.title(title) == state.detail.summary.title)
+
+                Button("Cancel", role: .cancel) { renaming = false }
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+            .padding(14)
+        }
     }
 }
 
@@ -111,18 +175,24 @@ private struct AccessSection: View {
     @State private var request: Request?
 
     var body: some View {
-        Section("Computer access") {
+        ManagementSection(title: "Computer access") {
             if let mode = state.accessMode {
-                LabeledContent("Current mode", value: mode.label)
+                ManagementRow(title: Text("Current mode"), detail: Text(mode.label), icon: "lock.shield")
             }
             if state.canWrite, let runID = state.accessRunID, isRemoteID(runID), state.accessMode != nil {
-                ForEach(AccessMode.allCases, id: \.rawValue) { mode in
-                    if state.permits(mode, runID: runID) {
-                        Button(mode.label) { request = Request(mode: mode, runID: runID) }
+                Divider().padding(.leading, 55)
+                Menu {
+                    ForEach(AccessMode.allCases, id: \.rawValue) { mode in
+                        if state.permits(mode, runID: runID) {
+                            Button(mode.label) { request = Request(mode: mode, runID: runID) }
+                        }
                     }
+                } label: {
+                    ManagementRow(title: Text("Change Run Access"), icon: "slider.horizontal.3")
                 }
+                .buttonStyle(.plain)
             } else {
-                Text("Changes require an active run and desktop permission for this chat.")
+                ManagementHint(title: "Changing access requires an active run and desktop permission for this chat.")
             }
         }
         .alert(item: $request) { target in

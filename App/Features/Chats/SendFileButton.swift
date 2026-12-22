@@ -3,8 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SendFileButton: View {
-    let text: String
-    let review: (ChatSession.Action) -> Void
+    let attach: (ChatSession.Attachment) -> Void
     @State private var choosing = false
     @State private var selection: URL?
     @State private var problem = false
@@ -13,11 +12,17 @@ struct SendFileButton: View {
         Button {
             choosing = true
         } label: {
-            Label("Send a file with this message", systemImage: "paperclip")
+            Label("Attach a file", systemImage: "plus")
                 .labelStyle(.iconOnly)
-                .frame(minWidth: 44, minHeight: 44)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(ConvokeStyle.muted)
+                .frame(width: 36, height: 36)
+                .background(ConvokeStyle.raised, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
-        .disabled(selection != nil || text.utf16.count > 20_000)
+        .buttonStyle(.plain)
+        .disabled(selection != nil)
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
             do { selection = try result.get() }
             catch { problem = true }
@@ -28,7 +33,7 @@ struct SendFileButton: View {
             do {
                 let bytes = try await Self.read(url)
                 try Task.checkCancellation()
-                review(.send(text, to: .file(name: url.lastPathComponent, data: bytes)))
+                attach(ChatSession.Attachment(name: url.lastPathComponent, data: bytes))
             } catch {
                 if !Task.isCancelled { problem = true }
             }
