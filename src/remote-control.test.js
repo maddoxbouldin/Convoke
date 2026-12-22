@@ -1081,7 +1081,9 @@ test('Internet mode renews a stopped relay while preserving the loopback session
       assert.equal(new URL(origin).hostname, '127.0.0.1');
       return { url: 'https://' + hosts[launches++], close: () => { relayClosed++; } };
     },
-    verifyTunnel: async (origin, readiness, signal, { initialRetryDelays }) => {
+    verifyTunnel: async (origin, readiness, signal, { initialRetryDelays, publicationDelay, timeout }) => {
+      assert.equal(publicationDelay, 15000);
+      assert.equal(timeout, 180000);
       const publicHost = hosts[launches - 1];
       assert.equal(origin, 'https://' + publicHost);
       assert.equal(signal.aborted, false);
@@ -1610,4 +1612,126 @@ test('phone transcripts carry model drafts only on assistant messages', async t 
   const {chat} = await (await api(origin, API + '/first', key)).json();
   assert.equal(chat.messages[0].suggestion,undefined);
   assert.equal(chat.messages[1].suggestion,suggestion);
+});
+
+test('phone access can stop during DNS publication without waiting for a lookup', async () => {
+  const controller = new AbortController();
+  const pending = require('./live-room-internet').waitForRoute('invalid', 'unused', controller.signal,
+    {publicationDelay: 15000});
+  controller.abort();
+  await assert.rejects(pending, {name:'AbortError'});
+});
+
+test('recorded diffs require authenticated internet access, a shared turn and desktop permissions', async t => {
+  let local;
+  const host = 'review.trycloudflare.com';
+  const { remote, conversations } = createFixture(t, { remote: {
+    startTunnel: async origin => { local = origin; return { url: 'https://' + host, close() {} }; },
+    verifyTunnel: async () => {}
+  } });
+  const chat = conversations[0];
+  chat.messages.push({ role: 'assistant', text: 'Done', runId: 'r1' });
+  const patch = '--- private/a\n+++ private/b\n@@ -1 +1 @@\n-before\n+after';
+  chat.runs.push({ id: 'r1', status: 'completed', events: [
+    { type: 'command_activity', files: [{ action: 'edited', path: 'private/b', patch },
+      { action: 'read', path: 'ignored', patch }] },
+    { type: 'command_activity', agentId: 'other', files: [{ action: 'edited', path: 'worker', patch }] }
+  ] });
+  const lan = credentials(await remote.setWorkspaceEnabled({ enabled: true, useDesktopPermissions: true }));
+  const route = API + '/first/changes/r1';
+  assert.equal((await api(lan.origin, route, lan.key)).status, 409);
+  await remote.setWorkspaceEnabled({ enabled: false });
+  const { key } = credentials(await remote.setWorkspaceEnabled({ enabled: true, mode: 'internet', useDesktopPermissions: true }));
+  function get(path, auth = key) {
+    return new Promise((resolve, reject) => {
+      http.get(local + path, { headers: { Host: host, Authorization: 'Bearer ' + auth } }, res => {
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => resolve({ code: res.statusCode, data }));
+      }).on('error', reject);
+    });
+  }
+  assert.equal((await get(route, 'invalid')).code, 401);
+  assert.equal((await get(API + '/first')).data.includes('before'), false);
+  const reply = await get(route);
+  assert.equal(reply.code, 200);
+  assert.deepEqual(JSON.parse(reply.data).changes, [{ path: 'b', action: 'edited', patch: '@@ -1 +1 @@\n-before\n+after', truncated: false }]);
+  assert.equal((await get(API + '/second/changes/r1')).code, 404);
+  remote.setWorkspaceChatActions({ id: 'first', enabled: false });
+  assert.equal((await get(route)).code, 409);
+});
+
+for (const reason of ['dns', 'edge']) {
+  test('keeps the same private relay until late ' + reason + ' publication', async t => {
+    let launches = 0, checks = 0, closed = 0;
+    const { remote } = createFixture(t, { remote: {
+      startTunnel: async () => {
+        launches++;
+        return { url: 'https://delayed.trycloudflare.com', close() { closed++; } };
+      },
+      verifyTunnel: async (origin, nonce, signal, options) => {
+        assert.equal(origin, 'https://delayed.trycloudflare.com');
+        assert.equal(options.publicationDelay, checks ? 0 : 15000);
+        assert.equal(options.checkPublication, true);
+        assert.equal(options.retryInterval, checks ? 10000 : 3000);
+        options.onPending(reason);
+        assert.equal(remote.workspaceState().url, '');
+        assert.equal(remote.workspaceState().stage, 'waiting-' + reason);
+        if (++checks <= 2) throw Object.assign(new Error(), {code:'CONVOKE_ROUTE_TIMEOUT', reason});
+      }
+    } });
+    const result = await remote.setWorkspaceEnabled({enabled:true, mode:'internet'});
+    assert.equal(result.status, 'ready');
+    assert.equal(new URL(result.url).hostname, 'delayed.trycloudflare.com');
+    assert.deepEqual([launches, checks, closed], [1, 3, 0]);
+    await remote.close();
+    assert.equal(closed, 1);
+  });
+}
+
+test('cancelling during extended DNS wait closes the connector without exposing a QR', async t => {
+  let closed = 0;
+  const waiting = Promise.withResolvers();
+  const { remote } = createFixture(t, { remote: {
+    startTunnel: async () => ({url:'https://fixture.trycloudflare.com', close() { closed++; }}),
+    verifyTunnel: async (origin, nonce, signal, options) => {
+      options.onPending('dns');
+      if (options.publicationDelay) throw Object.assign(new Error(), {code:'CONVOKE_ROUTE_TIMEOUT', reason:'dns'});
+      waiting.resolve();
+      await once(signal, 'abort');
+      signal.throwIfAborted();
+    }
+  } });
+  const pending = remote.setWorkspaceEnabled({enabled:true, mode:'internet'});
+  await waiting.promise;
+  const stopped = await remote.setWorkspaceEnabled({enabled:false});
+  assert.equal(stopped.status, 'off');
+  assert.equal((await pending).url, '');
+  assert.equal(closed, 1);
+});
+
+test('only an unpublished DNS record defers system HTTPS lookup', async () => {
+  const { published } = require('./live-room-internet');
+  const signal = new AbortController().signal;
+  const host = 'fixture.trycloudflare.com';
+  for (const code of ['ENOTFOUND', 'ENODATA', 'ETIMEOUT', 'EREFUSED', null]) {
+    const ready = await published(host, signal, { async resolve4(name) {
+      assert.equal(name, host);
+      if (code) throw Object.assign(new Error(), {code});
+      return ['192.0.2.1'];
+    } });
+    assert.equal(ready, code !== 'ENOTFOUND');
+  }
+});
+
+test('turning phone access off cancels an outstanding DNS check', async () => {
+  const { published } = require('./live-room-internet');
+  const controller = new AbortController();
+  const lookup = Promise.withResolvers();
+  const result = published('fixture.trycloudflare.com', controller.signal, {
+    resolve4: () => lookup.promise,
+    cancel: () => lookup.reject(new Error('cancelled'))
+  });
+  controller.abort();
+  await assert.rejects(result, { name: 'AbortError' });
 });

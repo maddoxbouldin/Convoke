@@ -286,6 +286,8 @@
       listening: 'Opening the phone connection…',
       'starting-relay': 'Connecting to the Internet relay…',
       'checking-route': 'Checking that the phone link is reachable…',
+      'waiting-dns': 'Waiting for Cloudflare to publish the address. This can take several minutes. Keep Convoke open or turn off phone access to cancel.',
+      'waiting-edge': 'Cloudflare is still connecting the phone link. Convoke will keep checking automatically.',
     };
     let snapshot;
     let change;

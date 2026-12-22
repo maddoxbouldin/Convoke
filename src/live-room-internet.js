@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const http = require('node:http');
+const { Resolver } = require('node:dns/promises');
 const https = require('node:https');
 const tls = require('node:tls');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -63,28 +64,69 @@ function connectInternet(hostname) {
   }));
 }
 
-function checkRoute(origin, readiness, signal) {
+function checkRoute(origin, readiness, signal, onPending) {
   return new Promise(resolve => {
     const req = https.request(origin + ROOM_PATH + '/ready', {
       method:'HEAD', agent:false, ca:trustedRoots(), signal:AbortSignal.any([signal, AbortSignal.timeout(4000)])
     }, res => {
-      resolve(res.statusCode === 204 && res.headers['x-convoke-room'] === readiness);
+      const valid = res.statusCode === 204 && res.headers['x-convoke-room'] === readiness;
+      if (!valid && !signal.aborted) onPending?.(res.statusCode === 530 ? 'edge' : 'https');
+      resolve(valid);
       res.destroy();
     });
-    req.on('error', () => resolve(false));
+    req.on('error', error => {
+      if (!signal.aborted) onPending?.(['ENOTFOUND', 'EAI_AGAIN'].includes(error.code) ? 'dns' : 'https');
+      resolve(false);
+    });
     req.end();
   });
 }
 
-async function waitForRoute(origin, readiness, signal, {initialRetryDelays = []} = {}) {
-  const deadline = Date.now() + 45000;
-  let attempt = 0;
-  do {
+// Query the configured DNS servers before asking getaddrinfo for a brand
+// new Quick Tunnel name. macOS can keep a negative answer after publication.
+// Never use these addresses for the connection: normal OS lookup, TLS and
+// the per-session readiness header still have to succeed.
+async function published(host, signal, resolver = new Resolver({ timeout: 2500, tries: 1 })) {
+  signal.throwIfAborted();
+  const cancel = () => resolver.cancel();
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    await resolver.resolve4(host);
+    return true;
+  } catch (error) {
     signal.throwIfAborted();
-    if (await checkRoute(origin, readiness, signal)) return;
-    await delay(initialRetryDelays[attempt++] ?? 1000, undefined, {signal});
-  } while (Date.now() < deadline);
-  throw new Error('The Internet room address could not be reached. Try hosting again or choose LAN.');
+    // IPv6-only networks, VPNs and systems without direct DNS support
+    // must be allowed to use the platform resolver.
+    return error.code !== 'ENOTFOUND';
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
 }
 
-module.exports = { createInternetOrigin, connectInternet, checkRoute, waitForRoute, HOST_PATTERN, ROOM_PATH };
+async function waitForRoute(origin, readiness, signal, {initialRetryDelays = [], publicationDelay = 0, timeout = 45000, retryInterval = 1000, onPending, checkPublication = false} = {}) {
+  // Quick Tunnel can register before its DNS record exists. A premature lookup
+  // can cache NXDOMAIN for longer than the entire verification window.
+  if (publicationDelay) await delay(publicationDelay, undefined, { signal });
+  const deadline = Date.now() + timeout;
+  let attempt = 0;
+  let reason;
+  let awaitingDNS = checkPublication;
+  const pending = next => {
+    if (next !== reason) onPending?.(next);
+    reason = next;
+  };
+  do {
+    signal.throwIfAborted();
+    if (awaitingDNS) awaitingDNS = !await published(new URL(origin).hostname, signal);
+    if (awaitingDNS) pending('dns');
+    else if (await checkRoute(origin, readiness, signal, pending)) return;
+    await delay(initialRetryDelays[attempt++] ?? retryInterval, undefined, {signal});
+  } while (Date.now() < deadline);
+  signal.throwIfAborted();
+  const error = new Error('The Internet room address could not be reached. Try hosting again or choose LAN.');
+  error.code = 'CONVOKE_ROUTE_TIMEOUT';
+  error.reason = reason;
+  throw error;
+}
+
+module.exports = { createInternetOrigin, connectInternet, checkRoute, waitForRoute, published, HOST_PATTERN, ROOM_PATH };

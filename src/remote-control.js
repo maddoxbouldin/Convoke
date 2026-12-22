@@ -16,7 +16,7 @@ const { subscriptionModels } = require('./providers/capabilities');
 const { providerIdPattern } = require('./providers/session-paths');
 const { createPhoneArtifacts } = require('./phone-artifacts');
 const tokenTotals = require('./renderer/token-totals');
-const { phoneTurn } = require('./phone-activity');
+const { phoneTurn, phoneChanges } = require('./phone-activity');
 
 const REMOTE_PATH = '/remote/';
 const API_PATH = REMOTE_PATH + 'api/chats';
@@ -1233,6 +1233,19 @@ function createPhoneSession({
     const snapshot = workspace.getState();
     const chat = CHAT_ID.test(id) && shares(id) && visibleConversations(snapshot).find(chat => chat.id === id);
     if (!chat) return reject(res, 404, 'This conversation is unavailable.', { Connection: 'close' });
+    if (segments.length === 3 && resource === 'changes' && req.method === 'GET') {
+      const runId = segments[2];
+      if (current.mode === 'lan' || !hasActions(id)) return reject(res, 409, 'Desktop permissions required.');
+      const run = CHAT_ID.test(runId) && chat.runs?.find(item => item.id === runId);
+      if (!run || run.status === 'running' || !chat.messages?.some(m => m.role === 'assistant' && m.runId === runId)) {
+        return reject(res, 404, 'No changes available.');
+      }
+      const { assistantRuns, transcript } = readTranscript(chat, null, snapshot.providers);
+      if (!assistantRuns.has(runId) || !Object.hasOwn(transcript.turns ?? {}, runId)) {
+        return reject(res, 404, 'Turn no longer shared.');
+      }
+      return respond(res, 200, { runId, changes: phoneChanges(run) });
+    }
     if (segments.length === 1 && req.method === 'GET') {
       const state = summary(chat, snapshot.pendingApprovals);
       const run = state.status === 'running' ? chat.runs?.at(-1) : undefined;
@@ -1358,7 +1371,29 @@ function createPhoneSession({
       }
       current.origin = origin;
       advance('checking-route');
-      await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS });
+      // Registration can precede DNS publication by several minutes. Replacing
+      // a healthy connector restarts publication and invalidates its pending URL.
+      let delayed = false;
+      for (;;) {
+        signal.throwIfAborted();
+        try {
+          await verifyTunnel(origin.origin, current.readiness, signal, {
+            initialRetryDelays: delayed ? [] : EARLY_ROUTE_RETRY_DELAYS,
+            publicationDelay: delayed ? 0 : 15000, timeout: 180000,
+            retryInterval: delayed ? 10000 : 3000, checkPublication: true,
+            onPending(reason) {
+              if (signal.aborted || session !== current || current.relay !== relay) return;
+              const stage = reason === 'dns' ? 'waiting-dns' : reason === 'edge' ? 'waiting-edge' : 'checking-route';
+              if (stage !== current.stage) advance(stage);
+            }
+          });
+          break;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error.code !== 'CONVOKE_ROUTE_TIMEOUT' || !['dns', 'edge'].includes(error.reason)) throw error;
+          delayed = true;
+        }
+      }
       signal.throwIfAborted();
       relay.verified = true;
       if (current.lastRelayOrigin && current.lastRelayOrigin !== origin.origin) {
@@ -1474,6 +1509,8 @@ function createPhoneSession({
           : nextMode === 'lan'
           ? 'Convoke could not listen on the selected local network. Check the connection and try again.'
           : cause instanceof QuickTunnelError ? `${cause.message} Try again later or use LAN.`
+            : current.stage === 'waiting-dns' ? 'The Internet relay stopped before DNS was ready. Restart phone access or use LAN.'
+            : current.stage === 'waiting-edge' ? 'Cloudflare has not routed the phone link yet. Try again later or use LAN.'
             : current.stage === 'checking-route' ? 'Convoke could not reach the new HTTPS phone link. Try again or use LAN.'
               : 'Convoke could not start the HTTPS phone link. Check the connection and try again.';
         fail(current, message);
