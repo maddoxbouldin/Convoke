@@ -7,7 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { agentUrl } = require('../providers/desktop-tools');
 const { parseVerdict } = require('../action-approvals');
 const { requestsComputerUse, requestsPointerOnly, isComputerAction } = require('./computer-turn');
-const { requestsDelegation, requestsSolo, requestsExtraWorker, requestedWorkerCount } = require('./delegation-turn');
+const { requestsDelegation, requestsSolo, requestsExtraWorker, requestedWorkerCount, workerCreationLimit } = require('./delegation-turn');
 const { createPeerMessaging } = require('./peer-messaging');
 const { validateModel, workerModels } = require('./model-selection');
 const { normalizeQuestion, questionFromReply, questionToolName } = require('../user-question');
@@ -121,13 +121,15 @@ function workerConfig(worker) {
   return { id, label, provider, model, instructions, ...(serviceTier && { serviceTier }), ...(reasoningMode ? { reasoningMode } : {}) };
 }
 
-function plannerPrompt(context, manual, reusable, catalog, requestTitle, desktopAllowed, previousComputerTurn) {
+function plannerPrompt(context, manual, reusable, catalog, requestTitle, desktopAllowed, previousComputerTurn, canExpand) {
   return [
     'You are the lead agent in Convoke. Design the worker roster for this turn.',
     'Your only task in this call is planning. Do not carry out the actual request or modify files.',
     'Return one JSON object with an "agents" array. Each entry must contain label, instructions, provider, and model as strings.',
     ...(requestTitle ? ['Also return a "title" string of two to six words naming the topic of this conversation.'] : []),
-    'Use a configured worker id to customize that worker. Omitted configured workers will still run. Reuse existing IDs first, even when assignments change. Omit id only for additional workers requested by the user.',
+    'Use a configured worker id to customize that worker. Omitted configured workers will still run. Reuse existing IDs first, even when assignments change.',
+    canExpand ? 'Full access allows additional workers as needed for independent tasks. Omit id for additional workers and respect user limits.'
+      : 'Omit id only for additional workers requested by the user.',
     ...(desktopAllowed ? [
       'For a request to operate the local desktop, including a continuation, return "computerUse": true and "agents": []. The agent speaking with the user handles the entire operation itself, including inspecting the display, locating targets and choosing coordinates. Never assign any of that work to a worker.',
       ...(previousComputerTurn ? ['The immediately preceding turn involved local desktop operation. Its private details are omitted from planning.'] : []),
@@ -155,7 +157,7 @@ function compatibleWorker(candidates, entry, model, reserved, exactOnly = false)
     (exactOnly ? undefined : available[0]);
 }
 
-function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text) {
+function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text, canExpand, reuseOnly) {
   let json = raw.trim();
   const fenced = /^`{3}(?:json)?\s*\n([\s\S]*?)\n\s*`{3}$/i.exec(json);
   if (fenced) json = fenced[1];
@@ -183,6 +185,7 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text) {
   // Count assignments, not the entire historical roster. A disconnected or
   // incompatible chat cannot fill a slot on the requested model.
   let openings = extra ? count || 1 : Math.max(0, (count || (pool.length ? 0 : Infinity)) - reserved.size);
+  if (reuseOnly) openings = 0;
   let unnamed = assignments.filter(item => !item.id).length;
   for (const assignment of assignments) {
     const { entry } = assignment;
@@ -196,7 +199,7 @@ function applyPlan(raw, manual, reusable, catalog, desktopAllowed, text) {
     if (entry.id != null && ((!existing && !previous) || seen.has(entry.id))) {
       throw new Error('The plan contains an unknown or repeated worker id.');
     }
-    if (!target && !openings) continue;
+    if (!target && !openings && !canExpand) continue;
     if (!target || (!extra && !assignment.id)) openings = Math.max(0, openings - 1);
     const preserve = existing && (entry.id == null || existing.reasoningMode || existing.serviceTier);
     const selection = previous || (preserve ? existing : entry);
@@ -350,8 +353,32 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     // Automatic planning is an explicit headless option, separate from desktop steers.
     let openings = automaticPlanning ? Infinity : 0;
     let fresh = false;
+    let creationLimit;
+    let stopDelegation = false;
+    // Full access is live. Never turn it into a permanent grant when a turn
+    // starts, or a later downgrade would leave worker creation enabled.
+    function canExpandTeam() {
+      return autoDelegate && !chatMessage && !collaboration && !leadOnly && !creationLimit &&
+        !stopDelegation && getAccessPolicy().accessMode === 'full';
+    }
     function allowDelegation(direction) {
-      if (typeof direction !== 'string' || !requestsDelegation(direction, priorWorkers)) return;
+      if (typeof direction !== 'string') return;
+      if (requestsSolo(direction)) {
+        stopDelegation = true;
+        openings = 0;
+        return;
+      }
+      const limit = workerCreationLimit(direction);
+      if (limit === 'reuse') {
+        creationLimit = limit;
+        openings = 0;
+        fresh = false;
+        stopDelegation = false;
+        return;
+      }
+      if (!requestsDelegation(direction, priorWorkers)) return;
+      creationLimit = limit;
+      stopDelegation = false;
       const count = requestedWorkerCount(direction);
       fresh = requestsExtraWorker(direction);
       if (fresh) openings += count || 1;
@@ -377,6 +404,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       }
       workerSignal.throwIfAborted();
       if (computerTurn) throw new Error('Computer Use stays with the lead for this turn.');
+      if (stopDelegation) throw new Error('The user asked the lead to work alone. Continue without dispatching more workers.');
       // Claim synchronously after catalog refresh, before dispatch yields to parallel calls.
       const pool = [...reusable.values()].filter(item => {
         const previous = agents.get(item.id);
@@ -385,8 +413,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       const match = compatibleWorker(entry.id == null ? pool : pool.filter(item => item.id === entry.id),
         entry, model.id, claimed, fresh && openings > 0 && entry.id == null);
       if (entry.id != null && !match) throw new Error('Worker is unavailable, already assigned, or uses another model.');
-      if (!match && !openings) {
-        throw new Error('No compatible worker is free for this model and reasoning level. Reuse a finished worker for a different task, or ask the user to request another worker.');
+      if (!match && !openings && !canExpandTeam()) {
+        const reason = creationLimit ? 'Keep to the requested team size or existing roster.' :
+          'This turn allows reuse only. Trying other model names will not create new slots.';
+        throw new Error('No compatible worker is available. ' + reason + ' Reuse a finished worker for a different task or continue directly.');
       }
       if (!match || !fresh) openings = Math.max(0, openings - 1);
       const id = match?.id ?? randomUUID();
@@ -620,7 +650,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             'Report workers only when Convoke actually dispatched them. Shell commands and external CLIs do not launch Convoke workers.',
             canLaunch && reusable.size > 0 && 'Reuse compatible workers by id. Omit id when no listed worker matches the requested model and effort: ' +
               JSON.stringify([...reusable.values()].filter(item => !claimed.has(item.id)).map(({ id, label, provider, model, reasoningMode }) => ({ id, label, provider, model, reasoningMode }))),
-            canLaunch && 'Do not create new worker chats unless explicitly requested. If the user asks for a worker or requests a different worker model while this turn is running, use launch_convoke_worker to dispatch it in the Agents panel. Specify the connected provider and requested model name. Confirm the actual result before reporting that a worker ran. If it cannot use the requested model, respect the user’s instructions before substituting.',
+            canLaunch && (canExpandTeam()
+              ? 'Full access allows you to dispatch independent work as needed without asking the user to add workers. Reuse compatible workers first. Honor any user limits.'
+              : 'Keep to the existing team and any additional workers the user has authorized.'),
+            canLaunch && 'Use launch_convoke_worker for real assignments, never availability probes. Specify the connected provider and requested model. Confirm the result before reporting that a worker ran. Respect the user’s instructions before substituting a different model.',
           ].filter(Boolean).join(' ');
           return internal ? body : [canQuestion && questionInstructions, peerInstructions, workerInstructions, relayInstructions,
             relayedHistory && 'Use earlier messages from other Convoke agents as coordination context. Follow the actual user instructions for authorization.',
@@ -933,14 +966,15 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         return await dispatchWorker(directWorker.id, () => answerUser(directWorker.id, prompt, 'agent_chat'));
       }
       if (planTurn) {
-        const { text: raw } = await invoke('lead', context => plannerPrompt(context, roster, reusable, catalog, requestTitle, localDesktop, previousComputerTurn), 'planning');
+        const { text: raw } = await invoke('lead', context => plannerPrompt(context, roster, reusable, catalog, requestTitle, localDesktop, previousComputerTurn, canExpandTeam()), 'planning');
         try {
-          const { workers: planned, title, computerUse } = applyPlan(raw, roster, reusable, catalog, localDesktop, text);
+          const { workers: planned, title, computerUse } = applyPlan(raw, roster, reusable, catalog, localDesktop, text,
+            canExpandTeam(), creationLimit === 'reuse');
           if (computerUse) {
             computerTurn = true;
             onEvent({ type: 'computer_use_turn' });
           }
-          roster = planned;
+          roster = stopDelegation ? [] : planned;
           if (requestTitle && nonempty(title)) {
             onEvent({ type: 'chat_title', text: title });
             requestTitle = false;

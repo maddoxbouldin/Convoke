@@ -844,7 +844,8 @@ test('visual worker mentions and quoted examples do not authorize worker creatio
     return { text: 'Done.' };
   }, async () => visualCatalog);
   for (const text of ['Which model are my animation subagents on?', '> ' + visualDirection,
-    'Explain how to use animation subagents.', 'Do not use animation subagents.', 'Ask about workers.', 'Create a button for workers.',
+    'Explain how to use animation subagents.', 'Do not use animation subagents.', 'Ask about workers.', 'Create a button for workers.', 'Add a button for workers.', 'Do not add workers.',
+    '> If needed, you are free to use subagents.', 'Explain why you can use workers.',
     'Make sure the animation subagents do not use 6.3 Astra high.']) {
     await run({ text, autoDelegate: true });
   }
@@ -879,6 +880,114 @@ test('a scoped follow-up opens worker slots only after a user steer is accepted'
   await ready.promise;
   proceed.resolve();
   await done;
+});
+
+test('Full access dispatches four concurrent Claude assignments without a permission phrase and reuses idle chats', { timeout: 5000 }, async () => {
+  const opus = { id: 'claude', installed: true, authenticated: true,
+    models: [{ id: 'opus', label: 'Opus 5.6', resolvedModel: 'claude-opus-5-6' }] };
+  const ready = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const ids = new Set();
+  const { run, calls } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      assert.equal(input.model, 'opus');
+      assert.equal(input.launchWorker, undefined);
+      ids.add(input.sessionInfo.agentId);
+      if (ids.size === 4) ready.resolve();
+      await release.promise;
+      return { text: 'Done.' };
+    }
+    assert.match(input.prompt, /Full access allows/);
+    const mcp = withWorkerLaunchTool(undefined, input.launchWorker, input.signal);
+    const results = Promise.all(['Cutscene', 'Server', 'Animation', 'Guide'].map(label =>
+      mcp.execute(workerLaunchToolName, { label, instructions: 'Implement ' + label, provider: 'claude', model: 'claude-opus-5-6' })));
+    try {
+      await Promise.race([ready.promise, results]);
+      assert.equal(ids.size, 4);
+      assert.ok(ids.has('earlier'));
+    } finally { release.resolve(); }
+    await results;
+    return { text: 'Finished.' };
+  }, async () => [...catalog, opus]);
+  await run({ lead: { provider: 'claude', model: 'opus' }, autoDelegate: true, accessMode: 'full',
+    priorWorkers: [{ ...worker, provider: 'claude', model: 'opus', id: 'earlier' }] });
+  assert.equal(calls.length, 5);
+});
+
+test('Full access planning can fill missing slots after reusing a compatible team member', async () => {
+  const agents = ['One', 'Two', 'Three'].map(label => ({ ...other, label, instructions: 'Check ' + label }));
+  const { run, calls } = setup(input => {
+    if (input.sessionInfo.phase !== 'planning') return { text: 'Done.' };
+    assert.match(input.prompt, /Full access allows additional workers/);
+    return { text: JSON.stringify({ agents }) };
+  });
+  await run({ autoDelegate: true, accessMode: 'full', text: 'Use subagents as needed.', priorWorkers: [worker] });
+  const ids = calls.filter(call => call.sessionInfo.phase === 'worker').map(call => call.sessionInfo.agentId);
+  assert.equal(new Set(ids).size, 3);
+  assert.ok(ids.includes(worker.id));
+});
+
+test('worker creation follows live access changes and honors a solo steer', async () => {
+  let accessMode = 'ask';
+  const steers = new Map();
+  const { run } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Done.' };
+    input.registerNativeSteer(() => true);
+    const launch = (selection, instructions) => input.launchWorker({ ...selection, label: 'Review', instructions });
+    await assert.rejects(launch(other, 'A'), /reuse only/);
+    accessMode = 'full';
+    await launch(other, 'B');
+    accessMode = 'ask';
+    await assert.rejects(launch(lead, 'C'), /reuse only/);
+    accessMode = 'full';
+    await steers.get('lead')({ text: 'Do not delegate.' });
+    await assert.rejects(launch(other, 'D'), /work alone/);
+    return { text: 'Done.' };
+  });
+  await run({ autoDelegate: true, getAccessPolicy: () => ({ accessMode }), registerSteer(id, fn) {
+    steers.set(id, fn);
+    return () => steers.delete(id);
+  } });
+});
+
+test('Full access keeps explicit counts, solo requests, disabled delegation and agent relays separate', async () => {
+  const agents = ['One', 'Two', 'Three'].map(label => ({ ...other, label, instructions: 'Check ' + label }));
+  const { run, calls } = setup(async input => {
+    if (input.sessionInfo.phase === 'planning') return { text: JSON.stringify({ agents }) };
+    if (input.launchWorker) await assert.rejects(input.launchWorker({ ...lead, label: 'Extra', instructions: 'Review.' }), /No compatible/);
+    return { text: 'Done.' };
+  });
+  const options = { autoDelegate: true, accessMode: 'full' };
+  await run({ ...options, text: 'Please add two workers.' });
+  await run({ ...options, text: 'Reuse existing workers.' });
+  await run({ ...options, text: 'Use subagents.', chatMessage: { senderLabel: 'Peer' } });
+  await run({ ...options, text: 'Do not delegate.' });
+  await run({ ...options, autoDelegate: false });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'worker', 'worker', 'synthesis', 'direct', 'direct', 'direct', 'direct']);
+  assert.ok(calls.slice(-2).every(call => !call.launchWorker));
+});
+
+test('a conditional user steer can authorize parallel workers in Ask mode', async () => {
+  const steers = new Map();
+  const text = 'Keep this in mind. If needed, you are free to use subagents. The model does not matter.';
+  const { run } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Done.' };
+    input.registerNativeSteer(entry => !entry.decline);
+    const launch = instructions => input.launchWorker({ ...other, label: instructions, instructions });
+    const steer = steers.get('lead');
+    await steer({ text, fromConvokeAgent: true });
+    await steer({ text, decline: true });
+    await assert.rejects(launch('Before'), /reuse only/);
+    await steer({ text });
+    const reports = await Promise.all(['A', 'B', 'C', 'D'].map(launch));
+    assert.equal(new Set(reports.map(report => report.id)).size, 4);
+    await assert.rejects(input.launchWorker({ ...lead, label: 'Extra', instructions: 'Extra' }), /No compatible/);
+    return { text: 'Done.' };
+  });
+  await run({ autoDelegate: true, registerSteer(id, fn) {
+    steers.set(id, fn);
+    return () => steers.delete(id);
+  } });
 });
 
 test('a normal desktop turn cannot create an unsolicited worker chat', async () => {

@@ -3,7 +3,7 @@
 const workerLaunchToolName = 'launch_convoke_worker';
 const tool = {
   type: 'function', name: workerLaunchToolName,
-  description: 'Launch a sub-agent tracked in Convoke using a provider and model from the available catalog. Reuse an available worker by id. Only request a new chat when the user explicitly asks for one. Wait for the tool result before reporting the worker’s outcome.',
+  description: 'Launch a sub-agent tracked in Convoke using a provider and model from the available catalog. Reuse an available worker by id. Omit id for automatic reuse or creation when allowed by the current access mode and delegation instructions. Wait for the tool result before reporting the worker’s outcome.',
   inputSchema: {
     type: 'object',
     properties: {

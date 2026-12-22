@@ -36,7 +36,7 @@ const permissionStatus = document.getElementById("phone-permission-status");
 const accessModes = {
   ask: { label: "Ask for approval", icon: "shield", detail: "Allow built-in reads and screenshots. Ask before running shell commands, controlling the desktop, or installing integrations." },
   auto: { label: "Approve for me", icon: "shield-check", detail: "Allow routine actions. Ask about actions that need your judgment." },
-  full: { label: "Full access", icon: "shield-alert", detail: "Run tools and install MCP servers or plugins without Convoke approval prompts." }
+  full: { label: "Full access", icon: "shield-alert", detail: "Run tools, dispatch subagents and install MCP servers or plugins without Convoke approval prompts." }
 };
 let phonePermissionSignature = "";
 let pendingPermission;

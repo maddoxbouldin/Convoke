@@ -10,7 +10,7 @@ window.convokeAccess = (() => {
   const modes = {
     ask: { name: 'Ask for approval', icon: 'shield', description: 'Allow built-in reads and screenshots. Ask before running shell commands, controlling the desktop, or installing integrations.' },
     auto: { name: 'Approve for me', icon: 'shield-check', description: 'Allow routine actions. Ask about actions that need your judgment.' },
-    full: { name: 'Full access', icon: 'shield-alert', description: 'Run tools and install MCP servers or plugins without Convoke approval prompts.' },
+    full: { name: 'Full access', icon: 'shield-alert', description: 'Run tools, dispatch subagents and install MCP servers or plugins without Convoke approval prompts.' },
   };
   let menuContext, approvalContext, selectedApproval;
   let updating = false;

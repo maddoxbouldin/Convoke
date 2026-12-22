@@ -2,10 +2,14 @@
 
 const agent = '(?:sub[- ]?agents?|agents?|workers?|the team|your team)';
 const qualifiers = '(?:(?:a|an|the|my|your|our|another|one|two|three|four|five|six|seven|eight|nine|ten|some|several|any|each|both|fresh|new|extra|more|same|earlier|previous|configured|separate|independent|different|additional|few|\\d+)\\s+)*';
+// A direct grant may arrive as a live steer after the lead has already started.
+const permission = new RegExp('^(?:if (?:needed|necessary|helpful|useful)[, ]+|when needed[, ]+)?' +
+  '(?:(?:you (?:can|may|are free to|have permission to)|you[’\']re free to|feel free to)\\s+)?' +
+  '(?:use|launch|dispatch|spawn|add|bring in)\\s+' + qualifiers + '(?:sub[- ]?agents?|workers?)\\b', 'i');
 const delegate = new RegExp('^(?:(?:spawn|start|launch|create|use|ask|have|consult|dispatch|bring in|involve|call in|reuse|resume|re-?run)\\s+' +
   qualifiers + agent + '\\b|delegate\\s+(?:this|it|the (?:task|work|request)|(?:a |one )?part|some of|to)\\b|' +
   '(?:split|divide|parallelize)\\b[^.!?]*?\\b(?:among|between|across|with)\\s+' + qualifiers + agent + '\\b)', 'i');
-const solo = new RegExp('^(?:(?:don[’\']t|do not|never)\\s+(?:delegate\\b|(?:spawn|start|launch|create|use|ask|have|consult|dispatch|involve)\\s+' +
+const solo = new RegExp('^(?:(?:don[’\']t|do not|never)\\s+(?:delegate\\b|(?:spawn|start|launch|create|add|use|ask|have|consult|dispatch|involve)\\s+' +
   qualifiers + agent + '\\b)|(?:no|without)\\s+' + agent + '\\b|' +
   '(?:handle|do|complete) (?:this|it|the (?:task|work)) (?:yourself|on your own)\\b|(?:keep|leave) (?:this|it|the (?:task|work)) with (?:the lead|you)\\b)', 'i');
 
@@ -18,7 +22,7 @@ const roleRequest = /^(?:spawn|start|launch|create|use|ask|have|dispatch|bring i
 function delegationDirective(part) {
   if (delegate.test(part)) return true;
   if (/\b(?:not|never|without|no|none|zero|about|why|how|don['’]t|shouldn['’]t|aren['’]t)\b/i.test(part)) return false;
-  if (modelAssignment.test(part) || scopedFollowUp.test(part)) return true;
+  if (permission.test(part) || modelAssignment.test(part) || scopedFollowUp.test(part)) return true;
   const role = roleRequest.exec(part)?.[0];
   return Boolean(role && !/\b(?:for|to|of|from|with|the same|existing)\b/i.test(role));
 }
@@ -54,19 +58,34 @@ function requestsExtraWorker(text) {
   return instructions(text).some(part => delegationDirective(part) && extraWorker.test(part));
 }
 
+const numberedWorkers = /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:new|additional|more|extra|fresh)\s+)?(?:[a-z-]+\s+){0,3}(?:sub[- ]?agents?|agents?|workers?)\b/i;
+const singleWorker = /\b(?:a|an|another)\s+(?:[a-z-]+\s+){0,2}(?:sub[- ]?agent|agent|worker)\b/i;
+
+// An implied default (e.g. a pair for an unnumbered model assignment) isn't
+// a user limit. Full access still respects explicit counts and reuse requests.
+function workerCreationLimit(text) {
+  const parts = instructions(text);
+  if (parts.some(part => /^(?:reuse|resume|re-?run|(?:only )?use)\b.*\b(?:existing|same|previous|configured) (?:sub[- ]?agents?|workers?|agents?)\b/i.test(part) ||
+    /^reuse\b.*\b(?:sub[- ]?agents?|workers?|agents?)\b/i.test(part))) return 'reuse';
+  if (parts.some(part => delegationDirective(part) && (numberedWorkers.test(part) || singleWorker.test(part)))) return 'count';
+}
+
 function requestedWorkerCount(text) {
   const words = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
   for (const part of instructions(text)) {
     if (!delegationDirective(part)) continue;
-    const count = /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:new|additional|more|extra|fresh)\s+)?(?:[a-z-]+\s+){0,3}(?:sub[- ]?agents?|agents?|workers?)\b/i.exec(part)?.[1];
+    const count = numberedWorkers.exec(part)?.[1];
     if (count) return Number(count) || words.indexOf(count.toLowerCase()) + 1;
     // An unnumbered plural model assignment may need a pair of parallel slots.
     if (modelAssignment.test(part) || extraWorker.test(part)) {
       return /\b(?:sub[- ]?agents|workers|agents)\b/i.test(part) ? 2 : 1;
+    }
+    if (permission.test(part) && !delegate.test(part)) {
+      return /\b(?:sub[- ]?agents|workers)\b/i.test(part) ? 4 : 1;
     }
     if (roleRequest.test(part) && !/\b(?:same|existing|previous|earlier|configured|reuse)\b/i.test(part)) return 1;
   }
   return 0;
 }
 
-module.exports = { requestsDelegation, requestsSolo, requestsExtraWorker, requestedWorkerCount };
+module.exports = { requestsDelegation, requestsSolo, requestsExtraWorker, requestedWorkerCount, workerCreationLimit };
