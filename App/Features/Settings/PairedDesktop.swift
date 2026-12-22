@@ -4,6 +4,7 @@ struct PairedDesktop: View {
     let session: ActiveDesktop
     let hub: DeviceHub
     @State private var confirmControls = false
+    @State private var showBrowser = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -16,15 +17,34 @@ struct PairedDesktop: View {
             if !session.invite.isLAN && !session.controls {
                 Button("Enable desktop controls", systemImage: "display") { confirmControls = true }
                     .frame(minHeight: 44).disabled(hub.isBusy)
-                    .confirmationDialog("Open the full Remote?", isPresented: $confirmControls, titleVisibility: .visible) {
-                        Button("Open Remote") { Task { await hub.enableRemote(session) } }
+                    .confirmationDialog("Enable desktop controls?", isPresented: $confirmControls, titleVisibility: .visible) {
+                        Button("Enable controls") { Task { await hub.enableRemote(session) } }
                     } message: {
                         Text("Allow messages and approvals within your desktop permissions for this session. Messages may use paid credits.")
                     }
             }
+            if session.controls && !session.invite.isLAN {
+                Button("Open browser tools", systemImage: "safari") { showBrowser = true }
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                    .fullScreenCover(isPresented: $showBrowser) {
+                        NavigationStack {
+                            FullRemote(session: session) { expired in
+                                showBrowser = false
+                                hub.disconnect(session, expired: expired)
+                            }
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { showBrowser = false }
+                                }
+                            }
+                        }
+                    }
+            }
             HStack {
-                Button(session.controls ? "Return to Remote" : "View chats") {
-                    hub.tab = session.controls ? .remote : .chats
+                Button("View chats") {
+                    hub.tab = .chats
                 }.foregroundStyle(ConvokeStyle.accent)
                 Spacer()
                 Button("Disconnect") { hub.disconnect(session) }

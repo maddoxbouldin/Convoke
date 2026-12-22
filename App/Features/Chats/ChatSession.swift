@@ -36,6 +36,9 @@ final class ChatSession {
         let approvals: [Approval]
         let queueCount: Int
         let queuePaused: Bool
+        let model: String?
+        let canChangeModel: Bool
+        let canWrite: Bool
 
         func permits(_ action: Action) -> Bool {
             switch action {
@@ -78,6 +81,8 @@ final class ChatSession {
     private(set) var sections: [ChatSection]?
     private(set) var transcript: Transcript?
     private(set) var failed = false
+    private(set) var directoryFailed = false
+    private var suspendedChat: String?
     private(set) var busy = false
     private(set) var notice: String?
     private(set) var uncertain: [String: SendIntent] = [:]
@@ -120,6 +125,7 @@ final class ChatSession {
     }
 
     func open(_ target: Screen) {
+        if suspendedChat != nil && target == screen { return }
         if screen != target { notice = nil }
         screen = target
         transcript = nil
@@ -130,12 +136,68 @@ final class ChatSession {
     }
 
     func pause(_ target: Screen) {
-        guard screen == target else { return }
+        guard screen == target, suspendedChat == nil else { return }
         screen = nil
         work?.cancel()
         transcript = nil
         confirmation = nil
         busy = false
+    }
+
+    // A model or access sheet uses the same single-flight connection. Keep the
+    // last transcript visible while handing the connection to the sheet.
+    func beginComposerSettings(in id: String) async -> Bool {
+        guard screen == .chat(id), !busy, suspendedChat == nil else { return false }
+        suspendedChat = id
+        work?.cancel()
+        await work?.value
+        guard !Task.isCancelled, screen == .chat(id), suspendedChat == id else {
+            endComposerSettings(in: id)
+            return false
+        }
+        return true
+    }
+
+    func endComposerSettings(in id: String) {
+        guard suspendedChat == id else { return }
+        suspendedChat = nil
+        if screen == .chat(id) { schedule(.chat(id)) }
+    }
+
+    func refreshDirectory() async {
+        guard !busy, suspendedChat == nil else { return }
+        let previous = work
+        previous?.cancel()
+        let read = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            do {
+                try await loadDirectory()
+            } catch {
+                guard !Task.isCancelled else { return }
+                directoryFailed = true
+                let caps = await client.capabilities
+                if !Task.isCancelled && !caps.supports(.listChats) {
+                    sections = nil
+                    onExpired()
+                }
+            }
+        }
+        work = read
+        await read.value
+        if !read.isCancelled, let screen { schedule(screen) }
+    }
+
+    private func loadDirectory() async throws {
+        let caps = await client.capabilities
+        guard caps.supports(.listChats), caps.supports(.readChat) else {
+            throw ConvokeError.unsupported(.listChats)
+        }
+        try Task.checkCancellation()
+        let rows = try await client.listChats()
+        try Task.checkCancellation()
+        sections = ChatSection.grouped(rows)
+        directoryFailed = false
     }
 
     func submit(_ action: Action, in id: String) {
@@ -189,14 +251,7 @@ final class ChatSession {
                 do {
                     switch target {
                     case .list:
-                        let caps = await client.capabilities
-                        guard caps.supports(.listChats), caps.supports(.readChat) else {
-                            throw ConvokeError.unsupported(.listChats)
-                        }
-                        try Task.checkCancellation()
-                        let rows = try await client.listChats()
-                        try Task.checkCancellation()
-                        sections = ChatSection.grouped(rows)
+                        try await loadDirectory()
                     case .chat(let id):
                         let fresh = try await read(id)
                         try Task.checkCancellation()
@@ -214,7 +269,7 @@ final class ChatSession {
                     guard !Task.isCancelled else { return }
                     transcript = nil
                     confirmation = nil
-                    if target == .list { sections = nil }
+                    if target == .list { directoryFailed = true }
                     failed = true
                     busy = false
                     let caps = await client.capabilities
@@ -243,6 +298,8 @@ final class ChatSession {
         let canWrite: Bool
         let queuePaused: Bool
         let queueCount: Int
+        var model: String?
+        var canChangeModel = false
         if let management {
             let snapshot = try await management.desktopState(chatID: id, agentID: nil)
             detail = snapshot.detail
@@ -250,6 +307,8 @@ final class ChatSession {
             canWrite = snapshot.canWrite
             queuePaused = snapshot.queuePaused
             queueCount = snapshot.queue.count
+            model = snapshot.model
+            canChangeModel = canWrite && snapshot.canChangeModel && detail.summary.status != "running"
         } else {
             detail = try await client.chat(id: id)
             try Task.checkCancellation()
@@ -278,7 +337,8 @@ final class ChatSession {
                           canAnswer: management != nil && enabled(.answerQuestion) && canAnswer,
                           stopRunID: enabled(.stopRun) ? detail.stopRunId : nil,
                           approvals: enabled(.resolveApproval) && unique ? requests : [],
-                          queueCount: queueCount, queuePaused: queuePaused)
+                          queueCount: queueCount, queuePaused: queuePaused,
+                          model: model, canChangeModel: canChangeModel, canWrite: canWrite)
     }
 
     private func perform(_ action: Action, in id: String) async {
@@ -314,7 +374,6 @@ final class ChatSession {
                     try await management.answer(text, chatID: id, question: question, operationID: intent.id)
                 }
                 clear(intent, in: id)
-                if !Task.isCancelled { notice = "Desktop accepted your message." }
             case .stop(let run):
                 try await client.stop(chatID: id, runID: run)
                 try Task.checkCancellation()

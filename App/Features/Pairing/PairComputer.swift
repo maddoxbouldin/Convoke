@@ -180,14 +180,14 @@ struct PairComputer: View {
         if flow.canRequestActions {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Enable desktop controls", isOn: $flow.requestActions)
-                Text("Open the full Remote, including messages and approvals your computer allows. Messages can use paid credits. Leave off for read-only access.")
+                Text("Send messages and review approvals your computer allows. Messages can use paid credits. Leave off for read-only access.")
                     .font(.footnote).foregroundStyle(ConvokeStyle.muted)
             }
         }
         if flow.attempt != nil {
             ProgressView(hub.saving ? "Saving device…" : "Connecting…").frame(maxWidth: .infinity, minHeight: 52)
         } else {
-            Button(invite.isLAN ? "Trust Network and Connect" : flow.requestActions ? "Open Remote" : "Connect read-only") {
+            Button(invite.isLAN ? "Trust Network and Connect" : flow.requestActions ? "Open chats" : "Connect read-only") {
                 flow.confirm(trustedLAN: invite.isLAN)
             }
             .buttonStyle(PrimaryAction())

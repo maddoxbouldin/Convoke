@@ -132,7 +132,7 @@ struct DesktopSettings: View {
                 tile(device)
             }
             if !hub.devices.isEmpty {
-                Text("Open Remote to use the controls your computer allows. Messages may use provider credits. For read-only access, use the device menu.")
+                Text("Open chats to use the controls your computer allows. Messages may use provider credits. For read-only access, use the device menu.")
                     .foregroundStyle(ConvokeStyle.muted)
                     .font(.footnote).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
             }
@@ -151,7 +151,7 @@ struct DesktopSettings: View {
         let state = hub.status[device.id] ?? .checking
         let progress = hub.opening == device.id
         let isLaptop = device.name.range(of: "book|laptop|notebook", options: [.regularExpression, .caseInsensitive]) != nil
-        let action = state == .needsLink ? "Pair again" : "Open Remote"
+        let action = state == .needsLink ? "Pair again" : "Open chats"
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: isLaptop ? "laptopcomputer" : "desktopcomputer")

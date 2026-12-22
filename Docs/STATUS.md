@@ -1,3 +1,9 @@
+# iPhone 0.3.0
+
+The connected view opens native chats with a swipe drawer and a compact composer. See [integration checks](Agents/native-chat.md) and the [phone guide](../README.md). The 0.2.0 notes below are historical.
+
+---
+
 # iPhone 0.2.0 development
 
 Devices now replaces the Settings landing screen. Multiple private computers can be saved and checked in the foreground. Remote uses the paired computer’s own web client after explicit HTTPS consent, alongside native Chats and Workspace. See [integration notes](Agents/tech.md).

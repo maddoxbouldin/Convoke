@@ -13,6 +13,11 @@ struct ComposerModelControls: View {
         var id: Self { self }
     }
 
+    private var modelLabel: String {
+        let parts = (current.model ?? "Model").components(separatedBy: " · ")
+        return (parts.count >= 3 ? Array(parts.suffix(2)) : parts).joined(separator: " ")
+    }
+
     var body: some View {
         if let client = session.management {
             HStack(spacing: 2) {
@@ -20,9 +25,10 @@ struct ComposerModelControls: View {
                     present(.model)
                 } label: {
                     HStack(spacing: 4) {
-                        Text(current.model ?? "Model")
+                        Text(verbatim: modelLabel)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.78)
                         if current.canChangeModel {
                             Image(systemName: "chevron.down")
                                 .font(.caption2.weight(.semibold))
@@ -39,6 +45,7 @@ struct ComposerModelControls: View {
                     present(.permissions)
                 } label: {
                     Image(systemName: "shield.lefthalf.filled")
+                        .foregroundStyle(ConvokeStyle.attention)
                         .font(.body.weight(.medium))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())

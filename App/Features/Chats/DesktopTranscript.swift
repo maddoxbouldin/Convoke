@@ -8,8 +8,9 @@ struct DesktopTranscript: View {
     @State private var fileRequest: ArtifactRequest?
     @State private var nearLatest = true
     @State private var positionedTail: Tail?
-    @State private var showingManagement = false
-    @FocusState private var composerFocused: Bool
+    let focused: FocusState<Bool>.Binding
+    let manage: () -> Void
+    let agents: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum ScrollTarget: Hashable { case latest }
@@ -48,46 +49,6 @@ struct DesktopTranscript: View {
         timeline
             .background(ConvokeStyle.canvas.ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(ConvokeStyle.canvas, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar(.hidden, for: .tabBar)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    VStack(spacing: 2) {
-                        Text(verbatim: title)
-                            .font(.headline)
-                            .foregroundStyle(ConvokeStyle.text)
-                            .lineLimit(1)
-                            .privacySensitive()
-                        if let current {
-                            let status = ChatActivity(current.detail.summary.status)
-                            Label(status.title, systemImage: status.symbol)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(status.color)
-                                .lineLimit(1)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-                if session.management != nil, current != nil {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { showingManagement = true } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                        }
-                        .accessibilityLabel("Chat details")
-                        .disabled(session.busy || fileRequest != nil)
-                    }
-                }
-            }
-            .navigationDestination(isPresented: $showingManagement) {
-                if let management = session.management {
-                    ChatManagementView(client: management, chatID: chat.id, onExpired: session.onExpired)
-                }
-            }
             .onChange(of: session.notice) { _, notice in
                 if let notice { AccessibilityNotification.Announcement(notice).post() }
             }
@@ -210,14 +171,22 @@ struct DesktopTranscript: View {
                 }
             }
             if let update = detail.pendingUpdate, !update.isEmpty {
-                Label(update, systemImage: "waveform")
-                    .font(.footnote)
-                    .foregroundStyle(ConvokeStyle.muted)
-                    .privacySensitive()
+                DisclosureGroup {
+                    Text(verbatim: update)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .padding(.top, 4)
+                } label: {
+                    Label(update, systemImage: "terminal")
+                        .lineLimit(1)
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ConvokeStyle.muted)
+                .tint(ConvokeStyle.muted)
+                .privacySensitive()
             }
             if let partial = detail.pendingText, !partial.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    ChatAssistantHeading(inProgress: true)
                     Text(verbatim: partial)
                         .font(.body)
                         .lineSpacing(3)
@@ -255,8 +224,25 @@ struct DesktopTranscript: View {
                         .padding(.horizontal, 6)
                 }
                 if let current {
+                    if !current.detail.agents.isEmpty {
+                        let count = current.detail.agents.count
+                        Button(action: agents) {
+                            Label(count == 1 ? "1 side chat" : "\(count) side chats",
+                                  systemImage: "bubble.left.and.bubble.right")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(ConvokeStyle.text)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.regularMaterial, in: Capsule())
+                                .overlay { Capsule().strokeBorder(ConvokeStyle.line) }
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .disabled(session.busy)
+                    }
                     if session.management != nil, current.queueCount > 0 || current.queuePaused {
-                        Button { showingManagement = true } label: {
+                        Button(action: manage) { {
                             HStack {
                                 Label(current.queuePaused ? "Queue paused" : "\(current.queueCount) queued",
                                       systemImage: current.queuePaused ? "pause.circle" : "tray.full")
@@ -277,7 +263,7 @@ struct DesktopTranscript: View {
                     }
                     if (current.canSend || current.canAnswer) && session.uncertain[chat.id] == nil {
                         ChatComposer(session: session, current: current, chatID: chat.id,
-                                     focused: $composerFocused, review: request)
+                                     focused: focused, review: request)
                     } else if let runID = current.stopRunID {
                         Button(role: .destructive) { request(.stop(runID)) } label: {
                             Label("Stop Run", systemImage: "stop.fill")
@@ -377,7 +363,7 @@ struct DesktopTranscript: View {
                     let option = question.options[index]
                     Button {
                         session.edit(option, in: chat.id, answering: question)
-                        composerFocused = true
+                        focused.wrappedValue = true
                     } label: {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -431,8 +417,12 @@ struct DesktopTranscript: View {
 
     private func request(_ action: ChatSession.Action) {
         guard let current, !session.busy, current.permits(action) else { return }
-        composerFocused = false
-        session.confirmation = action
+        focused.wrappedValue = false
+        if case .send = action {
+            session.submit(action, in: chat.id)
+        } else {
+            session.confirmation = action
+        }
     }
 }
 

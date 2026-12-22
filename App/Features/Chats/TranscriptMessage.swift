@@ -23,10 +23,6 @@ struct TranscriptMessage<Artifacts: View>: View {
 
     private var userMessage: some View {
         VStack(alignment: .trailing, spacing: 7) {
-            Text("You")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(ConvokeStyle.muted)
-                .padding(.trailing, 3)
             VStack(alignment: .leading, spacing: 8) {
                 if !message.text.isEmpty {
                     Text(verbatim: message.text)
@@ -38,16 +34,14 @@ struct TranscriptMessage<Artifacts: View>: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
-            .background(ConvokeStyle.raised, in: UnevenRoundedRectangle(
-                topLeadingRadius: 18, bottomLeadingRadius: 18, bottomTrailingRadius: 6, topTrailingRadius: 18
-            ))
+            .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 21, style: .continuous))
+            .accessibilityLabel(Text("You: \(message.text)"))
             artifacts()
         }
     }
 
     private var assistantMessage: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ChatAssistantHeading()
             if !message.text.isEmpty {
                 ChatResponseText(source: message.text)
             }
@@ -63,26 +57,6 @@ struct TranscriptMessage<Artifacts: View>: View {
                 .font(.subheadline)
                 .foregroundStyle(ConvokeStyle.muted)
         }
-    }
-}
-
-struct ChatAssistantHeading: View {
-    var inProgress = false
-
-    var body: some View {
-        HStack(spacing: 7) {
-            ConvokeMark(size: 22)
-                .accessibilityHidden(true)
-            Text("Convoke")
-                .font(.subheadline.weight(.semibold))
-            if inProgress {
-                Text("In progress")
-                    .font(.caption)
-                    .foregroundStyle(ConvokeStyle.muted)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
     }
 }
 

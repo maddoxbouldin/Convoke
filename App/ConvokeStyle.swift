@@ -9,13 +9,13 @@ enum ConvokeStyle {
         })
     }
 
-    static let canvas = ink(0xFCFBF9, 0x1A1E28)
-    static let panel = ink(0xFFFFFF, 0x212630)
-    static let raised = ink(0xF1F0ED, 0x292F3B)
-    static let text = ink(0x232321, 0xE8EDF7)
-    static let muted = ink(0x686760, 0xAAB2C2)
-    static let line = ink(0xE5E3DE, 0x393F4D)
-    static let accent = ink(0x2763BE, 0x89BAFF)
+    static let canvas = ink(0xFFFFFF, 0x000000)
+    static let panel = ink(0xF6F6F6, 0x1C1C1E)
+    static let raised = ink(0xEFEFF0, 0x272729)
+    static let text = ink(0x101011, 0xF8F8F8)
+    static let muted = ink(0x636366, 0xAAAAAE)
+    static let line = ink(0xE5E5E8, 0x39393B)
+    static let accent = ink(0x885B00, 0xFFCC00)
     static let online = ink(0x257351, 0x8DC5AB)
     static let attention = ink(0xA05420, 0xECB17F)
 }

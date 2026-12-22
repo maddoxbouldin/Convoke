@@ -70,10 +70,10 @@ struct ChatPolling: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .task(id: phase) {
+            .task(id: phase == .background) {
                 guard !Task.isCancelled else { return }
-                if phase == .active { session.open(screen) }
-                else { session.pause(screen) }
+                if phase == .background { session.pause(screen) }
+                else { session.open(screen) }
             }
             .onDisappear { session.pause(screen) }
     }

@@ -27,25 +27,7 @@ struct ConvokeApp: App {
     }
 
     private func connected(_ session: ActiveDesktop) -> some View {
-        @Bindable var binding = hub
-        return TabView(selection: $binding.tab) {
-            if session.controls {
-                FullRemote(session: session, ended: { expired in
-                    hub.disconnect(session, expired: expired)
-                })
-                .tabItem { Label("Remote", systemImage: "display") }.tag(DeviceHub.Tab.remote)
-            }
-            NavigationStack {
-                DesktopChats(client: session.bridge) { hub.disconnect(session, expired: true) }
-            }
-            .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }.tag(DeviceHub.Tab.chats)
-            NavigationStack {
-                WorkspaceView(client: session.bridge) { hub.disconnect(session, expired: true) }
-            }
-            .tabItem { Label("Workspace", systemImage: "folder") }.tag(DeviceHub.Tab.workspace)
-            devices.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag(DeviceHub.Tab.devices)
-        }
-        .id(session.id)
+        NativeChatShell(desktop: session, hub: hub).id(session.id)
     }
 
     var body: some Scene {

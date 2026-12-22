@@ -9,6 +9,7 @@ struct ChatComposer: View {
     let review: (ChatSession.Action) -> Void
 
     @AppStorage("convoke.followUp") private var followUp = "queue"
+    @State private var importing = false
     @State private var dictation = ComposerDictation()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -34,7 +35,7 @@ struct ChatComposer: View {
     private var isSteering: Bool { followUp == "steer" && current.canSteer && attachment == nil }
     private var hasContent: Bool { !draft.wrappedValue.isEmpty || attachment != nil }
     private var isExpanded: Bool { focused.wrappedValue || hasContent || typeSize.isAccessibilitySize }
-    private var canSubmit: Bool { current.permits(send) && !session.busy && dictation.isIdle }
+    private var canSubmit: Bool { !importing && current.permits(send) && !session.busy && dictation.isIdle }
     private var showsPrimaryAction: Bool { hasContent || current.stopRunID != nil }
     private var yellow: Color { Color(red: 1, green: 0.79, blue: 0.08) }
 
@@ -128,7 +129,7 @@ struct ChatComposer: View {
     private var toolbar: some View {
         HStack(spacing: 2) {
             if canAttach {
-                SendFileButton { attachment in
+                SendFileButton(onImportingChange: { importing = $0 }) { attachment in
                     session.setAttachment(attachment, in: chatID)
                 }
             }
@@ -140,7 +141,9 @@ struct ChatComposer: View {
                 .accessibilityHidden(!isExpanded)
             Spacer(minLength: 0)
             microphone
-            if canSubmit {
+            if importing {
+                ProgressView().frame(width: 44, height: 44)
+            } else if canSubmit {
                 primaryButton(send, icon: "arrow.up", label: sendLabel)
             } else if let runID = current.stopRunID {
                 primaryButton(.stop(runID), icon: "stop.fill", label: "Stop Run")
