@@ -76,8 +76,11 @@ function checkRoute(origin, readiness, signal) {
   });
 }
 
-async function waitForRoute(origin, readiness, signal, {initialRetryDelays = []} = {}) {
-  const deadline = Date.now() + 45000;
+async function waitForRoute(origin, readiness, signal, {initialRetryDelays = [], publicationDelay = 0, timeout = 45000} = {}) {
+  // Quick Tunnel can register before its DNS record exists. A premature lookup
+  // can cache NXDOMAIN for longer than the entire verification window.
+  if (publicationDelay) await delay(publicationDelay, undefined, { signal });
+  const deadline = Date.now() + timeout;
   let attempt = 0;
   do {
     signal.throwIfAborted();

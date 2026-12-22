@@ -1371,7 +1371,7 @@ function createPhoneSession({
       }
       current.origin = origin;
       advance('checking-route');
-      await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS });
+      await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS, publicationDelay: 15000, timeout: 95000 });
       signal.throwIfAborted();
       relay.verified = true;
       if (current.lastRelayOrigin && current.lastRelayOrigin !== origin.origin) {

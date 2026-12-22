@@ -1081,7 +1081,9 @@ test('Internet mode renews a stopped relay while preserving the loopback session
       assert.equal(new URL(origin).hostname, '127.0.0.1');
       return { url: 'https://' + hosts[launches++], close: () => { relayClosed++; } };
     },
-    verifyTunnel: async (origin, readiness, signal, { initialRetryDelays }) => {
+    verifyTunnel: async (origin, readiness, signal, { initialRetryDelays, publicationDelay, timeout }) => {
+      assert.equal(publicationDelay, 15000);
+      assert.equal(timeout, 95000);
       const publicHost = hosts[launches - 1];
       assert.equal(origin, 'https://' + publicHost);
       assert.equal(signal.aborted, false);
@@ -1610,6 +1612,14 @@ test('phone transcripts carry model drafts only on assistant messages', async t 
   const {chat} = await (await api(origin, API + '/first', key)).json();
   assert.equal(chat.messages[0].suggestion,undefined);
   assert.equal(chat.messages[1].suggestion,suggestion);
+});
+
+test('phone access can stop during DNS publication without waiting for a lookup', async () => {
+  const controller = new AbortController();
+  const pending = require('./live-room-internet').waitForRoute('invalid', 'unused', controller.signal,
+    {publicationDelay: 15000});
+  controller.abort();
+  await assert.rejects(pending, {name:'AbortError'});
 });
 
 test('recorded diffs require authenticated internet access, a shared turn and desktop permissions', async t => {
