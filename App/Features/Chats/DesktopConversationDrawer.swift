@@ -10,16 +10,18 @@ struct DesktopConversationDrawer: View {
     let onSelect: (ChatSummary) -> Void
     let onNewChat: () -> Void
     let onSettings: () -> Void
+    let onClose: (() -> Void)?
 
     @AppStorage private var storedPins: Data
-    @State private var expandedProjects: Set<String> = []
+    @State private var projectExpansion: [String: Bool] = [:]
     @State private var searching = false
     @State private var query = ""
     @FocusState private var searchFocused: Bool
+    @AccessibilityFocusState(for: .voiceOver) private var headingFocused: Bool
 
     init(session: ChatSession, selectedChatID: String?, pinScope: String, isOpen: Bool,
          onSelect: @escaping (ChatSummary) -> Void, onNewChat: @escaping () -> Void,
-         onSettings: @escaping () -> Void) {
+         onSettings: @escaping () -> Void, onClose: (() -> Void)? = nil) {
         self.session = session
         self.selectedChatID = selectedChatID
         self.pinScope = pinScope
@@ -27,6 +29,7 @@ struct DesktopConversationDrawer: View {
         self.onSelect = onSelect
         self.onNewChat = onNewChat
         self.onSettings = onSettings
+        self.onClose = onClose
         _storedPins = AppStorage(wrappedValue: Data(), DrawerPins.key(for: pinScope))
     }
 
@@ -37,17 +40,14 @@ struct DesktopConversationDrawer: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
             } else {
-                Text("Conversations")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(ConvokeStyle.text)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 14)
-                    .accessibilityAddTraits(.isHeader)
+                drawerHeading
             }
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
+                    if session.directoryFailed, session.sections != nil {
+                        directoryNotice
+                    }
                     if let sections = session.sections, !sections.isEmpty {
                         conversations(sections)
                     } else {
@@ -65,6 +65,38 @@ struct DesktopConversationDrawer: View {
         .onChange(of: isOpen) { _, open in
             if !open { endSearch() }
         }
+        .task(id: isOpen) {
+            if isOpen {
+                await Task.yield()
+                if !Task.isCancelled { headingFocused = true }
+            } else {
+                headingFocused = false
+            }
+        }
+    }
+
+    private var drawerHeading: some View {
+        HStack(spacing: 10) {
+            Text("Conversations")
+                .font(.title2.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($headingFocused)
+
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .background(ConvokeStyle.raised, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close conversations")
+            }
+        }
+        .foregroundStyle(ConvokeStyle.text)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 8)
     }
 
     private var searchField: some View {
@@ -80,8 +112,22 @@ struct DesktopConversationDrawer: View {
                     .privacySensitive()
                     .autocorrectionDisabled()
                     .submitLabel(.search)
+                    .onSubmit { searchFocused = false }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(ConvokeStyle.muted)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Clear search")
+                }
             }
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, query.isEmpty ? 12 : 0)
             .frame(minHeight: 44)
             .background(ConvokeStyle.raised, in: Capsule())
             .onAppear { searchFocused = true }
@@ -123,10 +169,13 @@ struct DesktopConversationDrawer: View {
                 }
             }
         } else {
+            let terms = filter.split(whereSeparator: \.isWhitespace).map(String.init)
             let results = sections.flatMap { section in
                 section.chats.filter { chat in
-                    chat.title.localizedStandardContains(filter)
-                        || section.project?.name.localizedStandardContains(filter) == true
+                    terms.allSatisfy { term in
+                        chat.title.localizedStandardContains(term)
+                            || section.project?.name.localizedStandardContains(term) == true
+                    }
                 }
             }
 
@@ -142,6 +191,27 @@ struct DesktopConversationDrawer: View {
                 }
             }
         }
+    }
+
+    private var directoryNotice: some View {
+        Button {
+            Task { await session.refreshDirectory() }
+        } label: {
+            HStack(spacing: 8) {
+                Text("Couldn’t refresh chats")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Retry")
+                    .fontWeight(.semibold)
+            }
+            .font(.subheadline)
+            .foregroundStyle(ConvokeStyle.text)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Couldn’t refresh chats. Retry")
     }
 
     @ViewBuilder private var directoryState: some View {
@@ -184,14 +254,11 @@ struct DesktopConversationDrawer: View {
     @ViewBuilder private func projectRows(_ sections: [ChatSection], pins: DrawerPins) -> some View {
         ForEach(sections) { section in
             if let project = section.project {
-                let expanded = expandedProjects.contains(project.id)
+                let containsSelection = section.chats.contains { $0.id == selectedChatID }
+                let expanded = projectExpansion[project.id] ?? containsSelection
                 let pinned = pins.projects.contains(project.id)
                 Button {
-                    if expanded {
-                        expandedProjects.remove(project.id)
-                    } else {
-                        expandedProjects.insert(project.id)
-                    }
+                    projectExpansion[project.id] = !expanded
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "folder")

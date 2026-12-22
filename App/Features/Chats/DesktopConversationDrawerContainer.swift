@@ -32,7 +32,7 @@ struct DesktopConversationDrawerContainer<Content: View, Drawer: View>: View {
             .accessibilityHidden(isOpen)
             .overlay {
                 GeometryReader { geometry in
-                    let width = min(420, max(0, geometry.size.width - 42))
+                    let width = min(420, max(0, geometry.size.width - 44))
                     let closedOffset = width + geometry.safeAreaInsets.leading
                     let revealed = min(closedOffset, max(0, (isOpen ? closedOffset : 0) + drag.translation))
                     let visibility = closedOffset > 0 ? revealed / closedOffset : 0
@@ -47,8 +47,7 @@ struct DesktopConversationDrawerContainer<Content: View, Drawer: View>: View {
                             }
                             .buttonStyle(.plain)
                             .allowsHitTesting(isOpen)
-                            .accessibilityHidden(!isOpen)
-                            .accessibilityLabel("Close conversations")
+                            .accessibilityHidden(true)
                             .transition(.identity)
                         }
 
