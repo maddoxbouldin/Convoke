@@ -1,3 +1,9 @@
+# iPhone 0.3.1
+
+The phone now keeps new chat drafts during tab switches, restores shared chats on saved computers and supports in-chat search. The composer adds camera capture and photo previews. See the [phone guide](../README.md) and [review notes](Agents/native-chat.md).
+
+---
+
 # iPhone 0.3.0
 
 The connected view opens native chats with a swipe drawer and a compact composer. See [integration checks](Agents/native-chat.md) and the [phone guide](../README.md). The 0.2.0 notes below are historical.

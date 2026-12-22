@@ -356,19 +356,21 @@ struct DesktopConversationDrawer: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            Button {
-                endSearch()
-                onNewChat()
-            } label: {
-                Label("New", systemImage: "square.and.pencil")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .padding(.horizontal, 15)
-                    .frame(minHeight: 48)
-                    .foregroundStyle(Color.black)
-                    .background(Color(red: 1, green: 0.8, blue: 0.12), in: Capsule())
+            if session.canCreateChat {
+                Button {
+                    endSearch()
+                    onNewChat()
+                } label: {
+                    Label("New", systemImage: "square.and.pencil")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 15)
+                        .frame(minHeight: 48)
+                        .foregroundStyle(Color.black)
+                        .background(Color(red: 1, green: 0.8, blue: 0.12), in: Capsule())
+                }
+                .accessibilityLabel("New chat")
             }
-            .accessibilityLabel("New chat")
 
             Spacer(minLength: 0)
 

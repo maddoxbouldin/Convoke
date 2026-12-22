@@ -236,6 +236,8 @@ final class DeviceHub {
         if opening == device.id { cancelOpening() }
         do {
             try await library.forget(device.id)
+            LastConversation.save(nil, for: device.id)
+            UserDefaults.standard.removeObject(forKey: "desktop.conversationPins.\(device.id.uuidString)")
             if let current = session, current.savedID == device.id { disconnect(current) }
             probeID = UUID()
             devices.removeAll { $0.id == device.id }

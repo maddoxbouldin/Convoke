@@ -18,6 +18,9 @@ struct NativeChatShell: View {
     let hub: DeviceHub
     @State private var session: ChatSession
     @State private var chat: ChatSummary?
+    @State private var newDraft = NewChatDraft()
+    @State private var jump: MessageJump?
+    @AccessibilityFocusState private var headerFocused: Bool
     @State private var drawerOpen: Bool
     @State private var showingSettings = false
     @State private var panel: Panel?
@@ -30,17 +33,20 @@ struct NativeChatShell: View {
     @Environment(\.scenePhase) private var phase
 
     private enum Panel: String, Identifiable {
-        case management, agents
+        case management, agents, find
         var id: Self { self }
     }
 
     init(desktop: ActiveDesktop, hub: DeviceHub) {
         self.desktop = desktop
         self.hub = hub
-        _session = State(initialValue: ChatSession(client: desktop.bridge) {
+        let directory = desktop.bridge.initialWorkspace
+        _session = State(initialValue: ChatSession(client: desktop.bridge, directory: directory) {
             hub.disconnect(desktop, expired: true)
         })
-        _drawerOpen = State(initialValue: !desktop.controls)
+        let restored = LastConversation.restore(for: desktop.savedID, from: directory)
+        _chat = State(initialValue: restored)
+        _drawerOpen = State(initialValue: restored == nil && !directory.canCreateChat)
         #if DEBUG && targetEnvironment(simulator)
         if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
             _drawerOpen = State(initialValue: sample == "drawer")
@@ -75,14 +81,15 @@ struct NativeChatShell: View {
                 } drawer: {
                     DesktopConversationDrawer(session: session, selectedChatID: chat?.id,
                         pinScope: pinScope, isOpen: drawerOpen, onSelect: select,
-                        onNewChat: newThread, onSettings: settings)
+                        onNewChat: newThread, onSettings: settings, onClose: { drawerOpen = false })
                 }
             case .workspace:
                 NavigationStack {
-                    WorkspaceView(client: desktop.bridge, onExpired: session.onExpired) {
-                        hub.tab = .chats
+                    WorkspaceView(client: desktop.bridge, onExpired: session.onExpired,
+                                  openChat: select, startChat: { project in
+                        newDraft.projectID = project?.id
                         newThread()
-                    }
+                    })
                         .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
                 }
             case .devices:
@@ -102,7 +109,7 @@ struct NativeChatShell: View {
         }
         #endif
         .onChange(of: drawerOpen) { _, open in
-            if open { focused = false }
+            if open { focused = false } else { headerFocused = true }
         }
         .task(id: phase == .active && drawerOpen && hub.tab == .chats && !session.busy) {
             guard phase == .active, drawerOpen, hub.tab == .chats, !session.busy else { return }
@@ -126,6 +133,11 @@ struct NativeChatShell: View {
                             ChatManagementView(client: desktop.bridge, chatID: id, onExpired: session.onExpired)
                         case .agents:
                             agentList(id: id)
+                        case .find:
+                            FindInChat(messages: current?.detail.messages ?? []) { messageID in
+                                jump = MessageJump(id: messageID)
+                                panel = nil
+                            }
                         }
                     }
                     .toolbar {
@@ -153,11 +165,11 @@ struct NativeChatShell: View {
     @ViewBuilder private var thread: some View {
         if let chat {
             DesktopTranscript(session: session, chat: chat, focused: $focused,
-                              manage: { show(.management) }, agents: { show(.agents) })
+                              manage: { show(.management) }, agents: { show(.agents) }, jump: jump)
                 .id(chat.id)
-        } else if desktop.controls {
+        } else if session.canCreateChat {
             NativeNewChat(client: desktop.bridge, focused: $focused,
-                          onExpired: session.onExpired, onCreated: select)
+                          onExpired: session.onExpired, onCreated: select, draftState: newDraft)
         } else {
             VStack(spacing: 20) {
                 ChatEmptyState(symbol: "bubble.left.and.bubble.right", title: "Your conversations",
@@ -185,6 +197,7 @@ struct NativeChatShell: View {
                 .overlay { Circle().strokeBorder(ConvokeStyle.line.opacity(0.7)) }
             }
             .accessibilityLabel("Show conversations")
+            .accessibilityFocused($headerFocused)
             if let chat {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: current?.detail.summary.title ?? chat.title)
@@ -199,7 +212,7 @@ struct NativeChatShell: View {
             }
             Spacer(minLength: 0)
             HStack(spacing: 0) {
-                if chat != nil && desktop.controls {
+                if chat != nil && session.canCreateChat {
                     Button(action: newThread) {
                         Image(systemName: "square.and.pencil")
                             .frame(width: 44, height: 44)
@@ -207,9 +220,6 @@ struct NativeChatShell: View {
                     .accessibilityLabel("New chat")
                 }
                 Menu {
-                    if desktop.controls {
-                        Button("New chat", systemImage: "square.and.pencil", action: newThread)
-                    }
                     if let chat {
                         Section {
                             DesktopChatPinButton(pinScope: pinScope, chatID: chat.id)
@@ -224,6 +234,8 @@ struct NativeChatShell: View {
                             }
                         }
                         Section {
+                            Button("Find in chat", systemImage: "magnifyingglass") { show(.find) }
+                                .disabled(current?.detail.messages.isEmpty != false)
                             Button("Subagents", systemImage: "person.2") { show(.agents) }
                             Button("Chat details and queue", systemImage: "list.bullet") { show(.management) }
                         }
@@ -355,18 +367,22 @@ struct NativeChatShell: View {
 
     private func select(_ selected: ChatSummary) {
         focused = false
+        jump = nil
         chat = selected
+        LastConversation.save(selected.id, for: desktop.savedID)
         drawerOpen = false
+        hub.tab = .chats
     }
 
     private func newThread() {
         drawerOpen = false
-        if desktop.controls {
-            focused = false
-            chat = nil
-        } else {
-            hub.tab = .devices
-        }
+        guard session.canCreateChat else { return }
+        let alreadyNew = chat == nil && hub.tab == .chats
+        jump = nil
+        chat = nil
+        LastConversation.save(nil, for: desktop.savedID)
+        hub.tab = .chats
+        focused = alreadyNew
     }
 
     private func settings() {

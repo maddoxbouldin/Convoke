@@ -4,72 +4,121 @@ import SwiftUI
 struct WorkspaceView: View {
     let client: any DesktopManagement
     let onExpired: @MainActor () -> Void
-    let newChat: () -> Void
+    let openChat: (ChatSummary) -> Void
+    let startChat: (DesktopProject?) -> Void
     @State private var query = ""
+    @State private var activeOnly = false
+    @State private var managementID: String?
 
     var body: some View {
         ManagementForm(client: client, onExpired: onExpired, load: { try await client.workspace() }) { state, _ in
-            let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            let chats = search.isEmpty ? state.chats : state.chats.filter {
-                $0.title.localizedStandardContains(search)
-            }
-
-            ManagementPage {
-                if search.isEmpty {
+            directory(state)
+                .toolbar {
                     if state.canCreateChat {
-                        Button(action: newChat) {
-                            Label("New Chat", systemImage: "square.and.pencil")
-                                .font(.body.weight(.semibold))
-                                .padding(.vertical, 7)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    } else if !state.isWorkspace {
-                        ManagementHint(
-                            title: "To create chats or open them on your computer, share a workspace from Convoke on your computer.",
-                            icon: "folder"
-                        )
-                    } else {
-                        ManagementHint(title: "Enable desktop controls to start a new chat.", icon: "lock")
-                    }
-                }
-
-                if chats.isEmpty && !search.isEmpty {
-                    ContentUnavailableView.search(text: search)
-                } else {
-                    ManagementSection(title: "Shared chats") {
-                        if chats.isEmpty {
-                            ManagementHint(title: "Chats from your computer will appear here when you share them.",
-                                           icon: "bubble.left.and.bubble.right")
-                        }
-                        ForEach(chats) { chat in
-                            if chat.id != chats.first?.id { Divider().padding(.leading, 55) }
-                            NavigationLink {
-                                ChatManagementView(client: client, chatID: chat.id, onExpired: onExpired)
-                            } label: {
-                                ManagementRow(title: Text(verbatim: chat.title),
-                                              detail: Text(verbatim: managementStatusText(chat.status)),
-                                              icon: "bubble.left", destination: true)
-                            }
-                            .buttonStyle(.plain)
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("New chat", systemImage: "square.and.pencil") { startChat(nil) }
                         }
                     }
                 }
-
-                if state.isWorkspace && search.isEmpty {
-                    ManagementSection(title: "Projects for new chats") {
-                        if state.projects.isEmpty {
-                            ManagementHint(title: "Projects you share from your computer will appear here.", icon: "folder")
-                        }
-                        ForEach(state.projects) { project in
-                            if project.id != state.projects.first?.id { Divider().padding(.leading, 55) }
-                            ManagementRow(title: Text(verbatim: project.name), icon: "folder")
-                        }
-                    }
-                }
-            }
         }
         .navigationTitle("Workspace")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find a shared chat")
+        .searchable(text: $query, prompt: "Chats and projects")
+        .navigationDestination(item: $managementID) { id in
+            ChatManagementView(client: client, chatID: id, onExpired: onExpired)
+        }
+    }
+
+    private func directory(_ state: WorkspaceState) -> some View {
+        let terms = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let chats = state.chats.filter { chat in
+            (!activeOnly || chat.status == "running" || chat.status == "waiting_for_input")
+                && terms.allSatisfy { term in
+                    chat.title.localizedStandardContains(term) ||
+                    chat.project?.name.localizedStandardContains(term) == true
+                }
+        }
+        let projects = state.projects.filter { project in
+            !activeOnly && terms.allSatisfy { project.name.localizedStandardContains($0) }
+        }
+
+        return List {
+            Picker("Chats", selection: $activeOnly) {
+                Text("All").tag(false)
+                Text("Active").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+
+            if !projects.isEmpty {
+                Section("Projects") {
+                    ForEach(projects) { project in
+                        if state.canCreateChat {
+                            Button { startChat(project) } label: {
+                                HStack {
+                                    Label(project.name, systemImage: "folder")
+                                    Spacer()
+                                    Image(systemName: "plus").foregroundStyle(.secondary)
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Start a chat in this project")
+                        } else {
+                            Label(project.name, systemImage: "folder")
+                        }
+                    }
+                }
+            }
+            if !chats.isEmpty {
+                Section("Chats") {
+                    ForEach(chats) { chat in
+                        row(chat)
+                    }
+                }
+            } else if !terms.isEmpty && projects.isEmpty {
+                ContentUnavailableView.search(text: query).listRowBackground(Color.clear)
+            } else if activeOnly {
+                ContentUnavailableView("No active chats", systemImage: "checkmark.circle",
+                    description: Text("Chats running or waiting for you will appear here."))
+                    .listRowBackground(Color.clear)
+            } else if terms.isEmpty {
+                ContentUnavailableView("No shared chats", systemImage: "bubble.left.and.bubble.right",
+                    description: Text("Share chats from Convoke on your computer to see them here."))
+                    .listRowBackground(Color.clear)
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func row(_ chat: ChatSummary) -> some View {
+        HStack(spacing: 6) {
+            Button { openChat(chat) } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: chat.title).lineLimit(2)
+                    if let project = chat.project {
+                        Text(verbatim: project.name)
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if chat.status != "idle" && chat.status != "completed" {
+                        Text(verbatim: managementStatusText(chat.status))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            Button {
+                managementID = chat.id
+            } label: {
+                Image(systemName: "info.circle")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Manage \(chat.title)")
+        }
+        .buttonStyle(.plain)
     }
 }

@@ -2,10 +2,11 @@ import XCTest
 
 @MainActor
 final class PrototypeTests: XCTestCase {
-    private func launch() -> XCUIApplication {
+    private func launch(layout: String? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        if let layout { app.launchEnvironment["CONVOKE_LAYOUT"] = layout }
         app.launch()
         return app
     }
@@ -23,6 +24,41 @@ final class PrototypeTests: XCTestCase {
         if !review.isHittable { app.swipeUp() }
         review.tap()
     }
+
+    #if targetEnvironment(simulator)
+    func testWorkspaceOpensTranscriptAndSearchesMessages() {
+        let app = launch(layout: "home")
+        XCTAssertTrue(app.buttons["Workspace"].waitForExistence(timeout: 10))
+        app.buttons["Workspace"].tap()
+        let chat = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Map design")).firstMatch
+        XCTAssertTrue(chat.waitForExistence(timeout: 10))
+        chat.tap()
+        XCTAssertTrue(app.staticTexts["What about the ferry?"].waitForExistence(timeout: 10))
+        app.buttons["More options"].tap()
+        let find = app.buttons["Find in chat"]
+        XCTAssertTrue(find.waitForExistence(timeout: 5))
+        find.tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("ferry")
+        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "What about the ferry?")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        result.tap()
+        XCTAssertTrue(app.buttons["Show conversations"].waitForExistence(timeout: 5))
+    }
+
+    func testDrawerCanOpenAndDismiss() {
+        let app = launch(layout: "chat")
+        XCTAssertTrue(app.buttons["Show conversations"].waitForExistence(timeout: 10))
+        app.swipeRight()
+        let close = app.buttons["Close conversations"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Search chats"].exists)
+        close.tap()
+        XCTAssertTrue(app.buttons["Show conversations"].waitForExistence(timeout: 5))
+    }
+    #endif
 
     func testLaunchRequiresPairing() {
         let app = launch()
@@ -48,7 +84,7 @@ final class PrototypeTests: XCTestCase {
                 let toggle = controls.switches.firstMatch
                 let control = toggle.exists ? toggle : controls
                 control.tap()
-                XCTAssertTrue(app.buttons["Open Remote"].waitForExistence(timeout: 4))
+                XCTAssertTrue(app.buttons["Open chats"].waitForExistence(timeout: 4))
             }
             app.buttons["Cancel"].tap()
         }

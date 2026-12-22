@@ -46,11 +46,11 @@ Internet mode uses a temporary Cloudflare address and requires a new scan when t
 
 ### Choose a view
 
-**Chats** opens directly after connecting. Swipe right or tap the menu to see every shared conversation, search by title, pin chats on this iPhone, or start a chat. Tap the message field to reveal model and computer access controls. Model settings offer reasoning and speed when the paired desktop and provider support them. Use **… → Settings** to choose Queue or Steer for follow-ups. Access changes apply only to a live run that grants this control.
+**Chats** opens directly after connecting. Swipe right or tap the menu to see every shared conversation, search by title or project, pin chats on this iPhone, or start a chat. Use **… → Find in chat** to jump to a loaded message. Long-press a message to copy or share it. On a saved computer, Convoke can reopen your last chat if the desktop still shares it. Tap the message field to reveal model and computer access controls. Model settings offer reasoning and speed when the paired desktop and provider support them. Use **… → Settings** to change the appearance or choose Queue or Steer for follow-ups. Access changes apply only to a live run that grants this control.
 
-Use **+ → Photo Library** or **Files** for one attachment. Large still photos from the library are resized on this device to fit the 1 MiB inline limit. Use **Devices → Open browser tools** on a secure, interactive connection for larger videos, originals or multiple files. The microphone uses on-device speech recognition where available.
+Use **+ → Camera**, **Photo Library** or **Files** for one attachment. Large still photos from the library are resized on this device to fit the 1 MiB inline limit. Use **Devices → Open browser tools** on a secure, interactive connection for larger videos, originals or multiple files. The microphone uses on-device speech recognition where available.
 
-**Workspace** provides chat details, workers and queue management. You can also open these from the conversation menu. **Devices** lets you switch computers, pair another desktop or disconnect. The computer controls what the phone can access.
+**Workspace** lets you open a chat, filter to active chats or start a conversation in a project. Tap a chat’s info button for details, workers and queue management. You can also open these from the conversation menu. **Devices** lets you switch computers, pair another desktop or disconnect. The computer controls what the phone can access.
 
 LAN remains read-only and ends on backgrounding or a change of network. The app checks connections in the foreground. It does not keep the phone awake, stream an OS desktop, or wake a sleeping computer.
 

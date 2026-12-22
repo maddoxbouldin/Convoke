@@ -5,3 +5,10 @@ The app now opens into SwiftUI chats. The drawer reads the paired desktop direct
 A compatible desktop may advertise serviceTiers and defaultServiceTier in its catalog. Selected serviceTier travels with the model on create or change. An empty tier clears a previous override for a capable desktop. Older catalogs receive no tier key. The checked model scope also applies to reasoning and speed when a draft is sent. Speed requires the desktop companion change.
 
 Windows checks include the v1 loopback fixture using synthetic messages against the local desktop branch with a longer timeout. The macOS workflow runs Swift tests, pairing checks and unsigned builds for device and simulator. Physical checks still needed include swiping within code blocks, large text, keyboard dismissal, library imports, on-device dictation, and switching computers during slow requests.
+
+## Mobile review, 0.3.1
+
+- The conversation drawer searches titles and known project names, including across words. Retry keeps the last successful directory visible. Workspace opens the selected conversation and has a separate management button. The Active filter includes chats waiting for input.
+- The phone remembers one opaque chat ID per saved desktop. A new connection checks it against the shared directory. Forgetting a computer clears the ID. New chat drafts and attachments remain in memory for this connection. Search inside a chat reads only the loaded messages and keeps no index on disk.
+- Camera and library attachments use the desktop inline limit. Check camera permission denial, photo preview removal, dictation cancellation, large text, VoiceOver focus and pinch or horizontal gestures in code blocks on a phone.
+- On a Mac, run `bash Scripts/review-ios.sh` with RUNNER_TEMP set to a scratch directory. This uses an isolated simulator fixture. The `[ui-check]` CI marker requests screenshots only. `[ui-snapshots]` includes screenshots alongside the normal preview build. The fixture has no credentials or external transport and is excluded from device builds.

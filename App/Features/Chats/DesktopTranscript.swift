@@ -11,6 +11,8 @@ struct DesktopTranscript: View {
     let focused: FocusState<Bool>.Binding
     let manage: () -> Void
     let agents: () -> Void
+    let jump: MessageJump?
+    @State private var highlight: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum ScrollTarget: Hashable { case latest }
@@ -102,6 +104,19 @@ struct DesktopTranscript: View {
                     positionedTail = tail
                     if followsLatest { scroll.scrollTo(ScrollTarget.latest, anchor: .bottom) }
                 }
+                .onChange(of: jump) { _, target in
+                    guard let target else { return }
+                    nearLatest = false
+                    highlight = target.id
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
+                        scroll.scrollTo(target.id, anchor: .top)
+                    }
+                }
+                .task(id: jump) {
+                    guard jump != nil else { return }
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { highlight = nil }
+                }
                 .onChange(of: height) { previous, resized in
                     if resized < previous && nearLatest {
                         scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
@@ -175,6 +190,15 @@ struct DesktopTranscript: View {
                         fileRow(item, in: message)
                     }
                 }
+                .background {
+                    if highlight == message.id {
+                        RoundedRectangle(cornerRadius: 18)
+                            .fill(ConvokeStyle.accent.opacity(0.14))
+                            .padding(-8)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .id(message.id)
             }
             if let update = detail.pendingUpdate, !update.isEmpty {
                 DisclosureGroup {
