@@ -8,9 +8,9 @@ struct ChatComposer: View {
     let focused: FocusState<Bool>.Binding
     let review: (ChatSession.Action) -> Void
 
-    private enum DeliveryMode { case queue, steer(String?) }
-
-    @State private var delivery: DeliveryMode = .queue
+    @AppStorage("convoke.followUp") private var followUp = "queue"
+    @State private var dictation = ComposerDictation()
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var question: ChatQuestion? { current.detail.question }
@@ -26,15 +26,21 @@ struct ChatComposer: View {
         question == nil ? session.attachment(in: chatID) : nil
     }
 
-    private var canChooseSteering: Bool { current.canSteer && attachment == nil }
-
-    private var isSteering: Bool {
-        guard canChooseSteering, case .steer(let runID) = delivery else { return false }
-        return runID == current.detail.stopRunId
+    private var canAttach: Bool {
+        current.canSend && session.supportsFiles && question == nil && attachment == nil
     }
 
-    private var isQueueing: Bool {
-        question == nil && !isSteering && (current.detail.summary.status == "running" || current.queuePaused)
+    private var canEdit: Bool { question == nil ? current.canSend : current.canAnswer }
+    private var isSteering: Bool { followUp == "steer" && current.canSteer && attachment == nil }
+    private var hasContent: Bool { !draft.wrappedValue.isEmpty || attachment != nil }
+    private var isExpanded: Bool { focused.wrappedValue || hasContent || typeSize.isAccessibilitySize }
+    private var canSubmit: Bool { current.permits(send) && !session.busy && dictation.isIdle }
+    private var showsPrimaryAction: Bool { hasContent || current.stopRunID != nil }
+    private var yellow: Color { Color(red: 1, green: 0.79, blue: 0.08) }
+
+    private var placeholder: LocalizedStringKey {
+        if dictation.isListening { return "Listening…" }
+        return question == nil ? "Follow up" : "Write your answer"
     }
 
     private var send: ChatSession.Action {
@@ -54,121 +60,133 @@ struct ChatComposer: View {
     private var sendLabel: LocalizedStringKey {
         if question != nil { return "Send answer" }
         if isSteering { return "Steer current run" }
-        if isQueueing { return "Queue message" }
         if attachment != nil { return "Send attachment" }
+        if current.detail.summary.status == "running" || current.queuePaused { return "Queue message" }
         return "Send message"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let layout = isExpanded ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(ZStackLayout(alignment: .center))
+        let shape = RoundedRectangle(cornerRadius: isExpanded ? 24 : 28)
+
+        VStack(alignment: .leading, spacing: 2) {
             if let attachment {
                 attachmentChip(attachment)
             }
-            TextField(question == nil ? "Message Convoke" : "Write your answer", text: draft, axis: .vertical)
-                .font(.body)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .foregroundStyle(ConvokeStyle.text)
-                .tint(ConvokeStyle.accent)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .focused(focused)
-                .privacySensitive()
+            layout {
+                TextField(placeholder, text: draft, axis: .vertical)
+                    .font(.body)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...5)
+                    .foregroundStyle(ConvokeStyle.text)
+                    .tint(yellow)
+                    .focused(focused)
+                    .disabled(!canEdit)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .padding(.leading, isExpanded || !canAttach ? 10 : 48)
+                    .padding(.trailing, isExpanded ? 10 : showsPrimaryAction ? 92 : 46)
+                    .privacySensitive()
+                toolbar
+            }
             if draft.wrappedValue.utf16.count > 20_000 {
                 Label("Message too long. Shorten it to send.", systemImage: "exclamationmark.circle")
                     .font(.footnote)
                     .foregroundStyle(ConvokeStyle.attention)
                     .padding(.horizontal, 10)
             }
-            HStack(spacing: 5) {
-                if current.canSend && session.supportsFiles && question == nil && attachment == nil {
-                    SendFileButton { attachment in
-                        session.setAttachment(attachment, in: chatID)
-                        delivery = .queue
-                    }
-                }
-                if canChooseSteering {
-                    deliveryMode
-                } else if isQueueing {
-                    HStack(spacing: 5) {
-                        Image(systemName: "tray")
-                        if !typeSize.isAccessibilitySize { Text("Queue") }
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ConvokeStyle.muted)
-                    .accessibilityLabel("Queue message")
-                }
-                Spacer(minLength: 0)
-                if let runID = current.stopRunID {
-                    Button(role: .destructive) { review(.stop(runID)) } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(ConvokeStyle.attention)
-                            .frame(width: 38, height: 38)
-                            .background(ConvokeStyle.raised, in: Circle())
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop Run")
-                }
-                let canSubmit = current.permits(send) && !session.busy
-                Button { review(send) } label: {
-                    Image(systemName: isSteering ? "bolt.fill" : "arrow.up")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(canSubmit ? ConvokeStyle.canvas : ConvokeStyle.muted)
-                        .frame(width: 39, height: 39)
-                        .background(canSubmit ? ConvokeStyle.accent : ConvokeStyle.raised, in: Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(sendLabel)
-                .disabled(!canSubmit)
-            }
         }
-        .padding(7)
-        .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 22))
+        .padding(5)
+        .background(.regularMaterial, in: shape)
         .overlay {
-            RoundedRectangle(cornerRadius: 22)
-                .strokeBorder(focused.wrappedValue ? ConvokeStyle.accent : ConvokeStyle.line)
+            shape
+                .strokeBorder(ConvokeStyle.line.opacity(0.7))
                 .allowsHitTesting(false)
         }
         .disabled(session.busy)
-        .onChange(of: canChooseSteering) { _, enabled in
-            if !enabled { delivery = .queue }
+        .onDisappear { dictation.cancel() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { dictation.cancel() }
         }
-        .onChange(of: current.detail.stopRunId) { _, _ in
-            delivery = .queue
+        .onChange(of: question) { _, _ in dictation.cancel() }
+        .onChange(of: canEdit) { _, editable in
+            if !editable { dictation.cancel() }
+        }
+        .onChange(of: session.busy) { _, busy in
+            if busy { dictation.cancel() }
+        }
+        .onReceive(ComposerDictation.interruptions) { _ in dictation.cancel() }
+        .alert("Dictation unavailable", isPresented: Binding(
+            get: { dictation.problem != nil },
+            set: { if !$0 { dictation.problem = nil } }
+        )) {
+            Button("OK") {}
+        } message: {
+            Text(dictation.problem ?? "")
         }
     }
 
-    private var deliveryMode: some View {
-        Menu {
-            Button {
-                delivery = .queue
-            } label: {
-                Label("Queue until the current run finishes", systemImage: !isSteering ? "checkmark" : "tray")
+    private var toolbar: some View {
+        HStack(spacing: 2) {
+            if canAttach {
+                SendFileButton { attachment in
+                    session.setAttachment(attachment, in: chatID)
+                }
             }
-            Button {
-                delivery = .steer(current.detail.stopRunId)
-            } label: {
-                Label("Steer the current run", systemImage: isSteering ? "checkmark" : "bolt")
+            ComposerModelControls(session: session, current: current, chatID: chatID)
+                .frame(width: isExpanded ? nil : 0)
+                .clipped()
+                .opacity(isExpanded ? 1 : 0)
+                .allowsHitTesting(isExpanded)
+                .accessibilityHidden(!isExpanded)
+            Spacer(minLength: 0)
+            microphone
+            if canSubmit {
+                primaryButton(send, icon: "arrow.up", label: sendLabel)
+            } else if let runID = current.stopRunID {
+                primaryButton(.stop(runID), icon: "stop.fill", label: "Stop Run")
+            } else if hasContent {
+                primaryButton(send, icon: "arrow.up", label: sendLabel, enabled: false)
+            }
+        }
+    }
+
+    private var microphone: some View {
+        Button {
+            if dictation.isListening {
+                dictation.stop()
+            } else {
+                dictation.start { phrase in
+                    let existing = draft.wrappedValue
+                    let separator = existing.isEmpty || existing.last?.isWhitespace == true ? "" : " "
+                    draft.wrappedValue = existing + separator + phrase
+                }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: isSteering ? "bolt" : "tray")
-                if !typeSize.isAccessibilitySize { Text(isSteering ? "Steer" : "Queue") }
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-            }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ConvokeStyle.muted)
-            .padding(.horizontal, 9)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+            Image(systemName: dictation.isListening ? "stop.circle.fill" : "mic")
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(dictation.isListening ? yellow : ConvokeStyle.text)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel("Message delivery mode")
-        .accessibilityValue(isSteering ? "Steer" : "Queue")
+        .buttonStyle(.plain)
+        .accessibilityLabel(dictation.isListening ? "Finish dictation" : "Dictate message")
+        .disabled(!canEdit || (!dictation.isIdle && !dictation.isListening))
+    }
+
+    private func primaryButton(_ action: ChatSession.Action, icon: String, label: LocalizedStringKey,
+                               enabled: Bool = true) -> some View {
+        Button(role: action.role) { review(action) } label: {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(enabled ? Color.black : ConvokeStyle.muted)
+                .frame(width: 34, height: 34)
+                .background(enabled ? yellow : ConvokeStyle.raised, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .disabled(!enabled)
     }
 
     private func attachmentChip(_ attachment: ChatSession.Attachment) -> some View {
