@@ -22,7 +22,8 @@ struct WorkspaceView: View {
                 }
         }
         .navigationTitle("Workspace")
-        .searchable(text: $query, prompt: "Chats and projects")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "Chats and projects")
         .navigationDestination(item: $managementID) { id in
             ChatManagementView(client: client, chatID: id, onExpired: onExpired)
         }
@@ -58,7 +59,10 @@ struct WorkspaceView: View {
                                 HStack {
                                     Label(project.name, systemImage: "folder")
                                     Spacer()
-                                    Image(systemName: "plus").foregroundStyle(.secondary)
+                                    Label("New chat", systemImage: "square.and.pencil")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(ConvokeStyle.accent)
+                                        .layoutPriority(1)
                                 }
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())

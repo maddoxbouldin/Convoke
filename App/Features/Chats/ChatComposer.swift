@@ -78,7 +78,8 @@ struct ChatComposer: View {
             }
             ComposerDictationStatus(dictation: dictation)
             layout {
-                TextField(placeholder, text: draft, axis: .vertical)
+                TextField(placeholder, text: draft,
+                          prompt: Text(placeholder).foregroundColor(ConvokeStyle.muted), axis: .vertical)
                     .font(.body)
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)

@@ -7,6 +7,13 @@ struct DesktopTranscript: View {
     let chat: ChatSummary
     @State private var fileRequest: ArtifactRequest?
     @State private var nearLatest = true
+    @State private var latestRequest = 0
+    @State private var measuredHeight: CGFloat?
+
+    private struct TailPosition: Equatable {
+        let viewport: CGFloat
+        let visible: Bool
+    }
     @State private var positionedTail: Tail?
     let focused: FocusState<Bool>.Binding
     let manage: () -> Void
@@ -90,10 +97,19 @@ struct DesktopTranscript: View {
                             .frame(minHeight: current == nil ? height : 0)
                         Color.clear.frame(height: 1)
                             .id(ScrollTarget.latest)
-                            .onGeometryChange(for: Bool.self) { marker in
-                                marker.frame(in: .named("chat-timeline")).maxY <= height + 80
-                            } action: { visible in
-                                if visible || positionedTail == tail { nearLatest = visible }
+                            .onGeometryChange(for: TailPosition.self) { marker in
+                                let bottom = marker.frame(in: .named("chat-timeline")).maxY
+                                return TailPosition(viewport: height, visible: bottom <= height + 80)
+                            } action: { position in
+                                // The keyboard and expanding composer shrink the viewport without
+                                // a user scroll. Keep following only if we were already at the end.
+                                let shrinking = measuredHeight.map { $0 > position.viewport } ?? false
+                                measuredHeight = position.viewport
+                                if shrinking && nearLatest {
+                                    scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
+                                } else if position.visible || positionedTail == tail {
+                                    nearLatest = position.visible
+                                }
                             }
                             .accessibilityHidden(true)
                     }
@@ -108,7 +124,6 @@ struct DesktopTranscript: View {
                 }
                 .onChange(of: jump) { _, target in
                     guard let target else { return }
-                    nearLatest = false
                     highlight = target.id
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
                         scroll.scrollTo(target.id, anchor: .top)
@@ -119,29 +134,10 @@ struct DesktopTranscript: View {
                     do { try await Task.sleep(for: .seconds(2)) } catch { return }
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { highlight = nil }
                 }
-                .onChange(of: height) { previous, resized in
-                    if resized < previous && nearLatest {
+                .onChange(of: latestRequest) {
+                    nearLatest = true
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                         scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
-                    }
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if positionedTail != nil && !nearLatest && current != nil {
-                        Button {
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                                scroll.scrollTo(ScrollTarget.latest, anchor: .bottom)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(ConvokeStyle.text)
-                                .frame(width: 44, height: 44)
-                                .background(ConvokeStyle.raised, in: Circle())
-                                .overlay { Circle().strokeBorder(ConvokeStyle.line) }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Jump to latest message")
-                        .padding(.trailing, 18)
-                        .padding(.bottom, 10)
                     }
                 }
             }
@@ -242,6 +238,41 @@ struct DesktopTranscript: View {
         }
     }
 
+    // Keep navigation outside the transcript so it never obstructs Copy or a link.
+    @ViewBuilder private func navigationActions(agentCount: Int) -> some View {
+        let showLatest = positionedTail != nil && !nearLatest
+        if agentCount > 0 || showLatest {
+            HStack(spacing: 8) {
+                if agentCount > 0 {
+                    Button(action: agents) {
+                        Label(agentCount == 1 ? "1 side chat" : "\(agentCount) side chats",
+                              systemImage: "bubble.left.and.bubble.right")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay { Capsule().strokeBorder(ConvokeStyle.line) }
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(session.busy)
+                }
+                if showLatest {
+                    Button { latestRequest += 1 } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(ConvokeStyle.raised, in: Circle())
+                            .overlay { Circle().strokeBorder(ConvokeStyle.line) }
+                    }
+                    .accessibilityLabel("Jump to latest message")
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(ConvokeStyle.text)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 7) {
             if fileRequest != nil {
@@ -262,23 +293,7 @@ struct DesktopTranscript: View {
                         .padding(.horizontal, 6)
                 }
                 if let current {
-                    if !current.detail.agents.isEmpty {
-                        let count = current.detail.agents.count
-                        Button(action: agents) {
-                            Label(count == 1 ? "1 side chat" : "\(count) side chats",
-                                  systemImage: "bubble.left.and.bubble.right")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(ConvokeStyle.text)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(.regularMaterial, in: Capsule())
-                                .overlay { Capsule().strokeBorder(ConvokeStyle.line) }
-                                .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: .infinity)
-                        .disabled(session.busy)
-                    }
+                    navigationActions(agentCount: current.detail.agents.count)
                     if session.management != nil, current.queueCount > 0 || current.queuePaused {
                         Button(action: manage) {
                             HStack {

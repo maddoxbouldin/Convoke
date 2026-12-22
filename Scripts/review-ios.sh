@@ -20,6 +20,22 @@ xcodebuild -quiet -project Convoke.xcodeproj -scheme Convoke -configuration Debu
 app="$RUNNER_TEMP/visual/Build/Products/Debug-iphonesimulator/Convoke.app"
 bundle=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
 xcrun simctl bootstatus "$device" -b
+# Keep the screenshots available for diagnosis even if an interaction fails.
+interaction_status=0
+xcodebuild -project Convoke.xcodeproj -scheme Convoke -configuration Debug \
+  -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$RUNNER_TEMP/visual" \
+  -parallel-testing-enabled NO ONLY_ACTIVE_ARCH=YES \
+  -only-testing:ConvokeUITests/PrototypeTests/testAttachmentSources \
+  -only-testing:ConvokeUITests/PrototypeTests/testComposersStayAboveTabs \
+  -only-testing:ConvokeUITests/PrototypeTests/testDrawerCanOpenAndDismiss \
+  -only-testing:ConvokeUITests/PrototypeTests/testWorkspaceOpensTranscriptAndSearchesMessages \
+  test >"$RUNNER_TEMP/convoke-ui.log" 2>&1 || interaction_status=$?
+grep -E "Test [Cc]ase|Executed [0-9]+ tests|error:|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/convoke-ui.log" | cut -c1-500 || true
+if [[ $interaction_status == 0 ]] && ! grep -q "Executed 4 tests, with 0 failures" "$RUNNER_TEMP/convoke-ui.log"; then
+  echo "Expected four simulator interaction tests to pass."
+  interaction_status=1
+fi
+xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
 for scene in home chat compose drawer light workspace running; do
   mode=dark
@@ -30,3 +46,4 @@ for scene in home chat compose drawer light workspace running; do
   sleep 7
   xcrun simctl io "$device" screenshot "screenshots/$scene.png"
 done
+exit "$interaction_status"

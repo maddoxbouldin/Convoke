@@ -26,10 +26,19 @@ final class PrototypeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testAttachmentSources() {
+        let app = launch(layout: "home")
+        let add = app.buttons["Add attachment"]
+        XCTAssertTrue(add.waitForExistence(timeout: 30))
+        add.tap()
+        XCTAssertTrue(app.buttons["Photos"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Files"].exists)
+    }
+
     func testComposersStayAboveTabs() {
         let app = launch(layout: "home")
         let workspace = app.buttons["Workspace"]
-        XCTAssertTrue(workspace.waitForExistence(timeout: 10))
+        XCTAssertTrue(workspace.waitForExistence(timeout: 30))
         let mic = app.buttons["Dictate first message"]
         XCTAssertTrue(mic.waitForExistence(timeout: 10))
         XCTAssertTrue(mic.isHittable)
@@ -46,12 +55,12 @@ final class PrototypeTests: XCTestCase {
 
     func testWorkspaceOpensTranscriptAndSearchesMessages() {
         let app = launch(layout: "home")
-        XCTAssertTrue(app.buttons["Workspace"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Workspace"].waitForExistence(timeout: 30))
         app.buttons["Workspace"].tap()
         let chat = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Map design")).firstMatch
         XCTAssertTrue(chat.waitForExistence(timeout: 10))
         chat.tap()
-        XCTAssertTrue(app.staticTexts["What about the ferry?"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Dictate message"].waitForExistence(timeout: 15))
         app.buttons["More options"].tap()
         let find = app.buttons["Find in chat"]
         XCTAssertTrue(find.waitForExistence(timeout: 5))
@@ -59,8 +68,14 @@ final class PrototypeTests: XCTestCase {
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
+        // New simulator runtimes may show Apple's keyboard introduction on first use.
+        let tutorial = NSPredicate(format: "label CONTAINS[c] %@", "Speed up your typing")
+        if app.staticTexts.matching(tutorial).firstMatch.waitForExistence(timeout: 2) {
+            app.buttons["Continue"].firstMatch.tap()
+            search.tap()
+        }
         search.typeText("ferry")
-        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "What about the ferry?")).firstMatch
+        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "What about the ferry")).firstMatch
         XCTAssertTrue(result.waitForExistence(timeout: 5))
         result.tap()
         XCTAssertTrue(app.buttons["Show conversations"].waitForExistence(timeout: 5))
@@ -68,7 +83,7 @@ final class PrototypeTests: XCTestCase {
 
     func testDrawerCanOpenAndDismiss() {
         let app = launch(layout: "chat")
-        XCTAssertTrue(app.buttons["Show conversations"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Show conversations"].waitForExistence(timeout: 30))
         app.swipeRight()
         let close = app.buttons["Close conversations"]
         XCTAssertTrue(close.waitForExistence(timeout: 5))

@@ -159,7 +159,8 @@ struct NativeNewChat: View {
                     ComposerAttachmentPreview(attachment: attachment) { draftState.attachment = nil }
                 }
                 ComposerDictationStatus(dictation: dictation)
-                TextField("Ask anything", text: $draftState.text, axis: .vertical)
+                TextField("Ask anything", text: $draftState.text,
+                          prompt: Text("Ask anything").foregroundColor(ConvokeStyle.muted), axis: .vertical)
                     .font(.body)
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)

@@ -14,3 +14,9 @@ Windows checks include the v1 loopback fixture using synthetic messages against 
 - On a Mac, run `bash Scripts/review-ios.sh` with RUNNER_TEMP set to a scratch directory. This uses an isolated simulator fixture. The `[ui-check]` CI marker requests screenshots only. `[ui-snapshots]` includes screenshots alongside the normal preview build. The fixture has no credentials or external transport and is excluded from device builds.
 
 The first simulator review exposed a tab bar covering the composer when the keyboard was hidden. The composer now occupies its own vertical space. Check both microphone hit targets against the Workspace tab in the simulator. During a new-chat write, hold the operation state with the draft and require explicit review on uncertain delivery. Leaving the composer after finishing dictation keeps words already recognized. Closing the drawer restores VoiceOver focus to the menu or to the selected title.
+
+## Interaction checks
+
+The simulator review runs four UI tests on an isolated desktop before taking captures. These cover the Photos and Files menu, opening and closing the drawer, reaching both composer microphone buttons above the tab bar, and navigating from Workspace to a chat and a search result. Test failures fail the review job while keeping the screenshots available for diagnosis.
+
+The jump control shares the row above the composer with side chats so it cannot cover code or message actions. Search is grouped with the Workspace heading. A labeled New chat action shows the purpose of each shared project row.
