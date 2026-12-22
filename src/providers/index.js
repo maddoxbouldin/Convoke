@@ -212,7 +212,10 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     const catalog = await turnCatalog(provider, signal, { retrySignIn: true, requestedModel: model });
     if (Object.hasOwn(adapters, provider)) onTurnCatalog?.(catalog);
     if (!catalog?.authenticated) throw new Error(catalog?.message || 'Connect this provider and refresh its models.');
-    const selected = !model || model === 'default' ? catalog.models.find(m => m.isDefault) : catalog.models.find(m => m.id === model);
+    // A Pro fallback saved by exact ID may return under a CLI alias after refresh.
+    const selected = !model || model === 'default' ? catalog.models.find(m => m.isDefault)
+      : catalog.models.find(m => m.id === model) ??
+        (provider === 'claude' && catalog.models.find(m => m.resolvedModel === model && m.id !== 'default'));
     if (!selected && provider === 'codex' && model && model !== 'default') {
       const detail = catalog.status === 'stale' || !catalog.models.length ? catalog.message
         : 'The signed-in Codex CLI no longer lists this model.';

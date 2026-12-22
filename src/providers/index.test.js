@@ -629,10 +629,43 @@ test('Claude Pro can launch the exact Opus 5.6 ID when the 5.6 catalog still def
   assert.ok(direct.reasoningModes.some(mode => mode.id === 'high'));
   assert.deepEqual(opus({ ...account, subscriptionType: 'Free' }, models), []);
   assert.deepEqual(opus({ ...account, apiProvider: 'other' }, models), []);
-  assert.deepEqual(opus(account, models.slice(0, 1)), []);
+  assert.equal(opus(account, models.slice(0, 1))[0].id, direct.id);
+  assert.deepEqual(opus(account, []), []);
   const native = { value: 'opus', resolvedModel: direct.id };
   assert.deepEqual(opus(account, [...models, native]).map(m => m.id), ['opus']);
   assert.deepEqual(opus(account, [...models, { ...native, requiresUsageCredits: true }]), []);
+});
+
+test('Pro hides Fable through every alias and exposes the exact 5.6 choices even with a stale catalog', () => {
+  const models = [
+    { value: 'default', resolvedModel: 'claude-fable-5-2' },
+    { value: 'fable', resolvedModel: 'claude-fable-5-2' },
+    { value: 'claude-fable-5-1' }, { value: 'claude-fable-5' },
+    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5' },
+    { value: 'claude-opus-5-5' },
+  ];
+  const account = { apiProvider: 'firstParty', subscriptionType: 'Pro' };
+  const pro = claude.modelCatalog({ account, models });
+  assert.deepEqual(pro.map(m => m.id), ['sonnet', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6']);
+  assert.equal(pro[0].resolvedModel, 'claude-sonnet-5-5');
+  assert.equal(pro.filter(m => m.isDefault).length, 1);
+  assert.deepEqual(pro.slice(-2).map(m => m.label), ['Opus 5.6', 'Sonnet 5.6']);
+  const max = claude.modelCatalog({ account: { ...account, subscriptionType: 'Claude Max' }, models });
+  assert.deepEqual(max.map(m => m.id), models.map(m => m.value));
+  const restricted = claude.modelCatalog({ account, models: [...models,
+    { value: 'claude-sonnet-5-6', requiresExtraUsage: true }, { value: 'opus', creditOnly: true }] });
+  assert.deepEqual(restricted.map(m => m.id), ['sonnet', 'claude-opus-5-5']);
+});
+
+test('Pro creates a named choice for a default-only model and preserves its reported capabilities', () => {
+  const auth = { authMethod: 'claude.ai', subscriptionType: 'pro' };
+  const models = [{ value: 'default', resolvedModel: 'claude-opus-5-6', supportsImageInput: false,
+    supportedEffortLevels: ['medium', 'high'] }, { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6' }];
+  const choices = claude.modelCatalog({ models }, auth).filter(m => m.id !== 'default');
+  assert.deepEqual(choices.map(m => m.id), ['sonnet', 'claude-opus-5-6']);
+  assert.deepEqual(choices.map(m => m.label), ['Sonnet 5.6', 'Opus 5.6']);
+  assert.equal(choices[1].supportsImageInput, false);
+  assert.deepEqual(choices[1].reasoningModes.map(m => m.id), ['medium', 'high']);
 });
 
 test('Fable aliases use the pinned CLI model and all credit-only declarations exclude its aliases', () => {
@@ -775,7 +808,7 @@ test('parallel Claude workers recheck cached sign-out after an external login', 
   assert.equal(dispatch.mock.callCount(), 4);
 });
 
-test('Claude usage checks discover plan changes and a new catalog even with a stale plan label', async t => {
+test('Claude usage checks apply the signed-in plan even when the CLI catalog omits it', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-plan-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const fixture = path.join(dataDir, 'claude.cjs');
@@ -794,25 +827,41 @@ test('Claude usage checks discover plan changes and a new catalog even with a st
             {value:'fable', resolvedModel:'claude-fable-5-2', requiresCredits:!fable}]
         }
       }});
-      if (m.message.content !== '/usage') process.exit(1);
+      if (m.message.content !== '/usage') {
+        return send({ type:'result', subtype:'success', result:process.argv[process.argv.indexOf('--model') + 1] });
+      }
       send({ type:'result', result:'Current session: 25% used' });
     });
   `, { mode: 0o700 });
   setTestEnv(t, 'CONVOKE_CLAUDE_PATH', fixture);
   setTestEnv(t, 'CONVOKE_CODEX_PATH', path.join(dataDir, 'missing'));
   const updates = [];
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   const providers = createProviders({ dataDir, onTurnCatalog: row => updates.push(row.models.map(model => model.id)) });
   const setPlan = (plan, fable) => fs.writeFile(config, JSON.stringify({ plan, fable }));
-  await setPlan('pro', false);
-  assert.equal((await providers.describe('claude')).models.length, 1);
   await setPlan('pro', true);
+  assert.deepEqual((await providers.describe('claude')).models.map(m => m.id), ['sonnet', 'claude-opus-5-6']);
+  await setPlan('max', true);
   await providers.usage();
   assert.deepEqual((await providers.describe('claude')).models.map(m => m.id), ['sonnet', 'fable']);
   await providers.usage();
   assert.equal(updates.length, 1);
+  // A change within the same plan is picked up on the next quota refresh.
+  now += 301000;
   await setPlan('max', false);
   await providers.usage();
   assert.deepEqual(updates, [['sonnet', 'fable'], ['sonnet']]);
+  await setPlan('pro', true);
+  await providers.usage();
+  assert.deepEqual(updates.at(-1), ['sonnet', 'claude-opus-5-6']);
+  for (const model of ['claude-sonnet-5-6', 'claude-opus-5-6']) {
+    const reply = await providers.run({ provider: 'claude', model, prompt: 'Fixture', toolsDisabled: true });
+    assert.equal(reply.text, model);
+  }
+  await assert.rejects(claude.run({ file: process.execPath, prefix: [fixture] }, {
+    cwd: dataDir, model: 'claude-fable-5-2', prompt: 'Fixture', onEvent() {},
+  }), /excluded or no longer available/);
 });
 
 test('native providers keep their verified models through failed checks and confirm a real logout', async t => {

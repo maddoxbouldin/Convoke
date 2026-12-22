@@ -55,15 +55,23 @@ async function initialize(ask) {
   return ask(id, { type: 'control_request', request_id: id, request: { subtype: 'initialize' } });
 }
 
-function modelCatalog(initialized) {
+function modelCatalog(initialized, auth = {}) {
   const catalog = [];
-  const plan = initialized.account?.subscriptionType || '';
-  for (const m of subscriptionModels(initialized.models || [])) {
+  const plan = (initialized.account?.subscriptionType || auth.subscriptionType || '').trim();
+  const provider = initialized.account?.apiProvider || auth.apiProvider;
+  const firstParty = provider ? provider === 'firstParty' : auth.authMethod === 'claude.ai';
+  const pro = firstParty && /^(?:claude\s+)?pro$/i.test(plan);
+  const raw = initialized.models || [];
+  const included = subscriptionModels(raw);
+  for (const m of included) {
     if (typeof m.value !== 'string' || !m.value) continue;
     // Pin even 'default' and family aliases to the exact catalog ID before a
     // prompt can run. A changing alias must not select a hidden model.
     let resolved = m.resolvedModel || (/^claude-[a-z0-9.-]+(?:\[1m\])?$/i.test(m.value) ? m.value : '');
     if (!resolved) continue;
+    // Claude Code also lists pay-as-you-go Fable models on Pro, even
+    // without requiresCredits. Check the pinned ID so default aliases can't leak through.
+    if (pro && [resolved, m.value, m.displayName].some(name => /\bfable\b/i.test(name))) continue;
     const extended = /\[1m\]/i.test(m.value) || /\[1m\]/i.test(resolved);
     if (extended && !/\[1m\]/i.test(resolved)) resolved += '[1m]';
     if (extended && /sonnet-4-6/i.test(resolved)) continue;
@@ -79,32 +87,49 @@ function modelCatalog(initialized) {
       resolvedModel: resolved, source: 'Claude Code supportedModels', supportsImageInput: imageInputCapability(m) ?? knownImageModel('claude', resolved), isDefault: m.value === 'default',
       reasoningModes: reasoningModes(levels), defaultReasoningMode: levels.includes(defaultMode) ? defaultMode : '' });
   }
-  // Claude Code 2.1.354 can report an older Sonnet default and omit Opus
-  // on first-party Pro, even though the exact Opus 5.6 ID works at launch.
-  // Never override an explicit catalog entry (including credit-only entries).
-  if (initialized.account?.apiProvider === 'firstParty' && /^Claude Pro$/i.test(plan) &&
-      catalog.some(m => m.isDefault && m.resolvedModel === 'claude-sonnet-5-5') &&
-      catalog.some(m => m.resolvedModel === 'claude-sonnet-5-6') &&
-      !initialized.models.some(m => /opus/i.test([m.value, m.displayName, m.resolvedModel].join(' ')))) {
-    const id = 'claude-opus-5-6';
-    catalog.push({ id, resolvedModel: id, label: 'Opus 5.6', source: 'Claude Pro direct model ID',
-      description: 'Opus 5.6 via Claude Code', supportsImageInput: knownImageModel('claude', id),
-      isDefault: false, reasoningModes: reasoningModes(['low', 'medium', 'high', 'xhigh', 'max']),
-      defaultReasoningMode: '' });
+  // Some CLI catalogs lag the Pro rollout or list a model only as
+  // "default", which the model picker intentionally hides. Keep named
+  // choices pinned to the exact ID, without relabeling older aliases.
+  if (pro && included.length) {
+    const excluded = raw.filter(m => m && !included.includes(m));
+    for (const family of ['opus', 'sonnet']) {
+      const id = 'claude-' + family + '-5-6';
+      const label = (family === 'opus' ? 'Opus' : 'Sonnet') + ' 5.6';
+      const named = catalog.find(m => m.resolvedModel === id && m.id !== 'default');
+      if (named) {
+        // The picker displays the CLI label, which can lag the pinned ID.
+        named.label = label;
+        continue;
+      }
+      if (catalog.some(m => m.id === id)) continue;
+      // Never restore a paid-only model or circumvent an explicit restriction.
+      const names = [id, label.toLowerCase(), family];
+      if (excluded.some(m => [m.resolvedModel, m.value, m.displayName]
+        .some(name => names.includes(String(name).toLowerCase())))) continue;
+      const reported = catalog.find(m => m.resolvedModel === id);
+      const model = reported || { resolvedModel: id, source: 'Claude Pro direct model ID',
+        description: label + ' via Claude Code', supportsImageInput: knownImageModel('claude', id),
+        reasoningModes: reasoningModes(['low', 'medium', 'high', 'xhigh', 'max']), defaultReasoningMode: '' };
+      catalog.push({ ...model, id, label, isDefault: false });
+    }
+    if (catalog.length && !catalog.some(m => m.isDefault)) {
+      catalog[0].isDefault = true;
+    }
   }
   return catalog;
 }
 
 // A quota read already initializes the signed-in CLI. Use the exact same
 // subscription filters as discovery, even when the cached plan name lags.
-function catalogResult(initialized) {
-  const models = modelCatalog(initialized);
+function catalogResult(initialized, auth) {
+  const models = modelCatalog(initialized, auth);
   return { authenticated: true, models, status: models.length ? 'ready' : 'unavailable',
     message: models.length ? 'Models reported by your signed-in Claude Code CLI.' : 'Claude Code returned no model choices.' };
 }
 
 async function discover(command, options) {
-  if (!await account(command, options)) return { authenticated: false, models: [], status: 'sign_in', message: loginMessage };
+  const auth = await account(command, options);
+  if (!auth) return { authenticated: false, models: [], status: 'sign_in', message: loginMessage };
   const { onCatalogUpdate } = options;
   let finishStatus;
   const onMessage = message => {
@@ -113,7 +138,7 @@ async function discover(command, options) {
   return new Promise((resolve, reject) => {
     void communicate(command, baseArgs, { ...options, onMessage }, async ({ ask, send }) => {
       const result = await initialize(ask);
-      const catalog = catalogResult(result);
+      const catalog = catalogResult(result, auth);
       let { models } = catalog;
       resolve(catalog);
       if (!onCatalogUpdate || !result.commands?.some(command => command.name === 'effort' && command.builtin === true)) return;
@@ -184,11 +209,11 @@ function reportedUsage(report, text) {
 async function accountUsage(command, options) {
   const auth = await account(command, options);
   if (!auth) return { windows: [], status: 'sign_in', message: loginMessage };
-  const request = () => requestUsage(command, options);
+  const request = () => requestUsage(command, options, auth);
   return options.claudeQuota ? options.claudeQuota.read(auth, request) : request();
 }
 
-async function requestUsage(command, options) {
+async function requestUsage(command, options, auth) {
   let resolveReport;
   const completed = new Promise(resolve => { resolveReport = resolve; });
   const onMessage = m => {
@@ -205,7 +230,7 @@ async function requestUsage(command, options) {
   };
   return communicate(command, [...ephemeralArgs, '--tools', ''], { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
-    if (init.models?.length) options.onUsageCatalog?.(catalogResult(init));
+    if (init.models?.length) options.onUsageCatalog?.(catalogResult(init, auth));
     if (!init.commands?.some(c => c.name === 'usage' && c.builtin === true)) {
       return { status: 'unavailable', windows: [], message: 'This Claude Code CLI does not offer the built-in usage report. Update Claude Code and refresh.' };
     }
@@ -571,7 +596,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   return communicate(command, args, { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
     if (['on', 'cooldown'].includes(init.fast_mode_state)) throw new Error('Claude reported active credit-billed fast mode. Turn off fast mode before sending.');
-    const live = modelCatalog(init).find(m => m.resolvedModel === model);
+    const live = modelCatalog(init, auth).find(m => m.resolvedModel === model);
     if (!live) throw new Error('The selected Claude model is excluded or no longer available. Refresh the model list.');
     if (reasoningMode && !live.reasoningModes.some(m => m.id === reasoningMode)) throw new Error('Claude no longer offers this reasoning mode for the selected model.');
     // A linked session cannot replay its initial turn. Fold directions sent during
