@@ -1,8 +1,10 @@
+import AVFoundation
 import ConvokeDomain
 import CoreTransferable
 import ImageIO
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SendFileButton: View {
@@ -18,13 +20,20 @@ struct SendFileButton: View {
 
     @State private var showingFiles = false
     @State private var showingPhotos = false
+    @State private var checkingCamera = false
+    @State private var showingCamera = false
+    @State private var cameraDenied = false
     @State private var selectedFile: URL?
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var problem = false
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         Menu {
-            Button("Photo Library", systemImage: "photo.on.rectangle") {
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button("Camera", systemImage: "camera") { checkingCamera = true }
+            }
+            Button("Photos", systemImage: "photo.on.rectangle") {
                 showingPhotos = true
             }
             Button("Files", systemImage: "folder") {
@@ -44,11 +53,36 @@ struct SendFileButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(selectedFile != nil || selectedPhoto != nil)
+        .disabled(selectedFile != nil || selectedPhoto != nil || checkingCamera)
         .onChange(of: selectedFile != nil || selectedPhoto != nil) { _, importing in
             onImportingChange(importing)
         }
         .onDisappear { onImportingChange(false) }
+        .task(id: checkingCamera) {
+            guard checkingCamera else { return }
+            defer { checkingCamera = false }
+            let authorized: Bool
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized: authorized = true
+            case .notDetermined: authorized = await AVCaptureDevice.requestAccess(for: .video)
+            default: authorized = false
+            }
+            guard !Task.isCancelled else { return }
+            showingCamera = authorized
+            cameraDenied = !authorized
+        }
+        .fullScreenCover(isPresented: $showingCamera) {
+            ComposerCamera { image in
+                showingCamera = false
+                guard let image else { return }
+                if let file = ComposerCamera.attachment(from: image) {
+                    attach(file)
+                } else {
+                    problem = true
+                }
+            }
+            .ignoresSafeArea()
+        }
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.data]) { result in
             do { selectedFile = try result.get() }
             catch { problem = true }
@@ -83,6 +117,14 @@ struct SendFileButton: View {
             Button("OK") {}
         } message: {
             Text("Choose a readable, nonempty photo, video, or file up to \(AttachmentLimits.maxBytes / 1024) KB.")
+        }
+        .alert("Camera access is off", isPresented: $cameraDenied) {
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Allow camera access in Settings, or choose an existing photo or file.")
         }
     }
 

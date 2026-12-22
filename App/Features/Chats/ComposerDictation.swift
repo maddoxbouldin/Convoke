@@ -6,9 +6,9 @@ import Observation
 
 @MainActor @Observable
 final class ComposerDictation {
-    private enum Phase { case idle, authorizing, listening, finishing }
+    enum Phase { case idle, authorizing, listening, finishing }
 
-    private var phase: Phase = .idle
+    private(set) var phase: Phase = .idle
     private let engine = AVAudioEngine()
     private let recognizer = SFSpeechRecognizer()
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -16,6 +16,7 @@ final class ComposerDictation {
     private var pending: Task<Void, Never>?
     private var operation: UUID?
     private var audioActive = false
+    private var previousAudio: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
     private var hasTap = false
     private var transcript = ""
     private var insert: ((String) -> Void)?
@@ -23,6 +24,7 @@ final class ComposerDictation {
     var isIdle: Bool { phase == .idle }
     var isListening: Bool { phase == .listening }
     var problem: String?
+    private(set) var offersSettings = false
 
     static var interruptions: some Publisher<Notification, Never> {
         NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
@@ -35,10 +37,11 @@ final class ComposerDictation {
 
     func start(insert: @escaping (String) -> Void) {
         guard isIdle else { return }
+        offersSettings = false
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil,
               Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil,
               let recognizer, recognizer.supportsOnDeviceRecognition else {
-            problem = "On-device dictation is unavailable for this language or device."
+            problem = "On-device dictation is unavailable for this language or device. You can use keyboard dictation if it’s available."
             return
         }
 
@@ -50,13 +53,13 @@ final class ComposerDictation {
             let authorized = await Self.authorizeSpeech()
             guard operation == id else { return }
             guard authorized else {
-                fail("Allow Speech Recognition for Convoke in Settings to dictate.")
+                fail("Allow Speech Recognition for Convoke in Settings to dictate.", opensSettings: true)
                 return
             }
             let microphoneAllowed = await AVAudioApplication.requestRecordPermission()
             guard operation == id else { return }
             guard microphoneAllowed else {
-                fail("Allow Microphone access for Convoke in Settings to dictate.")
+                fail("Allow Microphone access for Convoke in Settings to dictate.", opensSettings: true)
                 return
             }
             do {
@@ -93,6 +96,10 @@ final class ComposerDictation {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             audioActive = false
         }
+        if let (category, mode, options) = previousAudio {
+            try? AVAudioSession.sharedInstance().setCategory(category, mode: mode, options: options)
+            previousAudio = nil
+        }
         insert = nil
         transcript = ""
         phase = .idle
@@ -109,6 +116,7 @@ final class ComposerDictation {
     private func beginAudio(with recognizer: SFSpeechRecognizer, operation id: UUID) throws {
         guard recognizer.isAvailable else { throw CocoaError(.featureUnsupported) }
         let audio = AVAudioSession.sharedInstance()
+        previousAudio = (audio.category, audio.mode, audio.categoryOptions)
         try audio.setCategory(.record, mode: .measurement)
         try audio.setActive(true)
         audioActive = true
@@ -155,8 +163,9 @@ final class ComposerDictation {
         if !final.isEmpty { insert?(final) }
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, opensSettings: Bool = false) {
         cancel()
+        offersSettings = opensSettings
         problem = message
     }
 
