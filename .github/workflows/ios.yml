@@ -22,6 +22,9 @@ jobs:
         run: |
           xcodebuild -version
           xcrun swift test
+          xcrun swift test --package-path ConvokeKit
+          xcrun swift test --package-path Transport/ConvokeNetworking
+          sh Tests/Pairing/check.sh
       - name: Compile and verify iPhone and simulator builds
         id: package
         run: bash Scripts/package-ios.sh

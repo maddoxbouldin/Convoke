@@ -69,3 +69,13 @@ Device beta checks passed for iPhone 17 Pro simulator on iOS 27.0. All three UI 
 ## iOS release automation
 
 The iOS branch uses GitHub-hosted Xcode for device and simulator previews. TestFlight needs Apple credentials. No device installation or Apple distribution verified.
+
+## 0.2.0 Devices and mobile experience
+
+Integrated against ios-release cb2aec6. The contributor’s public iOS main eb762dd and fork branch 4be8714 are ancestors. Their application sources are present. Packaging and icon changes from the dedicated release branch remain in place. No desktop source or deployment changes.
+
+The new device list supports saved private computers, authenticated reachability, replacement, naming, read-only viewing and explicit control sessions. Setup identifies Tailscale persistence and temporary links separately. Chat spacing, controls and input design reference the [ChatGPT iPhone gallery](https://apps.apple.com/us/app/chatgpt/id6448311069) and [Claude iPhone gallery](https://apps.apple.com/us/app/claude-by-anthropic/id6473753684). The mark, palette and Remote UI follow Convoke.
+
+The iOS workflow now runs the ConvokeKit, transport and pairing tests before packaging. The desktop 1.0.40 remote suite passed all 40 tests with Node 24.22.1 on Windows, including the Windows attachment cases that failed under Node 22. Source validation uses changed-file Swift syntax parsing and Git whitespace checks. SwiftUI rendering, Swift compilation, Tailscale and revocation with two physical hosts, VoiceOver, WebKit file transfer and dictation on an iPhone still need an Apple test environment. No real invite was used.
+
+To check on device, pair two hosts and verify unique names. Background the app, stop sharing on one and disconnect the other from the network. Return to Devices, check for Pair again and Offline respectively, then repair and reconnect. Check that forgotten entries stay removed after restart. Review the read-only and control paths, switch while a read is pending, and verify isolation of chats, microphone permission, file picker, downloads and manual disconnect.

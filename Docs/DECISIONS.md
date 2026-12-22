@@ -3,11 +3,11 @@
 ## Accepted
 
 - The owner selected iOS 17. Use Swift 6, native SwiftUI navigation and controls, and local SwiftPM modules. A macOS 14 package floor permits host tests. No third-party iOS packages. Keep local Git history independent of desktop. No remote publication.
-- Keep AgentCore and ConvokeMocks outside the app. Only a connected DesktopBridge supplies chat and agent data. The synchronized App folder and package target discovery avoid editing the project for each Swift file. The integration lead owns the one-time product links.
+- Keep AgentCore and ConvokeMocks outside the app. A connected DesktopBridge supplies native chat and agent data. Remote loads the same desktop’s own mobile page after a successful HTTPS controls handshake. The synchronized App folder and package target discovery avoid editing the project for each Swift file. The integration lead owns the one-time product links.
 - Desktop remains the system of record for provider execution, orchestration, workspace data, approval policy and revocation. iOS has a local compatibility version and does not assume new endpoints.
-- Launch into Settings for pairing and return there after disconnect or expiry. No ATS exceptions, paid hosting or embedded credentials. The iPhone beta uses Xcode automatic signing and a separate bundle ID. Choose the signing team locally. TestFlight distribution requires separate approval and configuration.
+- Launch into Devices and return there after disconnect or expiry. No ATS exceptions, paid hosting or embedded credentials. The iPhone beta uses Xcode automatic signing and a separate bundle ID. Choose the signing team locally. TestFlight distribution requires separate approval and configuration.
 
-- The owner selected one active desktop pairing across the app. Switching desktops replaces the current session. Saving inactive pairings is undecided.
+- Keep one active interactive session across the app. The owner requested a saved multi-computer roster. Save only confirmed private Tailscale invitations and keep control consent per session. An authenticated presence check does not enable writes.
 - Group existing chats by desktop project. Opening an existing chat navigates locally and reads its transcript without changing desktop focus. Creating a chat is separate and currently opens it on desktop.
 - Allow provider and model changes for an eligible lead only when the desktop explicitly permits them. Require a fresh chat catalog and validate the provider, model and optional reasoning mode together.
 

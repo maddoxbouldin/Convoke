@@ -1,3 +1,11 @@
+# iPhone 0.2.0 development
+
+Devices now replaces the Settings landing screen. Multiple private computers can be saved and checked in the foreground. Remote uses the paired computer’s own web client after explicit HTTPS consent, alongside native Chats and Workspace. See [integration notes](Agents/tech.md).
+
+Windows verification covers the current desktop remote handler and syntax parsing of changed Swift files. The earlier beta results below apply only to the old build. Xcode compilation, iOS simulator and physical-device checks for 0.2.0 are outstanding.
+
+---
+
 # iPhone beta 0.1.0 (2)
 
 The app is prepared for direct development installation from Xcode on iOS 17 or newer. Automatic signing is enabled. Select your development team locally. The device binary tested here is unsigned. See [iPhone installation](../README.md#run-on-your-iphone). No TestFlight upload.

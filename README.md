@@ -2,7 +2,7 @@
 
 [Preview builds](https://github.com/maddoxbouldin/Convoke/releases) · [Build and TestFlight setup](Docs/IOS-BUILDS.md)
 
-Open Convoke.xcodeproj with Xcode 26 or later for native Liquid Glass styling on supported OS versions. Choose Convoke and an installed iOS simulator. The app opens Settings for pairing. Chats and Workspace appear only during a desktop session. Disconnecting or losing access returns to Settings.
+Open Convoke.xcodeproj with Xcode 26 or later for native Liquid Glass styling on supported OS versions. Choose Convoke and an installed iOS simulator. Convoke opens to Devices. Pair your first computer with a QR code or an invitation link, then use the device list to switch between saved computers.
 
 [Desktop companion](https://github.com/maddoxbouldin/Convoke) · Preview. LAN verified with Simulator. Live Tailscale testing was not run. Cloudflare could not complete its HTTPS readiness check on the test network.
 
@@ -16,18 +16,24 @@ Clone this repository. With GitHub CLI, run:
 
 This is an Xcode source release, not an App Store download. If the bundle identifier is unavailable, choose a unique one under Signing & Capabilities and use the same identifier on subsequent upgrades.
 
-This beta uses direct Xcode installation on iOS 17 or newer. Version 0.1.0 (2) has a separate bundle ID and automatic signing enabled. Keep your account credentials and certificates in Xcode.
+This beta uses direct Xcode installation on iOS 17 or newer. Version 0.2.0 has a separate bundle ID and automatic signing enabled. Keep your account credentials and certificates in Xcode.
 
 1. Open `Convoke.xcodeproj` in Xcode. In **Xcode → Settings → Apple Accounts**, sign in if needed.
 2. In the project navigator select **Convoke → Targets → Convoke → Signing & Capabilities**. Choose your Apple development team or Personal Team. Leave automatic signing enabled.
 3. Connect and unlock the iPhone. Trust the Mac and enable **Settings → Privacy & Security → Developer Mode** on the iPhone if prompted. Select the physical iPhone as the run destination.
-4. Choose **Product → Run**. Xcode signs and installs the app. On launch, **Settings** should show **Scan QR Code** and an invitation field. No chat or workspace is available until you connect.
+4. Choose **Product → Run**. Xcode signs and installs the app. On launch, the first screen offers **Scan QR Code** and **Paste a link**. No chat or workspace is available until you connect.
 
 If your phone still has the previous demo app, use the app that Xcode just launched. The beta uses a separate identifier and does not remove older installations. For a Personal Team, Xcode may require periodic re-signing.
 
 ## Remote access
 
-For an existing Tailscale network, choose **Tailscale · Private** on the desktop. Both devices need access to the same private network. Desktop Serve requires MagicDNS, HTTPS certificates and port 8443. Choose **Resume private access** before sharing if you want the link to survive desktop restarts. On iPhone, check that the exact device name matches, then optionally enable **Remember this desktop**. This saves the invitation in device-only Keychain and reconnects read-only on launch. Disconnect to forget it and re-pair for controls. Keep the desktop awake and running.
+### Keep your computers available
+
+1. Join the same Tailscale network on the iPhone and each computer. Desktop Serve needs MagicDNS, HTTPS certificates and port 8443.
+2. On each computer, open **Settings → Remote Control** and choose **Tailscale**. Enable **Resume private access** before **Allow phone access**. Keep Convoke running and the computer awake. Review desktop permissions after a restart.
+3. Scan each code, verify the displayed computer address, name the computer, and leave **Remember this desktop** on. The private invitation stays in the unlocked iPhone’s device-only Keychain.
+4. Open **Devices**. The list checks each saved computer on return and every 25 seconds while visible. Pull to refresh. **Offline** means the computer is unreachable. **Pair again** means the saved link lost access. A temporary outage keeps the pairing.
+5. Use **Open Remote** for the full interactive client or **… → View read-only** to browse. Disconnecting keeps the saved computer. **Forget device** removes its key from this phone. Revoke access for all devices by turning off sharing on the desktop.
 
 Internet mode uses a temporary Cloudflare address and requires a new scan when the address changes. LAN is only for trusted local networks. Do not expose the LAN port to the public internet.
 
@@ -35,12 +41,16 @@ Internet mode uses a temporary Cloudflare address and requires a new scan when t
 
 1. On the computer, open Convoke **Settings → Remote Control**. Choose Tailscale, Internet or Local network. Review the workspace permissions before enabling **Allow phone access**. To share fewer chats, use the individual chat Remote Control panel instead.
 2. Wait for desktop to start the listener and show a ready invitation. Internet uses the desktop's Cloudflare Quick Tunnel to its loopback TCP listener. Leave the desktop running. No manual port forwarding is required.
-3. On iPhone, open **Settings → Scan QR Code**, or paste the current link and tap **Review Invitation**. Camera access is optional. Keep the link and QR private.
+3. On iPhone, choose **Scan QR Code** on the first screen or under **Devices → Add a computer**, or paste the current link and tap **Review Invitation**. Camera access is optional. Keep the link and QR private.
 4. Review the address and consent before connecting. Local HTTP exposes the invitation and content on the network. Use it only on a trusted network. Cloudflare terminates HTTPS for internet connections. No ATS exceptions are configured.
 
-Desktop chats show messages and scoped agents. Connections start read-only. Review an HTTPS invitation and turn on **Enable desktop controls** before connecting. This applies to all chats in the sharing session and resets on the next invitation. LAN stays read-only. Both Debug and Release support the same HTTPS opt-in. LAN access ends when the app backgrounds or loses network trust. Reconnect with a trusted invitation. The app refreshes the visible chat or list every five seconds while active and every two seconds for a running chat. Updates use foreground polling. Use Settings → Disconnect before switching desktops. This clears the app session but does not revoke sharing on the desktop. Stop sharing there to revoke access. Only Tailscale links can be remembered.
+### Choose a view
 
-Use **Workspace** for chat creation, focus, rename, eligible models, queue changes and worker messages. In a shared chat the paperclip sends one file up to 1 MiB with the current draft after confirmation. This needs desktop 1.0.15 attachment support. Older desktops can reject the request and no text-only fallback runs. Save supported shared files to Files over HTTPS. Desktop access here means the operations exposed by Convoke. The app does not stream the operating system screen or inject mouse or keyboard events.
+**Remote** runs the paired desktop’s browser client in a private WebKit session. It uses the desktop theme and the controls that desktop exposes, including its upload flow, microphone dictation, conversation steering, questions, previews and approvals. Enable desktop controls during HTTPS pairing or from Devices for an existing secure session. The desktop remains responsible for every grant.
+
+**Chats** provides native iPhone search, readable transcripts, questions, attachments and a queue or steer composer. **Workspace** handles chat creation, desktop focus, renaming, workers, model choices, queues and access changes. The native inline attachment path supports one file up to 1 MiB. For larger or multiple files, use Remote on a compatible desktop. Native file export uses HTTPS.
+
+LAN remains read-only and ends on backgrounding or a change of network. The app checks connections in the foreground. It does not keep the phone awake, stream an OS desktop, or wake a sleeping computer.
 
 See [remote capability boundaries](Docs/ARCHITECTURE.md#desktop-control-boundaries) for scope and permission differences. If the tunnel changes, disconnect and review its new invitation.
 
