@@ -18,6 +18,7 @@ struct DesktopTranscript: View {
     private struct Tail: Equatable {
         let messageCount: Int
         let lastMessage: ChatMessage?
+        let status: String
         let partial: String?
         let activity: String?
         let question: ChatQuestion?
@@ -35,7 +36,7 @@ struct DesktopTranscript: View {
     private var tail: Tail? {
         guard let current else { return nil }
         let detail = current.detail
-        return Tail(messageCount: detail.messages.count, lastMessage: detail.messages.last,
+        return Tail(messageCount: detail.messages.count, lastMessage: detail.messages.last, status: detail.summary.status,
                     partial: detail.pendingText, activity: detail.pendingUpdate, question: detail.question,
                     approvals: current.approvals, unconfirmed: session.uncertain[chat.id]?.id)
     }
@@ -152,8 +153,13 @@ struct DesktopTranscript: View {
 
     private func conversation(_ current: ChatSession.Transcript) -> some View {
         let detail = current.detail
+        let running = detail.summary.status == "running"
+        let hasPartial = detail.pendingText?.isEmpty == false
+        let hasActivity = detail.pendingUpdate?.isEmpty == false
+        let waitingForDesktop = running && detail.question == nil && current.approvals.isEmpty
         return LazyVStack(alignment: .leading, spacing: 24) {
-            if detail.messages.isEmpty && detail.pendingText?.isEmpty != false {
+            if detail.messages.isEmpty && !running && !hasPartial && !hasActivity &&
+                detail.question == nil && current.approvals.isEmpty {
                 ChatEmptyState(symbol: "bubble.left", title: "No messages yet",
                                message: current.canSend
                                ? "Send a message to pick up on your desktop."
@@ -186,14 +192,20 @@ struct DesktopTranscript: View {
                 .privacySensitive()
             }
             if let partial = detail.pendingText, !partial.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(verbatim: partial)
-                        .font(.body)
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
+                ChatResponseText(source: partial)
+                    .equatable()
+                    .foregroundStyle(ConvokeStyle.text)
+                    .privacySensitive()
+            }
+            if waitingForDesktop && (hasPartial || !hasActivity) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
+                    Text(hasPartial ? "Responding…" : "Working…")
+                        .font(.subheadline)
                 }
-                .foregroundStyle(ConvokeStyle.text)
-                .privacySensitive()
+                .foregroundStyle(ConvokeStyle.muted)
             }
             ForEach(current.approvals) { approval in
                 approvalCard(approval)
