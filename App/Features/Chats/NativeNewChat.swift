@@ -2,6 +2,13 @@ import ConvokeDomain
 import SwiftUI
 
 struct NativeNewChat: View {
+    private struct FirstMessage: Equatable {
+        let text: String
+        let projectID: String?
+        let model: ModelSelection?
+        let attachment: ChatSession.Attachment?
+    }
+
     let client: any DesktopManagement
     let focused: FocusState<Bool>.Binding
     let onExpired: @MainActor () -> Void
@@ -11,13 +18,21 @@ struct NativeNewChat: View {
     @State private var draft = ""
     @State private var projectID: String?
     @State private var selection: ModelSelection?
+    @State private var attachment: ChatSession.Attachment?
+    @State private var importingAttachment = false
+    @State private var reviewing = false
+    @State private var reviewedMessage: FirstMessage?
     @State private var showingModel = false
     @State private var dictation = ComposerDictation()
 
     private let yellow = Color(red: 1, green: 0.79, blue: 0.08)
+    private var firstMessage: FirstMessage {
+        FirstMessage(text: draft, projectID: projectID, model: selection, attachment: attachment)
+    }
 
     var body: some View {
-        ManagementForm(client: client, onExpired: onExpired, load: { try await client.workspace() }) { state, monitor in
+        ManagementForm(client: client, poll: false, onExpired: onExpired,
+                       load: { try await client.workspace() }) { state, monitor in
             if state.canCreateChat {
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
@@ -76,10 +91,13 @@ struct NativeNewChat: View {
 
     private func composer(_ state: WorkspaceState, monitor: ManagementMonitor<WorkspaceState>) -> some View {
         let shape = RoundedRectangle(cornerRadius: 24)
-        let canSend = ManagementInput.validMessage(draft) && state.hasProject(projectID) && dictation.isIdle
+        let canSend = canCreate(in: state, monitor: monitor)
 
         return VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
+                if let attachment {
+                    attachmentChip(attachment)
+                }
                 TextField(dictation.isListening ? "Listening…" : "Ask anything", text: $draft, axis: .vertical)
                     .font(.body)
                     .textFieldStyle(.plain)
@@ -91,13 +109,20 @@ struct NativeNewChat: View {
                     .privacySensitive()
                     .accessibilityLabel("First message")
                 HStack(spacing: 2) {
+                    if client is any NewChatAttachmentService && attachment == nil {
+                        SendFileButton(onImportingChange: { importingAttachment = $0 }) { attachment in
+                            self.attachment = attachment
+                        }
+                    }
                     projectPicker(state)
                     modelButton
                     Spacer(minLength: 0)
                     microphone
-                    if !draft.isEmpty {
+                    if !draft.isEmpty || attachment != nil {
                         Button {
-                            create(monitor)
+                            focused.wrappedValue = false
+                            reviewedMessage = firstMessage
+                            reviewing = true
                         } label: {
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 15, weight: .bold))
@@ -128,13 +153,55 @@ struct NativeNewChat: View {
                     .font(.footnote)
                     .foregroundStyle(ConvokeStyle.attention)
             }
-            if !draft.isEmpty {
-                Text("Sending opens this chat on your computer and may use paid credits.")
-                    .font(.caption)
-                    .foregroundStyle(ConvokeStyle.muted)
-            }
         }
         .onDisappear { dictation.cancel() }
+        .confirmationDialog("Create chat and send?", isPresented: $reviewing,
+                            titleVisibility: .visible, presenting: reviewedMessage) { message in
+            Button("Create Chat and Send") {
+                guard message == firstMessage, canCreate(in: state, monitor: monitor) else { return }
+                create(message, monitor: monitor)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { message in
+            if let attachment = message.attachment {
+                Text("Your desktop may share “\(attachment.name)” with the model provider. Sending opens the chat on your computer and may use paid credits.")
+            } else {
+                Text("Sending opens this chat on your computer and may use paid credits.")
+            }
+        }
+        .onChange(of: reviewing) { _, isReviewing in
+            if !isReviewing { reviewedMessage = nil }
+        }
+    }
+
+    private func canCreate(in state: WorkspaceState, monitor: ManagementMonitor<WorkspaceState>) -> Bool {
+        guard monitor.ready, monitor.notice == nil, state.canCreateChat, state.hasProject(projectID),
+              draft.utf16.count <= 20_000, dictation.isIdle, !importingAttachment else { return false }
+        guard let attachment else { return ManagementInput.validMessage(draft) }
+        return client is any NewChatAttachmentService && (1...AttachmentLimits.maxBytes).contains(attachment.data.count)
+    }
+
+    private func attachmentChip(_ attachment: ChatSession.Attachment) -> some View {
+        HStack(spacing: 8) {
+            Label(attachment.name, systemImage: "doc")
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .padding(.leading, 11)
+                .privacySensitive()
+            Button {
+                self.attachment = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ConvokeStyle.muted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove attachment")
+        }
+        .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 11))
+        .padding(.horizontal, 4)
     }
 
     private func projectPicker(_ state: WorkspaceState) -> some View {
@@ -220,13 +287,23 @@ struct NativeNewChat: View {
         .disabled(!dictation.isIdle && !dictation.isListening)
     }
 
-    private func create(_ monitor: ManagementMonitor<WorkspaceState>) {
-        let (text, project, model) = (draft, projectID, selection)
-        focused.wrappedValue = false
+    private func create(_ message: FirstMessage, monitor: ManagementMonitor<WorkspaceState>) {
         monitor.submit {
-            let created = try await client.create(text, projectID: project, selection: model, operationID: UUID())
+            let operationID = UUID()
+            let created: ChatSummary
+            if let file = message.attachment {
+                guard let uploads = client as? any NewChatAttachmentService else { throw DesktopActionError.rejected }
+                created = try await uploads.createWithAttachment(
+                    message.text, name: file.name, data: file.data, projectID: message.projectID,
+                    selection: message.model, operationID: operationID
+                )
+            } else {
+                created = try await client.create(message.text, projectID: message.projectID, selection: message.model,
+                                                  operationID: operationID)
+            }
             try Task.checkCancellation()
             draft = ""
+            attachment = nil
             onCreated(created)
             return "Chat created."
         }
