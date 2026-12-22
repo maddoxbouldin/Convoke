@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const http = require('node:http');
+const { Resolver } = require('node:dns/promises');
 const https = require('node:https');
 const tls = require('node:tls');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -81,21 +82,45 @@ function checkRoute(origin, readiness, signal, onPending) {
   });
 }
 
-async function waitForRoute(origin, readiness, signal, {initialRetryDelays = [], publicationDelay = 0, timeout = 45000, onPending} = {}) {
+// Query the configured DNS servers before asking getaddrinfo for a brand
+// new Quick Tunnel name. macOS can keep a negative answer after publication.
+// Never use these addresses for the connection: normal OS lookup, TLS and
+// the per-session readiness header still have to succeed.
+async function published(host, signal, resolver = new Resolver({ timeout: 2500, tries: 1 })) {
+  signal.throwIfAborted();
+  const cancel = () => resolver.cancel();
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    await resolver.resolve4(host);
+    return true;
+  } catch (error) {
+    signal.throwIfAborted();
+    // IPv6-only networks, VPNs and systems without direct DNS support
+    // must be allowed to use the platform resolver.
+    return error.code !== 'ENOTFOUND';
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+async function waitForRoute(origin, readiness, signal, {initialRetryDelays = [], publicationDelay = 0, timeout = 45000, retryInterval = 1000, onPending, checkPublication = false} = {}) {
   // Quick Tunnel can register before its DNS record exists. A premature lookup
   // can cache NXDOMAIN for longer than the entire verification window.
   if (publicationDelay) await delay(publicationDelay, undefined, { signal });
   const deadline = Date.now() + timeout;
   let attempt = 0;
   let reason;
+  let awaitingDNS = checkPublication;
   const pending = next => {
     if (next !== reason) onPending?.(next);
     reason = next;
   };
   do {
     signal.throwIfAborted();
-    if (await checkRoute(origin, readiness, signal, pending)) return;
-    await delay(initialRetryDelays[attempt++] ?? 1000, undefined, {signal});
+    if (awaitingDNS) awaitingDNS = !await published(new URL(origin).hostname, signal);
+    if (awaitingDNS) pending('dns');
+    else if (await checkRoute(origin, readiness, signal, pending)) return;
+    await delay(initialRetryDelays[attempt++] ?? retryInterval, undefined, {signal});
   } while (Date.now() < deadline);
   signal.throwIfAborted();
   const error = new Error('The Internet room address could not be reached. Try hosting again or choose LAN.');
@@ -104,4 +129,4 @@ async function waitForRoute(origin, readiness, signal, {initialRetryDelays = [],
   throw error;
 }
 
-module.exports = { createInternetOrigin, connectInternet, checkRoute, waitForRoute, HOST_PATTERN, ROOM_PATH };
+module.exports = { createInternetOrigin, connectInternet, checkRoute, waitForRoute, published, HOST_PATTERN, ROOM_PATH };
