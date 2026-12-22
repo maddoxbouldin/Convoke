@@ -8,4 +8,4 @@ The inline microphone transcribes on this device and appends the result to the d
 
 Validation on Windows is limited to source checks. Verify picker presentation and selection, keyboard transition and microphone permission and capture in the integrated iPhone build.
 
-The new-chat screen stages its project and model locally. Only the first text message is sent to the existing create route. The existing workspace monitor checks controls and handles uncertain outcomes, and the containing view receives the chat summary after the create succeeds.
+The new-chat screen stages its project, model, and optional attachment locally. It reviews the first message before dispatch, shows attachment sources when the client implements the create-with-attachment service, and uses the regular create method for text-only requests. The workspace monitor checks controls and handles uncertain outcomes without polling alongside the chat drawer. The containing view receives the chat summary after creation succeeds.
