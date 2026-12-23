@@ -9,6 +9,9 @@ window.convokeWorkbench = (() => {
     listening: 'Opening the phone connection…',
     'starting-relay': 'Connecting to the Internet relay…',
     'checking-route': 'Checking that the phone link is reachable…',
+    'waiting-dns': 'Cloudflare is still publishing the link. This can take several minutes. You can leave this panel open or come back later.',
+    'waiting-route': 'Waiting for the Internet relay to respond. Convoke will keep checking in the background.',
+    'retrying-relay': 'The Internet relay didn’t respond. Trying a new link…',
   };
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const buttons = new Map();

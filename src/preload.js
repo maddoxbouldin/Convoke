@@ -35,6 +35,7 @@ const methods = [
   'getComposerDrafts', 'saveComposerDraft',
   'getConversationStorage', 'chooseConversationStorageDirectory', 'listConversationMigration', 'migrateConversations',
   'conversationArchiveStatus', 'exportConversationArchive', 'importConversationArchive',
+  'cliState', 'cliSetEnabled',
   'getPreferences', 'updatePreferences', 'getAgentInstructions', 'saveAgentInstructions', 'openSkillsFolder', 'importDroppedSkills', 'listSkills', 'saveSkill', 'removeSkill', 'importSkill', 'testMcpServer',
   'importSkillFolder', 'listPlugins', 'importPlugin', 'updatePlugin', 'removePlugin',
   'providerOptions', 'providerCliInstalled', 'installProviderCli', 'startProviderSetup', 'connectProvider', 'disconnectProvider', 'localDiscover', 'localBrowse', 'localPull', 'localCancel',

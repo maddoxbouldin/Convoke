@@ -72,14 +72,15 @@
       const unchanged = previous?.revision === revision && previous.agentId === agentId && previous.text === text;
       const { startedAt, endedAt } = workDates(run, agentId, report);
       const exactElapsed = endedAt >= startedAt ? endedAt - startedAt : null;
-      let info = unchanged ? previous.info : undefined;
-      if (exactElapsed === null) info ??= activity.historyInfo(record);
+      let info = record.workInfo ?? (unchanged ? previous.info : undefined);
+      if (exactElapsed === null || steers?.length) info ??= activity.historyInfo({ ...record, omitTranscript: true });
       const entry = { revision, agentId, text, info, openSource, makeChatLink, makeSteerMessage, formatMarkup };
       turnViews.delete(key);
       turnViews.set(key, entry);
       if (turnViews.size > 800) turnViews.delete(turnViews.keys().next().value);
       const elapsed = exactElapsed ?? info?.elapsed;
       if (elapsed == null && !info?.hasWork) return null;
+      if (info && !info.hasWork) return element('p', 'response-activity-toggle response-work-clock', activity.workLabel(elapsed));
 
       const previousBox = previous?.box?.deref();
       if (previousBox && unchanged && previous.openSource === openSource && previous.makeChatLink === makeChatLink &&
@@ -101,9 +102,9 @@
         if (populated) return;
         populated = true;
         const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, makeChatLink, makeSteerMessage,
-          formatMarkup, formatAnswer: record.formatAnswer });
+          formatMarkup, formatAnswer: record.formatAnswer, omitTranscript: true });
         if (work) body.append(...work.childNodes);
-        else body.append(element('p', 'response-work-empty', 'No activity details were recorded.'));
+        else body.append(element('p', 'response-work-empty', 'No additional activity details.'));
       }
       if (box.open) populate();
       box.addEventListener('toggle', () => {

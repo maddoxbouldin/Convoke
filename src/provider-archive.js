@@ -33,9 +33,17 @@ function archiveProviders({ providers, sessionRoot }) {
     try {
       await log.writeFile(record('session_started', {
         version: 1, provider, model, reasoningMode, serviceTier, conversationId, runId, callId, phase, agentId, agentLabel, cwd, prompt,
+        ...(['claude', 'codex'].includes(provider) && { historyRequest: options.nativeSession ? 'linked' :
+          options.logNativeUsage === true ? 'usage' : 'ephemeral' }),
       }), 'utf8');
       let acceptingEvents = true;
       let finish;
+      let nativeUsage;
+      function captureNative(event) {
+        if (!event?.sessionId || !['claude', 'codex'].includes(provider)) return;
+        if (provider === 'codex' && !event.turnId) return;
+        nativeUsage = { sessionId: event.sessionId, ...(event.turnId && { turnId: event.turnId }) };
+      }
       let pendingLines = [];
       let pendingLength = 0;
       let flushTimer;
@@ -62,6 +70,7 @@ function archiveProviders({ providers, sessionRoot }) {
             // Late tool events can arrive as the file is being finalized.
             if (!acceptingEvents) return;
             if (writeError) throw writeError;
+            if (['native_usage_session', 'native_session', 'native_turn_started'].includes(event.type)) captureNative(event);
             const line = record('provider_event', { event });
             pendingLines.push(line);
             pendingLength += line.length;
@@ -70,9 +79,11 @@ function archiveProviders({ providers, sessionRoot }) {
             onEvent?.(event);
           },
         });
+        captureNative(result.nativeUsage);
         finish = { status: options.signal?.aborted ? 'cancelled' : 'completed', text: result.text, usage: result.usage };
         return result;
       } catch (error) {
+        captureNative(error.nativeUsage);
         finish = {
           status: options.signal?.aborted ? 'cancelled' : 'failed',
           error: error.message, usage: error.usage,
@@ -83,6 +94,8 @@ function archiveProviders({ providers, sessionRoot }) {
         clearTimeout(flushTimer);
         await writing;
         if (writeError) throw writeError;
+        // Keep the archive available to Convoke. Only provider history is a Tokscale input.
+        if (nativeUsage) Object.assign(finish, { nativeUsage, usageSource: 'native' });
         pendingLines.push(record('session_finished', finish));
         await log.writeFile(pendingLines.join(''), 'utf8');
       }

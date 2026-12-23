@@ -22,6 +22,8 @@ const { createComposerDrafts } = require('./composer-drafts');
 const { createQuestionNotifications, createTaskbarAttention } = require('./question-notifications');
 const { checkForRelease, releasePage } = require('./release-update');
 const { createWorkspace } = require('./workspace');
+const { createCliHost } = require('./cli/host');
+const { createCliDispatch } = require('./cli/dispatch');
 const { packForks, desktopSnapshot } = require('./renderer/stream-updates');
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
@@ -109,6 +111,7 @@ let localModels;
 let shutdown;
 let liveRoom;
 let remoteControl;
+let cliHost;
 const privateStore = {
   get file() { return path.join(chromiumDir, 'private-phone.bin'); },
   read() {
@@ -429,6 +432,8 @@ function registerIpc() {
     actions[method] = () => workspace[method]({ returnState: false });
   }
   actions.siteIcon = siteIcon;
+  actions.cliState = () => cliHost.state();
+  actions.cliSetEnabled = payload => cliHost.setEnabled(payload);
   actions.getPreferences = () => preferences.get();
   actions.updatePreferences = async payload => {
     const model = payload?.section === 'personalization' && payload.values?.dictationModel;
@@ -1011,7 +1016,16 @@ async function initializeWorkspace() {
     emit('local-progress', detail);
   } });
   if (['win32', 'darwin'].includes(process.platform)) {
-    const input = createPcInput({ screen, desktopCapturer, systemPreferences });
+    const input = createPcInput({ screen, desktopCapturer, systemPreferences,
+      allowMainWindow(hwnd) {
+        // Recheck the live owner on discovery and again before dispatching input.
+        // Never target the stop overlay, a different copy, or a pending approval.
+        if (!window || window.isDestroyed() || !window.isEnabled() || !workspace || workspace.hasPendingApproval()) return false;
+        if (process.platform === 'darwin') return window.isFocused();
+        const handle = window.getNativeWindowHandle();
+        return BigInt(hwnd) === (handle.length === 8 ? handle.readBigUInt64LE() : BigInt(handle.readUInt32LE()));
+      },
+    });
     pcOverlay = createPcOverlay({ BrowserWindow, ipcMain, screen, globalShortcut, getAppearance: effectiveAppearance,
       onStop: reason => computerControl?.stop(reason === 'display-removed' ? 'The approved display is no longer connected.' : undefined) });
     nativeTheme.on('updated', pcOverlay.refreshAppearance);
@@ -1060,6 +1074,7 @@ async function initializeWorkspace() {
       openBrowser: openAgentBrowser,
       getInstructions: text => preferences.promptInstructions(text),
       suggestMessages: () => preferences.get().personalization.messageSuggestions,
+      logNativeUsage: () => preferences.get().personalization.logNativeUsage === true,
     }),
     publish: publishWorkspaceUpdate,
     publishConversationUpdates: publishWorkspaceUpdate,
@@ -1110,6 +1125,14 @@ async function initializeWorkspace() {
       emit('remote-control-state', state);
     },
   });
+  cliHost = createCliHost({
+    dataDir,
+    launch: { executable: process.execPath, args: app.isPackaged ? [] : [sourceRoot],
+      ...(process.env.CONVOKE_DATA_DIR && { dataDir }) },
+    dispatch: createCliDispatch({ workspace, remoteControl, attachmentStore,
+      isShared: chat => liveRoom?.isShared(chat) === true }),
+  });
+  void cliHost.resume().catch(error => console.error('Could not start Convoke CLI:', error));
   workbench = createWorkbench({
     dataDir,
     resolveCwd: conversationId => workspace.workbenchDirectory({ id: conversationId }),
@@ -1180,7 +1203,7 @@ if (!app.requestSingleInstanceLock()) {
       if (pcOverlay) nativeTheme.removeListener('updated', pcOverlay.refreshAppearance);
       computerControl?.dispose();
       liveRoom?.leave();
-      return Promise.all([remoteControl?.close(), workspace.close(), closeSetup(), composerDrafts.flush(), attachmentStore.close()]);
+      return Promise.all([cliHost?.close(), remoteControl?.close(), workspace.close(), closeSetup(), composerDrafts.flush(), attachmentStore.close()]);
     }).finally(() => providers.close()).finally(() => workbench?.dispose()).finally(() => conversationStorage?.release()).catch(error => {
       dialog.showErrorBox('Convoke could not save its data', error.message);
     }).finally(() => {

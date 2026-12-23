@@ -2,13 +2,182 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const vm = require('node:vm');
 const { createReplyMedia, containsReplyMediaReference } = require('./reply-media');
 const { createSessionStore } = require('./session-store');
 const { createWorkspace } = require('./workspace');
+
+function rendererFixture(resolveMedia) {
+  function element(tag) {
+    const listeners = {};
+    const attributes = {};
+    const node = {
+      tagName: tag.toUpperCase(), children: [], dataset: {}, className: '', textContent: '', height: 100,
+      classList: {
+        add(value) { node.className += ' ' + value; },
+        contains(value) { return node.className.split(/\s+/).includes(value); },
+      },
+      get firstElementChild() { return this.children[0]; },
+      get nextElementSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1]; },
+      get isConnected() { return this === scroller || Boolean(this.parentNode?.isConnected); },
+      setAttribute(key, value) { attributes[key] = value; },
+      getAttribute(key) { return attributes[key]; },
+      addEventListener(type, listener) { listeners[type] = listener; },
+      dispatch(type) { listeners[type]?.(); },
+      append(...nodes) { for (const child of nodes) this.insertBefore(child, null); },
+      prepend(...nodes) { for (const child of nodes) this.insertBefore(child, this.firstElementChild); },
+      insertBefore(child, cursor) {
+        child.remove();
+        const index = cursor ? this.children.indexOf(cursor) : this.children.length;
+        this.children.splice(index, 0, child);
+        child.parentNode = this;
+      },
+      remove() {
+        if (!this.parentNode) return;
+        this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+        this.parentNode = null;
+      },
+      moveBefore(node, cursor) { this.insertBefore(node, cursor); },
+      matches(selector) {
+        return selector.split(', ').some(part => part.slice(1).split('.')
+          .every(name => this.className.split(/\s+/).includes(name)));
+      },
+      closest(selector) { return this.matches(selector) ? this : this.parentNode?.closest(selector); },
+      querySelectorAll(selector) {
+        return this.children.flatMap(child => [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+      },
+      getBoundingClientRect() {
+        if (this === scroller) return { top: 0, bottom: scroller.clientHeight };
+        const top = transcript.children.slice(0, transcript.children.indexOf(this))
+          .reduce((sum, row) => sum + row.height, 0) - scroller.scrollTop;
+        return { top, bottom: top + this.height };
+      },
+    };
+    return node;
+  }
+
+  const scroller = element('div');
+  const transcript = element('div');
+  transcript.className = 'conversation-inner';
+  scroller.append(transcript);
+  let scrollTop = 0;
+  scroller.clientHeight = 100;
+  Object.defineProperties(scroller, {
+    scrollHeight: { get: () => transcript.children.reduce((sum, row) => sum + row.height, 0) },
+    scrollTop: { get: () => scrollTop, set: value => { scrollTop = Math.max(0, Math.min(value, scroller.scrollHeight - 100)); } },
+  });
+  const opened = [];
+  const window = { convoke: { replyMedia: resolveMedia }, convokeImageViewer: { open: value => opened.push(value) } };
+  const document = { createElement: element };
+  const markdown = {
+    imagePathMarkup: source => source,
+    localLink: (_reference, label) => Object.assign(element('button'), { textContent: label }),
+    render(source, _openExternal, _depth, preview) {
+      const node = element('div');
+      for (const [, label, reference] of source.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g)) node.append(preview(reference, label));
+      return node;
+    },
+  };
+  const context = vm.createContext({ window, document, markdown });
+  for (const file of ['reply-media', 'transcript-pagination']) {
+    vm.runInContext(readFileSync(require.resolve('./renderer/' + file), 'utf8'), context);
+  }
+  const pager = window.convokeTranscriptPagination.create(scroller, () => false, () => 0);
+
+  function row(messageId, source, id = 'chat') {
+    const article = element('article');
+    article.className = 'message assistant';
+    article.dataset.messageId = messageId;
+    if (source) article.append(window.convokeReplyMedia.format(source, null, { id, runId: 'run', agentId: 'lead', messageId }));
+    return article;
+  }
+  return { scroller, transcript, pager, opened, row };
+}
+
+test('streaming transcript updates share pending requests and move loaded screenshots into the new gallery', async () => {
+  const outputs = new Map();
+  const requests = [];
+  const { transcript, pager, opened, row } = rendererFixture(({ id, reference }) => {
+    requests.push([id, reference]);
+    if (!outputs.has(reference)) outputs.set(reference, Promise.withResolvers());
+    return outputs.get(reference).promise;
+  });
+  const source = '[Daytime town](docs/v2/lead/town.jpg) · [Nighttime town](docs/v2/lead/night.jpg)';
+  pager.replace(transcript, [row('answer', source)]);
+  const second = row('answer', 'Screenshots ' + source);
+  pager.replace(transcript, [second]);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests, [['chat', 'docs/v2/lead/town.jpg'], ['chat', 'docs/v2/lead/night.jpg']]);
+  for (const [name, output] of outputs) output.resolve({ name, url: 'convoke-media://file/' + path.basename(name) });
+  await new Promise(setImmediate);
+
+  const tiles = second.querySelectorAll('.reply-media-preview');
+  assert.equal(tiles.length, 2);
+  const third = row('answer', 'Updated [Daytime](docs/v2/lead/town.jpg) · [Nighttime](docs/v2/lead/night.jpg)');
+  pager.replace(transcript, [third]);
+  assert.deepEqual(third.querySelectorAll('.reply-media-preview'), tiles);
+  assert.equal(tiles[0].getAttribute('aria-label'), 'View Daytime');
+  tiles[1].parentNode.dispatch('click');
+  assert.equal(opened[0].imageIndex, 1);
+  assert.equal(await opened[0].groups[0].images[1].load(), 'convoke-media://file/night.jpg');
+  assert.equal(opened[0].restoreFocus(), tiles[1]);
+  assert.equal(requests.length, 2);
+
+  const unrelated = row('answer', source, 'different-chat');
+  pager.replace(transcript, [unrelated]);
+  await new Promise(setImmediate);
+  assert.notEqual(unrelated.querySelectorAll('.reply-media-preview')[0], tiles[0]);
+  assert.deepEqual(requests.slice(2), [['different-chat', 'docs/v2/lead/town.jpg'], ['different-chat', 'docs/v2/lead/night.jpg']]);
+});
+
+test('a new stream update preserves the viewed row and follows only at the end', () => {
+  const { scroller, transcript, pager, row } = rendererFixture(assert.fail);
+  const older = row('older');
+  const displayed = row('displayed');
+  const latest = row('latest');
+  pager.replace(transcript, [older, displayed, latest]);
+  assert.equal(scroller.scrollTop, 200);
+  scroller.scrollTop = 160;
+  const taller = row('older');
+  taller.height = 150;
+  const replacement = row('displayed');
+  pager.replace(transcript, [taller, replacement, latest]);
+  assert.equal(scroller.scrollTop, 210);
+  assert.equal(replacement.getBoundingClientRect().top, -60);
+
+  scroller.scrollTop = scroller.scrollHeight;
+  pager.replace(transcript, [taller, replacement, latest, row('next')]);
+  assert.equal(scroller.scrollTop, 350);
+});
+
+test('an expired preview URL is refreshed after its thumbnail moves to a newer row', async () => {
+  let requests = 0;
+  const { transcript, pager, row } = rendererFixture(() => ({
+    name: 'Daytime town',
+    url: 'convoke-media://file/' + ++requests,
+  }));
+  const source = '[Daytime town](docs/v2/lead/town.jpg)';
+  pager.replace(transcript, [row('answer', source)]);
+  await new Promise(setImmediate);
+  const prior = transcript.querySelectorAll('.reply-media-preview')[0].firstElementChild;
+  const replacement = row('answer', source);
+  pager.replace(transcript, [replacement]);
+  prior.dispatch('error');
+  await new Promise(setImmediate);
+  assert.equal(requests, 2);
+  const refreshed = replacement.querySelectorAll('.reply-media-preview')[0].firstElementChild;
+  assert.equal(refreshed.src, 'convoke-media://file/2');
+
+  refreshed.dispatch('error');
+  await new Promise(setImmediate);
+  assert.equal(requests, 2);
+  assert.equal(replacement.querySelectorAll('.reply-media-unavailable').length, 1);
+});
 
 async function temporaryDirectory(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-reply-media-'));

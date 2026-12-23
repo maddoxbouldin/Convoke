@@ -17,7 +17,7 @@ const defaults = {
     vantaColor: '', vantaBackgroundColor: '' },
   personalization: { messageSuggestions: true, replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer', dictationModel: 'auto',
     openAiDictationModel: defaultOpenAiModel, trimDictationSilence: false,
-    nativeSessions: true, groupNativeSessions: true, showSidebarAgents: false },
+    nativeSessions: true, groupNativeSessions: true, logNativeUsage: false, showSidebarAgents: false },
   git: { defaultBranch: '', branchPrefix: '', remote: 'origin', mergeMethod: 'merge', forcePush: false },
   shortcuts: Object.fromEntries(Object.entries(SHORTCUTS).map(([id, item]) => [id, { enabled: true, accelerator: item.accelerator }])),
   mcpServers: [],
@@ -90,6 +90,7 @@ function normalize(section, values, current, normalizeMcpServers) {
         openAiDictationModel: option(result.openAiDictationModel, openAiDictationIds, 'OpenAI dictation model'),
         trimDictationSilence: result.trimDictationSilence === true,
         nativeSessions: result.nativeSessions !== false, groupNativeSessions: result.groupNativeSessions !== false,
+        logNativeUsage: result.logNativeUsage === true,
         showSidebarAgents: result.showSidebarAgents === true };
     case 'git':
       return { defaultBranch: gitRef(result.defaultBranch, 'Default branch'), branchPrefix: gitRef(result.branchPrefix, 'Branch prefix', 'branch'),

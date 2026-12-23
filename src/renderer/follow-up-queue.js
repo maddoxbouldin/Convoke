@@ -409,6 +409,25 @@
     return { byRun, pending };
   }
 
+  // Only move a pending bubble into the live timeline once its dispatch
+  // boundary exists. A queued message's creation time can be minutes earlier.
+  function anchorPendingSteers(run, byRun, pending) {
+    if (!pending.size || run?.status !== 'running') return pending;
+    const tail = new Map(pending);
+    const events = run.events ?? [];
+    for (let i = events.length - 1; i >= 0 && tail.size; i--) {
+      const event = events[i];
+      if (event.type !== 'user_steer_pending') continue;
+      const entry = tail.get(event.messageId);
+      if (!entry || entry.steerDeferred) continue;
+      const rows = byRun.get(run.id) ?? [];
+      rows.push({ ...entry, createdAt: event.at, deliveryStatus: 'Steering…' });
+      byRun.set(run.id, rows);
+      tail.delete(entry.id);
+    }
+    return tail;
+  }
+
   function steeringMessage(entry, key) {
     const count = entry.attachmentCount ?? 0;
     const attachments = entry.attachments;
@@ -443,7 +462,7 @@
   }
 
   window.convokeFollowUpQueue = {
-    create, stage, moveStagedMessages, pendingIds, visibleMessages, timelineSteers, steeringMessage,
+    create, stage, moveStagedMessages, pendingIds, visibleMessages, timelineSteers, anchorPendingSteers, steeringMessage,
     enqueueComposerSend, pendingComposerMessages,
   };
 })();

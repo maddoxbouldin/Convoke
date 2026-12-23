@@ -12,7 +12,7 @@ const restricted = new Set(['cmd.exe', 'conhost.exe', 'openconsole.exe', 'powers
   'pwsh.exe', 'windowsterminal.exe', 'windowsterminalpreview.exe', 'wsl.exe', 'bash.exe', 'mintty.exe',
   'wezterm-gui.exe', 'alacritty.exe', 'taskmgr.exe', 'regedit.exe', 'mmc.exe', 'consent.exe', 'credentialuibroker.exe']);
 
-function createWindowsInput(koffi = require('koffi')) {
+function createWindowsInput(koffi = require('koffi'), allowMainWindow = () => false) {
   const user = koffi.load('user32.dll');
   const kernel = koffi.load('kernel32.dll');
   const security = koffi.load('advapi32.dll');
@@ -57,7 +57,8 @@ function createWindowsInput(koffi = require('koffi')) {
       if (!tokenInfo(token[0], 20, elevated, 4, [0])) throw new Error('Windows could not verify target privileges.');
       const binaryPath = name.toString('utf16le', 0, length[0] * 2).toLowerCase();
       const executable = path.win32.basename(binaryPath);
-      if (pid[0] === process.pid || binaryPath === process.execPath.toLowerCase() || executable === 'convoke.exe') {
+      const mainWindow = pid[0] === process.pid && allowMainWindow(hwnd);
+      if (!mainWindow && (pid[0] === process.pid || binaryPath === process.execPath.toLowerCase() || executable === 'convoke.exe')) {
         throw new Error('Focus the target window outside Convoke.');
       }
       if (elevated[0] || restricted.has(executable) || (executable === 'explorer.exe' && className === '#32770') ||
@@ -69,7 +70,7 @@ function createWindowsInput(koffi = require('koffi')) {
       if (!processTimes(handle, creation, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) {
         throw new Error('Windows could not verify the target process lifetime.');
       }
-      return { pid: pid[0], thread, className, app: executable, creation: creation.toString('hex') };
+      return { pid: pid[0], thread, className, app: mainWindow ? 'convoke.exe' : executable, creation: creation.toString('hex') };
     } finally {
       if (token[0]) close(token[0]);
       close(handle);

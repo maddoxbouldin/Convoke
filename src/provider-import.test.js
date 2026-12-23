@@ -819,6 +819,68 @@ test('Claude Code imports an entire native project beyond individual selection a
   assert.ok(result.conversations.every(row => row.original.id !== otherId && row.original.cwd === cwd));
 });
 
+test('reads Claude Agent and Task sidechains from their verified parent and assignment only', async t => {
+  const options = fixture(t);
+  const importer = createProviderImport(options);
+  const project = path.join(options.homes.claude, 'projects', 'project');
+  const parent = uuid(50);
+  const other = uuid(51);
+  const agent = 'a17_b-50';
+  const task = 'a17_b-51';
+  const directory = path.join(project, parent, 'subagents');
+  const invocation = (name, id, prompt) => ({ type: 'tool_use', name, id, input: { prompt, description: name + ' review' } });
+  const parentRows = [
+    claudeItem(parent, 1, 'user', 'Secret parent question'),
+    claudeItem(parent, 2, 'assistant', [invocation('Agent', 'first', 'Review the report'), invocation('Task', 'second', 'Check the appendix')]),
+    claudeItem(parent, 3, 'user', [{ type: 'tool_result', tool_use_id: 'first', content: 'Hidden result' }],
+      { toolUseResult: { agentId: agent, status: 'completed' } }),
+  ];
+  write(path.join(project, parent + '.jsonl'), parentRows);
+  const child = (id, n, role, content, fields) => claudeItem(parent, n, role, content, {
+    isSidechain: true, agentId: id, ...fields,
+  });
+  const answer = child(agent, 9, 'assistant', [], { message: { role: 'assistant', model: 'claude-recorded',
+    content: [{ type: 'thinking', thinking: 'Hidden thoughts' }, { type: 'text', text: 'Visible answer' }] } });
+  write(path.join(directory, 'agent-' + agent + '.jsonl'), [
+    child(agent, 4, 'assistant', 'Inherited prefix'),
+    child(agent, 5, 'user', 'Review the report'),
+    { ...parentRows[0], agentId: agent, isSidechain: true },
+    child(agent, 6, 'user', [{ type: 'tool_result', content: 'Hidden tool output' }]),
+    child(agent, 7, 'assistant', 'Other session', { sessionId: other }),
+    child(agent, 8, 'assistant', 'Other agent', { agentId: task }),
+    child(agent, 10, 'assistant', 'Hidden synthetic text', { isSynthetic: true }),
+    answer, answer,
+  ]);
+  write(path.join(directory, 'agent-' + task + '.jsonl'), [child(task, 11, 'user', 'Check the appendix'),
+    child(task, 14, 'assistant', [], { message: { role: 'assistant', model: 'claude-tool-user',
+      content: [{ type: 'tool_use', name: 'Read', input: { path: 'Hidden path' } }] } })]);
+  write(path.join(directory, 'agent-impostor.jsonl'), [child('impostor', 12, 'user', 'Review the report')]);
+  write(path.join(directory, 'agent-foreign.jsonl'), [child('elsewhere', 13, 'user', 'Check the appendix')]);
+  const parentRef = { id: parent, home: options.homes.claude };
+  const list = await importer.claudeWorkers(parentRef);
+  assert.deepEqual(list.map(row => row.id), [agent, task]);
+  assert.deepEqual(list[0], { id: agent, label: 'Agent review', status: 'completed', provider: 'claude',
+    model: 'claude-recorded', updatedAt: later });
+  assert.deepEqual((await importer.claudeWorkers({ importId: digest('claude:' + parent) })), list);
+  const [worker] = await importer.claudeWorkers(parentRef, agent);
+  assert.deepEqual(worker.messages.map(row => row.text), ['Review the report', 'Visible answer']);
+  assert.equal(worker.messages[1].model, 'claude-recorded');
+  const [toolWorker] = await importer.claudeWorkers(parentRef, task);
+  assert.equal(toolWorker.model, 'claude-tool-user');
+  assert.deepEqual(toolWorker.messages.map(row => row.text), ['Check the appendix']);
+  assert.deepEqual(await importer.claudeWorkers(parentRef, '../' + agent), []);
+  assert.deepEqual(await importer.claudeWorkers({ id: other }, agent), []);
+
+  // A parent filename on its own does not authenticate another session's Agent tool use.
+  write(path.join(project, parent + '.jsonl'), parentRows.map(row => ({ ...row, sessionId: other })));
+  assert.deepEqual(await importer.claudeWorkers(parentRef, agent), []);
+  write(path.join(project, parent + '.jsonl'), parentRows);
+  const outside = path.join(options.dir, 'outside');
+  fs.renameSync(directory, outside);
+  fs.symlinkSync(outside, directory, 'junction');
+  assert.deepEqual(await importer.claudeWorkers(parentRef), []);
+});
+
 test('recovers only verified Claude CLI worker transcripts for the chat that launched them', async t => {
   const options = fixture(t);
   const { dataDir, homes } = options;

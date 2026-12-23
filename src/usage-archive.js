@@ -25,7 +25,10 @@ function pickRun(run) {
   const events = (run.events ?? []).filter(event => event.type === 'provider_call_finished').map(event => {
     const { type, callId, agentId, phase, status, at } = event;
     return { type, callId, agentId, phase, status, at, ...selectionFor(event),
-      ...(event.resolvedModel && { resolvedModel: event.resolvedModel }), usage: summarize(event.usage) };
+      ...(event.resolvedModel && { resolvedModel: event.resolvedModel }),
+      ...(event.nativeUsage?.sessionId && { nativeUsage: { sessionId: event.nativeUsage.sessionId,
+        ...(event.nativeUsage.turnId && { turnId: event.nativeUsage.turnId }) } }),
+      usage: summarize(event.usage) };
   });
   const agents = (run.agents ?? []).map(agent => ({ id: agent.id, role: agent.role, ...selectionFor(agent), usage: summarize(agent.usage) }));
   const usage = summarize(run.usage);
@@ -117,6 +120,8 @@ function validateArchive(value) {
       if (!selection(agent) || !string(agent.id) || !string(agent.role) || !usage(agent.usage)) invalid();
     }
     for (const event of run.events) {
+      if (event?.nativeUsage !== undefined && (!record(event.nativeUsage) || !id(event.nativeUsage.sessionId) ||
+          !string(event.nativeUsage.turnId) || (event.provider === 'codex' && !id(event.nativeUsage.turnId)))) invalid();
       if (!selection(event) || !string(event.resolvedModel) || event.type !== 'provider_call_finished' || !date(event.at) || !string(event.callId) ||
           !string(event.agentId) || !string(event.phase) || !string(event.status) || !usage(event.usage)) invalid();
     }

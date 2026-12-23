@@ -848,7 +848,8 @@ window.convokeResponseActivity = (() => {
       if (row.type === 'steer' || row.type === 'question' || row.type === 'peer') {
         flushActivity(index);
         if (row.type === 'steer') {
-          const message = makeSteerMessage?.({ message: row.message, key: key + '/' + row.key, makeChatLink });
+          const message = makeSteerMessage?.({ message: row.message, key: key + '/' + row.key, makeChatLink,
+            deliveryStatus: row.message.deliveryStatus });
           if (message) {
             message.classList.add('response-steer-message');
             box.append(message);
@@ -879,14 +880,46 @@ window.convokeResponseActivity = (() => {
     return text?.trim() ? text : rows.findLast(row => row.type === 'reply')?.text ?? '';
   }
 
+  function archivedTranscript(rows, text, steers) {
+    let answer = finalText(rows, text);
+    let work;
+    if (steers?.length) {
+      answer = reconcileLiveReply(rows, answer);
+      const last = rows.at(-1);
+      if (!answer && last?.type === 'reply') {
+        answer = last.text.replace(/^\n+/, '');
+        rows.pop();
+      }
+      work = rows.map(row => row.type === 'reply' ? { ...row, type: 'commentary' } : row);
+    } else work = archiveRows(rows, answer);
+    const visible = [], history = [];
+    let answerMarkup;
+    for (const row of work) {
+      let show = row.type === 'steer';
+      if (row.type === 'commentary' && !answer.includes(row.text.trim())) {
+        let hasImage = false;
+        const newImage = markdown.visitReferences(markdown.imagePathMarkup(row.text), reference => {
+          if (!markdown.imageSuffix.test(reference) || /^(?:https?:|data:|blob:)/i.test(reference)) return false;
+          hasImage = true;
+          answerMarkup ??= markdown.imagePathMarkup(answer);
+          return !markdown.hasReference(answerMarkup, reference);
+        });
+        show = newImage || !hasImage && Boolean(steers?.length);
+      }
+      (show ? visible : history).push(row);
+    }
+    return { visible, history, answer };
+  }
+
   function render({ run, agentId, key, live, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup,
     allAgentChanges = false }) {
     const box = node('div', 'response-activities');
     const leadingSteers = [];
     const reveal = window.convokeStreamingText.forTurn(key, live);
     let answer = text;
-    if (live || !text?.trim()) {
-      const { rows } = timeline(run, agentId, steers);
+    let workInfo;
+    if (live || !text?.trim() || steers?.length || run?.events?.some(event => commentaryTypes.has(event.type))) {
+      const { rows, elapsed } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
         drawRows(box, rows, { run, key, live, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal });
@@ -895,22 +928,31 @@ window.convokeResponseActivity = (() => {
           leadingSteers.push(box.firstElementChild);
           box.firstElementChild.remove();
         }
-      } else answer = finalText(rows, text);
+      } else {
+        const archived = archivedTranscript(rows, text, steers);
+        answer = archived.answer;
+        // The collapsed work header needs only the count and elapsed time.
+        // Avoid reconstructing a long transcript again for that header.
+        workInfo = { elapsed, hasWork: archived.history.length > 0 };
+        drawRows(box, archived.visible, { run, key, live, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal });
+      }
     }
     if (answer?.trim()) box.append(reveal('remainder', formatAnswer(answer)));
     const files = !live && fileSummary(key, run, agentId, allAgentChanges);
     if (files) box.append(files);
-    return { activity: box.childElementCount ? box : null, leadingSteers };
+    return { activity: box.childElementCount ? box : null, leadingSteers, workInfo };
   }
 
-  function historyInfo({ run, agentId, text, steers }) {
+  function historyInfo({ run, agentId, text, steers, omitTranscript = false }) {
     const { rows, elapsed } = timeline(run, agentId, steers);
-    return { hasWork: archiveRows(rows, finalText(rows, text)).length > 0, elapsed };
+    const work = omitTranscript ? archivedTranscript(rows, text, steers).history : archiveRows(rows, finalText(rows, text));
+    return { hasWork: work.length > 0, elapsed };
   }
 
-  function history({ run, agentId, key, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup }) {
+  function history({ run, agentId, key, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup,
+    omitTranscript = false }) {
     const { rows, elapsed } = timeline(run, agentId, steers);
-    const work = archiveRows(rows, finalText(rows, text));
+    const work = omitTranscript ? archivedTranscript(rows, text, steers).history : archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
     drawRows(body, work, { run, key, live: false, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });

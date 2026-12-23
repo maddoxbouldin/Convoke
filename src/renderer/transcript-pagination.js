@@ -45,6 +45,49 @@ window.convokeTranscriptPagination = (() => {
       scrollCorrection = position - scroller.scrollTop;
     }
 
+    function replace(container, nodes, { forceBottom = false } = {}) {
+      const prior = [...container.children];
+      const top = scroller.scrollTop;
+      const following = forceBottom || scroller.scrollHeight - top - scroller.clientHeight <= 2;
+      const wanted = new Set(nodes);
+      let anchor;
+      let anchorTop;
+      if (!following) {
+        const viewportTop = scroller.getBoundingClientRect().top;
+        for (const row of prior) {
+          const bounds = row.getBoundingClientRect();
+          if (bounds.bottom <= viewportTop) continue;
+          const { messageId, runId } = row.dataset;
+          anchor = wanted.has(row) ? row : messageId && nodes.find(node => node.dataset.messageId === messageId);
+          if (!anchor && runId && row.classList.contains('assistant')) {
+            anchor = nodes.find(node => node.dataset.runId === runId && node.classList.contains('assistant'));
+          }
+          if (!anchor) continue;
+          anchorTop = bounds.top;
+          break;
+        }
+      }
+
+      const removed = prior.filter(node => !wanted.has(node));
+      const added = [];
+      let cursor = container.firstElementChild;
+      for (const node of nodes) {
+        while (cursor && !wanted.has(cursor)) cursor = cursor.nextElementSibling;
+        if (node === cursor) cursor = cursor.nextElementSibling;
+        else {
+          if (node.parentNode !== container) added.push(node);
+          container.insertBefore(node, cursor);
+        }
+      }
+      window.convokeReplyMedia?.reuse(removed, added);
+      for (const node of removed) node.remove();
+      if (following) jumpToBottom();
+      else {
+        scroller.scrollTop = anchor ? scroller.scrollTop + anchor.getBoundingClientRect().top - anchorTop : top;
+        sync();
+      }
+    }
+
     function load() {
       if (frame !== undefined || !hasEarlier()) return;
       loading.hidden = false;
@@ -75,7 +118,7 @@ window.convokeTranscriptPagination = (() => {
     scroller.addEventListener('keydown', event => {
       if (event.target === scroller && ['ArrowUp', 'PageUp', 'Home'].includes(event.key) && scroller.scrollTop <= 1) load();
     });
-    return { sync, cancel, insert, jumpToBottom };
+    return { sync, cancel, insert, replace, jumpToBottom };
   }
 
   return { create, pageSize };

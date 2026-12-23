@@ -1354,6 +1354,7 @@ function createPhoneSession({
         cacheDir: tunnelCacheDir, signal, retryProvisioning: true, keepConnected: true,
         onExit() {
           if (signal.aborted || session !== current || current.relay !== relay) return;
+          relay.stopped = true;
           relay.controller.abort();
           clearTimeout(relay.probeTimer);
           if (relay.verified) {
@@ -1369,7 +1370,16 @@ function createPhoneSession({
       }
       current.origin = origin;
       advance('checking-route');
-      await verifyTunnel(origin.origin, current.readiness, signal, { initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS });
+      await verifyTunnel(origin.origin, current.readiness, signal, {
+        initialRetryDelays: EARLY_ROUTE_RETRY_DELAYS,
+        onWaiting(stage) {
+          if (signal.aborted || current.relay !== relay) return;
+          advance(stage);
+          // Return a starting snapshot to the renderer. The existing state
+          // subscription publishes the verified link even if Settings closes.
+          current.background.resolve();
+        }
+      });
       signal.throwIfAborted();
       relay.verified = true;
       if (current.lastRelayOrigin && current.lastRelayOrigin !== origin.origin) {
@@ -1383,6 +1393,7 @@ function createPhoneSession({
     } catch (error) {
       current.origin = undefined;
       await Promise.allSettled([closeRelay(relay)]);
+      if (relay.stopped) throw new QuickTunnelError('The Cloudflare relay stopped during startup.', { transient: true });
       throw error;
     }
   }
@@ -1406,6 +1417,78 @@ function createPhoneSession({
     notify();
   }
 
+  // Keep the same loopback server and credentials across private route outages.
+  // Replacing or disabling the link aborts both the retry timer and the current Serve process.
+  async function maintainPrivate(current, local) {
+    const lifetime = current.controller.signal;
+    let attempt = 0;
+    let verifiedOrigin;
+    while (!lifetime.aborted) {
+      const relay = current.relay = { controller: new AbortController() };
+      const signal = AbortSignal.any([lifetime, relay.controller.signal]);
+      try {
+        current.stage = 'starting-relay';
+        notify();
+        relay.tunnel = await startPrivate(local, signal, cause => {
+          relay.controller.abort(cause ?? new TailscaleError('Tailscale stopped.', true));
+        });
+        signal.throwIfAborted();
+        const { origin } = relay.tunnel;
+        if (verifiedOrigin && verifiedOrigin !== origin.origin) {
+          throw new TailscaleError('The Tailscale computer address changed. Restart phone access and pair again.');
+        }
+        current.origin = origin;
+        if (resumePrivate && !verifiedOrigin) {
+          let saved;
+          try { saved = privateStore.read(); }
+          catch { throw new TailscaleError('Could not unlock the saved phone link. Unlock your computer and retry, or turn off phone access to forget it.'); }
+          if (saved?.origin === origin.origin && /^[A-Za-z0-9_-]{43}$/.test(saved.key))
+            current.secret = Buffer.from(saved.key);
+        }
+        current.stage = 'checking-route';
+        notify();
+        try {
+          await verifyTunnel(origin.origin, current.readiness, signal);
+        } catch {
+          throw new TailscaleError('The private HTTPS link did not respond. Check MagicDNS and HTTPS certificates, then retry.', true);
+        }
+        signal.throwIfAborted();
+        if (resumePrivate && !verifiedOrigin) {
+          try { privateStore.save({origin: origin.origin, key: current.secret.toString()}); }
+          catch { throw new TailscaleError('Could not save this private link in secure storage. Unlock your computer and retry.'); }
+        }
+        verifiedOrigin = origin.origin;
+        attempt = 0;
+        status = 'ready';
+        notify();
+        current.background.resolve();
+        // Serve can remain running after the network changes, even with a dead route.
+        let misses = 0;
+        while (!signal.aborted) {
+          await delay(relayCheckInterval, undefined, {signal, ref:false});
+          if (!resumePrivate) continue;
+          let ok = false;
+          try { ok = await probeTunnel(origin.origin, current.readiness, signal); }
+          catch { /* A transport failure counts as a missed check. */ }
+          misses = ok ? 0 : misses + 1;
+          if (misses >= 3) throw new TailscaleError('The private phone link stopped responding.', true);
+        }
+        signal.throwIfAborted();
+      } catch (cause) {
+        const failure = signal.reason ?? cause;
+        current.origin = undefined;
+        await Promise.allSettled([closeRelay(relay)]);
+        if (lifetime.aborted) return;
+        if (!resumePrivate || !(failure instanceof TailscaleError && failure.transient)) throw failure;
+        status = 'reconnecting';
+        notify();
+        current.background.resolve();
+        const wait = reconnectDelays[Math.min(attempt++, reconnectDelays.length - 1)];
+        await delay(wait, undefined, {signal: lifetime, ref:false});
+      }
+    }
+  }
+
   function start(nextMode, nextAddress) {
     const barrier = detach();
     mode = nextMode;
@@ -1413,7 +1496,7 @@ function createPhoneSession({
     status = 'starting';
     error = '';
     const current = {
-      mode, controller: new AbortController(), secret: Buffer.from(randomBytes(32).toString('base64url')),
+      mode, background: Promise.withResolvers(), controller: new AbortController(), secret: Buffer.from(randomBytes(32).toString('base64url')),
       readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: [], opens: [], createdChats: new Map(), receipts: new Map(), uploads: new Map(),
       artifacts: createPhoneArtifacts({ openPhoneFile, openPhoneImage }), assetReads: [], transcriptVersions: new WeakMap()
     };
@@ -1446,31 +1529,20 @@ function createPhoneSession({
         signal.throwIfAborted();
         const local = 'http://' + host + ':' + server.address().port;
         if (nextMode === 'tailscale') {
-          current.stage = 'starting-relay';
-          notify();
-          const relay = current.relay = {controller: new AbortController()};
-          const tunnel = await startPrivate(local, signal, cause => {
-            if (session !== current) return;
-            if (cause instanceof TailscaleError) fail(current, cause.message, cause.setupUrl);
-            else fail(current, 'Tailscale stopped. Reconnect Tailscale and try again.');
-          });
-          if (signal.aborted) return tunnel.close();
-          relay.tunnel = tunnel;
-          current.origin = tunnel.origin;
-          if (resumePrivate) {
-            const saved = privateStore.read();
-            if (saved?.origin === current.origin.origin && /^[A-Za-z0-9_-]{43}$/.test(saved.key))
-              current.secret = Buffer.from(saved.key);
-          }
-          current.stage = 'checking-route';
-          notify();
-          await verifyTunnel(current.origin.origin, current.readiness, signal);
-          signal.throwIfAborted();
-          if (resumePrivate) privateStore.save({origin: current.origin.origin, key: current.secret.toString()});
-          status = 'ready';
-          notify();
+          await maintainPrivate(current, local);
         } else if (nextMode === 'internet') {
-          await connectRelay(current, local);
+          try {
+            await connectRelay(current, local);
+          } catch (cause) {
+            signal.throwIfAborted();
+            // Only replace a dead or unresponsive relay. A pending DNS record
+            // needs the original hostname to stay alive.
+            if (!(cause instanceof QuickTunnelError && cause.transient) && cause.code !== 'PHONE_ROUTE_TIMEOUT') throw cause;
+            current.stage = 'retrying-relay';
+            notify();
+            await delay(reconnectDelays[0], undefined, { signal });
+            await connectRelay(current, local);
+          }
         } else {
           current.origin = new URL(local);
           status = 'ready';
@@ -1485,13 +1557,14 @@ function createPhoneSession({
           : nextMode === 'lan'
           ? 'Convoke could not listen on the selected local network. Check the connection and try again.'
           : cause instanceof QuickTunnelError ? `${cause.message} Try again later or use LAN.`
-            : current.stage === 'checking-route' ? 'Convoke could not reach the new HTTPS phone link. Try again or use LAN.'
+            : cause.code === 'PHONE_DNS_TIMEOUT' ? 'Cloudflare still hasn’t published the phone link. Try again later or choose another connection.'
+            : ['checking-route', 'waiting-route', 'waiting-dns'].includes(current.stage) ? 'Convoke could not reach the new HTTPS phone link. Try again or use LAN.'
               : 'Convoke could not start the HTTPS phone link. Check the connection and try again.';
-        fail(current, message);
+        fail(current, message, cause instanceof TailscaleError ? cause.setupUrl : undefined);
       }
     })();
     notify();
-    return current.ready;
+    return Promise.race([current.ready, current.background.promise]);
   }
 
   async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals, useDesktopPermissions, remember = false, replaceLink = false } = {}) {
@@ -1551,7 +1624,7 @@ function createPhoneSession({
       await start(nextMode, nextAddress);
     } else {
       if (added || permissionChanged) notify();
-      await session.ready;
+      await Promise.race([session.ready, session.background.promise]);
     }
     return state({ id });
   }

@@ -5,7 +5,12 @@ const {existsSync} = require('node:fs');
 const {once} = require('node:events');
 const {setTimeout: delay} = require('node:timers/promises');
 
-class TailscaleError extends Error {}
+class TailscaleError extends Error {
+  constructor(message, transient = false) {
+    super(message);
+    this.transient = transient;
+  }
+}
 
 function serveError(output) {
   if (!/Serve is not enabled/i.test(output)) return;
@@ -19,7 +24,8 @@ function serveError(output) {
 function tailOrigin(status) {
   const host = status.Self?.DNSName?.replace(/\.$/, '');
   if (status.BackendState !== 'Running') throw new TailscaleError(status.BackendState === 'NeedsLogin'
-    ? 'Sign in to Tailscale, then try again.' : 'Connect Tailscale on this computer, then try again.');
+    ? 'Sign in to Tailscale, then try again.' : 'Connect Tailscale on this computer, then try again.',
+    ['Starting', 'NoState', 'Stopped'].includes(status.BackendState));
   if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/.test(host || ''))
     throw new TailscaleError('Check the Tailscale device name and MagicDNS settings.');
   return new URL('https://' + host + ':8443');
@@ -30,7 +36,16 @@ async function servePrivate(local, signal, onExit) {
   const cli = ['/Applications/Tailscale.app/Contents/MacOS/Tailscale','/opt/homebrew/bin/tailscale','/usr/local/bin/tailscale','/usr/bin/tailscale',
     'C:\\Program Files\\Tailscale\\tailscale.exe'].find(existsSync);
   if (!cli) throw new TailscaleError('Install Tailscale first.');
-  const query = async (...args) => JSON.parse((await promisify(execFile)(cli,args,{signal,windowsHide:true,timeout:6000,maxBuffer:4194304})).stdout);
+  const query = async (...args) => {
+    try {
+      return JSON.parse((await promisify(execFile)(cli,args,{signal,windowsHide:true,timeout:6000,maxBuffer:4194304})).stdout);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (/permission denied|access denied|not authorized/i.test(error.stderr ?? ''))
+        throw new TailscaleError('Allow this account to use Tailscale Serve, then retry.');
+      throw new TailscaleError('Could not read Tailscale status. Check that the Tailscale service is running.', true);
+    }
+  };
   const origin = tailOrigin(await query('status','--json'));
   const config = await query('serve','status','--json');
   if (config?.TCP?.['8443'] || config?.AllowFunnel?.[origin.host]) throw new TailscaleError('Tailscale port 8443 already has a route. Free it before retrying.');
@@ -51,7 +66,7 @@ async function servePrivate(local, signal, onExit) {
       if (error) report(error);
     });
   }
-  closed.then(() => report(new TailscaleError('Tailscale Serve stopped. Check Serve permissions and port 8443, then try again.')));
+  closed.then(() => report(new TailscaleError('Tailscale Serve stopped. Check Serve permissions and port 8443, then try again.', true)));
   return {origin, async close(){
     if (child.exitCode !== null || child.signalCode) return;
     child.kill('SIGTERM');

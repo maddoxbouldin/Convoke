@@ -70,6 +70,44 @@ test('concurrent calls in one turn retain independent prompt, event and usage lo
   });
 });
 
+test('native usage receipts stay with the right archived call, including interrupted responses', async t => {
+  const {archive, input, records} = setup(t, async call => {
+    const receipt = {sessionId: call.provider + '-session', ...(call.provider === 'codex' && {turnId:'first'})};
+    if (call.logNativeUsage) call.onEvent({type:'native_usage_session', ...receipt});
+    if (call.provider === 'codex') throw Error('stopped');
+    return {text:'ok',usage:{totalTokens:12}};
+  });
+  const claude = {...input('claude', 'work'), logNativeUsage:true};
+  const codex = {...input('codex', 'coord', 'coordination'), logNativeUsage:true};
+  const old = input('claude', 'off');
+  await Promise.all([archive.run(claude), assert.rejects(archive.run(codex), /stopped/), archive.run(old)]);
+  await archive.close();
+  assert.deepEqual(records(claude).at(-1).nativeUsage, {sessionId:'claude-session'});
+  assert.equal(records(claude).at(-1).usage.totalTokens,12);
+  assert.equal(records(codex).at(-1).status,'failed');
+  assert.equal(records(codex).at(-1).usageSource,'native');
+  assert.deepEqual(records(codex).at(-1).nativeUsage, {sessionId:'codex-session',turnId:'first'});
+  assert.equal(records(old)[0].historyRequest,'ephemeral');
+  assert.equal(records(old).at(-1).nativeUsage,undefined);
+});
+
+test('usage backups keep only native IDs and preserve a single provider usage count', async t => {
+  const { pickRun, readUsageArchive, writeUsageArchive } = require('./usage-archive');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'convoke-usage-receipt-'));
+  t.after(() => fs.rmSync(root, {recursive:true,force:true}));
+  const file = path.join(root, 'usage.json');
+  const receipt = {sessionId:'session',turnId:'turn'};
+  const item = {type:'provider_call_finished', callId:'call', phase:'coordination', agentId:'lead',
+    provider:'codex', model:'test', status:'completed', nativeUsage:{...receipt, prompt:'private'}, usage:{totalTokens:13}};
+  const run = pickRun({id:'run',status:'completed',events:[item]});
+  await writeUsageArchive(file,{format:'Convoke usage',version:1,providers:[],runs:[run]});
+  const archive = await readUsageArchive(file);
+  assert.equal(archive.runs[0].events.length,1);
+  assert.deepEqual(archive.runs[0].events[0].nativeUsage, receipt);
+  assert.equal(archive.runs[0].events[0].usage.totalTokens,13);
+  assert.doesNotMatch(fs.readFileSync(file,'utf8'),/private/);
+});
+
 test('an aborted call keeps partial output and records a cancelled terminal event', async t => {
   const controller = new AbortController();
   const failure = Object.assign(new Error('Provider cancelled.'), { usage: { totalTokens: 8 } });

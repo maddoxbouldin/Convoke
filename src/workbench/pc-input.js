@@ -58,7 +58,7 @@ function validateKeys(keys) {
   return normalized;
 }
 
-function createPcInput({ screen, desktopCapturer, systemPreferences, platform = process.platform, nativeInput }) {
+function createPcInput({ screen, desktopCapturer, systemPreferences, platform = process.platform, nativeInput, allowMainWindow }) {
   function listDisplays() {
     const primary = String(screen.getPrimaryDisplay().id);
     return screen.getAllDisplays().map(display => ({ ...describe(display), primary: String(display.id) === primary }));
@@ -109,7 +109,7 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
     if (!Number.isInteger(display.width) || !Number.isInteger(display.height) || display.width < 1 || display.height < 1 ||
         Math.max(display.width, display.height) > maxEdge) throw new Error('Capture the selected display first.');
     if (!['win32', 'darwin'].includes(platform)) throw new Error('PC input requires Windows or macOS.');
-    nativeInput ??= platform === 'win32' ? createWindowsInput() : createMacInput();
+    nativeInput ??= platform === 'win32' ? createWindowsInput(undefined, allowMainWindow) : createMacInput(allowMainWindow);
     const rect = platform === 'win32' ? screen.dipToScreenRect(null, display.bounds) : display.bounds;
     let cursor = screen.getCursorScreenPoint();
     function readCursor() {
@@ -248,7 +248,7 @@ function createPcInput({ screen, desktopCapturer, systemPreferences, platform = 
   }
   let windowsBackend;
   function createWindowSession() {
-    nativeInput ??= createWindowsInput();
+    nativeInput ??= createWindowsInput(undefined, allowMainWindow);
     windowsBackend ??= createWindowsBackend(nativeInput.inspectWindowProcess);
     return createWindowsSession(windowsBackend, display => {
       verify(display);

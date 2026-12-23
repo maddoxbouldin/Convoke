@@ -21,6 +21,7 @@ const filenameIdPattern = new RegExp('(?:^|-)(' + uuidPattern + ')\\.jsonl(?:\\.
 // Paginated Codex sessions rotate from <thread>.jsonl to <thread>_<segment>.jsonl.
 const codexFilenamePattern = new RegExp('(?:^|-)(' + uuidPattern + ')(?:_(' + uuidPattern + '))?\\.jsonl(?:\\.zst)?$', 'i');
 const importIdPattern = /^[a-f\d]{64}$/;
+const claudeAgentIdPattern = /^[a-z\d][a-z\d_-]{0,127}$/i;
 const codexGeneratedUserKind = /^(?:agents_md|environments|additional_content|plugins)\./;
 const maxSelection = 100;
 const maxMessageBytes = 256 * 1024;
@@ -272,12 +273,14 @@ function sideBoundary(record) {
     ...(Array.isArray(kinds) && { internal_chat_message_metadata_passthrough: { ...metadata, content_item_kinds: kinds.slice(end + 1) } }) } } : null };
 }
 
-function claudeMessage(record) {
-  if (record.type !== 'user' && record.type !== 'assistant' || record.isSidechain || record.isMeta ||
+function claudeMessage(record, sidechain = false) {
+  if (record.type !== 'user' && record.type !== 'assistant' || Boolean(record.isSidechain) !== sidechain || record.isMeta ||
     record.isCompactSummary || record.isVisibleInTranscriptOnly || record.isSynthetic || record.toolUseResult ||
     record.sourceToolAssistantUUID || record.message?.role !== record.type) return undefined;
   const text = blockText(record.message.content, ['text']);
-  if (!text || record.type === 'user' && /^(?:<local-command-(?:caveat|stdout|stderr)>|<command-name>)/.test(text)) return undefined;
+  // A worker can use tools without writing a visible reply. Its model is still recorded.
+  if (!text && !(sidechain && record.type === 'assistant') ||
+      record.type === 'user' && /^(?:<local-command-(?:caveat|stdout|stderr)>|<command-name>)/.test(text)) return undefined;
   const message = { role: record.type, text, createdAt: date(record.timestamp), itemId: record.uuid };
   if (record.type === 'assistant') {
     const model = recordedModel(record.message.model);
@@ -288,6 +291,83 @@ function claudeMessage(record) {
     }
   }
   return message;
+}
+
+async function claudeAgentAssignments(file, home, parentId) {
+  const opened = await openHistory(file, home);
+  if (!opened) return null;
+  const assignments = new Map();
+  const parentMessages = new Set();
+  try {
+    for await (const row of records(opened.handle, { end: opened.stat.size, matcher: sources.claude.records })) {
+      if (typeof row.sessionId !== 'string' || row.sessionId.toLowerCase() !== parentId || row.isSidechain ||
+          row.type !== row.message?.role) continue;
+      if (typeof row.uuid === 'string' && nativeIdPattern.test(row.uuid)) parentMessages.add(row.uuid);
+      if (row.isMeta || row.isSynthetic || !Array.isArray(row.message?.content)) continue;
+      for (const block of row.message.content) {
+        if (row.type === 'assistant' && block?.type === 'tool_use' && ['Agent', 'Task'].includes(block.name) &&
+            typeof block.id === 'string' && typeof block.input?.prompt === 'string' && block.input.prompt.trim()) {
+          assignments.set(block.id, { promptHash: digest(block.input.prompt.trim()), label: compact(block.input.description, 120) });
+        } else if (row.type === 'user' && block?.type === 'tool_result' && row.message.content.length === 1) {
+          const assignment = assignments.get(block.tool_use_id);
+          const receipt = row.toolUseResult;
+          if (assignment && typeof receipt?.agentId === 'string' && claudeAgentIdPattern.test(receipt.agentId)) {
+            assignment.agentId = receipt.agentId;
+            if (block.is_error || receipt.status === 'failed') assignment.status = 'failed';
+            else if (receipt.status === 'completed') assignment.status = 'completed';
+          }
+        }
+      }
+    }
+  } finally { await opened.handle.close(); }
+  return { assignments: [...assignments.values()], parentMessages };
+}
+
+async function claudeAgentTranscript(file, home, parentId, id, parent, includeMessages) {
+  const opened = await openHistory(file, home);
+  if (!opened) return null;
+  const messages = [];
+  const seen = new Set();
+  let bytes = 0;
+  let assignment, model, updatedAt;
+  const confirmed = parent.assignments.filter(item => item.agentId === id);
+  const candidates = confirmed.length ? confirmed : parent.assignments.filter(item => !item.agentId);
+  try {
+    for await (const row of records(opened.handle, { end: opened.stat.size, matcher: sources.claude.records })) {
+      if (row.isSidechain !== true || typeof row.sessionId !== 'string' || row.sessionId.toLowerCase() !== parentId ||
+          row.agentId !== id || parent.parentMessages.has(row.uuid)) continue;
+      const message = claudeMessage(row, true);
+      if (!message || message.apiError) continue;
+      if (!assignment) {
+        if (message.role !== 'user') continue;
+        // Forked agent transcripts may begin with the lead's prior conversation.
+        // Only the recorded Agent/Task assignment starts the child's visible history.
+        const hash = digest(message.text);
+        const matches = candidates.filter(item => item.promptHash === hash);
+        assignment = matches.length === 1 && matches[0];
+        if (!assignment) continue;
+      }
+      if (message.model) model = message.model;
+      if (message.createdAt) updatedAt = message.createdAt;
+      if (!includeMessages || !message.text) continue;
+      const messageId = typeof message.itemId === 'string' && nativeIdPattern.test(message.itemId) ? message.itemId :
+        digest(JSON.stringify([id, message.role, message.createdAt, message.text]));
+      if (seen.has(messageId)) continue;
+      const size = Buffer.byteLength(message.text);
+      if (size > maxMessageBytes) continue;
+      bytes += size;
+      while (messages.length && (bytes > maxTranscriptBytes || messages.length >= 200)) {
+        const removed = messages.shift();
+        bytes -= Buffer.byteLength(removed.text);
+        seen.delete(removed.id);
+      }
+      seen.add(messageId);
+      messages.push({ id: messageId, role: message.role, text: message.text,
+        ...(message.createdAt && { createdAt: message.createdAt }), ...(message.model && { model: message.model }) });
+    }
+  } finally { await opened.handle.close(); }
+  return assignment ? { id, provider: 'claude', label: assignment.label || 'Claude sub-agent', status: assignment.status || 'idle',
+    ...(model && { model }), ...(updatedAt && { updatedAt }), ...(includeMessages && { messages }) } : null;
 }
 
 function claudeTitle(record) {
@@ -1423,6 +1503,39 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return results;
   }
 
+  async function claudeWorkers(parent, workerId) {
+    const parentId = typeof parent?.id === 'string' && nativeIdPattern.test(parent.id) ? parent.id.toLowerCase() : undefined;
+    if (!parentId && (parent?.id != null || typeof parent?.importId !== 'string' || !importIdPattern.test(parent.importId))) return [];
+    if (workerId !== undefined && (typeof workerId !== 'string' || !claudeAgentIdPattern.test(workerId))) return [];
+    const home = await providerHome('claude', parent.home);
+    if (!home) return [];
+    const files = await searchLinkedPaths('claude', home, name => {
+      const id = name.slice(0, -6).toLowerCase();
+      return nativeIdPattern.test(id) && (parentId ? id === parentId : idFor('claude', id) === parent.importId);
+    });
+    // A duplicate parent file has no unambiguous project directory.
+    if (files.length !== 1) return [];
+    const file = files[0];
+    const nativeId = path.basename(file, '.jsonl').toLowerCase();
+    const directory = path.join(path.dirname(file), nativeId, 'subagents');
+    const canonical = await fs.realpath(directory).catch(() => null);
+    if (!canonical || path.relative(directory, canonical) !== '' || !isInside(home, canonical)) return [];
+    const source = await claudeAgentAssignments(file, home, nativeId).catch(() => null);
+    if (!source?.assignments.length) return [];
+    const entries = workerId ? ['agent-' + workerId + '.jsonl'] :
+      (await directoryEntries(directory)).filter(entry => entry.isFile()).map(entry => entry.name);
+    const results = [];
+    for (const name of entries) {
+      if (!name.startsWith('agent-') || !name.endsWith('.jsonl')) continue;
+      const id = name.slice(6, -6);
+      if (!claudeAgentIdPattern.test(id)) continue;
+      const child = await claudeAgentTranscript(path.join(directory, name), home, nativeId, id,
+        source, Boolean(workerId)).catch(() => null);
+      if (child) results.push(child);
+    }
+    return results.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id));
+  }
+
   async function codexWorkers(parent, workerId) {
     const parentId = typeof parent?.id === 'string' && nativeIdPattern.test(parent.id) ? parent.id.toLowerCase() : undefined;
     const importId = parent?.importId;
@@ -1531,7 +1644,7 @@ function createProviderImport({ dataDir, cwd = process.cwd(), homes = {} }) {
     return { ...row, messages, ...(result?.cwd && { cwd: result.cwd }) };
   }
 
-  return { list, read, original, linked, transferFiles, closeBackground: backgroundCodex.close, claudeWorkerSessions, codexWorkers, codexConversationTitles, codexAttachedImports,
+  return { list, read, original, linked, transferFiles, closeBackground: backgroundCodex.close, claudeWorkerSessions, claudeWorkers, codexWorkers, codexConversationTitles, codexAttachedImports,
     codexSideConversations, codexSideConversation };
 }
 

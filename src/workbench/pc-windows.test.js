@@ -8,7 +8,7 @@ const { createWindowsBackend, createWindowsSession } = require('./pc-windows');
 const display = { id: 'selected' };
 const rect = { x: -1600, y: -80, width: 1600, height: 900 };
 
-function fixture() {
+function fixture(allowMainWindow) {
   const windows = new Map(), requests = [], restores = [], focuses = [], titlesRead = [];
   const desktop = { foreground: 0, active: true };
   const monitors = new Map([[1, { bounds: [-1600, -80, 0, 820], work: [-1600, -80, 0, 780] }],
@@ -28,6 +28,9 @@ function fixture() {
     IsWindowVisible: h => windows.has(h) && !windows.get(h).hidden,
     IsWindowEnabled: h => !windows.get(h).disabled, IsIconic: h => Boolean(windows.get(h)?.minimized),
     GetForegroundWindow: () => desktop.foreground,
+    MonitorFromPoint: () => 1,
+    WindowFromPoint: () => desktop.foreground,
+    GetAncestor: h => h,
     SetForegroundWindow: h => {
       focuses.push(h);
       const w = windows.get(h);
@@ -95,10 +98,35 @@ function fixture() {
   const koffi = { proto() {}, pointer() {}, struct() {}, sizeof: () => 8, load: () => ({
     func: (signature, name) => functions[name || signature.match(/__stdcall (\w+)/)[1]],
   }) };
-  const backend = createWindowsBackend(createWindowsInput(koffi).inspectWindowProcess, koffi);
+  const input = createWindowsInput(koffi, allowMainWindow);
+  const backend = createWindowsBackend(input.inspectWindowProcess, koffi);
   return { session: createWindowsSession(backend, () => ({ ...rect })), backend, add, requests, restores,
-    focuses, titlesRead, windows, desktop, monitors };
+    focuses, titlesRead, windows, desktop, monitors, input };
 }
+
+test('the running Convoke main window supports discovery, focus and input until a user approval is pending', async () => {
+  for (const app of ['Convoke.exe', 'electron.exe']) {
+    let pending = false;
+    const f = fixture(hwnd => hwnd === 1 && !pending);
+    f.add(1, { app, pid: process.pid, title: 'Convoke' });
+    f.add(2, { app, pid: process.pid, title: 'Convoke computer control' });
+    f.add(3, { app: 'Convoke.exe', title: 'Other copy' });
+    const [item] = f.session.list({ display }).windows;
+    assert.equal(item.app, 'convoke.exe');
+    const target = f.session.resolveApplication({ application: 'Convoke', displays: [display] });
+    await f.session.activate({ display, id: target.id });
+    assert.equal(f.desktop.foreground, 1);
+    assert.ok(f.input.keyboardTarget(rect));
+    f.input.checkPoint({ x: -100, y: 200 });
+    pending = true;
+    assert.throws(() => f.input.keyboardTarget(rect), /outside Convoke/);
+    assert.throws(() => f.input.checkPoint({ x: -100, y: 200 }), /outside Convoke/);
+    assert.deepEqual(f.session.list({ display }).windows, []);
+    pending = false;
+    f.desktop.foreground = 2;
+    assert.throws(() => f.input.keyboardTarget(rect), /outside Convoke/);
+  }
+});
 
 test('discovery lists only eligible windows on the selected monitor and checks privilege before reading titles', () => {
   const f = fixture();

@@ -12,7 +12,7 @@ const modifierFlags = { Shift: 1 << 17, Control: 1 << 18, Alt: 1 << 19, Meta: 1 
 const mouseButtons = { left: [0, 1, 2, 6], right: [1, 3, 4, 7], middle: [2, 25, 26, 27] };
 const restrictedApps = /\/(?:Terminal|iTerm2?|Ghostty|Warp|Alacritty|WezTerm|kitty|SecurityAgent|loginwindow|Convoke)\.app\//i;
 
-function createMacInput() {
+function createMacInput(allowMainWindow = () => false) {
   const koffi = require('koffi');
   const framework = name => koffi.load('/System/Library/Frameworks/' + name + '.framework/' + name);
   const cg = framework('CoreGraphics');
@@ -68,7 +68,7 @@ function createMacInput() {
     const path = Buffer.alloc(4096);
     if (getPid(element, pid) || !pidPath(pid[0], path, path.length)) throw new Error('macOS could not verify the target application.');
     const binaryPath = path.toString('utf8').split('\0', 1)[0];
-    if (pid[0] === process.pid || binaryPath === process.execPath || restrictedApps.test(binaryPath)) {
+    if (pid[0] === process.pid ? !allowMainWindow() : binaryPath === process.execPath || restrictedApps.test(binaryPath)) {
       throw new Error('Focus a target window outside Convoke, terminal, and security applications.');
     }
     return pid[0];

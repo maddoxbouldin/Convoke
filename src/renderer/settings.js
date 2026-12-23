@@ -7,6 +7,7 @@
     ['appearance', 'Appearance', 'appearance', 'Choose how Convoke looks on this device.'],
     ['personalization', 'Personalization', 'personalization', 'Set chat behavior, reply preferences, and agent instructions.'],
     ['remote-control', 'Remote Control', 'phone', 'Connect your phone to this Convoke workspace.'],
+    ['command-line', 'Command Line', 'terminal', 'Chat and manage phone access from your terminal with the Convoke CLI.'],
     ['storage', 'Storage', 'archive', 'Manage conversation folders and ZIP archives.'],
     ['mcp', 'MCP servers', 'mcp', 'Manage Model Context Protocol connections for your agents.'],
     ['git', 'Git', 'fork', 'Set defaults for worktrees, pull requests, merges, and pushes.'],
@@ -44,6 +45,7 @@
   let refreshSkills;
   let refreshConversationStorage;
   let refreshRemoteControl;
+  let refreshCommandLine;
 
   function element(tag, className, content) {
     const node = document.createElement(tag);
@@ -242,7 +244,7 @@
     const desktop = switchControl(true, 'Use desktop permissions');
     const desktopRow = row('Use desktop permissions', 'Anyone with the link can use project tools, approve actions and change turn permissions in existing and new chats. Restrict individual chats in Remote Control. Turn off the link to change this default.', desktop);
     const remember = switchControl(false, 'Resume private access');
-    const rememberRow = row('Resume private access', 'Restore this link when Convoke reopens. Desktop permissions reset. Turn off phone access to forget it.', remember);
+    const rememberRow = row('Resume private access', 'Reconnect automatically after network changes and when Convoke reopens. Desktop permissions reset on restart. Turn off phone access to forget the link.', remember);
     const connectionRow = row('Connection', '', mode);
     const connectionNote = element('p', 'settings-muted');
     connectionRow.firstElementChild.append(connectionNote);
@@ -286,6 +288,9 @@
       listening: 'Opening the phone connection…',
       'starting-relay': 'Connecting to the Internet relay…',
       'checking-route': 'Checking that the phone link is reachable…',
+      'waiting-dns': 'Cloudflare is still publishing the link. This can take several minutes. You can leave this panel open or come back later.',
+      'waiting-route': 'Waiting for the Internet relay to respond. Convoke will keep checking in the background.',
+      'retrying-relay': 'The Internet relay didn’t respond. Trying a new link…',
     };
     let snapshot;
     let change;
@@ -323,7 +328,7 @@
       remember.disabled = !editable || enabled;
       if (snapshot?.enabled) remember.checked = snapshot.resumePrivate === true;
       connectionNote.textContent = mode.value === 'tailscale'
-        ? 'Connect both devices to your Tailscale network. Keep this Mac or PC awake and Convoke open.'
+        ? 'Connect both devices to the same Tailscale network. For one-time pairing, turn on Resume private access before starting, then choose Connect on launch on your iPhone. Keep this computer awake with Convoke open.'
         : mode.value === 'internet'
         ? 'Keep Convoke open. Cloudflare handles HTTPS and can see shared content. On iPhone, turn on “Enable desktop controls” when pairing to send messages.'
         : 'Use trusted Wi-Fi only. Traffic is unencrypted. The iPhone app is read-only on this connection. ' + (snapshot?.lanHelp ?? 'Connect your phone to the same Wi-Fi.');
@@ -350,7 +355,9 @@
       else if (pending && !pending.enabled) detail = 'Turning off phone access…';
       else if (pending?.enabled && newerChange?.status === 'ready') detail = 'Preparing the pairing code…';
       else if (pending || phase?.status === 'starting') detail = startupStages[phase?.stage] ?? 'Starting phone access…';
-      else if (phase?.status === 'reconnecting') detail = 'Reconnecting to the Internet relay…';
+      else if (phase?.status === 'reconnecting') detail = mode.value === 'tailscale'
+        ? 'Waiting for private access. Check Tailscale and MagicDNS on this computer. Convoke will retry automatically.'
+        : 'Reconnecting to the Internet relay…';
       message(progress, detail);
       message(errorLine, failure ? errorText(failure) : '', true);
       retry.hidden = Boolean(pending || !failure);
@@ -427,6 +434,124 @@
     });
     refreshRemoteControl = refresh;
     draw();
+    void refresh();
+  }
+
+  function commandLine(host) {
+    const launcher = group(host, 'CLI launcher', 'Requires Node.js 22 or later on your PATH.');
+    const install = button('Install CLI', () => void update(true), 'settings-primary');
+    const disable = button('Disable CLI', () => void update(false));
+    const retry = button('Try again', () => void refresh());
+    const summary = element('strong');
+    const path = element('p', 'settings-path');
+    const installation = row('', '', actions(install, disable, retry));
+    installation.firstElementChild.replaceChildren(summary, path);
+    const feedback = status();
+
+    const start = group(host, 'Start from a terminal', 'Open a terminal (PowerShell on Windows) and run the start command. The CLI opens Convoke if needed. Keep Convoke running while using the CLI.');
+    const command = input('', { readOnly: true, spellcheck: false });
+    const copy = button('Copy start command', () => void copyCommand());
+    copy.prepend(icon('copy'));
+    const commandRow = actions(field('Start command', command), copy);
+    commandRow.classList.add('settings-cli-command');
+    const pathNote = element('p', 'settings-muted settings-cli-path-note');
+    const copyFeedback = status();
+    launcher.append(installation, feedback);
+    start.append(commandRow, pathNote, copyFeedback);
+
+    const examples = [];
+    for (const [heading, commands] of [
+      ['Chat commands', [
+        ['', 'Start an interactive chat'],
+        ['-p "Summarize this project"', 'Send a single prompt'],
+        ['--resume ID', 'Resume a chat by ID'],
+        ['chats', 'List saved chats and their IDs'],
+        ['models', 'List available models'],
+        ['--help', 'Show all options'],
+      ]],
+      ['Remote Control commands', [
+        ['remote start internet', 'Start phone access over the internet'],
+        ['remote status', 'Check the phone connection'],
+        ['remote stop', 'Stop phone access'],
+      ]],
+    ]) {
+      const section = group(host, heading);
+      for (const [args, label] of commands) {
+        const code = element('code', 'settings-cli-example');
+        section.append(row(label, '', code));
+        examples.push({ args, code });
+      }
+    }
+
+    let state;
+    let busy = false;
+
+    function draw() {
+      const enabled = state?.enabled === true;
+      summary.textContent = enabled ? 'Installed' : state ? 'Disabled' : busy ? 'Checking installation…' : 'Installation status unavailable';
+      path.textContent = enabled ? state.path : '';
+      path.hidden = !path.textContent;
+      install.textContent = enabled ? 'Reinstall CLI' : 'Install CLI';
+      install.hidden = !state;
+      disable.hidden = !state;
+      install.disabled = busy;
+      disable.disabled = busy || !enabled;
+      retry.hidden = !!state || busy;
+      start.hidden = !enabled;
+      const value = enabled ? state.command : '';
+      if (command.value !== value) message(copyFeedback);
+      command.value = value;
+      copy.disabled = busy || !value;
+      pathNote.hidden = !enabled || state.onPath || !state.binDir;
+      pathNote.textContent = pathNote.hidden ? '' : `To run convoke by name, add ${state.binDir} to your PATH and reopen your terminal.`;
+      for (const { args, code } of examples) code.textContent = (value || 'convoke') + (args ? ' ' + args : '');
+    }
+
+    async function refresh() {
+      if (busy) return;
+      busy = true;
+      message(feedback);
+      draw();
+      try {
+        state = await request('cliState');
+      } catch (error) {
+        state = null;
+        message(feedback, errorText(error), true);
+      } finally {
+        busy = false;
+        draw();
+      }
+    }
+
+    async function update(enabled) {
+      if (busy || !state) return;
+      busy = true;
+      message(feedback, enabled ? 'Installing CLI…' : 'Disabling CLI…');
+      draw();
+      try {
+        state = await request('cliSetEnabled', { enabled });
+        message(feedback, enabled ? 'CLI installed.' : 'CLI disabled.');
+      } catch (error) {
+        message(feedback, errorText(error), true);
+      } finally {
+        busy = false;
+        draw();
+      }
+    }
+
+    async function copyCommand() {
+      const value = command.value;
+      if (busy || !value) return;
+      try {
+        if (window.convoke?.copyText) await request('copyText', { text: value });
+        else await navigator.clipboard.writeText(value);
+        if (command.value === value) message(copyFeedback, 'Start command copied.');
+      } catch {
+        if (command.value === value) message(copyFeedback, 'Could not copy the command. Select it to copy it manually.', true);
+      }
+    }
+
+    refreshCommandLine = refresh;
     void refresh();
   }
 
@@ -1386,6 +1511,22 @@
       });
     }
 
+    const loggingLabel = 'Log native usage for worker and coordination calls';
+    const logging = switchControl(preferences.personalization?.logNativeUsage === true, loggingLabel);
+    const loggingFeedback = status();
+    const loggingRow = row(loggingLabel, 'Let tools like Tokscale count usage from Claude Code and Codex worker and coordination calls. This saves conversation content, including prompts and responses, in the providers’ local session histories. Applies to new calls in both existing and new chats. Earlier calls are not re-uploaded.', logging);
+    const loggingDetail = loggingRow.querySelector('.settings-muted');
+    loggingDetail.id = 'settings-native-usage-detail';
+    logging.setAttribute('aria-describedby', loggingDetail.id);
+    sessions.append(loggingRow, loggingFeedback);
+    logging.addEventListener('change', async () => {
+      logging.disabled = true;
+      if (!await savePreferences('personalization', { logNativeUsage: logging.checked }, loggingFeedback)) {
+        logging.checked = preferences.personalization?.logNativeUsage === true;
+      }
+      logging.disabled = false;
+    });
+
     dictationSettings(host);
 
     const reply = group(host, 'Reply preferences');
@@ -2020,15 +2161,16 @@
       if (id === 'personalization') void refreshDictationModels?.();
       if (id === 'storage') void refreshConversationStorage?.();
       if (id === 'remote-control') void refreshRemoteControl?.();
+      if (id === 'command-line') void refreshCommandLine?.();
       return;
     }
     if (view.loading) return;
     view.loading = true;
     view.host.replaceChildren(element('p', 'settings-muted', 'Loading settings…'));
     try {
-      if (id !== 'remote-control') await loadPreferences();
+      if (id !== 'remote-control' && id !== 'command-line') await loadPreferences();
       view.host.replaceChildren();
-      const render = { appearance, personalization, 'remote-control': remoteControl, storage, mcp, git, shortcuts, skills, plugins }[id];
+      const render = { appearance, personalization, 'remote-control': remoteControl, 'command-line': commandLine, storage, mcp, git, shortcuts, skills, plugins }[id];
       render(view.host);
       view.built = true;
     } catch (error) {

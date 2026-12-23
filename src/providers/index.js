@@ -14,6 +14,7 @@ const { withDesktopTools } = require('./desktop-tools');
 const { withPeerMessagingTools } = require('./peer-tools');
 const { withConversationTools } = require('./conversation-tools');
 const { withWorkerLaunchTool } = require('./worker-launch-tool');
+const { withWorkerHistoryTools } = require('./worker-history-tools');
 const { withWebSearch } = require('./web-search');
 const { withUserQuestionTool } = require('../user-question');
 const claude = require('./claude');
@@ -202,8 +203,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
   }
 
   async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
-    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, sessionInfo, attachments = [],
-    registerNativeSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession }) {
+    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, workerHistory, sessionInfo, attachments = [],
+    registerNativeSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession, logNativeUsage = false }) {
     if (reasoningMode === 'default') reasoningMode = '';
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A nonempty prompt is required.');
@@ -269,10 +270,11 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const peers = !toolsDisabled && ['worker', 'agent_chat'].includes(sessionInfo?.phase) && peerMessaging;
       const coordination = sessionInfo?.phase === 'coordination';
       const chats = !toolsDisabled && (coordination || interactivePhases.has(sessionInfo?.phase) || sessionInfo?.phase === 'worker') && chatMessaging;
-      const workerLaunch = !toolsDisabled && sessionInfo?.agentId === 'lead' &&
-        (coordination || ['direct', 'synthesis'].includes(sessionInfo.phase)) && launchWorker;
+      const leadTurn = !toolsDisabled && sessionInfo?.agentId === 'lead' && (coordination || ['direct', 'synthesis'].includes(sessionInfo.phase));
+      const workerLaunch = leadTurn && launchWorker;
+      const history = leadTurn && !sessionInfo.chatMessage && workerHistory;
       const ollama = catalog.local && provider === 'ollama' && !toolsDisabled &&
-        (requestQuestion || peers || chats || workerLaunch || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
+        (requestQuestion || peers || chats || workerLaunch || history || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
         ? await localModels?.modelCapabilities?.(provider, selected.id, runSignal) : undefined;
       let supportsDesktopImages = imageTransport && (selected.supportsImageInput ?? knownImageModel(catalog.kind || provider, selected.resolvedModel || selected.id));
       if (computerEnabled && catalog.local && selected.supportsImageInput == null) {
@@ -285,7 +287,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         computerControl: computerEnabled ? computerControl : false, supportsDesktopImages, retainActivityScreenshot,
       });
       const questions = toolsDisabled ? desktop : withUserQuestionTool(desktop, requestQuestion, runSignal);
-      const workers = withWorkerLaunchTool(questions, workerLaunch, runSignal);
+      const workers = withWorkerLaunchTool(withWorkerHistoryTools(questions, history, runSignal), workerLaunch, runSignal);
       const managed = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
       if (!Object.hasOwn(adapters, provider)) {
         const service = catalog.local ? localModels : connections;
@@ -366,6 +368,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
         ...(provider === 'claude' && { claudeQuota }),
+        ...(!nativeSession && logNativeUsage === true && ['worker', 'coordination', 'agent_chat'].includes(sessionInfo?.phase) &&
+          { logNativeUsage: true }),
         ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false }),
         registerNativeSteer: registerSteer, registerNativeWorkerSteer: registerWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
         onEvent: event => {

@@ -13,7 +13,7 @@ const periods = new Map([
 
 function identity(auth) {
   if (!auth?.email) return null;
-  return digest(JSON.stringify([auth.email, auth.orgId, auth.subscriptionType, auth.apiProvider]));
+  return digest(JSON.stringify([auth.email, auth.orgId, auth.profileSubscriptionType || auth.subscriptionType, auth.apiProvider]));
 }
 
 // Claude's /usage command can succeed with rate_limits: null when the usage

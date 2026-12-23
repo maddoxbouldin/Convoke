@@ -1163,6 +1163,88 @@ test('a temporary Internet route failure keeps the pairing URL and recovers with
   assert.equal(launches, 1);
 });
 
+test('slow Internet DNS stays on one verified relay and reports progress without blocking Settings', async t => {
+  const { waitForRoute } = require('./live-room-internet');
+  const release = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const stages = [];
+  let elapsed = 0, checks = 0, launches = 0;
+  const { remote } = createFixture(t, { remote: {
+    onChange(change) {
+      stages.push(change.stage);
+      if (change.status === 'ready') ready.resolve();
+    },
+    startTunnel: async () => {
+      launches++;
+      return { url: 'https://slow-dns.trycloudflare.com', close() {} };
+    },
+    verifyTunnel: (origin, nonce, signal, options) => waitForRoute(origin, nonce, signal, {
+      ...options,
+      now: () => elapsed,
+      wait: async ms => { elapsed += ms; },
+      async probe(url, token, abort, failed) {
+        assert.equal(url, origin);
+        assert.equal(token, nonce);
+        assert.equal(abort, signal);
+        checks++;
+        if (elapsed < 14 * 60_000) { failed('ENOTFOUND'); return false; }
+        await release.promise;
+        return true;
+      },
+    }),
+  } });
+  const pending = await remote.setWorkspaceEnabled({ enabled: true, mode: 'internet', useDesktopPermissions: true });
+  assert.equal(pending.status, 'starting');
+  assert.equal(pending.stage, 'waiting-dns');
+  assert.equal(pending.url, '');
+  release.resolve();
+  await ready.promise;
+  assert.equal(launches, 1);
+  assert.equal(stages.filter(s => s === 'waiting-dns').length, 1);
+  assert.ok(elapsed >= 14 * 60_000 && checks < 150);
+  assert.equal(remote.workspaceState().workspaceDesktopDefault, true);
+  assert.match(remote.workspaceState().url, /^https:\/\/slow-dns\.trycloudflare\.com\/remote\/#key=/);
+});
+
+test('phone startup replaces a relay that exits before verification and closes the old one', async t => {
+  let launches = 0, closed = 0, exit;
+  const { remote } = createFixture(t, { remote: {
+    reconnectDelays: [1],
+    startTunnel: async (_url, { onExit }) => {
+      exit = onExit;
+      return { url: 'https://fixture-' + ++launches + '.trycloudflare.com', close() { closed++; } };
+    },
+    verifyTunnel: async (_url, _token, signal) => {
+      if (launches === 1) exit();
+      signal.throwIfAborted();
+    }
+  } });
+  const snapshot = await remote.setEnabled({ id: 'first', mode: 'internet', enabled: true });
+  assert.equal(snapshot.status, 'ready');
+  assert.equal(closed, 1);
+  assert.equal(launches, 2);
+  assert.match(snapshot.url, /^https:\/\/fixture-2\./);
+});
+
+test('disabling phone access during background publication cancels the probe and discards the link', async t => {
+  let closed = 0;
+  const { remote } = createFixture(t, { remote: {
+    startTunnel: async () => ({ url: 'https://dns-test.trycloudflare.com', close() { closed++; } }),
+    verifyTunnel: async (_url, _token, signal, { onWaiting }) => {
+      onWaiting('waiting-dns');
+      await once(signal, 'abort');
+      signal.throwIfAborted();
+    },
+  } });
+  const pending = await remote.setWorkspaceEnabled({ mode: 'internet', enabled: true });
+  assert.equal(pending.url, '');
+  assert.equal(pending.stage, 'waiting-dns');
+  const stopped = await remote.setWorkspaceEnabled({ enabled: false });
+  assert.equal(stopped.status, 'off');
+  assert.equal(stopped.url, '');
+  assert.equal(closed, 1);
+});
+
 test('a workspace route failure can be retried without interrupting existing per-chat access', async t => {
   let checks = 0;
   const { remote } = createFixture(t, { remote: {
@@ -1575,6 +1657,129 @@ test('Tailscale validates device names, restores only the same device and revoke
   await c.setWorkspaceEnabled({enabled:false});
   assert.equal(saved,undefined);
   assert.equal(closed,4);
+});
+
+test('remembered private access recovers on startup and Serve exit without changing the pairing', async t => {
+  const {tailOrigin, TailscaleError} = require('./tailscale');
+  const origin = new URL('https://pc.tail.ts.net:8443');
+  let saved = {origin:origin.origin, key:'T'.repeat(43)};
+  let starts = 0, closes = 0, probes = 0, exit;
+  const {remote} = createFixture(t, {remote:{
+    privateStore:{read:()=>saved, save:value=>{saved=value;}, clear:()=>{saved=undefined;}},
+    reconnectDelays:[5],
+    startPrivate:async (_, signal, onExit) => {
+      if (++starts === 1) tailOrigin({BackendState:'Starting'});
+      exit = onExit;
+      return {origin,close(){closes++;}};
+    },
+    verifyTunnel:async () => { if (++probes === 1) throw Error('offline'); }
+  }});
+  const initial = await remote.setWorkspaceEnabled({enabled:true,mode:'tailscale',remember:true});
+  assert.equal(initial.status,'reconnecting');
+  assert.equal(initial.url,'');
+  await waitForPrivate(remote, () => starts >= 3);
+  const ready = remote.workspaceState();
+  assert.equal(credentials(ready).key, 'T'.repeat(43));
+  assert.equal(ready.workspaceDesktopDefault,false);
+  const staleExit = exit;
+  exit(new TailscaleError('stopped',true));
+  await waitForPrivate(remote, () => starts >= 4);
+  staleExit(new Error('late exit'));
+  assert.equal(remote.workspaceState().url,ready.url);
+  assert.equal(closes,2);
+  await remote.setWorkspaceEnabled({enabled:false});
+  assert.equal(saved,undefined);
+  assert.equal(closes,3);
+});
+
+async function waitForPrivate(remote, condition) {
+  for (let i = 0; i < 200; i++) {
+    if (condition() && remote.workspaceState().status === 'ready') return;
+    await new Promise(resolve => setTimeout(resolve,10));
+  }
+  assert.fail('Private connection did not recover');
+}
+
+test('a silent private route outage recovers and disabling access cancels pending retries', async t => {
+  const {TailscaleError} = require('./tailscale');
+  let saved, starts = 0, checks = 0, exit;
+  const {remote} = createFixture(t,{remote:{
+    privateStore:{read:()=>saved,save:value=>{saved=value;},clear:()=>{saved=undefined;}},
+    reconnectDelays:[30],relayCheckInterval:5,
+    startPrivate:async (_, signal, onExit) => {
+      starts++;
+      exit = onExit;
+      return {origin:new URL('https://pc.tail.ts.net:8443'),close(){}};
+    },
+    verifyTunnel:async()=>{},
+    probeTunnel:async()=> ++checks > 3
+  }});
+  const initial=await remote.setWorkspaceEnabled({enabled:true,mode:'tailscale',remember:true});
+  await waitForPrivate(remote, () => starts > 1);
+  assert.equal(remote.workspaceState().url,initial.url);
+  exit(new TailscaleError('stopped',true));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(remote.workspaceState().status,'reconnecting');
+  await remote.setWorkspaceEnabled({enabled:false});
+  await new Promise(resolve => setTimeout(resolve,60));
+  assert.equal(remote.workspaceState().status,'off');
+  assert.equal(starts,2);
+  assert.equal(saved,undefined);
+});
+
+test('a different private host cannot inherit an active pairing during recovery', async t => {
+  const {TailscaleError} = require('./tailscale');
+  let saved, exit, origin = new URL('https://pc.tail.ts.net:8443');
+  const failure = Promise.withResolvers();
+  const {remote} = createFixture(t,{remote:{
+    privateStore:{read:()=>saved,save:value=>{saved=value;}},
+    reconnectDelays:[1],
+    startPrivate:async (_, signal, onExit) => {
+      exit = onExit;
+      return {origin,close(){}};
+    },
+    verifyTunnel:async()=>{},
+    onChange:state=>{if (state.status==='error') failure.resolve();}
+  }});
+  await remote.setWorkspaceEnabled({enabled:true,mode:'tailscale',remember:true});
+  const previous = saved;
+  origin = new URL('https://laptop.other.ts.net:8443');
+  exit(new TailscaleError('stopped',true));
+  await Promise.race([failure.promise, new Promise((_,reject) =>
+    setTimeout(() => reject(Error('Missing host change error')),2000).unref())]);
+  assert.equal(remote.workspaceState().url,'');
+  assert.match(remote.workspaceState().error,/address changed/);
+  assert.equal(saved,previous);
+});
+
+test('turning off a private link cancels outstanding verification without saving access', async t => {
+  const verifying = Promise.withResolvers();
+  let saves = 0, closes = 0;
+  const {remote} = createFixture(t,{remote:{
+    privateStore:{read:()=>null,save(){saves++;},clear(){}},
+    startPrivate:async()=>({origin:new URL('https://pc.tail.ts.net:8443'),close(){closes++;}}),
+    verifyTunnel:async(_,nonce,signal)=>{
+      verifying.resolve();
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+    }
+  }});
+  const starting = remote.setWorkspaceEnabled({enabled:true,mode:'tailscale',remember:true});
+  await verifying.promise;
+  await remote.setWorkspaceEnabled({enabled:false});
+  assert.equal((await starting).status,'off');
+  assert.equal(saves,0);
+  assert.equal(closes,1);
+});
+
+test('remembered access still reports required Tailscale setup instead of retrying it', async t => {
+  const {tailOrigin} = require('./tailscale');
+  const {remote} = createFixture(t,{remote:{
+    privateStore:{read:()=>null}, startPrivate:async()=>tailOrigin({BackendState:'NeedsLogin'})
+  }});
+  const state=await remote.setWorkspaceEnabled({enabled:true,mode:'tailscale',remember:true});
+  assert.equal(state.status,'error');
+  assert.match(state.error,/Sign in/);
+  assert.equal(state.url,'');
 });
 
 test('Tailscale fails closed if the HTTPS readiness probe fails',async t=>{

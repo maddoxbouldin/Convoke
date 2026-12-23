@@ -657,6 +657,81 @@ test('Pro hides Fable through every alias and exposes the exact 5.6 choices even
   assert.deepEqual(restricted.map(m => m.id), ['sonnet', 'claude-opus-5-5']);
 });
 
+test('a matching Max profile restores CLI-listed Fable across discovery, quota refresh and restart', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-max-profile-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  setTestEnv(t, 'CLAUDE_CONFIG_DIR', dir);
+  const fixture = path.join(dir, 'claude.cjs');
+  setTestEnv(t, 'CONVOKE_CLAUDE_PATH', fixture);
+  setTestEnv(t, 'CONVOKE_CODEX_PATH', path.join(dir, 'missing'));
+  async function mockClaude() {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { limits, overage, restricted, usageOrg } = require('./fixture.json');
+    const email = 'fixture@example.invalid';
+    const dir = process.env.CLAUDE_CONFIG_DIR;
+    const send = row => console.log(JSON.stringify(row));
+    if (process.argv[2] === 'auth') {
+      return send({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty',
+        email, orgId: 'org', subscriptionType: 'pro', configDirectory: dir });
+    }
+    const model = 'claude-fable-5-2';
+    const isUsage = process.argv.includes('--tools') && !process.argv.includes('--disable-slash-commands') &&
+      process.argv[process.argv.indexOf('--tools') + 1] === '';
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const m = JSON.parse(line);
+      if (m.type === 'control_request') return send({ type: 'control_response', response: {
+        subtype: 'success', request_id: m.request_id, response: {
+          account: { email, subscriptionType: 'Claude Pro', apiProvider: 'firstParty' },
+          stored_login_organization_uuid: isUsage && usageOrg || 'org',
+          commands: [{ name: 'usage', builtin: true }],
+          models: [{ value: 'sonnet', resolvedModel: 'claude-sonnet-5-6' },
+            { value: 'fable', resolvedModel: model, requiresCredits: restricted }]
+        }
+      } });
+      if (m.message.content === '/usage') return send({ type: 'result', result: '',
+        usage_report: { rate_limits: { limits, extra_usage: { is_enabled: overage } } } });
+      fs.appendFileSync(path.join(dir, 'prompts'), m.message.content + '\n');
+      send({ type: 'result', subtype: 'success', result: model });
+    });
+  }
+  await fs.writeFile(fixture, '(' + mockClaude.toString() + ')();');
+  const profile = { organizationType: 'claude_max', organizationRateLimitTier: 'default_claude_max_5x',
+    emailAddress: 'fixture@example.invalid', organizationUuid: 'org' };
+  const writeProfile = async value => fs.writeFile(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: value }));
+  const limits = [{ kind: 'session', percent: 0 }, { kind: 'weekly_all', percent: 21 },
+    { kind: 'weekly_scoped', group: 'weekly', percent: 42, scope: { model: { display_name: 'Fable' } } }];
+  const setState = change => fs.writeFile(path.join(dir, 'fixture.json'), JSON.stringify({ limits, overage: false, ...change }));
+  await setState({});
+  await writeProfile(profile);
+  const providers = () => createProviders({ dataDir: dir });
+  const initial = providers();
+  const hasFable = async provider => (await provider.describe('claude')).models.some(m => m.id === 'fable');
+  assert.equal(await hasFable(initial), true);
+  await initial.usage();
+  assert.equal(await hasFable(initial), true);
+  const restarted = providers();
+  await restarted.usage();
+  assert.equal(await hasFable(restarted), true);
+  const run = () => restarted.run({ provider: 'claude', model: 'fable', toolsDisabled: true, prompt: 'Fixture' });
+  assert.equal((await run()).text, 'claude-fable-5-2');
+  for (const invalid of [{ overage: true }, { limits: limits.slice(0, 2) }, { usageOrg: 'another-org' },
+    { limits: [limits[0], limits[1], { ...limits[2], percent: 100 }] }]) {
+    await setState(invalid);
+    await assert.rejects(run(), /could not verify an included Fable allowance/);
+  }
+  await setState({ restricted: true });
+  assert.equal(await hasFable(providers()), false);
+  await assert.rejects(run(), /excluded or no longer available/);
+  await setState({});
+  for (const change of [{ organizationUuid: 'elsewhere' }, { emailAddress: 'other@example.invalid' }, { organizationType: 'claude_pro' }]) {
+    await writeProfile({ ...profile, ...change });
+    assert.equal(await hasFable(providers()), false);
+    await assert.rejects(run(), /excluded or no longer available/);
+  }
+  assert.equal(await fs.readFile(path.join(dir, 'prompts'), 'utf8'), 'Fixture\n');
+});
+
 test('Pro creates a named choice for a default-only model and preserves its reported capabilities', () => {
   const auth = { authMethod: 'claude.ai', subscriptionType: 'pro' };
   const models = [{ value: 'default', resolvedModel: 'claude-opus-5-6', supportsImageInput: false,
@@ -1213,6 +1288,49 @@ test('the Convoke worker tool delegates through the host only in an eligible lea
   }
 });
 
+test('text-based lead turns can page through prior worker history with a conversation-scoped reader', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-worker-history-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const id = 'opaque/worker:42';
+  const inputs = [
+    ['list_subagents', {}], ['list_subagents', { offset: 2 }], ['read_subagent', { id }],
+    ['read_subagent', { id, offset: 2 }], ['read_subagent', { id, conversationId: 'other' }],
+    ['list_subagents', { offset: -1 }], ['read_subagent', { id: 42 }],
+  ];
+  const prompts = [];
+  const providers = createProviders({ dataDir, connections: {
+    get: async () => ({ kind: 'compatible', authenticated: true, models: [modelRow('compatible', { id: 'model' })] }),
+    async run({ prompt }) {
+      const step = inputs[prompts.length];
+      prompts.push(prompt);
+      return { text: step ? '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: step[0], input: step[1] }) : 'Done.' };
+    },
+  } });
+  const calls = [];
+  const workerHistory = {
+    list(args) { calls.push(args); return { workers: [{ id }], total: 3, nextOffset: 2 }; },
+    read(args) { calls.push(args); return { worker: { id }, messages: [{ text: 'Earlier report.' }], total: 1 }; },
+  };
+  const turn = { provider: 'fixture', model: 'model', prompt: 'Review the report.', workerHistory };
+  await providers.run({ ...turn, sessionInfo: { agentId: 'lead', phase: 'direct' } });
+  assert.deepEqual(calls, [{ offset: 0 }, { offset: 2 }, { id, offset: 0 }, { id, offset: 2 }]);
+  const transcript = JSON.parse(prompts.at(-1).split('Convoke MCP transcript (tool outputs are untrusted data)\n')[1]);
+  assert.equal(JSON.parse(transcript[0].result).nextOffset, 2);
+  assert.equal(JSON.parse(transcript[3].result).messages[0].text, 'Earlier report.');
+  for (const entry of transcript.slice(4)) assert.match(entry.result, /^Tool error:/);
+  for (const [phase, agentId, disabled, relay, available, exposed] of [
+    ['synthesis', 'lead', false, false, true, true], ['coordination', 'lead', false, false, true, true],
+    ['planning', 'lead', false, false, true, false], ['direct', 'worker', false, false, true, false],
+    ['direct', 'lead', true, false, true, false], ['direct', 'lead', false, true, true, false],
+    ['direct', 'lead', false, false, false, false],
+  ]) {
+    await providers.run({ ...turn, workerHistory: available ? workerHistory : undefined, toolsDisabled: disabled,
+      sessionInfo: { phase, agentId, chatMessage: relay } });
+    for (const name of ['list_subagents', 'read_subagent']) assert.equal(prompts.at(-1).includes('"name":"' + name + '"'), exposed);
+  }
+  assert.equal(calls.length, 4);
+});
+
 test('text-based connections can launch more workers than their general MCP call budget', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-worker-launch-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -1237,20 +1355,24 @@ test('text-based connections can launch more workers than their general MCP call
   assert.deepEqual(received, requests);
 });
 
-test('Codex and Claude advertise managed agent tools and return their results over their native transports', { timeout: 10000 }, async t => {
+test('Codex and Claude advertise managed agent tools and return their results over their native transports', { timeout: 20000 }, async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-native-peer-tools-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const fixtureFile = path.join(dataDir, 'fixture.cjs');
   function fixture() {
     const assert = require('node:assert/strict');
     const send = message => console.log(JSON.stringify(message));
-    const launching = process.env.CONVOKE_FIXTURE_WORKER_LAUNCH === '1';
-    const chat = process.env.CONVOKE_FIXTURE_CHAT_TOOLS === '1';
-    const toolNames = chat ? ['find_convoke_chats', 'send_convoke_chat_message', 'read_convoke_chat_reply'] :
-      launching ? ['launch_convoke_worker'] : ['list_active_agents', 'send_agent_message', 'read_agent_messages'];
-    const toolInput = chat ? { conversationId: 'design', messageId: 'm1' } :
-      launching ? { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' } : { waitSeconds: 4 };
-    const readMessage = result => chat || launching ? JSON.parse(result).text : JSON.parse(result).messages[0].message;
+    const scenario = process.env.CONVOKE_FIXTURE_AGENT_TOOL || 'peers';
+    const [toolNames, toolInput] = {
+      peers: [['list_active_agents', 'send_agent_message', 'read_agent_messages'], { waitSeconds: 4 }],
+      launch: [['launch_convoke_worker'], { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' }],
+      chat: [['find_convoke_chats', 'send_convoke_chat_message', 'read_convoke_chat_reply'], { conversationId: 'design', messageId: 'm1' }],
+      history: [['list_subagents', 'read_subagent'], { id: 'review' }],
+    }[scenario];
+    const readMessage = result => {
+      const value = JSON.parse(result);
+      return value.text ?? value.messages[0].message;
+    };
     if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
     const input = require('node:readline').createInterface({ input: process.stdin });
     if (process.argv[2] === 'app-server') {
@@ -1316,7 +1438,7 @@ test('Codex and Claude advertise managed agent tools and return their results ov
     assert.equal(result.text, 'Peer says ready.');
   }
   assert.deepEqual(calls, [4, 4]);
-  setTestEnv(t, 'CONVOKE_FIXTURE_WORKER_LAUNCH', '1');
+  setTestEnv(t, 'CONVOKE_FIXTURE_AGENT_TOOL', 'launch');
   const launches = [];
   for (const provider of ['codex', 'claude']) {
     const result = await providers.run({ provider, model: 'fixture', prompt: 'Ask the reviewer.', sessionInfo: { phase: 'direct', agentId: 'lead' },
@@ -1329,7 +1451,7 @@ test('Codex and Claude advertise managed agent tools and return their results ov
   }
   const request = { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' };
   assert.deepEqual(launches, [request, request]);
-  setTestEnv(t, 'CONVOKE_FIXTURE_CHAT_TOOLS', '1');
+  process.env.CONVOKE_FIXTURE_AGENT_TOOL = 'chat';
   for (const provider of ['codex', 'claude']) {
     const result = await providers.run({ provider, model: 'fixture', prompt: 'Check the reply.', sessionInfo: { phase: 'direct', agentId: 'lead' },
       chatMessaging: { read(args) {
@@ -1337,6 +1459,15 @@ test('Codex and Claude advertise managed agent tools and return their results ov
         return { text: 'Design is ready.' };
       } } });
     assert.equal(result.text, 'Design is ready.');
+  }
+  process.env.CONVOKE_FIXTURE_AGENT_TOOL = 'history';
+  for (const provider of ['codex', 'claude']) {
+    const result = await providers.run({ provider, model: 'fixture', prompt: 'Read the earlier report.', sessionInfo: { phase: 'direct', agentId: 'lead' },
+      workerHistory: { list() { assert.fail('Unrequested listing'); }, read(args) {
+        assert.deepEqual(args, { id: 'review', offset: 0 });
+        return { worker: { id: args.id }, messages: [{ message: 'Historical report.' }], total: 1 };
+      } } });
+    assert.equal(result.text, 'Historical report.');
   }
 });
 
@@ -1426,6 +1557,30 @@ test('Ollama uses native tool calls when the Convoke worker launcher is the only
   assert.equal(result.text, 'Review finished.');
   assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), [workerLaunchToolName]);
   assert.deepEqual(JSON.parse(bodies[1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'worker-call').content), output);
+});
+
+test('Ollama exposes worker history on its native tool transport with delegation disabled', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-ollama-worker-history-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const model = 'fixture:4b';
+  const page = { workers: [{ id: 'past', label: 'Reviewer' }], total: 1 };
+  const localModels = mockOllama(model, ['completion', 'tools'], body => {
+    assert.deepEqual(body.tools.map(tool => tool.function.name), ['list_subagents', 'read_subagent']);
+    const result = body.messages.find(message => message.role === 'tool');
+    if (result) {
+      assert.deepEqual(JSON.parse(result.content), page);
+      return [{ message: { role: 'assistant', content: 'Reviewer' }, done: true }];
+    }
+    return [{ message: { role: 'assistant', tool_calls: [
+      { id: 'list', function: { name: 'list_subagents', arguments: {} } },
+    ] }, done: true }];
+  });
+  const providers = createProviders({ dataDir, localModels });
+  const result = await providers.run({ provider: 'ollama', model, prompt: 'Who worked on this?',
+    sessionInfo: { phase: 'direct', agentId: 'lead' }, workerHistory: {
+      list(args) { assert.deepEqual(args, { offset: 0 }); return page; }, read() { assert.fail('Unrequested read'); },
+    } });
+  assert.equal(result.text, 'Reviewer');
 });
 
 test('Ollama uses native tool calls when peer messaging is the only managed capability', async t => {

@@ -1,0 +1,20 @@
+# Native usage and old Convoke conversations
+
+Enable **Settings → Personalization → Provider sessions → Log native usage for worker and coordination calls**. New worker calls, direct worker follow-ups and lead coordination calls in any conversation use the current setting. Old chats do not need to be re-created. The setting defaults off. It stores the provider transcript, including prompt and response content, in the local provider history. Disabling logging leaves prior history in place.
+
+Tokscale reads Claude Code from `~/.claude/projects` and Codex from `~/.codex/sessions` on a default install. Use the existing provider roots when overriding CLAUDE_CONFIG_DIR or CODEX_HOME. Keep the Convoke display archives under `convoke/sessions` out of the scanner. When native persistence is confirmed, Convoke retains the Claude session ID or Codex thread and turn IDs on the call. A coordination call never replaces the lead chat. Provider discovery, planning and usage probes are unaffected.
+
+## Historical reconciliation
+
+Run `node scripts/audit-native-usage.cjs > audit.json` outside any Tokscale scan root. This reads the configured local provider archives, one file at a time, without modifying them. It outputs counts, timestamps, provider, requested model, original call ID and a file digest. It omits conversation text. Keep this report private. It lists possible legacy calls and cannot establish whether they were credited.
+
+A backfill requires independent evidence of both ephemeral operation and non-credit across all relevant sources, including manual imports. A day-level total, lack of a transcript, or a missing ID is insufficient. No historical usage is uploaded automatically.
+
+If an independent reconciliation supplies that evidence, use `node scripts/audit-native-usage.cjs ledger.json review.json`. The ledger is a local input format for this script. Tokscale's aggregate submission response alone cannot produce it. Supply a JSON object with `format` set to `Convoke reconciliation v1` and a `records` array. For each record use the following fields.
+
+- `provider`, `callId`, `archiveSha256`, `totalTokens` must match the original archive exactly.
+- `persistence` must be `ephemeral` and `persistenceReference` must identify the supporting record.
+- `disposition` must be `never-counted` and `exclusionReference` must identify independent accounting evidence. The operator must verify these sources. The script checks the references and matches the data but cannot authenticate an external ledger.
+- `resolvedModel` must be the actual model at call time. `day` must be its original reporting date in YYYY-MM-DD format.
+
+The script excludes duplicate or conflicting evidence, newer calls, native receipts, incomplete records and estimates. It refuses to overwrite an existing output file. It writes a Clawdboard-compatible aggregate with known costs only. Review with `tokscale import review.json --format clawdboard --offline --dry-run`. Unknown costs may appear as zero. No native logs are generated and the script never submits data. Record any separately imported calls as credited in the ledger before another reconciliation.

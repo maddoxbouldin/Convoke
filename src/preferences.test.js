@@ -307,6 +307,22 @@ test('the chat list hides sub-agents by default and remembers the setting', t =>
   assert.equal(reopened.update({ section: 'personalization', values: { showSidebarAgents: false } }).personalization.showSidebarAgents, false);
 });
 
+test('native usage logging defaults off and requires an explicit opt-in', t => {
+  const dataDir = sandbox(t);
+  const open = () => createPreferences({ dataDir });
+  assert.equal(open().get().personalization.logNativeUsage, false);
+  fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({ personalization: { nativeSessions: false } }));
+  const preferences = open();
+  assert.equal(preferences.get().personalization.logNativeUsage, false);
+  const update = logNativeUsage => preferences.update({ section: 'personalization', values: { logNativeUsage } });
+  assert.equal(update('true').personalization.logNativeUsage, false);
+  assert.equal(update(true).personalization.logNativeUsage, true);
+  assert.equal(open().get().personalization.logNativeUsage, true);
+  assert.equal(open().get().personalization.nativeSessions, false);
+  assert.equal(update(false).personalization.logNativeUsage, false);
+  assert.equal(open().get().personalization.logNativeUsage, false);
+});
+
 test('System permits a single override in the readable mode and legacy colors can be reset', t => {
   const dataDir = sandbox(t);
   fs.writeFileSync(path.join(dataDir, 'preferences.json'), JSON.stringify({

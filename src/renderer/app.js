@@ -2201,16 +2201,16 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
     notice.append(statusTag('waiting_for_input'), 'Needs your input');
     row.append(notice);
   }
+  const { activity, leadingSteers, workInfo } = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
+    text, steers, openSource: viewExternal, makeChatLink, formatMarkup, allAgentChanges: true,
+    formatAnswer });
   if (run?.status === 'running') {
     row.append(window.convokeConversationWork.renderLive({ run, agentId }));
   } else if (run) {
-    const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text, steers, formatAnswer },
+    const worked = transcriptWork.renderTurn(activityKey, { run, agentId, text, steers, formatAnswer, workInfo },
       { openSource: viewExternal, makeChatLink, formatMarkup });
     if (worked) row.append(worked);
   }
-  const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
-    text, steers, openSource: viewExternal, makeChatLink, formatMarkup, allAgentChanges: true,
-    formatAnswer });
   heading.before(...leadingSteers);
   if (activity) row.append(activity);
   const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId), { live: run?.status === 'running' });
@@ -2449,6 +2449,9 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
   const hasAssistant = new Set(messages.filter(message => message.role === 'assistant').map(message => message.runId));
   const lastUserByRun = new Map(visibleMessages.filter(message => message.role === 'user').map(message => [message.runId, message]));
   const lastRunId = runs.at(-1)?.id;
+  const pendingTail = anchors.has(lastRunId)
+    ? window.convokeFollowUpQueue.anchorPendingSteers(runs.at(-1), steersByRun, pending)
+    : pending;
   let priorModel;
   for (const [index, message] of visibleMessages.entries()) {
     const key = message.id == null ? 'index/' + index : 'id/' + message.id;
@@ -2480,7 +2483,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
       addAssistant('assistant/' + key, message, run, needsInput);
     }
   }
-  for (const entry of pending.values()) {
+  for (const entry of pendingTail.values()) {
     const key = 'steering/' + entry.id;
     addRow(key, entry, () => window.convokeFollowUpQueue.steeringMessage(entry, [chatId, 'main', key].join('/')));
   }
@@ -2505,21 +2508,9 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
   transcriptHistory = { target, definitions, start };
   if (!changed && rows.size === previousRows.size) return;
 
-  const scrollTop = transcript.scrollTop;
-  const bottom = transcript.scrollHeight - scrollTop - transcript.clientHeight < 96;
   target.dataset.chatId = chatId;
   target.classList.remove('empty');
-  const wanted = new Set([...rows.values()].map(row => row.node));
-  for (const node of [...target.children]) {
-    if (!wanted.has(node)) node.remove();
-  }
-  let cursor = target.firstElementChild;
-  for (const { node } of rows.values()) {
-    if (node === cursor) cursor = cursor.nextElementSibling;
-    else target.insertBefore(node, cursor);
-  }
-  if (bottom || !sameChat) historyPager.jumpToBottom();
-  else historyPager.sync(scrollTop);
+  historyPager.replace(target, [...rows.values()].map(row => row.node), { forceBottom: !sameChat });
   observeLiveTranscript(rows.get(liveKey)?.node);
 }
 

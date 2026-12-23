@@ -55,7 +55,7 @@ const window = {
 };
 const questionDocument = { createElement: element, body: {} };
 vm.runInNewContext(fs.readFileSync(require.resolve('./response-activity'), 'utf8'), {
-  window, document: { createElement: element, createElementNS: element },
+  window, markdown: require('./markdown'), document: { createElement: element, createElementNS: element },
 });
 vm.runInNewContext(fs.readFileSync(require.resolve('./agent-question'), 'utf8'), {
   window, document: questionDocument,
@@ -197,6 +197,34 @@ test('reconstructs activity and the steer in a finished turn with an interrupted
     steers: [steer], formatMarkup });
   assert.ok(labels(result.body).includes('Interrupted'));
   assert.ok(labels(result.body).includes(steer.text));
+});
+
+test('a completed turn shows the steer and subsequent preview before the final answer without opening work history', () => {
+  const before = 'Checking the map.', photo = '[Daytime town](docs/v2/lead/town.jpg)';
+  const events = [
+    { type: 'assistant_commentary', sectionId: 'before', agentId: 'lead', at: startedAt, text: before },
+    { type: 'user_steer_pending', agentId: 'lead', messageId: steer.id, at: steeredAt },
+    { type: 'assistant_commentary', sectionId: 'after', agentId: 'lead', at: finishedAt, text: photo },
+  ];
+  const options = { run: { ...run, status: 'completed', finishedAt, events }, agentId: 'lead', key: 'closed', steers: [steer], formatMarkup };
+  const activity = window.convokeResponseActivity;
+  assert.deepEqual(labels(activity.render({ ...options, text: 'Done' }).activity), [before, steer.text, photo, 'Done']);
+  assert.equal(activity.history({ ...options, text: 'Done', omitTranscript: true }).body, null);
+  const final = 'Done. [The map](docs/v2/lead/town.jpg)';
+  assert.deepEqual(labels(activity.render({ ...options, text: final }).activity), [before, steer.text, final]);
+  assert.deepEqual(labels(activity.render({ ...options, steers: [], text: 'Done' }).activity), [photo, 'Done']);
+});
+
+test('a saved answer that joins two streamed replies keeps its steer between those replies', () => {
+  const events = [
+    { type: 'text_delta', sectionId: 'a', agentId: 'lead', at: startedAt, text: 'First reply.' },
+    { type: 'user_steer_pending', agentId: 'lead', messageId: steer.id, at: steeredAt },
+    { type: 'text_delta', sectionId: 'b', agentId: 'lead', at: finishedAt, text: 'Next reply.' },
+  ];
+  const options = { run: { ...run, status: 'completed', finishedAt, events }, agentId: 'lead', key: 'joined', steers: [steer],
+    text: 'First reply.\n\nNext reply.', formatMarkup };
+  const result = window.convokeResponseActivity.render(options);
+  assert.deepEqual(labels(result.activity), ['First reply.', steer.text, 'Next reply.']);
 });
 
 test('records cross-chat delivery status and destination in the source turn', () => {

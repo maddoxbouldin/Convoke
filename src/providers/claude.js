@@ -20,6 +20,7 @@ const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
 const { isConversationTool } = require('./conversation-tools');
 const { workerLaunchToolName } = require('./worker-launch-tool');
+const { isWorkerHistoryTool } = require('./worker-history-tools');
 const { formatSteerDirections } = require('../steer-directions');
 
 const transportArgs = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -47,7 +48,23 @@ async function account(command, options, { retrySignedOut = false } = {}) {
     await delay(250, undefined, { signal: options.signal });
     return account(command, options);
   }
-  return auth.loggedIn === true && ['claude.ai', 'oauth_token'].includes(auth.authMethod) ? auth : null;
+  if (!auth.loggedIn || !['claude.ai', 'oauth_token'].includes(auth.authMethod)) return null;
+  // A plan upgrade can update Claude Code's account profile while its stored
+  // login and initialize response still identify that same subscriber as Pro.
+  if (auth.authMethod === 'claude.ai' && auth.apiProvider === 'firstParty' && /^pro$/i.test(auth.subscriptionType) &&
+      auth.email && auth.orgId && typeof auth.configDirectory === 'string' && path.isAbsolute(auth.configDirectory)) {
+    const defaultDir = path.join(os.homedir(), '.claude');
+    const profileDir = !process.env.CLAUDE_CONFIG_DIR && !path.relative(defaultDir, auth.configDirectory)
+      ? os.homedir() : auth.configDirectory;
+    try {
+      const { oauthAccount: profile } = JSON.parse(await fs.readFile(path.join(profileDir, '.claude.json'), 'utf8'));
+      if (profile?.organizationUuid === auth.orgId && profile.emailAddress === auth.email &&
+          profile.organizationType === 'claude_max' && /^default_claude_max_\d+x$/.test(profile.organizationRateLimitTier)) {
+        auth.profileSubscriptionType = 'max';
+      }
+    } catch { /* Claude Code may have no separate account profile. */ }
+  }
+  return auth;
 }
 
 async function initialize(ask) {
@@ -61,6 +78,8 @@ function modelCatalog(initialized, auth = {}) {
   const provider = initialized.account?.apiProvider || auth.apiProvider;
   const firstParty = provider ? provider === 'firstParty' : auth.authMethod === 'claude.ai';
   const pro = firstParty && /^(?:claude\s+)?pro$/i.test(plan);
+  const matchingMaxProfile = pro && auth.profileSubscriptionType === 'max' && auth.orgId && auth.email &&
+    initialized.stored_login_organization_uuid === auth.orgId && initialized.account?.email === auth.email;
   const raw = initialized.models || [];
   const included = subscriptionModels(raw);
   for (const m of included) {
@@ -71,7 +90,8 @@ function modelCatalog(initialized, auth = {}) {
     if (!resolved) continue;
     // Claude Code also lists pay-as-you-go Fable models on Pro, even
     // without requiresCredits. Check the pinned ID so default aliases can't leak through.
-    if (pro && [resolved, m.value, m.displayName].some(name => /\bfable\b/i.test(name))) continue;
+    const proFable = pro && [resolved, m.value, m.displayName].some(name => /\bfable\b/i.test(name));
+    if (proFable && !matchingMaxProfile) continue;
     const extended = /\[1m\]/i.test(m.value) || /\[1m\]/i.test(resolved);
     if (extended && !/\[1m\]/i.test(resolved)) resolved += '[1m]';
     if (extended && /sonnet-4-6/i.test(resolved)) continue;
@@ -85,6 +105,7 @@ function modelCatalog(initialized, auth = {}) {
       (/^claude-(?:opus|sonnet|haiku)-5-5(?:\[1m\])?$/i.test(resolved) ? 'medium' : '');
     catalog.push({ id: m.value, label: m.displayName || m.value, description: m.description || '',
       resolvedModel: resolved, source: 'Claude Code supportedModels', supportsImageInput: imageInputCapability(m) ?? knownImageModel('claude', resolved), isDefault: m.value === 'default',
+      ...(proFable && { verifyFableAllowance: true }),
       reasoningModes: reasoningModes(levels), defaultReasoningMode: levels.includes(defaultMode) ? defaultMode : '' });
   }
   // Some CLI catalogs lag the Pro rollout or list a model only as
@@ -209,33 +230,44 @@ function reportedUsage(report, text) {
 async function accountUsage(command, options) {
   const auth = await account(command, options);
   if (!auth) return { windows: [], status: 'sign_in', message: loginMessage };
-  const request = () => requestUsage(command, options, auth);
+  const request = async () => {
+    const { init, summary } = await requestUsage(command, options);
+    if (init.models?.length) options.onUsageCatalog?.(catalogResult(init, auth));
+    return summary;
+  };
   return options.claudeQuota ? options.claudeQuota.read(auth, request) : request();
 }
 
-async function requestUsage(command, options, auth) {
+function hasFableAllowance(limits) {
+  if (limits?.extra_usage?.is_enabled !== false || !Array.isArray(limits.limits)) return false;
+  const rows = limits.limits.filter(row => row && (row.kind === 'session' || row.kind === 'weekly_all' ||
+    (row.kind === 'weekly_scoped' && row.group === 'weekly' && row.scope?.model?.display_name === 'Fable' && !row.scope.surface)));
+  return ['session', 'weekly_all', 'weekly_scoped'].every(kind => rows.some(row => row.kind === kind)) &&
+    rows.every(row => Number.isFinite(row.percent) && row.percent >= 0 && row.percent < 100);
+}
+
+async function requestUsage(command, options) {
   let resolveReport;
   const completed = new Promise(resolve => { resolveReport = resolve; });
   const onMessage = m => {
     if (m.type === 'assistant' && (m.usage_report || m.local_command_source)) {
       const text = m.message?.content?.filter?.(part => part.type === 'text').map(part => part.text).join('\n');
       const summary = reportedUsage(m.usage_report, text);
-      if (summary.status === 'ready') resolveReport(summary);
+      if (summary.status === 'ready') resolveReport({ summary, limits: m.usage_report?.rate_limits });
     }
     if (m.type === 'result') {
       const summary = reportedUsage(m.usage_report, m.is_error ? null : m.result);
       if (summary.status !== 'ready') summary.transient = true;
-      resolveReport(summary);
+      resolveReport({ summary, limits: m.usage_report?.rate_limits });
     }
   };
   return communicate(command, [...ephemeralArgs, '--tools', ''], { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
-    if (init.models?.length) options.onUsageCatalog?.(catalogResult(init, auth));
     if (!init.commands?.some(c => c.name === 'usage' && c.builtin === true)) {
-      return { status: 'unavailable', windows: [], message: 'This Claude Code CLI does not offer the built-in usage report. Update Claude Code and refresh.' };
+      return { init, summary: { status: 'unavailable', windows: [], message: 'This Claude Code CLI does not offer the built-in usage report. Update Claude Code and refresh.' } };
     }
     send({ type: 'user', parent_tool_use_id: null, session_id: '', message: { role: 'user', content: '/usage' } });
-    return completed;
+    return { init, ...await completed };
   });
 }
 
@@ -272,7 +304,7 @@ async function commandMessage(message, options) {
     case 'tools/list': {
       const available = [...(commandAvailable(options) ? [commandTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
-        ...((name === questionToolName || name === workerLaunchToolName || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
+        ...((name === questionToolName || name === workerLaunchToolName || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
           { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
     }
@@ -298,13 +330,17 @@ async function commandMessage(message, options) {
   return reply;
 }
 
+function historyDisabled() {
+  return /^(?:1|true)$/i.test(process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY || '');
+}
+
 async function run(command, runOptions) {
   const native = runOptions.nativeSession;
   if (!native) return runTurn(command, runOptions);
   const sessionId = native.id ?? randomUUID();
   if (typeof sessionId !== 'string' || !uuid.test(sessionId)) throw new Error('Invalid Claude Code session ID.');
   if (native.messageId != null && (typeof native.messageId !== 'string' || !uuid.test(native.messageId))) throw new Error('Invalid Claude Code message ID.');
-  if (/^(?:1|true)$/i.test(process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY || '')) {
+  if (historyDisabled()) {
     throw new Error('Claude Code session history is disabled by CLAUDE_CODE_SKIP_PROMPT_HISTORY.');
   }
   const key = sessionId.toLowerCase();
@@ -331,8 +367,12 @@ async function run(command, runOptions) {
   }
 }
 
-async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralArgs) {
+async function runTurn(command, runOptions, sessionId, sessionArgs) {
   const { cwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled } = runOptions;
+  // An auxiliary usage log gets a fresh CLI-assigned session without linking
+  // it to the lead's conversation, task list or steer queue.
+  const logNativeUsage = !sessionId && runOptions.logNativeUsage === true && !historyDisabled();
+  sessionArgs ??= logNativeUsage ? [...transportArgs, '--system-prompt-snapshot', 'off'] : ephemeralArgs;
   // Native conversations use Claude's own session-scoped task list, including
   // after a Desktop handoff. Auxiliary calls keep their independent task lists.
   const envOverrides = { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', CLAUDE_CODE_TASK_LIST_ID: sessionId ? null : randomUUID() };
@@ -430,6 +470,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
   let activeMessage;
   let lastUsageReport;
   let confirmedSession = false;
+  let nativeUsage;
   let sentPrompt = prompt;
   let quotaNotice;
   const rejectedWindows = new Map();
@@ -491,6 +532,11 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     }
     if (msg.parent_tool_use_id || msg.agent_id) return;
     if (steers.size && msg.type === 'result' && msg.session_id && msg.session_id !== streamSession) return;
+    if (logNativeUsage && !nativeUsage && (msg.type === 'system' && msg.subtype === 'init' || msg.type === 'result') &&
+        typeof msg.session_id === 'string' && uuid.test(msg.session_id)) {
+      nativeUsage = { sessionId: msg.session_id };
+      onEvent({ type: 'native_usage_session', ...nativeUsage });
+    }
     observeSteers(msg);
     if (msg.type === 'rate_limit_event') {
       const info = msg.rate_limit_info;
@@ -599,6 +645,20 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     const live = modelCatalog(init, auth).find(m => m.resolvedModel === model);
     if (!live) throw new Error('The selected Claude model is excluded or no longer available. Refresh the model list.');
     if (reasoningMode && !live.reasoningModes.some(m => m.id === reasoningMode)) throw new Error('Claude no longer offers this reasoning mode for the selected model.');
+    if (live.verifyFableAllowance) {
+      // The cached Max profile explains the catalog discrepancy. Confirm that
+      // this account has included capacity before the headless CLI can bill.
+      const usageSignal = AbortSignal.timeout(60_000);
+      const usage = await requestUsage(command, { ...options, signal: signal ? AbortSignal.any([usageSignal, signal]) : usageSignal })
+        .catch(error => {
+          signal?.throwIfAborted();
+          throw new Error('Claude Code could not check the current Fable allowance. Refresh Providers and try again.', { cause: error });
+        });
+      const accountMatches = usage.init.stored_login_organization_uuid === auth.orgId && usage.init.account?.email === auth.email;
+      if (!accountMatches || !modelCatalog(usage.init, auth).some(m => m.resolvedModel === model) || !hasFableAllowance(usage.limits)) {
+        throw new Error('Claude Code reports Pro for this Max profile. Convoke could not verify an included Fable allowance with usage credits disabled. Sign in again with claude auth login and refresh Providers.');
+      }
+    }
     // A linked session cannot replay its initial turn. Fold directions sent during
     // connection setup into the same native user message before the CLI starts it.
     const directions = sessionId && runOptions.takePendingSteers ? await runOptions.takePendingSteers() : [];
@@ -630,9 +690,10 @@ async function runTurn(command, runOptions, sessionId, sessionArgs = ephemeralAr
     const text = result.result || messageText;
     if (!text.trim()) throw Object.assign(new Error('Claude finished without an answer.'), { usage });
     if (!messageText) appendText(text);
-    return { text, usage };
+    return { text, usage, ...(nativeUsage && { nativeUsage }) };
   }).catch(err => {
     err.usage ??= observedUsage();
+    if (nativeUsage) err.nativeUsage = nativeUsage;
     throw err;
   }).finally(() => {
     finished = true;

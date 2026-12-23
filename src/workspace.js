@@ -10,6 +10,7 @@ const { buildUsageArchive, describeChatUsage, pickRun } = require('./usage-archi
 const { prepareConversationLogRemoval } = require('./conversation-logs');
 const { createProviderImport } = require('./provider-import');
 const { claudeWorkerCandidates, recoverClaudeWorker } = require('./recovered-claude-workers');
+const { createWorkerHistory } = require('./orchestration/worker-history');
 const { canArchiveImportedCodexArtifact } = require('./imported-artifacts');
 const { hasReference, imagePathMarkup, imageSuffix } = require('./renderer/markdown');
 function containsReplyMediaReference(text, reference) {
@@ -688,16 +689,25 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
   }
 
-  async function readCodexWorker({ id, workerId } = {}) {
+  async function readCodexWorker({ id, workerId } = {}, allowLocal = false) {
     const conversation = conversationFor(id);
     if (typeof workerId !== 'string' || !nativeIdPattern.test(workerId)) throw new Error('This Codex sub-agent is no longer available.');
     workerId = workerId.toLowerCase();
     const parent = codexSideParent(conversation);
-    const [worker] = parent && providerImport.codexWorkers ? await providerImport.codexWorkers(parent, workerId) : [];
     const record = nativeWorkerRecord(conversation, workerId);
     const lane = conversation.agentChats?.find(chat => chat.nativeWorkerId === workerId);
-    if (!worker && !record) throw new Error('This Codex sub-agent is no longer available.');
-    const result = { ...record, ...worker, provider: 'codex' };
+    // A direct chat may outlive the provider's index even when a subagent was
+    // never streamed to the parent. Only use the already verified local lane.
+    const savedLane = allowLocal && lane?.id === 'codex/' + workerId && {
+      id: workerId, label: lane.label, model: lane.model, reasoningMode: lane.reasoningMode,
+    };
+    let worker;
+    if (parent && providerImport.codexWorkers) {
+      try { [worker] = await providerImport.codexWorkers(parent, workerId); }
+      catch (error) { if (!allowLocal || (!record && !savedLane)) throw error; }
+    }
+    if (!worker && !record && !savedLane) throw new Error('This Codex sub-agent is no longer available.');
+    const result = { ...savedLane, ...record, ...worker, provider: 'codex' };
     if (!record && !lane) return result;
     const active = nativeWorkerConnection(conversation, workerId);
     if (record && (active || !worker || record.updatedAt > worker.updatedAt)) {
@@ -788,6 +798,31 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       }
       return null;
     }).filter(Boolean);
+  }
+
+  function leadWorkerHistory(conversation, run, signal) {
+    const { id } = conversation;
+    async function claudeChildren(workerId) {
+      const link = nativeLink(conversation, 'claude');
+      const imported = conversation.importedFrom;
+      const parent = link && (link.kind || 'claude') === 'claude' ? {id:link.id,home:link.home} :
+        imported?.providerId === 'claude' ? {importId:imported.id} : null;
+      return parent && providerImport.claudeWorkers ? providerImport.claudeWorkers(parent, workerId) : [];
+    }
+    return createWorkerHistory(conversation, {
+      assertActive() {
+        signal.throwIfAborted();
+        if (closing || run.status !== 'running' || conversation.archived || isShared(conversation) ||
+            !saved.conversations.includes(conversation) || !conversation.runs.includes(run)) {
+          throw Error('Subagent history is unavailable for this turn.');
+        }
+      },
+      listCodex: () => listCodexWorkers({ id }),
+      readCodex: workerId => readCodexWorker({ id, workerId }, true),
+      claudeChildren,
+      listClaude: () => listRecoveredClaudeWorkers({ id }),
+      readClaude: workerId => readRecoveredClaudeWorker({ id, workerId }),
+    });
   }
 
   async function listRecoveredClaudeWorkers({ id } = {}) {
@@ -2002,6 +2037,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         ...details,
         ...(!details.collaboration && !details.chatMessage && {
           chatMessaging: conversationMessaging(conversation, run, details, scope, controller.signal),
+          ...(lane === conversation && !isShared(conversation) && {
+            workerHistory: leadWorkerHistory(conversation, run, controller.signal),
+          }),
         }),
         ...((!details.collaboration || details.remotePhone) && { registerSteer(agentId, handler) {
           live.steer.set(agentId, handler);
@@ -2940,6 +2978,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (shared && attachments.length) throw new Error('Live Room messages support text. End sharing to send attachments in this chat.');
     const text = attachments.length && !patch.text?.trim() ? '' : requiredString(patch.text, 'Message', 200_000);
     const running = conversation.runs.findLast(run => run.status === 'running');
+    if (patch.requireIdle === true && (running || waitingQuestion(conversation) || conversation.queuedMessages?.length)) {
+      throw new Error('This conversation is busy. Resume it interactively or start another chat.');
+    }
     if (running) {
       if (shared || !patch.followUpMode || liveRuns.get(running.id)?.collaboration) throw new Error('This conversation already has a running turn.');
       return submitFollowUp(conversation, conversation, running, patch.followUpMode, text,
@@ -4136,6 +4177,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     canChangeConversationStorage, migrateConversationStorage, setUsageLimitAutoContinue, continueUsageLimitedTurn, scheduleUsageContinuations,
     conversationArchiveStatus, stopConversationArchiveRuns,
     workbenchDirectory, replyMediaDirectory, resolveActionApproval, remoteTurnAccess, updateRemoteTurnAccess, exportUsage, importUsage, close,
+    hasPendingApproval: () => approvals.pending().length > 0,
   };
 }
 

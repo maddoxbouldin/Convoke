@@ -96,7 +96,10 @@ function server() {
       } });
     }
     if (msg.method === 'project/create') return mode === 'no-project' ? error('Unknown method') : reply({ project: { id: 'project' } });
-    if (msg.method === 'thread/start') return reply({ thread: { ...thread, ephemeral: msg.params.ephemeral }, ...permissions });
+    if (msg.method === 'thread/start') {
+      if (mode === 'invalid-thread-id') thread.id = '';
+      return reply({ thread: { ...thread, ephemeral: mode === 'forced-ephemeral' || msg.params.ephemeral }, ...permissions });
+    }
     if (msg.method === 'thread/name/set') return reply({});
     if (msg.method === 'thread/read') {
       if (mode === 'restored-titles') {
@@ -127,6 +130,7 @@ function server() {
     }
     if (msg.method === 'turn/steer') return reply({ turnId: 'turn' });
     if (msg.method === 'turn/start') {
+      if (mode === 'no-turn-id') return reply({ turn: {} });
       if (mode === 'turn-error') return error('Cannot start turn');
       if (mode === 'turn-routing-timeout') return error('workspace routing discovery timed out');
       if (mode === 'writer-start') return error(`thread-store conflict: thread ${id} already has an active writer`);
@@ -179,6 +183,9 @@ function server() {
           { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Main answer.' }] } });
       }
       reply({ turn: { id: 'turn' } });
+      if (mode === 'failed-turn') {
+        return emit('turn/completed', { turn: { id: 'turn', status: 'failed', error: { message: 'Failed during turn.' } } });
+      }
       if (mode === 'generated-image') {
         const saved = { id: 'ig-output', type: 'imageGeneration', status: 'completed', result: 'inline-bytes',
           savedPath: join(process.cwd(), 'generated_images', id, 'ig-output.png') };
@@ -292,8 +299,11 @@ test('Codex restores blank titles using local metadata calls without changing ex
 });
 
 test('Codex creates, groups, and names new durable sessions with the exact user input', async t => {
-  const f = await setup(t, 'start', { group: true, title: 'A chat', instructions: 'Convoke context.', messageId: 'message-id' });
-  assert.equal((await f.invoke()).text, 'Answer');
+  const f = await setup(t, 'start', { group: true, title: 'A chat', instructions: 'Convoke context.', messageId: 'message-id' },
+    { logNativeUsage: true });
+  const result = await f.invoke();
+  assert.equal(result.text, 'Answer');
+  assert.equal(result.nativeUsage, undefined);
   assert.deepEqual(f.events.find(e => e.type === 'native_session'), { type: 'native_session', sessionId: id, grouped: true, home: f.cwd });
   assert.deepEqual(f.events.filter(e => e.type.startsWith('native_')).map(e => [e.type, e.sessionId, e.turnId]), [
     ['native_session', id, undefined], ['native_turn_started', id, 'turn'],
@@ -311,6 +321,42 @@ test('Codex creates, groups, and names new durable sessions with the exact user 
   assert.equal(get('thread/name/set').name, 'A chat');
   assert.equal(get('turn/start').clientUserMessageId, 'message-id');
   assert.equal(get('turn/start').input[0].text, 'Current message');
+});
+
+test('Codex records native usage for an unlinked opt-in turn using the server receipts', async t => {
+  const f = await setup(t, 'start', undefined, { logNativeUsage: true });
+  const nativeUsage = { sessionId: id, turnId: 'turn' };
+  assert.deepEqual(await f.invoke(), { text: 'Answer', usage: { totalTokens: 60 }, nativeUsage });
+  assert.deepEqual(f.events.filter(event => event.type.startsWith('native_')), [{ type: 'native_usage_session', ...nativeUsage }]);
+  const requests = await f.requests();
+  assert.equal(requests.find(row => row.method === 'thread/start').params.ephemeral, false);
+  assert.equal(requests.find(row => row.method === 'turn/start').params.threadId, id);
+  assert.ok(requests.every(row => !['project/create', 'thread/resume', 'thread/name/set'].includes(row.method)));
+});
+
+test('Codex keeps unlinked calls ephemeral by default, including probes', async t => {
+  for (const overrides of [{}, { toolsDisabled: true }, { logNativeUsage: 'true' }]) {
+    const f = await setup(t, 'start', undefined, overrides);
+    assert.deepEqual(await f.invoke(), { text: 'Answer', usage: { totalTokens: 60 } });
+    assert.equal((await f.requests()).find(row => row.method === 'thread/start').params.ephemeral, true);
+    assert.ok(f.events.every(event => !event.type.startsWith('native_')));
+  }
+});
+
+test('Codex attaches native usage to a failed turn only after both IDs are confirmed', async t => {
+  for (const mode of ['forced-ephemeral', 'invalid-thread-id', 'no-turn-id', 'failed-turn']) {
+    const f = await setup(t, mode, undefined, { logNativeUsage: true });
+    const nativeUsage = mode === 'failed-turn' ? { sessionId: id, turnId: 'turn' } : undefined;
+    await assert.rejects(f.invoke(), error => {
+      assert.deepEqual(error.nativeUsage, nativeUsage);
+      assert.match(error.message, mode === 'failed-turn' ? /Failed during turn/ :
+        mode === 'no-turn-id' ? /confirm the new turn/ : /confirm a persistent thread/);
+      return true;
+    });
+    assert.deepEqual(f.events.filter(event => event.type.startsWith('native_')),
+      nativeUsage ? [{ type: 'native_usage_session', ...nativeUsage }] : []);
+    assert.equal((await f.requests()).some(row => row.method === 'turn/start'), ['no-turn-id', 'failed-turn'].includes(mode));
+  }
 });
 
 test('Codex steers an image and then text into the same turn while an early tool call is pending', async t => {

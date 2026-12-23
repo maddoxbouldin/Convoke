@@ -178,7 +178,7 @@ async function startTunnelProcess(executable, port, { signal, onExit, timeout, l
       signal?.addEventListener('abort', abort, { once: true });
       timer = setTimeout(() => reject(new QuickTunnelError(assignedUrl
         ? 'The Cloudflare relay did not establish a connection in time.'
-        : 'Cloudflare did not provide an Internet link in time.')), timeout);
+        : 'Cloudflare did not provide an Internet link in time.', { transient: true })), timeout);
       child.once('error', cause => {
         reject(new QuickTunnelError('Convoke could not start the Cloudflare internet relay.', { cause }));
       });

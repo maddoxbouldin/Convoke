@@ -144,6 +144,23 @@
 .settings-remote-pairing-details h4 { margin: 0; font-size: 14px; }
 .settings-remote-link .settings-input { flex: 1 1 160px; width: auto; font-family: var(--mono); font-size: 11px; }
 
+.settings-cli-command { align-items: end; }
+.settings-cli-command .settings-field { flex: 1 1 200px; }
+.settings-cli-command .settings-input { font-family: var(--mono); font-size: 12px; }
+.settings-cli-command .outline-button { min-height: 35px; }
+.settings-cli-path-note { margin-top: 8px; }
+.settings-cli-example {
+  flex: 1 1 300px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--window);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .settings-local-dictation-models:not(:empty) { border-block: 1px solid var(--border); }
 .settings-local-dictation-models > .settings-row:last-child { padding-bottom: 8px; }
 .settings-dictation-choice { display: flex; flex: 1 1 155px; align-items: center; min-width: 0; gap: 10px; cursor: pointer; }

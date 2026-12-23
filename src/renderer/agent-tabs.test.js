@@ -8,6 +8,32 @@ const vm = require('node:vm');
 const { insertTranscript } = require('./dictation');
 const { summarize } = require('./token-totals');
 
+test('pending steers stay at the latest dispatch boundary while other messages remain below the turn', () => {
+  const window = { convokeMessageActions: { crossChatSender: () => false } };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./follow-up-queue'), 'utf8'), { window });
+  const { timelineSteers, anchorPendingSteers } = window.convokeFollowUpQueue;
+  const lane = { queuedMessages: [{ id: 'a', sending: true, text: 'now', createdAt: 'old' },
+    { id: 'b', sending: true }, { id: 'c', steerDeferred: true }] };
+  const run = { id: 'run', status: 'running', events: [
+    { type: 'user_steer_pending', messageId: 'a', at: 'first' },
+    { type: 'user_steer_pending', messageId: 'c' },
+    { type: 'user_steer_pending', messageId: 'a', at: 'second' },
+    { type: 'assistant_commentary_delta', text: 'Next' },
+  ] };
+  const { byRun, pending } = timelineSteers(lane);
+  const tail = anchorPendingSteers(run, byRun, pending);
+  assert.deepEqual([...tail.keys()], ['b', 'c']);
+  assert.equal(pending.size, 3);
+  assert.equal(byRun.get(run.id).length, 1);
+  assert.equal(byRun.get(run.id)[0].createdAt, 'second');
+  assert.equal(byRun.get(run.id)[0].deliveryStatus, 'Steering…');
+  lane.messages = [{ id: 'a', runId: run.id, followUpMode: 'steer' }];
+  const accepted = timelineSteers(lane);
+  anchorPendingSteers(run, accepted.byRun, accepted.pending);
+  assert.equal(accepted.byRun.get(run.id).length, 1);
+  assert.equal(accepted.byRun.get(run.id)[0].deliveryStatus, undefined);
+});
+
 function setup() {
   const elements = new Map();
   const documentListeners = new Map();
@@ -111,7 +137,9 @@ function setup() {
     },
     convokeComposerError: error => text => { error.hidden = !text; error.textContent = text; },
     convokeTabUnderline: () => () => {},
-    convokeTranscriptPagination: { pageSize: 20, create: () => ({ jumpToBottom() {}, sync() {}, cancel() {} }) },
+    convokeTranscriptPagination: { pageSize: 20, create: () => ({
+      jumpToBottom() {}, sync() {}, cancel() {}, replace(container, nodes) { container.replaceChildren(...nodes); },
+    }) },
     convokeStreamUpdates: { sameSnapshotValue: isDeepStrictEqual },
     convokeMessageActions: {
       user: ({ message }) => Object.assign(node('article'), { textContent: message.text }),

@@ -253,6 +253,7 @@ function generatedImageReference(item, home, threadId) {
 
 async function run(command, options) {
   const { cwd, privateCwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled, nativeSession } = options;
+  const logNativeUsage = !nativeSession && options.logNativeUsage === true;
   const imageGeneration = !toolsDisabled && options.imageGeneration !== false;
   const hostCommandAvailable = commandAvailable(options);
   // An empty selection disables execution, including on resumed threads.
@@ -294,6 +295,7 @@ async function run(command, options) {
   const generatedImages = new Set();
   const pendingCommands = new Map();
   let usage = {};
+  let nativeUsage;
   let claimedSession;
   let priorUsage;
   let threadId;
@@ -490,14 +492,21 @@ async function run(command, options) {
       if (nativeSession && !nativeSession.adopted && !toolsDisabled) common.developerInstructions +=
         ' During Convoke turns, convoke_tools can list and call the tools currently available in Convoke.' +
         (mcpTools.some(tool => tool.name === questionToolName) ? ` If ${questionToolName} is missing from the thread’s direct tools, call it through convoke_tools to show clickable choices.` : '') +
+        (mcpTools.some(tool => tool.name === 'list_subagents') ? ' If list_subagents or read_subagent is missing from this thread’s direct tools, call it through convoke_tools to look up prior worker history.' : '') +
         (mcpTools.some(tool => tool.name === 'computer_start')
           ? ' If a PC Control tool or its current arguments are missing from this thread, list the tools with convoke_tools({}) and use its current PC Control entries. Respect denials and stop requests.' : '') +
         (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
       if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
       const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge, environments)
-        : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: true, environments,
+        : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: !logNativeUsage, environments,
           selectedCapabilityRoots: [], dynamicTools });
-      if (!nativeSession && started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
+      if (logNativeUsage) {
+        if (started.thread?.ephemeral !== false || typeof started.thread.id !== 'string' || !nativeIdPattern.test(started.thread.id)) {
+          throw new Error('Codex did not confirm a persistent thread for usage logging.');
+        }
+      } else if (!nativeSession && started.thread?.ephemeral !== true) {
+        throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
+      }
       threadId = started.thread.id;
       callWorker = call;
       onEvent({ type: 'status', code: 'codex_workspace_connected', text: `Connected to ${started.model || 'Codex'}.` });
@@ -509,6 +518,11 @@ async function run(command, options) {
         input: turnInput(prompt, options.media ?? []) });
       const expectedTurnId = startedTurn.turn?.id;
       activeTurnId = expectedTurnId;
+      if (logNativeUsage) {
+        if (typeof activeTurnId !== 'string' || !activeTurnId.trim()) throw new Error('Codex did not confirm the new turn.');
+        nativeUsage = { sessionId: threadId, turnId: activeTurnId };
+        await onEvent({ type: 'native_usage_session', ...nativeUsage });
+      }
       if (nativeSession) {
         if (!expectedTurnId) throw new Error('Codex did not confirm the new turn.');
         onEvent({ type: 'native_turn_started', sessionId: threadId, turnId: activeTurnId });
@@ -553,7 +567,7 @@ async function run(command, options) {
         .map(reference => `![Generated image](${reference})`);
       const text = [answer, ...links].filter(Boolean).join('\n\n');
       if (!text?.trim()) throw new Error('Codex finished without an answer.');
-      return { text, usage };
+      return { text, usage, ...(nativeUsage && { nativeUsage }) };
     });
   } catch (error) {
     const writerConflict = claimedSession && /\balready has an active writer\b/i.test(error.message);
@@ -563,6 +577,7 @@ async function run(command, options) {
       ? activeWriterError(error, !activeTurnId)
       : error;
     failure.usage = usage;
+    if (nativeUsage) failure.nativeUsage = nativeUsage;
     throw failure;
   }
   finally {

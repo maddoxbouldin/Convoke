@@ -195,6 +195,145 @@ test('while a native lead awaits a worker tool, follow-ups go to the same turn w
   assert.ok(!events.some(event => event.type === 'text_delta' || event.event?.sessionId === 'unrelated'));
 });
 
+test('native usage is opt-in per dispatch, even in older chats, and does not change lead linkage', async () => {
+  const calls = [], finished = [], steers = new Map();
+  const lead = { provider: 'codex', model: 'large' };
+  const worker = { id: 'editor', label: 'Editor', instructions: 'Review.', provider: 'claude', model: 'small' };
+  const link = { id: 'lead-session', history: [] };
+  let enabled = false;
+  const coordinator = createOrchestrator({ logNativeUsage: () => enabled, providers: {
+    list: async () => [{...catalog[0],id:'codex'}, {...catalog[1],id:'claude'}],
+    async run(input) {
+      calls.push(input);
+      const phase = input.sessionInfo.phase;
+      if (input.logNativeUsage) {
+        const receipt = {sessionId: phase + '-session', ...(phase === 'coordination' && {turnId:'turn'})};
+        input.onEvent({type:'native_usage_session', ...receipt});
+        if (phase === 'worker') await steers.get('lead')({id:'more', text:'Check the result.'});
+      }
+      return {text:'Done.',usage:{totalTokens:12}};
+    }
+  }});
+  const options = {
+    lead, workers:[worker], cwd:'D:/sample', text:'Review the draft.', nativeSession:link,
+    sessionIdentity:{conversationId:'existing',runId:'test'}, autoDelegate:false,
+    registerSteer(id,handler){steers.set(id,handler);return () => steers.delete(id);},
+    onEvent(e){if(e.event?.type==='provider_call_finished') finished.push(e.event);}
+  };
+  await coordinator.run(options);
+  assert.equal(calls.some(c => c.logNativeUsage),false);
+  enabled = true;
+  calls.length = 0;
+  finished.length = 0;
+  await coordinator.run(options);
+  assert.deepEqual(calls.map(c => [c.sessionInfo.phase, !!c.logNativeUsage, c.nativeSession?.id]),
+    [['worker',true,undefined],['coordination',true,undefined],['synthesis',false,'lead-session']]);
+  assert.deepEqual(finished.find(c => c.phase === 'worker').nativeUsage,{sessionId:'worker-session'});
+  assert.deepEqual(finished.find(c => c.phase === 'coordination').nativeUsage,{sessionId:'coordination-session',turnId:'turn'});
+  assert.equal(finished.find(c => c.phase === 'synthesis').nativeUsage,undefined);
+  await coordinator.run({...options, workers:[], directWorker:worker});
+  assert.equal(calls.at(-1).sessionInfo.phase,'agent_chat');
+  assert.equal(calls.at(-1).logNativeUsage,true);
+  assert.equal(calls.at(-1).nativeSession,undefined);
+});
+
+test('worker history pages older models and long reports without loading native sessions on send', async () => {
+  const {createWorkerHistory} = require('./worker-history');
+  const long = 'a'.repeat(2999) + '🐦' + 'b'.repeat(30000);
+  const worker = {role:'worker', id:'artist',label:'Artist',model:'alias',provider:'claude',status:'completed',
+    instructions:'Design a map.',text:long,events:[{type:'provider_call_started',resolvedModel:'old-exact'},
+      {type:'reasoning_delta',text:'internal'}]};
+  const chat = {runs:[
+    {createdAt:'2026-01-01', agents:[worker]},
+    {createdAt:'2026-01-02', agents:[{...worker,model:'new',events:[],instructions:'Polish the map.',text:'Updated.'}]},
+    {createdAt:'2026-01-03', agents:Array.from({length:60},(_,i)=>({...worker,id:'agent'+i,text:'Short.'}))}
+  ]};
+  let reads = 0, active = true;
+  const history = createWorkerHistory(chat, {
+    assertActive(){ if(!active) throw Error('expired'); },
+    async listCodex(){reads++;throw Error('offline');},
+    async listClaude(){return [];},async claudeChildren(){return [];}
+  });
+  assert.ok(Buffer.byteLength(history.summary())<5500);
+  assert.equal(reads,0);
+  const one = await history.list();
+  assert.equal(one.partial,true);
+  assert.equal(one.total,61);
+  chat.runs[2].agents.unshift({...worker,id:'late'});
+  const two = await history.list({offset:one.nextOffset});
+  const three = await history.list({offset:two.nextOffset});
+  assert.equal(reads,1);
+  const all = [...one.workers,...two.workers,...three.workers];
+  assert.equal(new Set(all.map(w=>w.id)).size,61);
+  assert.equal(all.find(w=>w.id==='artist').model,'new');
+  const newest = await history.read({id:'artist'});
+  const older = await history.read({id:'artist',offset:newest.nextOffset});
+  const rows = [...older.messages,...newest.messages];
+  assert.equal(rows.filter(m=>m.role==='assistant' && m.model==='old-exact').map(m=>m.text).join(''),long);
+  assert.equal(rows.at(-1).model,'new');
+  assert.doesNotMatch(JSON.stringify(rows),/internal/);
+  await assert.rejects(history.read({id:'unknown'}),/this conversation/);
+  active = false;
+  await assert.rejects(history.list({offset:24}),/expired/);
+});
+
+test('the lead can look up model metadata even on resumed native turns without delegation', async () => {
+  const roster = {workers:[{id:'old',model:'old-model'}]};
+  const history = {summary:()=>JSON.stringify(roster),list:async()=>roster,read:async()=>({messages:[]})};
+  const {run,calls} = setup(async () => ({text:'Done.'}));
+  await run({nativeSession:{id:'existing',history:[]},workerHistory:history,text:'Do not delegate. Which model?'});
+  assert.equal(calls[0].launchWorker,undefined);
+  assert.match(calls[0].nativeSession.instructions,/old-model/);
+  assert.deepEqual(await calls[0].workerHistory.list(),roster);
+  await run({workerHistory:history,collaboration:true});
+  assert.equal(calls[1].workerHistory,undefined);
+  assert.doesNotMatch(calls[1].prompt,/old-model/);
+  await run({workerHistory:history,chatMessage:{senderLabel:'Peer'}});
+  assert.equal(calls[2].workerHistory,undefined);
+  assert.doesNotMatch(calls[2].prompt,/old-model/);
+});
+
+test('new follow-ups reach the active Codex coordination turn before the worker or coordination reply finishes', { timeout: 5000 }, async () => {
+  const workerReady = Promise.withResolvers(), finishWorker = Promise.withResolvers();
+  const starting = Promise.withResolvers(), register = Promise.withResolvers(), ready = Promise.withResolvers();
+  const finishReply = Promise.withResolvers(), steers = new Map(), received = [];
+  const codex = { ...catalog[0], id: 'codex' };
+  const { run, calls } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      workerReady.resolve();
+      await finishWorker.promise;
+      return { text: 'Worker report.' };
+    }
+    if (input.sessionInfo.phase === 'coordination') {
+      starting.resolve();
+      await register.promise;
+      const release = input.registerNativeSteer(async entry => { received.push(entry); return true; });
+      ready.resolve();
+      await finishReply.promise;
+      release();
+      return { text: 'Map checked.' };
+    }
+    assert.match(input.prompt, /Check the preview/);
+    return { text: 'Complete.' };
+  }, async () => [codex, catalog[1]]);
+  const completed = run({ lead: { ...lead, provider: 'codex' }, workers: [worker], autoDelegate: false,
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  try {
+    await workerReady.promise;
+    const send = steers.get('lead');
+    assert.equal(await send({ id: 'first', text: 'Check the map.' }), true);
+    await starting.promise;
+    const entry = { id: 'second', text: 'Check the preview.' };
+    assert.equal(await send(entry), false);
+    register.resolve();
+    await ready.promise;
+    assert.equal(await send(entry), true);
+    assert.deepEqual(received, [entry]);
+  } finally { register.resolve(); finishWorker.resolve(); finishReply.resolve(); }
+  assert.equal((await completed).text, 'Complete.');
+  assert.deepEqual(calls.map(input => input.sessionInfo.phase), ['worker', 'coordination', 'synthesis']);
+});
+
 test('a running lead can launch every requested worker through the tracked tool', async () => {
   const assignments = Array.from({ length: 14 }, (_, index) => ({ ...other, label: `Worker ${index + 1}`,
     instructions: `Review section ${index + 1}.` }));

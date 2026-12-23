@@ -1321,6 +1321,65 @@ test('Codex side conversations resolve saved linked and copied imports by identi
   assert.deepEqual(store.load(), input);
 });
 
+test('the lead reads configured and native workers after switching models, providers and reopening', {timeout:15000}, async t => {
+  const dir = tempDir(t);
+  const models = structuredClone(catalog);
+  models[0].models.push({id:'old-sonnet',label:'Old Sonnet',reasoningModes:[{id:'high'}]});
+  models[1].models.push({id:'second',label:'Second Codex'});
+  const child = 'a0981543-39d0-41d3-8246-3dff82501e89';
+  const first = await open(dir, async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      input.onEvent({type:'reasoning_delta',text:'Private reasoning event.'});
+      return {text:'Worker report ' + input.sessionInfo.agentId};
+    }
+    if (input.sessionInfo.phase === 'agent_chat') return {text:'Direct reply.'};
+    if (input.sessionInfo.phase === 'synthesis') {
+      input.onEvent({type:'codex_worker',worker:{id:child,label:'Native worker',status:'completed',
+        model:'native-model',instructions:'Review widths.',text:'Widths verified.'}});
+    }
+    return {text:'Done.'};
+  },undefined,models);
+  const workers = Array.from({length:11},(_,i)=>({...worker,id:'helper-'+i,label:'Helper '+i,model:'old-sonnet',reasoningMode:'high'}));
+  const id = first.workspace.createConversation().activeConversationId;
+  first.workspace.sendMessage({id,lead,workers,text:'Review this layout.',autoDelegate:false});
+  await first.finished(id);
+  assert.equal(first.calls.filter(c=>c.sessionInfo.phase==='worker').length,11);
+  assert.ok(first.calls.filter(c=>c.sessionInfo.phase==='worker').every(c=>!c.workerHistory));
+  first.workspace.sendAgentMessage({id,agentId:'helper-10',text:'Check the border.'});
+  await first.until(s=>s.conversations[0].agentChats[0].runs.at(-1)?.finishedAt);
+  assert.equal(first.calls.at(-1).workerHistory,undefined);
+  first.workspace.sendMessage({id,lead:{provider:'codex',model:'second'},workers:[],text:'What models did they use?',autoDelegate:false});
+  await first.finished(id);
+  const sameProvider = first.calls.at(-1);
+  assert.match(sameProvider.prompt,/old-sonnet/);
+  assert.match(sameProvider.prompt,/native-model/);
+  await assert.rejects(sameProvider.workerHistory.list(),/unavailable|abort/i);
+  await first.workspace.close();
+
+  const results = {};
+  const resumed = await open(dir,async input=>{
+    const history = input.workerHistory;
+    results.list = await history.list();
+    results.manual = await history.read({id:'helper-10'});
+    results.native = await history.read({id:'codex/'+child});
+    results.denied = await history.read({id:'lead'}).then(()=>false,()=>true);
+    return {text:'I can read them.'};
+  });
+  try {
+    resumed.workspace.sendMessage({id,lead:{provider:'claude',model:'default'},workers:[],text:'Do not delegate. Read the previous reports.'});
+    await resumed.finished(id);
+    assert.equal(resumed.calls.length,1);
+    assert.equal(results.list.total,12);
+    assert.equal(results.manual.worker.model,'old-sonnet');
+    assert.equal(results.manual.worker.reasoningMode,'high');
+    assert.deepEqual(results.manual.messages.map(row=>row.text),['Check clarity.','Worker report helper-10','Check the border.','Direct reply.']);
+    assert.equal(results.native.worker.model,'native-model');
+    assert.deepEqual(results.native.messages.map(m=>m.text),['Review widths.','Widths verified.']);
+    assert.equal(results.denied,true);
+    assert.doesNotMatch(JSON.stringify(results),/Private reasoning|Review this layout/);
+  } finally { await resumed.workspace.close(); }
+});
+
 test('Codex sub-agent transcripts are scoped to the linked or imported parent chat', async t => {
   const dataDir = tempDir(t);
   const id = '1c991678-ffee-4a1f-af15-2627c900af35';
@@ -5917,10 +5976,16 @@ test('idle Codex worker resumes its own native thread, isolated from the main co
   const workerId = '1c991678-ffee-4a1f-af15-2627c900af36';
   const worker = { id: workerId, label: 'Reviewer', model: 'default', status: 'completed', messages: [] };
   const dataDir = tempDir(t);
-  const { workspace, until, calls, finished } = await open(dataDir, async ({ onEvent }, n) => {
+  let offline = false, savedHistory;
+  const { workspace, until, calls, finished } = await open(dataDir, async ({ onEvent, workerHistory }, n) => {
+    if (offline) {
+      savedHistory = await workerHistory.read({ id: 'codex/' + workerId });
+      return { text: 'Read saved history.' };
+    }
     onEvent({ type: 'native_session', sessionId: n === 1 ? parentId : workerId });
     return { text: n === 1 ? 'Main answer' : 'Child answer', usage: {} };
   }, undefined, catalog, { getNativePreferences: () => ({ nativeSessions: true }), providerImport: { async codexWorkers(parent, selected) {
+    if (offline) throw new Error('Provider offline.');
     return parent.id === parentId && selected === workerId ? [worker] : [];
   } } });
   try {
@@ -5947,6 +6012,11 @@ test('idle Codex worker resumes its own native thread, isolated from the main co
     assert.deepEqual(view.messages[0].attachments, [image]);
     assert.ok(calls[1].attachments.some(file => file.id === image.id));
     assert.equal(view.status, 'completed');
+    offline = true;
+    workspace.sendMessage({ id, text: 'Read the earlier worker.', lead: { provider: 'claude', model: 'default' }, autoDelegate: false });
+    await finished(id);
+    assert.equal(savedHistory.worker.model, 'default');
+    assert.deepEqual(savedHistory.messages.map(row => row.text), ['Child only', 'Child answer']);
   } finally { await workspace.close(); }
 });
 

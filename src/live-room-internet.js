@@ -63,27 +63,60 @@ function connectInternet(hostname) {
   }));
 }
 
-function checkRoute(origin, readiness, signal) {
+function checkRoute(origin, readiness, signal, onFailure) {
   return new Promise(resolve => {
     const req = https.request(origin + ROOM_PATH + '/ready', {
       method:'HEAD', agent:false, ca:trustedRoots(), signal:AbortSignal.any([signal, AbortSignal.timeout(4000)])
     }, res => {
-      resolve(res.statusCode === 204 && res.headers['x-convoke-room'] === readiness);
+      const verified = res.statusCode === 204 && res.headers['x-convoke-room'] === readiness;
+      if (!verified) onFailure?.(res.statusCode);
+      resolve(verified);
       res.destroy();
     });
-    req.on('error', () => resolve(false));
+    req.on('error', error => {
+      onFailure?.(error.code);
+      resolve(false);
+    });
     req.end();
   });
 }
 
-async function waitForRoute(origin, readiness, signal, {initialRetryDelays = []} = {}) {
-  const deadline = Date.now() + 45000;
+async function waitForRoute(origin, readiness, signal, {
+  initialRetryDelays = [], onWaiting, probe = checkRoute, now = () => performance.now(), wait = delay
+} = {}) {
+  // A registered Quick Tunnel can take minutes to appear in public DNS.
+  // Replacing it in that window restarts publication from scratch.
+  const phone = Boolean(onWaiting) && HOST_PATTERN.test(new URL(origin).hostname);
+  const started = now();
+  let budget = 45000;
   let attempt = 0;
+  let stage;
   do {
     signal.throwIfAborted();
-    if (await checkRoute(origin, readiness, signal)) return;
-    await delay(initialRetryDelays[attempt++] ?? 1000, undefined, {signal});
-  } while (Date.now() < deadline);
+    let reason;
+    const verified = await probe(origin, readiness, signal, code => { reason = code; });
+    signal.throwIfAborted();
+    if (verified) return;
+    const elapsed = now() - started;
+    if (phone) {
+      const dns = ['ENOTFOUND', 'EAI_AGAIN', 530].includes(reason);
+      if (dns) budget = 20 * 60_000;
+      const next = dns ? 'waiting-dns' : 'waiting-route';
+      if (elapsed >= 6000 && stage !== next) {
+        stage = next;
+        onWaiting(stage);
+      }
+    }
+    const interval = phone ? Math.min(10000, 1000 + 1000 * Math.floor(elapsed / 10000)) : 1000;
+    const remaining = budget - elapsed;
+    if (remaining <= 0) break;
+    await wait(Math.min(remaining, initialRetryDelays[attempt++] ?? interval), undefined, {signal});
+  } while (now() - started < budget);
+  if (phone) {
+    const error = new Error('Phone link verification timed out.');
+    error.code = stage === 'waiting-dns' ? 'PHONE_DNS_TIMEOUT' : 'PHONE_ROUTE_TIMEOUT';
+    throw error;
+  }
   throw new Error('The Internet room address could not be reached. Try hosting again or choose LAN.');
 }
 

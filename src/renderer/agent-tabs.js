@@ -1372,7 +1372,10 @@ window.convokeAgentTabs = (() => {
     const turn = { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id };
     const formatAnswer = tab.recovered ? context.formatMarkup
       : (text, asker) => context.formatReplyMarkup(text, asker ? { ...turn, agentId: asker } : turn);
-    const workRecord = { run, agentId: tab.id, report: Boolean(reportAgent), text, steers, formatAnswer };
+    const { activity, leadingSteers, workInfo } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
+      text, steers, openSource: context.openSource, makeChatLink: context.makeChatLink, formatMarkup: context.formatMarkup,
+      formatAnswer });
+    const workRecord = { run, agentId: tab.id, report: Boolean(reportAgent), text, steers, formatAnswer, workInfo };
     if (run && (status === 'running' || status === 'planning')) {
       article.append(window.convokeConversationWork.renderLive(workRecord));
     } else if (run && finished.has(status)) {
@@ -1380,9 +1383,6 @@ window.convokeAgentTabs = (() => {
       if (work) article.append(work);
     }
 
-    const { activity, leadingSteers } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
-      text, steers, openSource: context.openSource, makeChatLink: context.makeChatLink, formatMarkup: context.formatMarkup,
-      formatAnswer });
     heading.before(...leadingSteers);
     if (activity) article.append(activity);
     const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id), { live: working.has(status) });
@@ -1512,14 +1512,10 @@ window.convokeAgentTabs = (() => {
   }
 
   function replaceTranscriptRows(record, rows) {
-    const { historyPager, messages, pages, transcript } = record;
-    const scrollTop = transcript.scrollTop;
-    const shouldFollow = transcript.scrollHeight - scrollTop - transcript.clientHeight < 85;
+    const { historyPager, messages, pages } = record;
     pages.start = Math.max(0, rows.length - transcriptPageSize - pages.olderLoaded);
     pages.rows = rows;
-    messages.replaceChildren(...rows.slice(pages.start).map(row => row.draw()));
-    if (shouldFollow) historyPager.jumpToBottom();
-    else historyPager.sync(scrollTop);
+    historyPager.replace(messages, rows.slice(pages.start).map(row => row.draw()));
   }
 
   function renderThrough({ agentId, messageId, runId, eventType }) {
