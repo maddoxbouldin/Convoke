@@ -22,7 +22,7 @@ public protocol HTTPTransport: Sendable {
   func send(_ request: URLRequest, limit: Int) async throws -> HTTPReply
 }
 
-private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   func urlSession(
     _ session: URLSession, task: URLSessionTask,
     willPerformHTTPRedirection response: HTTPURLResponse,
@@ -36,14 +36,18 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 public final class DesktopTransport: HTTPTransport {
   private let session: URLSession
   public init() {
+    session = URLSession(configuration: Self.configuration(), delegate: NoRedirect(), delegateQueue: nil)
+  }
+
+  static func configuration(requestTimeout: TimeInterval = 7, resourceTimeout: TimeInterval = 30) -> URLSessionConfiguration {
     let config = URLSessionConfiguration.ephemeral
     config.httpCookieStorage = nil
     config.urlCredentialStorage = nil
     config.urlCache = nil
-    config.timeoutIntervalForRequest = 7
-    config.timeoutIntervalForResource = 30
+    config.timeoutIntervalForRequest = requestTimeout
+    config.timeoutIntervalForResource = resourceTimeout
     config.httpShouldSetCookies = false
-    session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    return config
   }
   deinit { session.invalidateAndCancel() }
 

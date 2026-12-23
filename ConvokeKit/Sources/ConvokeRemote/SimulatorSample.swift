@@ -16,6 +16,7 @@ extension DesktopBridge {
 private struct LayoutTransport: HTTPTransport {
     func send(_ request: URLRequest, limit: Int) async throws -> HTTPReply {
         guard request.httpMethod == "GET", let path = request.url?.path else { return HTTPReply(status: 403) }
+        if path == "/remote/api/chats/screens" { return HTTPReply(status: 403) }
         let titles = ["Map design", "Playtest notes", "Fix jump timing", "Lighting studies", "Level editor",
                       "Profile cards", "Weekly changelog", "Accessibility review", "Audio cues", "Scoreboard"]
         let now = "2026-01-01T12:00:00Z"

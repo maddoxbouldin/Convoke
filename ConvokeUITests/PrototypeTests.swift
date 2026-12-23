@@ -26,6 +26,16 @@ final class PrototypeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testScreensIsReachableWithoutOpeningAChat() {
+        let app = launch(layout: "home")
+        let screens = app.buttons["Screens"]
+        XCTAssertTrue(screens.waitForExistence(timeout: 30))
+        screens.tap()
+        XCTAssertTrue(app.staticTexts["Screen streaming is off"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Try Again"].exists)
+        XCTAssertTrue(app.buttons["Chats"].isHittable)
+    }
+
     func testAttachmentSources() {
         let app = launch(layout: "home")
         let add = app.buttons["Add attachment"]

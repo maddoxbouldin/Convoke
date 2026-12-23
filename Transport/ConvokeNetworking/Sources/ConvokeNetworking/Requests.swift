@@ -14,7 +14,7 @@ extension DesktopClient {
     return value
   }
 
-  private func retryDate(_ header: String?) -> Date {
+  func retryDate(_ header: String?) -> Date {
     let base = now()
     if let header {
       if let seconds = UInt32(header) { return base.addingTimeInterval(Double(max(1, seconds))) }

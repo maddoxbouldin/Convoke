@@ -3,6 +3,8 @@ import ConvokeDomain
 import ConvokeNetworking
 
 public typealias DesktopConnectionError = ConvokeNetworking.ConnectionError
+public typealias DesktopScreenError = ConvokeNetworking.RemoteScreenError
+public typealias DesktopDisplay = ConvokeNetworking.RemoteDisplay
 
 /// One short-lived bridge per confirmed invitation. No keychain or disk cache.
 private struct SessionOnly: CredentialStore {
@@ -105,6 +107,24 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
     public func disconnect() async throws {
         closed = true
         try await client.disconnect()
+    }
+
+    public func screens() async throws -> [DesktopDisplay] {
+        guard !closed else { throw ConnectionError.disconnected }
+        do { return try await client.screenCatalog().displays }
+        catch ConnectionError.expired {
+            closed = true
+            throw ConnectionError.expired
+        }
+    }
+
+    public func watchScreen(_ id: String, receive: @Sendable @escaping (Data) async throws -> Void) async throws {
+        guard !closed else { throw ConnectionError.disconnected }
+        do { try await client.watchScreen(id, receive: receive) }
+        catch ConnectionError.expired {
+            closed = true
+            throw ConnectionError.expired
+        }
     }
 
     public var capabilities: Capabilities {

@@ -36,7 +36,7 @@ struct ActiveDesktop: Identifiable {
 
 @MainActor @Observable
 final class DeviceHub {
-    enum Tab: Hashable { case chats, workspace, devices }
+    enum Tab: Hashable { case chats, workspace, screens, devices }
     private let library = DesktopLibrary()
     private(set) var devices: [SavedDesktop] = []
     private(set) var status: [UUID: DeviceStatus] = [:]

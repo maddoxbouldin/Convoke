@@ -48,7 +48,7 @@ struct NativeChatShell: View {
         })
         let restored = LastConversation.restore(for: desktop.savedID, from: directory)
         _chat = State(initialValue: restored)
-        _drawerOpen = State(initialValue: restored == nil && !directory.canCreateChat)
+        _drawerOpen = State(initialValue: restored == nil && !directory.canCreateChat && !directory.chats.isEmpty)
         #if DEBUG && targetEnvironment(simulator)
         if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
             _drawerOpen = State(initialValue: sample == "drawer")
@@ -95,6 +95,12 @@ struct NativeChatShell: View {
                         newThread()
                     })
                         .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
+                }
+            case .screens:
+                VStack(spacing: 0) {
+                    DesktopScreens(bridge: desktop.bridge, networkRevision: hub.networkRevision,
+                                   onExpired: session.onExpired)
+                    tabs
                 }
             case .devices:
                 NavigationStack {
@@ -280,9 +286,10 @@ struct NativeChatShell: View {
             HStack {
                 tab(.chats, label: "Chats", icon: "house")
                 tab(.workspace, label: "Workspace", icon: "folder")
+                tab(.screens, label: "Screens", icon: "display")
                 tab(.devices, label: "Devices", icon: "laptopcomputer.and.iphone")
             }
-            .padding(.horizontal, 28)
+            .padding(.horizontal, 16)
             .padding(.vertical, 5)
             .frame(maxWidth: 560)
             .frame(maxWidth: .infinity)

@@ -17,6 +17,7 @@ public actor DesktopClient {
   var invitation: Invitation?
   var active: UUID?
   var cancelRequest: (@Sendable () -> Void)?
+  var screenRequest: (id: UUID, cancel: @Sendable () -> Void)?
   var limitedUntil: Date?
   var reachable = true
   var confirmedLAN = false
@@ -147,6 +148,8 @@ public actor DesktopClient {
     guard active == token else { throw CancellationError() }
     record.link = scanned.raw
     try persist(record)
+    screenRequest?.cancel()
+    screenRequest = nil
     invitation = scanned
     update(Snapshot(directory: directory, chat: nil, fetchedAt: now()))
     state = .online
@@ -157,6 +160,8 @@ public actor DesktopClient {
     active = nil
     cancelRequest?()
     cancelRequest = nil
+    screenRequest?.cancel()
+    screenRequest = nil
   }
 
   public func disconnect() throws {
