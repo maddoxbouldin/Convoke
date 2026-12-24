@@ -418,7 +418,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
   let nextResultTimer;
   let finished = false;
   const turnUsage = {};
-  function sendSteer(send, { id, text, fromConvokeAgent }, { answeringQuestion, onSubmitted } = {}) {
+  function sendSteer(send, { id, text, images, fromConvokeAgent }, { answeringQuestion, onSubmitted } = {}) {
     if (finished || signal?.aborted || !streamSession || steers.has(id)) return false;
     // An immediate human reply can move Claude's backgroundable work aside.
     // Never cancel an in-progress Convoke tool or impersonate a user for a peer.
@@ -429,7 +429,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
     try {
       send({ type: 'user', uuid: id, session_id: streamSession, parent_tool_use_id: null,
         priority: immediate ? 'now' : 'next', ...(fromConvokeAgent ? { isSynthetic: true } : { origin: { kind: 'human' } }),
-        client_composed: true, message: { role: 'user', content: text } });
+        client_composed: true, message: { role: 'user',
+          content: images?.length ? anthropicContent(text || 'Review the attached images.', images) : text } });
       onSubmitted?.();
     } catch (error) {
       steers.delete(id);
@@ -585,7 +586,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
         }
         releaseSteer = streamSteers((entry, _signal, transport) => sendSteer(send, entry, transport));
       }
-      onEvent({ type: 'status', text: `Connected to ${msg.model || 'Claude'}.` });
+      onEvent({ type: 'status', text: `Connected to ${msg.model || 'Claude'}.`,
+        ...(typeof msg.model === 'string' && /^claude-[a-z0-9.-]+-\d/i.test(msg.model) && { resolvedModel: msg.model }) });
     }
     if (msg.type === 'stream_event') {
       const e = msg.event || {};

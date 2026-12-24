@@ -1580,13 +1580,22 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         return { id, label, instructions, ...selectionFor(worker, previous?.provider) };
       });
     }
-    if (patch.workerSpeed !== undefined) {
-      const id = requiredString(patch.workerSpeed?.id, 'Agent ID', 100);
+    if (patch.workerModel !== undefined || patch.workerSpeed !== undefined) {
+      const change = patch.workerModel ?? patch.workerSpeed;
+      const id = requiredString(change?.id, 'Agent ID', 100);
       const worker = workerFor(conversation, id);
       if (!worker) throw new Error('This sub-agent could not be found.');
-      const selection = readySelection(selectionFor({ ...worker, serviceTier: patch.workerSpeed.serviceTier }, worker.provider));
+      const requested = patch.workerModel ?? { ...withWorkerSelection(settings, worker), serviceTier: change.serviceTier };
+      if (id.startsWith('codex/') && requested.provider !== 'codex') {
+        throw new Error('A native Codex sub-agent must use a Codex model to resume its thread.');
+      }
+      const selection = readySelection(selectionFor(requested, worker.provider));
       if (settings.workers.some(item => item.id === id)) {
-        settings.workers = settings.workers.map(item => item.id === id ? { ...item, serviceTier: selection.serviceTier } : item);
+        settings.workers = settings.workers.map(item => item.id === id
+          ? { id, label: item.label, instructions: item.instructions, ...selection } : item);
+      } else if (patch.workerModel || settings.workerModels?.[id]) {
+        // Keep automatic workers out of the configured roster. Never change past reports.
+        settings.workerModels = { ...settings.workerModels, [id]: selection };
       } else {
         settings.workerSpeeds = { ...settings.workerSpeeds, [id]: {
           provider: worker.provider, model: worker.model, serviceTier: selection.serviceTier ?? '',
@@ -1598,10 +1607,15 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function updateSettings(patch, { compact = false } = {}) {
     const conversation = conversationFor(patch.id);
+    const agentId = (patch.workerModel ?? patch.workerSpeed)?.id;
+    if (typeof agentId === 'string' && agentId.startsWith('codex/') &&
+        !conversation.agentChats?.some(lane => lane.id === agentId)) {
+      return prepareNativeWorkerLane(conversation, agentId).then(() => updateSettings(patch, { compact }));
+    }
     const previous = conversation.settings;
     const settings = settingsFor(conversation, patch);
     conversation.settings = settings;
-    const leadOnly = patch.lead != null && patch.workers == null && patch.autoDelegate == null && patch.workerSpeed === undefined;
+    const leadOnly = patch.lead != null && patch.workers == null && patch.autoDelegate == null && patch.workerSpeed === undefined && patch.workerModel === undefined;
     try { return saveChatFields(conversation, ['settings'], compact, leadOnly); }
     catch (error) {
       conversation.settings = previous;
@@ -2386,7 +2400,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const provider = lane.nativeWorkerId ? 'codex' : run && (lane === conversation || lane.runs.includes(run)
       ? run.model?.provider : run.agents.find(agent => agent.id === lane.id)?.provider);
     const deferAttachment = Boolean(run && entry.attachments?.length &&
-      (provider !== 'codex' || !entry.attachments.every(file => file.mime?.startsWith('image/'))));
+      (!['codex', 'claude'].includes(provider) || !entry.attachments.every(file => file.mime?.startsWith('image/'))));
     if (deferAttachment) entry.steerDeferred = true;
     else {
       delete entry.steerDeferred;
@@ -2780,7 +2794,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     const worker = lane !== conversation && workerFor(conversation, agentId);
     if (lane !== conversation && !worker) throw new Error('This sub-agent could not be found.');
-    const selection = readySelection(worker ? withWorkerSpeed(conversation.settings, worker) : conversation.settings.lead);
+    const selection = readySelection(worker ? withWorkerSelection(conversation.settings, worker) : conversation.settings.lead);
     const index = lane.queuedMessages.indexOf(entry);
     lane.queuedMessages.splice(index, 1);
     updateAgentReceipt(entry, 'sent');
@@ -3255,7 +3269,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return lane;
   }
 
-  function withWorkerSpeed(settings, worker) {
+  function withWorkerSelection(settings, worker) {
+    if (settings.workers.some(item => item.id === worker.id)) return worker;
+    const override = settings.workerModels?.[worker.id];
+    if (override) return { ...worker, reasoningMode: undefined, serviceTier: undefined, ...override };
     const saved = settings.workerSpeeds?.[worker.id];
     if (!saved || saved.provider !== worker.provider || saved.model !== worker.model) return worker;
     return { ...worker, serviceTier: saved.serviceTier || undefined };
@@ -3309,7 +3326,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       return submitFollowUp(conversation, lane, running, followUpMode, message, { attachments, clientMessageId, remoteAccess, saveAsync });
     }
     if (running) throw new Error('This agent chat already has a running turn.');
-    const requested = edit?.worker ?? withWorkerSpeed(conversation.settings, worker);
+    const requested = edit?.worker ?? withWorkerSelection(conversation.settings, worker);
     if (saveAsync && checkSignIn && !edit) {
       const refresh = refreshNativeSignIn([requested]);
       if (refresh) return refresh.then(() => sendAgentMessage(patch, edit, remoteAccess, { saveAsync, compactReceipt, checkSignIn: false }));
@@ -3679,7 +3696,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       for (const agent of run.agents) {
         if (agent.role !== 'worker' || configured.has(agent.id) || prior.has(agent.id) ||
           !agent.events?.some(event => event.type === 'provider_call_started' && event.phase === 'worker')) continue;
-        prior.set(agent.id, withWorkerSpeed(conversation.settings, agent));
+        prior.set(agent.id, withWorkerSelection(conversation.settings, agent));
         if (prior.size === 8) return [...prior.values()];
       }
     }

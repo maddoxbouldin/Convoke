@@ -27,11 +27,18 @@ function parseArchive(bytes, provider, conversation, run, callId) {
   const end = JSON.parse(lines.at(-1));
   if (end.type !== 'session_finished') return { skip: 'unfinished' };
   if (start.historyRequest || end.nativeUsage || end.usageSource) return { skip: 'trackedOrNew' };
+  const reportedModels = new Set();
   for (let i = 1; i < lines.length - 1; i++) {
     const record = JSON.parse(lines[i]);
     if (record.type !== 'provider_event' || !record.event) return { skip: 'invalid' };
     if (/^native_/.test(record.event.type) || record.event.nativeUsage) return { skip: 'trackedOrNew' };
+    if (provider === 'claude' && record.event.type === 'status') {
+      // Older Convoke builds only included Claude Code's init model in this status.
+      const model = record.event.resolvedModel || /^Connected to (claude-[a-z0-9.-]+-\d[\w.-]*)\.$/i.exec(record.event.text)?.[1];
+      if (model) reportedModels.add(model);
+    }
   }
+  if (reportedModels.size > 1) return { skip: 'conflictingModels' };
   const u = end.usage;
   if (!u || u.estimatedTokens || !Number.isSafeInteger(u.totalTokens) || u.totalTokens <= 0 ||
       u.inputTokens + u.outputTokens !== u.totalTokens) return { skip: 'noExactUsage' };
@@ -42,6 +49,7 @@ function parseArchive(bytes, provider, conversation, run, callId) {
   if (Object.values(counts).some(n => !Number.isSafeInteger(n) || n < 0) ||
       !Number.isFinite(Date.parse(end.at))) return { skip: 'invalid' };
   return { provider, callId, phase: start.phase, model: start.model, at: end.at,
+    ...(reportedModels.size && { resolvedModel: reportedModels.values().next().value }),
     archiveSha256: createHash('sha256').update(bytes).digest('hex'), counts, totalTokens: u.totalTokens,
     ...(Number.isFinite(u.reportedCostUsd) && u.reportedCostUsd >= 0 && {reportedCostUsd:u.reportedCostUsd}) };
 }
@@ -103,6 +111,8 @@ function prepare(candidates, evidence) {
         Date.parse(call.at) < Date.parse(proof.day) - 14 * 3600000 ||
         Date.parse(call.at) >= Date.parse(proof.day) + 36 * 3600000 ||
         typeof proof.resolvedModel !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,99}$/i.test(proof.resolvedModel) ||
+        (call.provider === 'claude' && (!/^claude-[a-z0-9.-]+-\d/i.test(proof.resolvedModel) ||
+          (call.resolvedModel && proof.resolvedModel !== call.resolvedModel))) ||
         exported.has(key)) continue;
     exported.add(key);
     const cost = call.reportedCostUsd;

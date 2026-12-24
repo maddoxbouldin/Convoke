@@ -806,7 +806,19 @@ window.convokeAgentTabs = (() => {
     input.spellcheck = true;
     const showError = window.convokeComposerError(error, input);
     const toolbar = make('div', 'composer-toolbar');
-    const description = make('span', 'agent-composer-model');
+    const modelAnchor = make('div', 'menu-anchor worker-model-anchor');
+    const description = make('button', 'tool-button agent-composer-model');
+    description.type = 'button';
+    description.setAttribute('aria-expanded', 'false');
+    const modelMenu = make('div', 'popover composer-popover model-popover');
+    modelMenu.hidden = true;
+    modelMenu.id = tabId(id) + '-model-menu';
+    description.setAttribute('aria-controls', modelMenu.id);
+    description.addEventListener('click', () => {
+      if (conversationId !== chatKey) return;
+      context.openWorkerModel?.(description, modelMenu, id, workerSelection(id));
+    });
+    modelAnchor.append(description, modelMenu);
     const modelText = make('span', 'agent-composer-model-name');
     description.append(modelText);
     const send = action('Send message', 'arrow-up', 'send-button');
@@ -820,7 +832,7 @@ window.convokeAgentTabs = (() => {
     const speed = make('span', 'model-speed-control tool-button');
     speed.hidden = true;
     tools.append(addAttachment);
-    actions.append(description, speed, mic, send);
+    actions.append(modelAnchor, speed, mic, send);
     toolbar.append(tools, actions);
     const field = make('div', 'suggestion-field');
     field.append(input);
@@ -955,7 +967,7 @@ window.convokeAgentTabs = (() => {
     const edit = record.queueEdit;
     const answering = record.answerComposer.active;
     const awaitingReply = tab?.lane?.runs?.at(-1)?.status === 'waiting_for_input';
-    const queue = busy && context.getFollowUpMode() === 'queue';
+    const queue = busy && (record.modelPending || context.getFollowUpMode() === 'queue');
     const label = tab?.label || 'sub-agent';
     const hasDraft = Boolean(record.input.value.trim() || (edit ? edit.hasAttachments : record.attachments.ids().length) || record.dictation?.busy);
     const archived = context.conversation?.archived === true;
@@ -985,7 +997,8 @@ window.convokeAgentTabs = (() => {
       ? archived || edit.claiming || edit.saving || !hasDraft || record.dictation?.state === 'requesting' || !context.onEditQueue
       : archived || !hasDraft || record.attachments.busy || record.pending || record.dictation?.state === 'requesting' || !context.onSend;
     const pendingLabel = record.dictation?.busy ? 'Transcribing and sending…' : 'Sending…';
-    const readyLabel = edit ? (edit.saving ? 'Saving queued message…' : 'Save queued message') : context.composerSendLabel(busy);
+    const readyLabel = edit ? (edit.saving ? 'Saving queued message…' : 'Save queued message')
+      : record.modelPending ? 'Queue for the selected model' : context.composerSendLabel(busy);
     const stopTurn = Boolean(run && !archived && !edit && !hasDraft && !record.pending && !sending && !record.attachments.busy);
     context.updateComposerAction(record.send, { stopTurn, label: record.pending ? pendingLabel : readyLabel,
       busy: record.pending || edit?.saving === true,
@@ -1208,6 +1221,9 @@ window.convokeAgentTabs = (() => {
     const other = record.answerComposer.active;
     if (other && !queueRequest) return record.answerComposer.submit();
     if (record.queueEdit) return saveQueueEdit(record);
+    // A live steer would still reach the previous model. Keep question replies
+    // on the requesting turn, but carry the next ordinary message into the new one.
+    if (record.modelPending) followUpMode = 'queue';
     const voice = record.dictation;
     const send = context.onSend;
     const speechReady = voice?.recording || voice?.state === 'transcribing';
@@ -1582,26 +1598,41 @@ window.convokeAgentTabs = (() => {
       sameItems(before.runs, after.runs, sameRun) && sameItems(before.reports, after.reports, (a, b) => sameReport(a, b, agentId));
   }
 
-  function paintWorkerComposer(record, tab, steering) {
-    const { lane, reports = emptyHistory } = tab;
-    record.composerArea.hidden = tab.role === 'reviewer';
+  function workerSelection(id) {
+    const tab = tabs.get(id);
+    if (!tab || tab.role === 'reviewer' || (tab.recovered && !tab.nativeWorkerId)) return;
     const settings = context.conversation?.settings;
-    const configured = settings?.workers?.find(worker => worker.id === tab.id);
-    const latestReport = reports.at(-1)?.agent;
-    const model = configured ?? latestReport ?? (tab.nativeWorkerId ? { ...tab, ...lane } : tab);
-    const speedOverride = settings?.workerSpeeds?.[tab.id];
-    const selection = !configured && speedOverride && speedOverride.provider === model.provider && speedOverride.model === model.model
-      ? { ...model, serviceTier: speedOverride.serviceTier } : model;
+    const configured = settings?.workers?.find(worker => worker.id === id);
+    const override = settings?.workerModels?.[id];
+    const model = configured ?? override ?? tab.reports?.at(-1)?.agent ?? tab.lane ?? tab;
+    const speed = !configured && !override && settings?.workerSpeeds?.[id];
+    const serviceTier = speed && speed.provider === model.provider && speed.model === model.model
+      ? speed.serviceTier : model.serviceTier;
+    // Pass only the selection to the picker. A report can contain the entire activity log.
+    return { id, provider: model.provider, model: model.model, reasoningMode: model.reasoningMode, serviceTier };
+  }
+
+  function paintWorkerComposer(record, tab, steering) {
+    const { lane } = tab;
+    record.composerArea.hidden = tab.role === 'reviewer';
+    const selection = workerSelection(tab.id) ?? tab;
     const modelDescription = context.describeAgentModel(selection);
-    if (record.modelText.textContent !== modelDescription) {
-      record.modelText.textContent = modelDescription;
-      record.description.title = modelDescription;
+    const active = activeRun(lane)?.model ?? tab.reports?.findLast(({ run, agent }) =>
+      run.status === 'running' && working.has(agent.status))?.agent ?? (tab.nativeWorkerId ? tab : undefined);
+    record.modelPending = Boolean(busyAgent(tab) && active?.model &&
+      (active.provider !== selection.provider || context.describeAgentModel(active) !== modelDescription));
+    const label = record.modelPending ? 'Next turn · ' + modelDescription : modelDescription;
+    record.description.disabled = Boolean(context.conversation?.archived);
+    record.description.title = busyAgent(tab) ? 'Change model and reasoning for the next turn' : 'Change model and reasoning';
+    record.description.setAttribute('aria-label', record.description.title + ' · ' + modelDescription);
+    if (record.modelText.textContent !== label) {
+      record.modelText.textContent = label;
     }
     if (record.modelProvider !== selection.provider) {
       record.modelProvider = selection.provider;
-      record.description.replaceChildren(...(selection.provider ? [context.providerIcon(selection.provider)] : []), record.modelText);
+      record.description.replaceChildren(...(selection.provider ? [context.providerIcon(selection.provider)] : []), record.modelText, glyph('chevron-down'));
     }
-    if (!tab.nativeWorkerId || lane) context.renderAgentSpeed?.(record.speed, selection);
+    context.renderAgentSpeed?.(record.speed, selection);
     const answerQuestion = context.onAnswerQuestion;
     record.renderQuestion({
       formatReplyMarkup: context.formatReplyMarkup,
@@ -2066,6 +2097,6 @@ window.convokeAgentTabs = (() => {
     }
   }
 
-  return { render, restoreDrafts, openAgent, openRecoveredWorker, selectedAgent, dockAgent, dockTool, openTool,
+  return { render, restoreDrafts, openAgent, openRecoveredWorker, selectedAgent, workerSelection, dockAgent, dockTool, openTool,
     toolDropTarget, previewToolDrop, clearToolDrop, updateCodexWorkers, codexWorkers, renderThrough };
 })();

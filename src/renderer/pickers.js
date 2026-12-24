@@ -343,7 +343,8 @@
   }
 
   function matches(state, options, selectionKey) {
-    return state?.providers === options.providers && state?.selectionKey === selectionKey;
+    return state?.providers === options.providers && state?.selectionKey === selectionKey &&
+      state?.onlyProvider === options.onlyProvider;
   }
 
   function prepare(host, options, deadline) {
@@ -358,10 +359,11 @@
     // Reuse one detached draft for the current catalog and selection.
     let draft = local.draft;
     if (!draft || !matches(draft, options, selectionKey)) {
-      draft = { providers: options.providers, selectionKey, root: document.createDocumentFragment(),
+      draft = { providers: options.providers, onlyProvider: options.onlyProvider, selectionKey, root: document.createDocumentFragment(),
         work: [], afterMount: [], preparing: true };
       draft.work.push(() => {
         for (const group of providerGroups(options.providers)) {
+          if (options.onlyProvider && group.id !== options.onlyProvider) continue;
           draft.work.push(() => draft.root.append(providerSection(group, options, local, draft)));
         }
       });
@@ -446,6 +448,7 @@
     local.draft = null;
     if (!matches(local, options, selectionKey) || !host.firstChild) {
       local.providers = options.providers;
+      local.onlyProvider = options.onlyProvider;
       local.selectionKey = selectionKey;
       host.classList.add('cvp-picker');
       if (draft && matches(draft, options, selectionKey)) {
@@ -457,6 +460,7 @@
       } else {
         const root = document.createDocumentFragment();
         for (const group of providerGroups(options.providers)) {
+          if (options.onlyProvider && group.id !== options.onlyProvider) continue;
           root.append(providerSection(group, options, local));
         }
         host.replaceChildren(root);

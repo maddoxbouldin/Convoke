@@ -936,7 +936,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           }
           if (steering.deferred) return 'deferred';
           if (requiresNewTurn(entry.text)) return false;
-          // Only the live Codex protocol carries images. Keep them out of text-only continuations.
+          // Only a live native handler can carry images. Never fold them into text-only continuations.
           if (entry.attachments?.length && (!native || interrupt.signal.aborted)) return false;
           if (!entry.attachments?.length && continuation && !attemptSignal.aborted) {
             if (id === 'lead') allowDelegation(steerDirection(entry));

@@ -971,6 +971,66 @@ test('native providers keep their verified models through failed checks and conf
   }
 });
 
+test('Claude steers a saved flowchart and subsequent text on the same stream before either receipt', { timeout: 15000 }, async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-flowchart-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const cli = path.join(dataDir, 'fixture.cjs');
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/tS8AAAAASUVORK5CYII=';
+  function fixture(base64) {
+    const assert = require('node:assert/strict');
+    const send = frame => console.log(JSON.stringify(frame));
+    if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
+    const session_id = require('node:crypto').randomUUID();
+    const ids = [];
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const frame = JSON.parse(line);
+      if (frame.type === 'control_request') return send({ type: 'control_response', response: {
+        subtype: 'success', request_id: frame.request_id, response: { models: [{ value: 'claude-opus-5-6' }] } } });
+      ids.push(frame.uuid);
+      if (ids.length === 1) return send({ type: 'system', subtype: 'init', session_id, claude_code_version: '2.1.354' });
+      assert.equal(frame.session_id, session_id);
+      assert.equal(frame.origin.kind, 'human');
+      if (ids.length === 2) {
+        assert.deepEqual(frame.message.content, [
+          { type: 'text', text: 'Use this flowchart' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: base64 } },
+        ]);
+        return;
+      }
+      assert.equal(frame.message.content, 'Keep the logic');
+      send({ type: 'result', subtype: 'success', session_id, user_message_uuids: ids, result: 'Received both' });
+    });
+  }
+  await fs.writeFile(cli, '(' + fixture.toString() + ')(' + JSON.stringify(png) + ');', { mode: 0o700 });
+  setTestEnv(t, 'CONVOKE_CLAUDE_PATH', cli);
+  t.mock.method(claude, 'discover', async () => ({ status: 'ready', authenticated: true,
+    models: [{ id: 'opus', resolvedModel: 'claude-opus-5-6', supportsImageInput: true }] }));
+  const attachmentStore = createAttachmentStore(dataDir);
+  const draft = await attachmentStore.stage({ name: 'chart.png', bytes: Buffer.from(png, 'base64') });
+  const attachments = await attachmentStore.persist([draft.id]);
+  attachmentStore.sent([draft.id]);
+  const providers = createProviders({ dataDir, attachmentStore });
+  const ready = Promise.withResolvers(), written = Promise.withResolvers();
+  const controller = new AbortController();
+  const run = providers.run({ provider: 'claude', model: 'opus', prompt: 'Original', signal: controller.signal,
+    registerNativeSteer(handler) { ready.resolve(handler); }, onEvent() {} });
+  try {
+    const send = await Promise.race([ready.promise, run]);
+    const id = () => require('node:crypto').randomUUID();
+    assert.equal(await send({ id: id(), text: 'Mixed', attachments: [...attachments, { mime: 'text/plain' }] }), 'deferred');
+    const first = send({ id: id(), text: 'Use this flowchart', attachments }, controller.signal,
+      { onSubmitted: () => written.resolve('written') });
+    assert.equal(await Promise.race([written.promise, first, run]), 'written');
+    const second = send({ id: id(), text: 'Keep the logic' });
+    assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    assert.equal((await run).text, 'Received both');
+  } finally {
+    controller.abort();
+    await run.catch(() => {});
+    await attachmentStore.close();
+  }
+});
+
 test('Codex live steering resolves stored images and preserves text-only input', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-steer-media-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));

@@ -89,4 +89,4 @@ async function captureDisplay({ screen, desktopCapturer, systemPreferences, plat
   }
 }
 
-module.exports = { captureDisplay };
+module.exports = { captureDisplay, sourceForDisplay };

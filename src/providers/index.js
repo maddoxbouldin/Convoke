@@ -343,9 +343,9 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       if (!command) throw new Error(`Install the ${labels[provider]} CLI and refresh.`);
       const workerModels = new Map();
       function withSteerImages(handler, targetModel, unsupported) {
-        return async (entry, deliverySignal) => {
+        return async (entry, deliverySignal, transport) => {
           deliverySignal?.throwIfAborted();
-          if (!entry.attachments?.length) return handler(entry, deliverySignal);
+          if (!entry.attachments?.length) return handler(entry, deliverySignal, transport);
           if (!attachmentStore || targetModel()?.supportsImageInput === false ||
               entry.attachments.some(file => !file.mime?.startsWith('image/'))) return unsupported;
           if (runSignal.aborted) return false;
@@ -353,10 +353,11 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
           if (images.length !== entry.attachments.length || images.some(image => !image.mime.startsWith('image/'))) return unsupported;
           deliverySignal?.throwIfAborted();
           if (runSignal.aborted) return false;
-          return handler({ id: entry.id, text: entry.text, images }, deliverySignal);
+          const { attachments, ...message } = entry;
+          return handler({ ...message, images }, deliverySignal, transport);
         };
       }
-      const registerSteer = provider === 'codex' && registerNativeSteer
+      const registerSteer = registerNativeSteer
         ? handler => registerNativeSteer(withSteerImages(handler, () => selected, 'deferred')) : registerNativeSteer;
       const registerWorkerSteer = provider === 'codex' && registerNativeWorkerSteer && ((workerId, handler) => {
         const targetModel = () => {

@@ -428,6 +428,38 @@ test('saved Ripples preferences fall back to Drift and preserve the rest of Appe
   assert.throws(() => preferences.update({ section: 'appearance', values: { backgroundAnimation: 'ripples' } }), /background animation/);
 });
 
+test('screen streaming starts disabled for an existing profile and persists partial changes', t => {
+  const dataDir = sandbox(t);
+  fixture(dataDir, 'preferences.json', JSON.stringify({ appearance: { theme: 'light' } }));
+  const preferences = createPreferences({ dataDir });
+  const update = values => preferences.update({ section: 'screenStreaming', values }).screenStreaming;
+  assert.deepEqual(preferences.get().screenStreaming, {
+    enabled: false, fps: 8, bandwidthKbps: 3000, maxWidth: 1280, quality: 70,
+  });
+  const tuning = { fps: 15, bandwidthKbps: 8500, maxWidth: 1920, quality: 85 };
+  assert.deepEqual(update(tuning), { enabled: false, ...tuning });
+  assert.deepEqual(update({ enabled: true }), { enabled: true, ...tuning });
+  const reopened = createPreferences({ dataDir }).get();
+  assert.deepEqual(reopened.screenStreaming, { enabled: true, ...tuning });
+  assert.equal(reopened.appearance.theme, 'light');
+  assert.deepEqual(update({ enabled: false }), { enabled: false, ...tuning });
+});
+
+test('screen streaming rejects invalid values before changing or saving the opt-in', t => {
+  const dataDir = sandbox(t);
+  const preferences = createPreferences({ dataDir });
+  const update = values => preferences.update({ section: 'screenStreaming', values }).screenStreaming;
+  const limits = { fps: 20, bandwidthKbps: 20000, maxWidth: 640, quality: 40 };
+  update(limits);
+  assert.throws(() => update({ enabled: 'true' }), /screen streaming setting/);
+  assert.throws(() => update({ enabled: true, fps: 19 }), /frame rate/);
+  assert.throws(() => update({ enabled: true, bandwidthKbps: 20001 }), /bandwidth limit/);
+  assert.throws(() => update({ enabled: true, maxWidth: 639 }), /longest edge/);
+  assert.throws(() => update({ enabled: true, quality: 40.5 }), /JPEG quality/);
+  assert.deepEqual(preferences.get().screenStreaming, { enabled: false, ...limits });
+  assert.deepEqual(createPreferences({ dataDir }).get().screenStreaming, { enabled: false, ...limits });
+});
+
 test('Git preferences apply to worktrees, squash merges, and protected pushes', async t => {
   const root = sandbox(t);
   const repo = path.join(root, 'repo');

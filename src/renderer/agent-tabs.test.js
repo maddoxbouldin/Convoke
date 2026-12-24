@@ -371,6 +371,25 @@ function nativeConversation(extra) {
   };
 }
 
+test('the child model button opens the picker with its saved selection and leaves the draft intact', async () => {
+  const { tabs, render, pane } = setup();
+  let picked;
+  const selection = { provider: 'codex', model: 'worker-model', reasoningMode: 'high' };
+  const conversation = nativeConversation({ settings: { workerModels: { [nativeTabId]: selection } } });
+  render(conversation, {}, { readCodexWorker: () => ({ messages: [] }),
+    openWorkerModel: (_button, _menu, id, model) => { picked = { id, model: { ...model } }; } });
+  tabs.openAgent(nativeTabId);
+  await flush();
+  const input = pane().querySelector('textarea');
+  input.value = 'Unsent';
+  const button = pane().querySelector('.agent-composer-model');
+  assert.equal(button.type, 'button');
+  button.dispatch('click');
+  assert.equal(picked.id, nativeTabId);
+  assert.deepEqual(picked.model, { ...selection, id: nativeTabId, serviceTier: undefined });
+  assert.equal(input.value, 'Unsent');
+});
+
 test('a visible native Codex worker refreshes its own transcript and status while running', async () => {
   const { tabs, render, pane, status, visible, runTimer, setHidden } = setup();
   let history = { status: 'running', messages: [assistant('one', 'Child draft')] };
@@ -481,6 +500,30 @@ test('native Codex sends reconcile the child message and restore a failed draft 
   await flush();
   assert.equal(pane().querySelector('textarea').value, 'Keep my draft');
   assert.equal(pane().querySelector('.attachment-name').textContent, 'notes.txt');
+});
+
+test('a new model on a running child queues the next prompt instead of steering the old model', async () => {
+  const { tabs, render, pane, setFollowUpMode } = setup();
+  const sends = [];
+  const conversation = nativeConversation({ settings: { workerModels: {
+    [nativeTabId]: { provider: 'codex', model: 'new-model', reasoningMode: 'high' },
+  } } });
+  conversation.runs[0].nativeWorkers[0].model = 'old-model';
+  setFollowUpMode('steer');
+  render(conversation, {}, {
+    describeAgentModel: selection => selection.model,
+    readCodexWorker: () => ({ status: 'running', messages: [] }),
+    onSend(id, text, files, mode) { sends.push({ id, text, mode }); return { followUpResult: { mode } }; },
+  });
+  tabs.openAgent(nativeTabId);
+  await flush();
+  assert.equal(pane().querySelector('.agent-composer-model-name').textContent, 'Next turn · new-model');
+  const input = pane().querySelector('textarea');
+  input.value = 'Continue here';
+  input.dispatch('input');
+  pane().querySelector('form').dispatch('submit');
+  await flush();
+  assert.deepEqual(sends, [{ id: nativeTabId, text: 'Continue here', mode: 'queue' }]);
 });
 
 test('a running native Codex child queues dictation and can steer with the alternate send shortcut', async () => {

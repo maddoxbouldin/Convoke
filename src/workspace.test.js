@@ -2589,8 +2589,8 @@ for (const agentId of ['lead', worker.id]) {
   });
 }
 
-for (const mime of ['image/png', 'text/plain']) {
-  test(`steering with ${mime} preserves the attachment and does not block later text`, { timeout: 5000 }, async t => {
+for (const provider of ['codex', 'claude']) for (const mime of ['image/png', 'text/plain']) {
+  test(`${provider} steering with ${mime} preserves the attachment and does not block later text`, { timeout: 5000 }, async t => {
     const ready = gate(), finish = gate();
     const received = [];
     const { workspace, until, finished, calls } = await open(tempDir(t), async (input, number) => {
@@ -2603,7 +2603,7 @@ for (const mime of ['image/png', 'text/plain']) {
     });
     try {
       const id = workspace.createConversation().activeConversationId;
-      workspace.sendMessage({ id, lead, text: 'Original', autoDelegate: false });
+      workspace.sendMessage({ id, lead: { ...lead, provider }, text: 'Original', autoDelegate: false });
       await ready.promise;
       const attachment = { id: 'saved-file', name: 'reference', mime, size: 6 };
       const sent = workspace.sendMessage({ id, text: 'Use this reference', attachments: [attachment], followUpMode: 'steer' });
@@ -4599,6 +4599,33 @@ test('phone model selection persists only on the chosen chat and leaves its runn
   } finally { await reopened.close(); }
 });
 
+test('a configured sub-agent can switch providers and reasoning without losing its chat or changing the lead', async t => {
+  const models = structuredClone(catalog);
+  models[1].models.push({ id: 'new', label: 'New model', reasoningModes: [{ id: 'high' }] });
+  const { workspace, calls, until } = await open(tempDir(t), async () => ({ text: 'Previous findings' }), undefined, models);
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, workers: [worker] });
+    const change = { id: worker.id, provider: 'codex', model: 'new', reasoningMode: 'high' };
+    const chat = workspace.exportData({ id }).conversation;
+    const send = async (text, count) => {
+      workspace.sendAgentMessage({ id, agentId: worker.id, text });
+      await until(() => chat.agentChats[0].runs[count - 1]?.finishedAt);
+    };
+    await send('Check the introduction', 1);
+    assert.throws(() => workspace.updateSettings({ id, workerModel: { ...change, reasoningMode: 'low' } }), /reasoning mode/);
+    workspace.updateSettings({ id, workerModel: change });
+    await send('Continue', 2);
+    assert.deepEqual(chat.settings.lead, lead);
+    assert.deepEqual(chat.settings.workers[0], { ...worker, ...change });
+    assert.equal(chat.agentChats.length, 1);
+    assert.equal(chat.agentChats[0].runs[0].model.provider, 'claude');
+    assert.equal(calls.at(-1).model, 'new');
+    assert.equal(calls.at(-1).reasoningMode, 'high');
+    assert.match(calls.at(-1).prompt, /Previous findings/);
+  } finally { await workspace.close(); }
+});
+
 test('a delegated worker uses its saved speed for direct follow-ups after reopening', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const modelCatalog = structuredClone(catalog);
@@ -4625,7 +4652,18 @@ test('a delegated worker uses its saved speed for direct follow-ups after reopen
   workspace.sendAgentMessage({ id, agentId, text: 'Check again at standard speed.' });
   await until(state => state.conversations.find(chat => chat.id === id).agentChats[0].runs[1].finishedAt);
   assert.equal(calls.at(-1).serviceTier, undefined);
+  workspace.updateSettings({ id, workerModel: { id: agentId, provider: 'claude', model: 'default', reasoningMode: 'medium' } });
   await workspace.close();
+  const reopened = await open(dataDir, adapter, undefined, modelCatalog);
+  try {
+    reopened.workspace.sendAgentMessage({ id, agentId, text: 'Continue checking the title.' });
+    await reopened.until(state => state.conversations[0].agentChats[0].runs[2]?.finishedAt);
+    assert.equal(reopened.calls[0].provider, 'claude');
+    assert.equal(reopened.calls[0].reasoningMode, 'medium');
+    assert.equal(reopened.calls[0].serviceTier, undefined);
+    assert.match(reopened.calls[0].prompt, /Check again at standard speed/);
+    assert.deepEqual(reopened.workspace.exportData({ id }).conversation.settings.workers, []);
+  } finally { await reopened.workspace.close(); }
 });
 
 test('direct worker chats have isolated histories and retain parent work, reasoning events and archive identities', { timeout: 5000 }, async t => {
@@ -5994,6 +6032,9 @@ test('idle Codex worker resumes its own native thread, isolated from the main co
     workspace.sendMessage({ id, text: 'Parent only' });
     await finished(id);
     const receipt = { id: '1c991678-ffee-4a1f-af15-2627c900af43' };
+    const child = { id: 'codex/' + workerId, ...lead, reasoningMode: 'medium' };
+    await workspace.updateSettings({ id, workerModel: child });
+    assert.throws(() => workspace.updateSettings({ id, workerModel: { ...child, provider: 'claude' } }), /native Codex/);
     const image = { id: 'preview', mime: 'image/png', name: 'preview.png' };
     await workspace.sendAgentMessage({ id, agentId: 'codex/' + workerId, clientMessageId: receipt.id,
       text: 'Child only', attachments: [image] }, null, null, { saveAsync: true, compactReceipt: true });
@@ -6002,6 +6043,7 @@ test('idle Codex worker resumes its own native thread, isolated from the main co
     assert.equal(chat.agentChats[0].runs[0].error, undefined);
     assert.equal(calls.length, 2);
     assert.equal(calls[1].nativeSession.id, workerId);
+    assert.equal(calls[1].reasoningMode, 'medium');
     assert.doesNotMatch(calls[1].prompt, /Parent only/);
     assert.equal(chat.nativeSessions.codex.id, parentId);
     assert.equal(chat.messages.length, 2);

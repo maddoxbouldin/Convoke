@@ -343,7 +343,7 @@
       if (image && qr.getAttribute('src') !== image) qr.src = image;
       if (!image) qr.removeAttribute('src');
       qr.hidden = !image;
-      message(paired, !url ? '' : snapshot.pairedAt
+      message(paired, !url ? '' : snapshot.sharedDisplay ? 'Streaming now · ' + snapshot.sharedDisplay : snapshot.pairedAt
         ? 'First connected at ' + new Date(snapshot.pairedAt).toLocaleTimeString() + '.'
         : 'Waiting for a phone to connect…');
       pairNote.textContent = snapshot?.linkRenewed && !snapshot.pairedAt ? 'The Internet link changed. Scan the new QR code or copy the new link.'
@@ -435,6 +435,73 @@
     refreshRemoteControl = refresh;
     draw();
     void refresh();
+    screenStreaming(host);
+  }
+
+  function screenStreaming(host) {
+    const panel = group(host, 'Screen streaming');
+    const content = element('div');
+    panel.append(content);
+
+    async function load() {
+      content.replaceChildren(element('p', 'settings-muted', 'Loading screen streaming settings…'));
+      try {
+        await loadPreferences();
+        draw();
+      } catch (error) {
+        const line = status();
+        message(line, errorText(error), true);
+        content.replaceChildren(line, actions(button('Try again', () => void load())));
+      }
+    }
+
+    function draw() {
+      const saved = preferences.screenStreaming;
+      const label = 'Allow view-only screen streaming';
+      const enabled = switchControl(saved.enabled, label);
+      const enabledRow = row(label, '', enabled);
+      const warning = element('p', 'settings-muted',
+        'Anyone with an active workspace link can view all displays while phone access is on, regardless of desktop permissions.');
+      warning.id = 'settings-screen-streaming-warning';
+      enabled.setAttribute('aria-describedby', warning.id);
+      enabledRow.firstElementChild.append(warning);
+      const transport = element('p', 'settings-muted',
+        'Local network mode uses unencrypted HTTP. Use Tailscale or Internet for private screens. The iPhone app streams over HTTPS.');
+      const toggleStatus = status();
+      enabled.addEventListener('change', async () => {
+        enabled.disabled = true;
+        if (!await savePreferences('screenStreaming', { enabled: enabled.checked }, toggleStatus)) {
+          enabled.checked = preferences.screenStreaming.enabled;
+        }
+        enabled.disabled = false;
+      });
+
+      const fps = select([1, 3, 5, 8, 10, 15, 20].map(value => [value, value + ' fps']), saved.fps);
+      const bandwidth = input(saved.bandwidthKbps, { type: 'number', min: 500, max: 20000, required: true });
+      const width = input(saved.maxWidth, { type: 'number', min: 640, max: 2560, required: true });
+      const quality = input(saved.quality, { type: 'number', min: 40, max: 90, required: true });
+      const form = element('form', 'settings-form settings-screen-streaming-form');
+      const fields = element('div', 'settings-field-grid');
+      fields.append(field('Frame rate', fps), field('Bandwidth limit (kbps)', bandwidth, '500–20,000'),
+        field('Longest edge (px)', width, '640–2,560'), field('JPEG quality', quality, '40–90'));
+      const save = saveButton('Save streaming settings');
+      const line = status();
+      form.append(fields, actions(save, line));
+      onSubmit(form, async () => {
+        const values = {
+          fps: Number(fps.value),
+          bandwidthKbps: bandwidth.valueAsNumber,
+          maxWidth: width.valueAsNumber,
+          quality: quality.valueAsNumber,
+        };
+        save.disabled = true;
+        await savePreferences('screenStreaming', values, line);
+        save.disabled = false;
+      });
+      content.replaceChildren(enabledRow, transport, toggleStatus, form);
+    }
+
+    void load();
   }
 
   function commandLine(host) {

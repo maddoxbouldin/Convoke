@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Convoke · Phone Access</title>
   <link rel="stylesheet" href="/remote/styles.css">
   <link rel="stylesheet" href="/remote/message-suggestions.css">
@@ -55,13 +55,17 @@
     <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 6v12m6-12v12" stroke-width="2.5"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+    <symbol id="i-shrink" viewBox="0 0 24 24"><path d="M4 9h5V4m11 5h-5V4M9 20v-5H4m11 5v-5h5"/></symbol>
     <symbol id="i-microphone" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></symbol>
     <symbol id="i-queue-edit" viewBox="0 0 24 24"><path d="m14 6 4 4M5 19l4-.8 10.5-10.5a2.8 2.8 0 0 0-4-4L5 14.2 5 19Z"/></symbol>
     <symbol id="i-queue-remove" viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3m2 0-1 13H8L7 7m3 3v7m4-7v7"/></symbol>
   </svg>
 
   <div class="shell">
-    <header class="app-header">
+    <header class="app-header" id="app-header">
       <div class="window-chrome">
         <div class="window-caption">
           <svg aria-hidden="true"><use href="#i-mark"></use></svg>
@@ -83,6 +87,12 @@
           </button>
         </div>
       </div>
+      <nav class="workspace-tabs" id="workspace-tabs" aria-label="Workspace views" hidden>
+        <div>
+          <button id="show-chats" type="button" aria-current="page"><svg aria-hidden="true"><use href="#i-chat"></use></svg>Chats</button>
+          <button id="show-screens" type="button"><svg aria-hidden="true"><use href="#i-computer"></use></svg>Screens</button>
+        </div>
+      </nav>
     </header>
 
     <main class="screen workspace-chats" id="workspace-chats" aria-labelledby="chat-title" hidden>
@@ -163,6 +173,37 @@
             </div>
           </div>
         </form>
+      </div>
+    </main>
+
+    <main class="screen screen-viewer" id="screen-viewer" aria-label="Screens" hidden>
+      <div class="screen-viewer-toolbar">
+        <label class="screen-display-picker">
+          <span class="screen-reader-only">Display</span>
+          <svg aria-hidden="true"><use href="#i-computer"></use></svg>
+          <select id="screen-display" disabled><option value="">Select a display</option></select>
+          <svg aria-hidden="true"><use href="#i-follow-up-chevron"></use></svg>
+        </label>
+        <button class="icon-button" id="screen-playback" type="button" aria-label="Pause stream" title="Pause stream" disabled>
+          <svg aria-hidden="true"><use href="#i-pause"></use></svg>
+        </button>
+        <button class="icon-button" id="screen-fullscreen" type="button" aria-label="Expand viewer" title="Expand viewer">
+          <svg aria-hidden="true"><use href="#i-expand"></use></svg>
+        </button>
+      </div>
+      <div class="screen-viewer-stage">
+        <canvas id="screen-frame" width="0" height="0" role="img" aria-label="Live display" hidden></canvas>
+        <div class="screen-viewer-empty" id="screen-viewer-empty">
+          <svg aria-hidden="true"><use href="#i-computer"></use></svg>
+          <p id="screen-viewer-message"></p>
+          <p id="screen-viewer-detail" hidden></p>
+          <button class="outline-button" id="screen-retry" type="button" hidden>Try again</button>
+        </div>
+      </div>
+      <div class="screen-viewer-footer">
+        <span id="screen-viewer-status" role="status" aria-atomic="true"></span>
+        <span id="screen-viewer-size" hidden></span>
+        <span>View only</span>
       </div>
     </main>
 

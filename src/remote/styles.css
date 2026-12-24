@@ -134,6 +134,114 @@ svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke:
 .icon-button:hover:not(:disabled), .icon-button[aria-expanded="true"] { color: var(--ink); background: var(--hover); }
 
 .screen { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
+.workspace-tabs {
+  padding: 8px max(var(--space-inline), env(safe-area-inset-right)) 8px max(var(--space-inline), env(safe-area-inset-left));
+  border-bottom: 1px solid var(--border);
+}
+.workspace-tabs > div {
+  display: grid;
+  width: min(100%, 340px);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--sidebar);
+}
+.workspace-tabs button {
+  display: flex;
+  min-height: 40px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 650;
+}
+.workspace-tabs button:hover { color: var(--ink); }
+.workspace-tabs button[aria-current="page"] {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+.workspace-tabs button svg { width: 16px; height: 16px; }
+.screen-viewer {
+  display: grid;
+  width: min(100%, 1200px);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  justify-self: center;
+  padding: 14px max(var(--space-inline), env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(var(--space-inline), env(safe-area-inset-left));
+  background: var(--window);
+}
+.screen-viewer-toolbar { display: flex; align-items: center; gap: 8px; }
+.screen-display-picker {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+}
+.screen-display-picker select {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 34px;
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 600 16px/1.3 var(--ui);
+  text-overflow: ellipsis;
+}
+.screen-display-picker select:disabled { color: var(--muted); opacity: 1; }
+.screen-display-picker > svg { position: absolute; z-index: 1; width: 17px; height: 17px; color: var(--muted); pointer-events: none; }
+.screen-display-picker > svg:first-of-type { inset-inline-start: 11px; }
+.screen-display-picker > svg:last-of-type { inset-inline-end: 10px; }
+.screen-viewer-toolbar .icon-button { border: 1px solid var(--border-strong); background: var(--surface); }
+.screen-viewer-stage {
+  position: relative;
+  display: grid;
+  overflow: auto;
+  place-items: center;
+  border: 1px solid #393d43;
+  border-radius: 14px;
+  background: #101216;
+  color: #eef0f3;
+}
+.screen-viewer-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.screen-viewer-empty { display: grid; justify-items: center; gap: 7px; max-width: 350px; padding: 16px; text-align: center; }
+.screen-viewer-empty > svg { width: 24px; height: 24px; color: #a8afb9; }
+#screen-viewer-message { font-weight: 650; }
+#screen-viewer-detail { color: #b9c0cb; font-size: 13px; }
+.screen-viewer-empty button { margin-top: 3px; border-color: #515864; background: #272b33; color: #eef0f3; }
+.screen-viewer-empty button:hover { background: #343944; }
+.screen-viewer-footer { display: flex; min-width: 0; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
+.screen-viewer-footer > :last-child { margin-inline-start: auto; white-space: nowrap; }
+#screen-viewer-status { display: flex; align-items: center; gap: 6px; font-weight: 650; }
+#screen-viewer-status::before { width: 7px; height: 7px; flex: none; border: 1px solid currentColor; border-radius: 50%; content: ""; }
+#screen-viewer-status[data-state="live"] { color: var(--green); }
+#screen-viewer-status[data-state="live"]::before, #screen-viewer-status[data-state="paused"]::before { background: currentColor; }
+.screen-viewer[data-expanded], .screen-viewer:fullscreen { width: 100%; max-width: none; }
+.screen-viewer[data-expanded] {
+  position: fixed;
+  z-index: 2;
+  inset: var(--phone-viewport-top, 0px) 0 auto;
+  height: var(--phone-viewport-height, 100dvh);
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+@media (orientation: landscape) and (max-height: 550px) {
+  .workspace-tabs { padding-block: 3px; }
+  .workspace-tabs button { min-height: 36px; }
+  .screen-viewer { gap: 5px; padding-block: max(4px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-bottom)); }
+  .screen-viewer-empty { gap: 3px; padding: 6px; }
+  .screen-viewer-empty > svg { display: none; }
+}
 .conversation {
   min-height: 0;
   flex: 1;

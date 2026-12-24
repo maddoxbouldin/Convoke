@@ -22,6 +22,8 @@ const { createComposerDrafts } = require('./composer-drafts');
 const { createQuestionNotifications, createTaskbarAttention } = require('./question-notifications');
 const { checkForRelease, releasePage } = require('./release-update');
 const { createWorkspace } = require('./workspace');
+const { createScreenStreaming } = require('./screen-stream');
+const { openMonitor } = require('./workbench/monitor-stream');
 const { createCliHost } = require('./cli/host');
 const { createCliDispatch } = require('./cli/dispatch');
 const { packForks, desktopSnapshot } = require('./renderer/stream-updates');
@@ -111,6 +113,7 @@ let localModels;
 let shutdown;
 let liveRoom;
 let remoteControl;
+let screens;
 let cliHost;
 const privateStore = {
   get file() { return path.join(chromiumDir, 'private-phone.bin'); },
@@ -445,6 +448,7 @@ function registerIpc() {
       throw new Error('The MCP server list changed. Review the updated list and save again.');
     }
     const updated = preferences.update(payload);
+    if (payload.section === 'screenStreaming') screens?.refresh();
     if (payload.section === 'appearance') pcOverlay?.refreshAppearance();
     if (payload.section === 'mcpServers') emit('mcp-servers-changed', updated.mcpServers);
     return updated;
@@ -1097,7 +1101,14 @@ async function initializeWorkspace() {
   });
   const phoneListeners = new Set();
   let phoneSleepBlocker;
+  screens = createScreenStreaming({
+    screen, powerMonitor, settings: () => preferences.get().screenStreaming,
+    open: (display, config, signal) => openMonitor({
+      BrowserWindow, screen, desktopCapturer, systemPreferences, display, config, signal,
+    }),
+  });
   remoteControl = createRemoteControl({
+    screens,
     privateStore,
     openPhoneFile: replyMedia.openPhoneFile,
     openPhoneImage: id => attachmentStore.openPreview(id, true),
@@ -1203,6 +1214,7 @@ if (!app.requestSingleInstanceLock()) {
       if (pcOverlay) nativeTheme.removeListener('updated', pcOverlay.refreshAppearance);
       computerControl?.dispose();
       liveRoom?.leave();
+      screens?.close();
       return Promise.all([cliHost?.close(), remoteControl?.close(), workspace.close(), closeSetup(), composerDrafts.flush(), attachmentStore.close()]);
     }).finally(() => providers.close()).finally(() => workbench?.dispose()).finally(() => conversationStorage?.release()).catch(error => {
       dialog.showErrorBox('Convoke could not save its data', error.message);

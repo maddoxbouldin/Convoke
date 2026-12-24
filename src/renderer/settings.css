@@ -143,6 +143,7 @@
 .settings-remote-pairing-details { display: grid; flex: 1 1 220px; min-width: 0; gap: 6px; }
 .settings-remote-pairing-details h4 { margin: 0; font-size: 14px; }
 .settings-remote-link .settings-input { flex: 1 1 160px; width: auto; font-family: var(--mono); font-size: 11px; }
+.settings-screen-streaming-form { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
 
 .settings-cli-command { align-items: end; }
 .settings-cli-command .settings-field { flex: 1 1 200px; }

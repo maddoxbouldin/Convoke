@@ -469,13 +469,14 @@ function stopServer(server) {
 const { servePrivate, TailscaleError } = require('./tailscale');
 
 function createPhoneSession({
-  startPrivate = servePrivate, privateStore,
+  startPrivate = servePrivate, privateStore, screens,
   scope, workspace, attachmentStore, tunnelCacheDir, onChange, openConversation, openPhoneFile, openPhoneImage, transcribePhoneAudio, networkAddresses = phoneAddresses,
   startTunnel = startQuickTunnel, verifyTunnel = waitForRoute, probeTunnel = checkRoute,
   relayCheckInterval = RELAY_CHECK_INTERVAL, reconnectDelays = RELAY_RECONNECT_DELAYS, getAppearance = () => undefined
 }) {
   const enabled = new Set();
   let workspaceEnabled = false;
+  let sharedDisplay;
   let workspaceDesktopDefault = false;
   let resumePrivate = false;
   const restrictedChats = new Set();
@@ -521,7 +522,7 @@ function createPhoneSession({
       url = session.origin.origin + REMOTE_PATH + '#' + fragment;
     }
     return { scope, id, enabled: permitted, phoneApprovals: permitted && hasActions(id), enabledCount,
-      ...(scope === 'workspace' && { workspaceDesktopDefault, resumePrivate }),
+      ...(scope === 'workspace' && { workspaceDesktopDefault, resumePrivate, ...(sharedDisplay && { sharedDisplay }) }),
       mode, status, stage: stage(), url, error, ...(status === 'error' && setupUrl ? {setupUrl} : {}), address, addresses, lanHelp, revision,
       ...(session?.pairedAt && { pairedAt: session.pairedAt }),
       ...(session?.linkRenewed && { linkRenewed: true }) };
@@ -1206,6 +1207,22 @@ function createPhoneSession({
     }
     if (!allowRequest(current.reads, READ_RATE)) {
       return reject(res, 429, 'Wait a moment before trying again.', { 'Retry-After': '60', Connection: 'close' });
+    }
+    // A single-chat key must never list monitors or start a desktop capture.
+    if (req.method === 'GET' && scope === 'workspace' && workspaceEnabled && screens) {
+      const display = /^\/remote\/api\/chats\/screens(?:\/([a-zA-Z0-9_-]{1,64}))?$/.exec(route);
+      if (display) {
+        const signal = current.relay?.controller
+          ? AbortSignal.any([current.controller.signal, current.relay.controller.signal])
+          : current.controller.signal;
+        return screens.serve({ id: display[1], signal, res, headers: HEADERS,
+          onViewing(label) {
+            if (sharedDisplay === label) return;
+            sharedDisplay = label;
+            notify();
+          },
+          reply: (code, body) => respond(res, code, body) });
+      }
     }
     const receipt = /^\/remote\/api\/chats\/receipts\/([a-f0-9]{32})$/.exec(route);
     if (receipt && req.method === 'POST') return checkDelivery(res, current, receipt[1]);

@@ -714,6 +714,7 @@ function closeMenu(focusButton = false) {
   entry.element.hidden = true;
   entry.button.setAttribute('aria-expanded', 'false');
   currentMenu = null;
+  if (entry === popovers.workerModel) delete popovers.workerModel;
   if (focusButton) entry.button.focus();
 }
 
@@ -783,13 +784,11 @@ function renderAccessMenu(focus = false) {
 }
 
 function slashModelCommands(agentId) {
-  const worker = () => currentSettings().workers?.find(agent => agent.id === agentId);
+  const worker = () => window.convokeAgentTabs.workerSelection(agentId);
   const selection = () => agentId ? resolveSavedModel(worker()) : resolvedLead();
   const setSelection = value => {
     if (!agentId) return updateSettings({ lead: value });
-    const agents = currentSettings().workers;
-    if (!agents?.some(agent => agent.id === agentId)) throw new Error('This sub-agent is no longer configured.');
-    return updateSettings({ workers: agents.map(agent => agent.id === agentId ? { ...agent, ...value } : agent) });
+    return updateSettings({ workerModel: { ...value, id: agentId } });
   };
   const modelChoices = group => {
     const current = selection();
@@ -817,6 +816,7 @@ function slashModelCommands(agentId) {
       id: 'model', label: '/model', detail: 'Switch models', icon: 'mark', title: 'Choose a provider',
       empty: 'No connected providers with models',
       items: () => window.convokePickers.providerGroups(state.providers)
+        .filter(group => !agentId?.startsWith('codex/') || group.id === 'codex')
         .filter(group => group.local || group.providers.some(item => providerReady(item) && modelOptions(item.id).length))
         .map(group => ({
           id: group.id, label: group.label, icon: group.icon,
@@ -2681,6 +2681,23 @@ function render() {
     onSelection: syncSidebarSelection,
     slashCommands,
     onSlashOpen: () => { closeMenu(); closeChatContext(); },
+    openWorkerModel(button, element, id, selection) {
+      if (currentMenu === 'workerModel' && popovers.workerModel.button === button) return closeMenu(true);
+      closeMenu();
+      if (!selection || !chat || chat.archived) return;
+      popovers.workerModel = { button, element };
+      openMenu('workerModel');
+      window.convokePickers.render(element, {
+        providers: state.providers,
+        onlyProvider: id.startsWith('codex/') ? 'codex' : undefined,
+        selection: resolveSavedModel(selection),
+        onFindLocal: () => closeMenu(true),
+        onSelect(next) {
+          closeMenu(true);
+          if (currentConversation()?.id === chat.id) report(updateSettings({ workerModel: { ...next, id } }));
+        },
+      }, { opening: true });
+    },
     renderAgentSpeed(host, selection) {
       const resolved = resolveSavedModel(selection);
       renderSpeedControl(host, resolved, next => report(updateSettings({

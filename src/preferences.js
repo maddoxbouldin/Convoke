@@ -18,6 +18,7 @@ const defaults = {
   personalization: { messageSuggestions: true, replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer', dictationModel: 'auto',
     openAiDictationModel: defaultOpenAiModel, trimDictationSilence: false,
     nativeSessions: true, groupNativeSessions: true, logNativeUsage: false, showSidebarAgents: false },
+  screenStreaming: { enabled: false, fps: 8, bandwidthKbps: 3000, maxWidth: 1280, quality: 70 },
   git: { defaultBranch: '', branchPrefix: '', remote: 'origin', mergeMethod: 'merge', forcePush: false },
   shortcuts: Object.fromEntries(Object.entries(SHORTCUTS).map(([id, item]) => [id, { enabled: true, accelerator: item.accelerator }])),
   mcpServers: [],
@@ -46,6 +47,13 @@ function bounded(value, max, label) {
 
 function option(value, choices, label) {
   if (!choices.includes(value)) throw new Error(`Choose a valid ${label}.`);
+  return value;
+}
+
+function integerInRange(value, min, max, label) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`Enter ${label} from ${min} to ${max}.`);
+  }
   return value;
 }
 
@@ -92,6 +100,14 @@ function normalize(section, values, current, normalizeMcpServers) {
         nativeSessions: result.nativeSessions !== false, groupNativeSessions: result.groupNativeSessions !== false,
         logNativeUsage: result.logNativeUsage === true,
         showSidebarAgents: result.showSidebarAgents === true };
+    case 'screenStreaming':
+      return {
+        enabled: option(result.enabled, [true, false], 'screen streaming setting'),
+        fps: option(result.fps, [1, 3, 5, 8, 10, 15, 20], 'frame rate'),
+        bandwidthKbps: integerInRange(result.bandwidthKbps, 500, 20000, 'a bandwidth limit in kbps'),
+        maxWidth: integerInRange(result.maxWidth, 640, 2560, 'a longest edge in pixels'),
+        quality: integerInRange(result.quality, 40, 90, 'a JPEG quality'),
+      };
     case 'git':
       return { defaultBranch: gitRef(result.defaultBranch, 'Default branch'), branchPrefix: gitRef(result.branchPrefix, 'Branch prefix', 'branch'),
         remote: gitRef(result.remote, 'Git remote') || 'origin', mergeMethod: option(result.mergeMethod, ['merge', 'squash', 'ff-only'], 'merge method'),

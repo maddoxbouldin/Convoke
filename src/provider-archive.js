@@ -39,6 +39,7 @@ function archiveProviders({ providers, sessionRoot }) {
       let acceptingEvents = true;
       let finish;
       let nativeUsage;
+      const reportedModels = new Set();
       function captureNative(event) {
         if (!event?.sessionId || !['claude', 'codex'].includes(provider)) return;
         if (provider === 'codex' && !event.turnId) return;
@@ -70,6 +71,9 @@ function archiveProviders({ providers, sessionRoot }) {
             // Late tool events can arrive as the file is being finalized.
             if (!acceptingEvents) return;
             if (writeError) throw writeError;
+            if (provider === 'claude' && event.type === 'status' && event.resolvedModel) {
+              reportedModels.add(event.resolvedModel);
+            }
             if (['native_usage_session', 'native_session', 'native_turn_started'].includes(event.type)) captureNative(event);
             const line = record('provider_event', { event });
             pendingLines.push(line);
@@ -96,6 +100,7 @@ function archiveProviders({ providers, sessionRoot }) {
         if (writeError) throw writeError;
         // Keep the archive available to Convoke. Only provider history is a Tokscale input.
         if (nativeUsage) Object.assign(finish, { nativeUsage, usageSource: 'native' });
+        if (reportedModels.size === 1) finish.resolvedModel = reportedModels.values().next().value;
         pendingLines.push(record('session_finished', finish));
         await log.writeFile(pendingLines.join(''), 'utf8');
       }

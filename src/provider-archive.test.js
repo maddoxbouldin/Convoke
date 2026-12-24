@@ -30,6 +30,21 @@ function setup(t, run) {
   return { archive, input, records, roots };
 }
 
+test('Claude logs record the connected model separately from the requested alias', async t => {
+  const { archive, input, records } = setup(t, async call => {
+    call.onEvent({ type: 'status', resolvedModel: 'claude-opus-5-6' });
+    if (call.sessionInfo.callId === 'mixed') call.onEvent({ type: 'status', resolvedModel: 'claude-opus-5-5' });
+    return { text: 'done', usage: { totalTokens: 9 } };
+  });
+  for (const id of ['single', 'mixed']) {
+    const call = { ...input('claude', id), model: 'opus' };
+    await archive.run(call);
+    const log = records(call);
+    assert.equal(log[0].model, 'opus');
+    assert.equal(log.at(-1).resolvedModel, id === 'single' ? 'claude-opus-5-6' : undefined);
+  }
+});
+
 test('concurrent calls in one turn retain independent prompt, event and usage logs under the selected provider roots', async t => {
   const releases = [];
   let allStarted;

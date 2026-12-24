@@ -4,6 +4,8 @@ Enable **Settings → Personalization → Provider sessions → Log native usage
 
 Tokscale reads Claude Code from `~/.claude/projects` and Codex from `~/.codex/sessions` on a default install. Use the existing provider roots when overriding CLAUDE_CONFIG_DIR or CODEX_HOME. Keep the Convoke display archives under `convoke/sessions` out of the scanner. When native persistence is confirmed, Convoke retains the Claude session ID or Codex thread and turn IDs on the call. A coordination call never replaces the lead chat. Provider discovery, planning and usage probes are unaffected.
 
+Claude archives keep the requested alias in the start record. The finish record also includes `resolvedModel` when Claude Code reported one unambiguous version during initialization. For older calls the audit reads the original connection status. Use the version from that call when reconciling a ledger. Aliases such as `opus` can refer to different models on different days.
+
 ## Historical reconciliation
 
 Run `node scripts/audit-native-usage.cjs > audit.json` outside any Tokscale scan root. This reads the configured local provider archives, one file at a time, without modifying them. It outputs counts, timestamps, provider, requested model, original call ID and a file digest. It omits conversation text. Keep this report private. It lists possible legacy calls and cannot establish whether they were credited.

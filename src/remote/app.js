@@ -18,7 +18,9 @@ const ui = Object.fromEntries([
   "attach-agent-files", "agent-attachment-input", "agent-attachment-previews", "agent-attachment-status",
   "workspace-actions", "composer-tools", "follow-up-mode", "follow-up-select", "follow-up-queue", "follow-up-list", "follow-up-heading", "phone-question",
   "queued-message-dialog", "queued-message-form", "queued-message-title", "queued-message-edit", "queued-message-confirm",
-  "queued-message-error", "queued-message-cancel", "queued-message-apply"
+  "queued-message-error", "queued-message-cancel", "queued-message-apply",
+  "app-header", "workspace-tabs", "show-chats", "show-screens", "screen-viewer", "screen-display", "screen-playback", "screen-fullscreen", "screen-frame",
+  "screen-viewer-empty", "screen-viewer-message", "screen-viewer-detail", "screen-viewer-status", "screen-viewer-size", "screen-retry"
 ].map(id => [id.replace(/-([a-z])/g, (_, character) => character.toUpperCase()), document.getElementById(id)]));
 
 const connectionCopy = {
@@ -93,6 +95,16 @@ let viewportFrame = 0;
 let renderedQueue = "";
 let queuedMessageAction;
 let renderedQuestion = "";
+let workspaceView = "chats";
+let screenActive = false;
+let screenPaused = false;
+let screenDisplays = [];
+let screenDisplayId = "";
+let screenRequest;
+let screenRetryTimer = 0;
+let screenRetryCount = 0;
+const screenFrameLimit = 4 * 1024 * 1024;
+const screenIdleTimeout = 15_000;
 
 function loadSession(key) {
   try { return sessionStorage.getItem(key) || ""; } catch { return ""; }
@@ -118,15 +130,36 @@ function showChatListStatus(text) {
 
 function renderNavigation() {
   const ready = connection === "ready";
-  const showList = ready && workspaceScope && !activeId && !composingNewChat;
+  if (!workspaceScope) workspaceView = "chats";
+  const showScreens = ready && workspaceView === "screens";
+  const showList = ready && !showScreens && workspaceScope && !activeId && !composingNewChat;
   const listHost = showList ? ui.workspaceChatsNav : ui.drawerNav;
   if (ui.chatNavigation.parentElement !== listHost) listHost.append(ui.chatNavigation);
+  ui.workspaceTabs.hidden = !ready || !workspaceScope;
+  ui.showChats.setAttribute("aria-current", showScreens ? "false" : "page");
+  ui.showScreens.setAttribute("aria-current", showScreens ? "page" : "false");
+  ui.screenViewer.hidden = !showScreens;
   ui.workspaceChats.hidden = !showList;
-  ui.workspace.hidden = !ready || showList;
-  ui.openChats.hidden = showList;
+  ui.workspace.hidden = !ready || showList || showScreens;
+  ui.openChats.hidden = showList || showScreens;
   ui.openChats.disabled = !ready || Boolean(newChatDraft?.sending);
   ui.newChat.hidden = !workspaceScope;
   ui.newChat.disabled = !ready || Boolean(newChatDraft?.sending) || Boolean(openingChat);
+  syncScreenViewer(showScreens && !document.hidden);
+}
+
+function selectWorkspaceView(view) {
+  if (connection !== "ready" || !workspaceScope || workspaceView === view) return;
+  workspaceView = view;
+  if (view === "screens") {
+    closeDrawer();
+    void phoneVoice.stop({ upload: false });
+  }
+  renderNavigation();
+  renderWorkspaceTitle();
+  renderChatActions();
+  renderPhonePermissions();
+  fitKeyboard();
 }
 
 function renderAppearance() {
@@ -191,16 +224,17 @@ function updateSecurity() {
 }
 
 function renderPhonePermissions() {
-  const access = chat?.permissions;
+  const phoneChat = workspaceView === "screens" ? null : chat;
+  const access = phoneChat?.permissions;
   const desktopActions = access?.granted === true;
   const nextTurnOnly = desktopActions && access.chatOnlyTurn === true;
   const mode = desktopActions && !nextTurnOnly && Object.hasOwn(accessModes, access?.accessMode) ? accessModes[access.accessMode] : null;
   const approvalPending = Boolean(access?.approvals?.length);
-  const title = chat ? "Computer access" : "Phone access";
-  const icon = approvalPending ? "shield-alert" : mode?.icon || (chat ? "shield" : "phone");
+  const title = phoneChat ? "Computer access" : "Phone access";
+  const icon = approvalPending ? "shield-alert" : mode?.icon || (phoneChat ? "shield" : "phone");
   const alert = approvalPending || (desktopActions && access.accessMode === "full");
   const toolsLabel = nextTurnOnly ? "Chat only for this turn" : desktopActions ? "Workspace and tools" : "Chat only";
-  const label = approvalPending ? `${title}, approval needed` : [title, chat && toolsLabel, mode?.label].filter(Boolean).join(" · ");
+  const label = approvalPending ? `${title}, approval needed` : [title, phoneChat && toolsLabel, mode?.label].filter(Boolean).join(" · ");
   for (const control of [ui.openSecurity, ui.securityMark]) {
     control.classList.toggle("security-alert", alert);
     control.querySelector("use").setAttribute("href", `#i-${icon}`);
@@ -212,7 +246,7 @@ function renderPhonePermissions() {
   ui.openSecurity.classList.toggle("chat-only", access?.granted === false);
   if (!ui.securityDialog.open) return;
   ui.securityTitle.textContent = title;
-  permissionsPanel.hidden = !chat;
+  permissionsPanel.hidden = !phoneChat;
   const waiting = pendingPermission === activeId;
   const signature = JSON.stringify([activeId, access, waiting, workspaceScope]);
   if (signature === phonePermissionSignature) return;
@@ -375,6 +409,7 @@ function disconnect(next) {
   listRefreshedAt = 0;
   if (next === "expired" || next === "disconnected") {
     phoneVoice.clear();
+    resetScreenViewer();
     token = "";
     activeId = "";
     transport = "";
@@ -408,8 +443,10 @@ function applyLink() {
     disconnect("expired");
     return;
   }
+  selectWorkspaceView("chats");
   if (key !== token) {
     phoneVoice.clear();
+    resetScreenViewer();
     transport = "";
     workspaceScope = false;
     newChatDraft = null;
@@ -496,10 +533,19 @@ async function sendWithReceipt(path, body, checking) {
   return { status: 401 };
 }
 
+async function fetchPhoneResponse(path, { method = "GET", headers, signal, body } = {}) {
+  const response = await fetch(`/remote/api${path}`, {
+    method, headers: { Authorization: `Bearer ${token}`, ...headers }, signal,
+    cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", body
+  });
+  if (response.headers.get("x-convoke-phone") !== "1") throw new Error("Convoke could not be reached");
+  return response;
+}
+
 async function fetchRemote(path, { method = "GET", body, historyVersion, agentId, agentHistoryVersion, runId } = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), body instanceof Uint8Array || body?.upload ? 90_000 : 7000);
-  const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+  const headers = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = body instanceof Uint8Array ? "application/octet-stream" : "application/json";
   if (historyVersion) headers["X-Convoke-History"] = historyVersion;
   if (agentId) headers["X-Convoke-Agent"] = agentId;
@@ -507,12 +553,10 @@ async function fetchRemote(path, { method = "GET", body, historyVersion, agentId
   if (runId) headers["X-Convoke-Run"] = runId;
 
   try {
-    const response = await fetch(`/remote/api${path}`, {
-      method, headers, signal: controller.signal, cache: "no-store", credentials: "omit",
-      redirect: "error", referrerPolicy: "no-referrer",
+    const response = await fetchPhoneResponse(path, {
+      method, headers, signal: controller.signal,
       body: body instanceof Uint8Array ? body : JSON.stringify(body)
     });
-    if (response.headers.get("x-convoke-phone") !== "1") throw new Error("Convoke could not be reached");
     if (!response.ok) {
       const data = [400, 413, 503].includes(response.status) && response.headers.get("content-type")?.startsWith("application/json")
         ? await response.json().catch(() => null)
@@ -542,6 +586,305 @@ function selectChat(id, { newChat = false } = {}) {
 
 function chatRoute(id) {
   return `/chats/${encodeURIComponent(id)}`;
+}
+
+function setScreenStatus(state, title = "", detail = "", retry = false) {
+  const label = {
+    connecting: "Connecting", live: "Live", paused: "Paused", retrying: "Reconnecting",
+    off: "Streaming off", unavailable: "Unavailable"
+  }[state];
+  ui.screenViewerStatus.dataset.state = state;
+  if (ui.screenViewerStatus.textContent !== label) ui.screenViewerStatus.textContent = label;
+  ui.screenViewerEmpty.hidden = !ui.screenFrame.hidden;
+  ui.screenViewerMessage.textContent = title;
+  ui.screenViewerDetail.textContent = detail;
+  ui.screenViewerDetail.hidden = !detail;
+  ui.screenRetry.hidden = !retry;
+}
+
+function refreshScreenControls() {
+  const display = screenDisplays.find(item => item.id === screenDisplayId);
+  const playback = screenPaused ? "Play stream" : "Pause stream";
+  ui.screenPlayback.disabled = !display;
+  ui.screenPlayback.title = playback;
+  ui.screenPlayback.setAttribute("aria-label", playback);
+  ui.screenPlayback.querySelector("use").setAttribute("href", screenPaused ? "#i-play" : "#i-pause");
+  ui.screenFrame.setAttribute("aria-label", display ? `${display.label} screen` : "Display preview");
+  ui.screenViewerSize.textContent = display ? `${display.width} × ${display.height}` : "";
+  ui.screenViewerSize.hidden = !display;
+}
+
+function updateScreenDisplays(displays) {
+  const ids = new Set();
+  screenDisplays = displays.filter(display => {
+    if (typeof display?.id !== "string" || !display.id || display.id === "." || display.id === ".." || ids.has(display.id) ||
+        typeof display.label !== "string" || !display.label.trim() || !Number.isFinite(display.width) || display.width < 1 ||
+        !Number.isFinite(display.height) || display.height < 1) return false;
+    ids.add(display.id);
+    return true;
+  });
+  screenDisplayId = ids.has(screenDisplayId) ? screenDisplayId :
+    (screenDisplays.find(display => display.primary) || screenDisplays[0])?.id || "";
+  const options = screenDisplays.map(display => new Option(
+    display.primary ? `${display.label} (Primary)` : display.label, display.id));
+  ui.screenDisplay.replaceChildren(...(options.length ? options : [new Option("Select a display", "")]));
+  ui.screenDisplay.value = screenDisplayId;
+  ui.screenDisplay.disabled = !screenDisplays.length;
+  refreshScreenControls();
+}
+
+function clearScreenFrame() {
+  ui.screenFrame.hidden = true;
+  ui.screenFrame.width = ui.screenFrame.height = 0;
+  ui.screenViewerEmpty.hidden = false;
+}
+
+function stopScreenRequest() {
+  clearTimeout(screenRetryTimer);
+  if (!screenRequest) return;
+  const request = screenRequest;
+  screenRequest = undefined;
+  clearTimeout(request.timeout);
+  request.pendingFrame = null;
+  request.controller.abort();
+}
+
+function showScreenExpansion() {
+  const expanded = document.fullscreenElement === ui.screenViewer || ui.screenViewer.hasAttribute("data-expanded");
+  const label = expanded ? "Exit expanded viewer" : "Expand viewer";
+  ui.screenFullscreen.title = label;
+  ui.screenFullscreen.setAttribute("aria-label", label);
+  ui.screenFullscreen.querySelector("use").setAttribute("href", expanded ? "#i-shrink" : "#i-expand");
+}
+
+function closeScreenExpansion() {
+  ui.screenViewer.removeAttribute("data-expanded");
+  ui.appHeader.inert = false;
+  if (document.fullscreenElement === ui.screenViewer) void document.exitFullscreen().catch(() => {});
+  showScreenExpansion();
+}
+
+async function toggleScreenExpansion() {
+  if (document.fullscreenElement === ui.screenViewer || ui.screenViewer.hasAttribute("data-expanded")) {
+    closeScreenExpansion();
+    return;
+  }
+  try {
+    if (ui.screenViewer.requestFullscreen && document.fullscreenEnabled) {
+      await ui.screenViewer.requestFullscreen();
+      if (!screenActive) closeScreenExpansion();
+      return;
+    }
+  } catch {
+    // Use the full browser viewport when native fullscreen is unavailable.
+  }
+  if (screenActive) {
+    ui.screenViewer.setAttribute("data-expanded", "");
+    ui.appHeader.inert = true;
+    ui.screenFullscreen.focus({ preventScroll: true });
+  }
+  showScreenExpansion();
+}
+
+function syncScreenViewer(active) {
+  if (screenActive === active) return;
+  screenActive = active;
+  stopScreenRequest();
+  clearScreenFrame();
+  screenRetryCount = 0;
+  if (active) void startScreenRequest(true);
+  else closeScreenExpansion();
+}
+
+function resetScreenViewer() {
+  syncScreenViewer(false);
+  workspaceView = "chats";
+  screenPaused = false;
+  updateScreenDisplays([]);
+}
+
+async function readScreenFrames(body, onFrame) {
+  const reader = body.getReader();
+  const header = new DataView(new ArrayBuffer(4));
+  let headerBytes = 0;
+  let frame;
+  let frameBytes = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      let offset = 0;
+      while (offset < value.length) {
+        if (!frame) {
+          while (headerBytes < 4 && offset < value.length) header.setUint8(headerBytes++, value[offset++]);
+          if (headerBytes < 4) break;
+          const length = header.getUint32(0);
+          if (length < 1 || length > screenFrameLimit) throw new Error("Invalid screen frame length");
+          frame = new Uint8Array(length);
+          frameBytes = 0;
+          headerBytes = 0;
+        }
+        const count = Math.min(frame.length - frameBytes, value.length - offset);
+        frame.set(value.subarray(offset, offset + count), frameBytes);
+        frameBytes += count;
+        offset += count;
+        if (frameBytes === frame.length) {
+          onFrame(frame);
+          frame = undefined;
+        }
+      }
+    }
+    if (headerBytes || frame) throw new Error("Incomplete screen frame");
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function paintScreenFrame(request, frame) {
+  const signal = request.controller.signal;
+  const image = new Image();
+  const url = URL.createObjectURL(new Blob([frame], { type: "image/jpeg" }));
+  const cancel = () => image.removeAttribute("src");
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    image.src = url;
+    await image.decode();
+    if (screenRequest !== request || signal.aborted) return;
+    const canvas = ui.screenFrame;
+    if (canvas.width !== image.naturalWidth) canvas.width = image.naturalWidth;
+    if (canvas.height !== image.naturalHeight) canvas.height = image.naturalHeight;
+    canvas.getContext("2d", { alpha: false }).drawImage(image, 0, 0);
+    canvas.hidden = false;
+    if (ui.screenViewerStatus.dataset.state !== "live") {
+      screenRetryCount = 0;
+      setScreenStatus("live");
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function decodeScreenFrames(request) {
+  request.decoding = true;
+  try {
+    while (request.pendingFrame && screenRequest === request && !request.controller.signal.aborted) {
+      const frame = request.pendingFrame;
+      request.pendingFrame = null;
+      await paintScreenFrame(request, frame);
+    }
+  } catch {
+    request.controller.abort();
+  } finally {
+    request.decoding = false;
+  }
+}
+
+function scheduleScreenRetry(title, detail, refreshDisplays = false) {
+  clearScreenFrame();
+  setScreenStatus("retrying", title, detail, true);
+  const delay = Math.min(8000, 650 * 2 ** Math.min(screenRetryCount++, 4));
+  screenRetryTimer = setTimeout(() => { void startScreenRequest(refreshDisplays); }, delay);
+}
+
+function screenTakenOver() {
+  clearScreenFrame();
+  screenPaused = true;
+  refreshScreenControls();
+  setScreenStatus("paused", "Live view ended", "Select Play to resume on this device.");
+}
+
+async function handleScreenResponse(request, response, checkingDisplays) {
+  const { status } = response;
+  if (status === 401) {
+    disconnect("expired");
+  } else if (status === 403) {
+    clearScreenFrame();
+    updateScreenDisplays([]);
+    setScreenStatus("off", "Screen streaming is off", "On your computer, open Settings → Remote Control and turn on Screen streaming.", true);
+  } else if (status === 409) {
+    const data = await response.json().catch(() => null);
+    if (screenRequest !== request) return;
+    if (data?.replaced) return screenTakenOver();
+    scheduleScreenRetry("Display changed", "Looking for available displays…", true);
+  } else if (status === 503) {
+    const data = response.headers.get("content-type")?.startsWith("application/json")
+      ? await response.json().catch(() => null) : null;
+    if (screenRequest !== request) return;
+    const detail = typeof data?.error === "string" ? data.error.slice(0, 240) : "Keep Convoke open on your computer.";
+    scheduleScreenRetry("Display capture unavailable", detail, checkingDisplays);
+  } else {
+    scheduleScreenRetry("Screen connection interrupted", "Trying to reconnect…", checkingDisplays);
+  }
+}
+
+async function startScreenRequest(refreshDisplays = false) {
+  stopScreenRequest();
+  if (!screenActive || !token) return;
+  if (screenPaused && !refreshDisplays) {
+    setScreenStatus("paused", "Stream paused", "Select Play to view this display.");
+    return;
+  }
+
+  let checkingDisplays = refreshDisplays || !screenDisplayId;
+  setScreenStatus("connecting", checkingDisplays ? "Finding displays…" : "Connecting to display…");
+  const request = { controller: new AbortController(), timeout: 0, pendingFrame: null, decoding: false };
+  const { signal } = request.controller;
+  const resetTimeout = () => {
+    clearTimeout(request.timeout);
+    request.timeout = setTimeout(() => request.controller.abort(), screenIdleTimeout);
+  };
+  screenRequest = request;
+  resetTimeout();
+  try {
+    if (checkingDisplays) {
+      const response = await fetchPhoneResponse("/chats/screens", { signal, headers: { Accept: "application/json" } });
+      if (screenRequest !== request) return;
+      if (!response.ok) return await handleScreenResponse(request, response, true);
+      const data = await response.json();
+      if (screenRequest !== request) return;
+      if (!Array.isArray(data?.displays)) throw new Error("Unable to load displays");
+      updateScreenDisplays(data.displays);
+      if (!screenDisplayId) {
+        setScreenStatus("unavailable", "No displays found", "Connect a display to your computer and try again.", true);
+        return;
+      }
+      if (screenPaused) {
+        setScreenStatus("paused", "Stream paused", "Select Play to view this display.");
+        return;
+      }
+      setScreenStatus("connecting", "Connecting to display…");
+      checkingDisplays = false;
+      resetTimeout();
+    }
+
+    const response = await fetchPhoneResponse(`/chats/screens/${encodeURIComponent(screenDisplayId)}`, {
+      signal, headers: { Accept: "application/octet-stream" }
+    });
+    if (screenRequest !== request) return;
+    if (!response.ok) return await handleScreenResponse(request, response, false);
+    if (!response.body || !response.headers.get("content-type")?.startsWith("application/octet-stream")) {
+      throw new Error("Screen stream unavailable");
+    }
+    await readScreenFrames(response.body, frame => {
+      if (screenRequest !== request || signal.aborted) return;
+      resetTimeout();
+      // Decode at most one frame at a time and replace older frames while busy.
+      request.pendingFrame = frame;
+      if (!request.decoding) void decodeScreenFrames(request);
+    });
+    if (screenRequest === request) screenTakenOver();
+  } catch {
+    if (screenRequest === request) scheduleScreenRetry("Screen connection interrupted", "Trying to reconnect…", checkingDisplays);
+  } finally {
+    clearTimeout(request.timeout);
+    if (screenRequest === request) {
+      screenRequest = undefined;
+      request.pendingFrame = null;
+      request.controller.abort();
+    }
+  }
 }
 
 function pollDelay() {
@@ -864,7 +1207,7 @@ function renderDrawer() {
 }
 
 function renderChatActions() {
-  const available = connection === "ready" && chat?.id === activeId;
+  const available = connection === "ready" && workspaceView === "chats" && chat?.id === activeId;
   ui.openChatActions.hidden = !available;
   if (!available) {
     for (const dialog of [ui.chatActionsDialog, ui.renameChatDialog, ui.chatFilesDialog]) {
@@ -1864,11 +2207,16 @@ async function savePhoneModel(model, reasoningMode) {
   refresh();
 }
 
+function renderWorkspaceTitle() {
+  const entry = chats.find(item => item.id === activeId);
+  const title = workspaceView === "screens" ? "Screens" :
+    entry ? titleOf(chat || entry) : composingNewChat ? "New chat" : workspaceScope ? "Chats" : "Phone access";
+  if (ui.chatTitle.textContent !== title) ui.chatTitle.textContent = title;
+}
+
 function renderChat(forceBottom = false) {
   renderNavigation();
-  const entry = chats.find(item => item.id === activeId);
-  const title = entry ? titleOf(chat || entry) : composingNewChat ? "New chat" : workspaceScope ? "Chats" : "Phone access";
-  if (ui.chatTitle.textContent !== title) ui.chatTitle.textContent = title;
+  renderWorkspaceTitle();
   renderPhonePermissions();
   renderAgents();
   renderChatActions();
@@ -2255,6 +2603,33 @@ function watchSwipe(element, direction, action) {
   }, { passive: true });
 }
 
+ui.showChats.addEventListener("click", () => selectWorkspaceView("chats"));
+ui.showScreens.addEventListener("click", () => selectWorkspaceView("screens"));
+ui.screenDisplay.addEventListener("change", () => {
+  if (!screenActive || ui.screenDisplay.value === screenDisplayId) return;
+  screenDisplayId = ui.screenDisplay.value;
+  screenRetryCount = 0;
+  clearScreenFrame();
+  refreshScreenControls();
+  void startScreenRequest();
+});
+ui.screenPlayback.addEventListener("click", () => {
+  screenPaused = !screenPaused;
+  screenRetryCount = 0;
+  if (screenPaused) clearScreenFrame();
+  refreshScreenControls();
+  void startScreenRequest();
+});
+ui.screenRetry.addEventListener("click", () => {
+  screenRetryCount = 0;
+  void startScreenRequest(true);
+});
+ui.screenFullscreen.addEventListener("click", toggleScreenExpansion);
+document.addEventListener("fullscreenchange", showScreenExpansion);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.defaultPrevented && ui.screenViewer.hasAttribute("data-expanded")) closeScreenExpansion();
+});
+
 ui.openChats.addEventListener("click", browseChats);
 ui.closeChats.addEventListener("click", closeDrawer);
 ui.newChat.addEventListener("click", startNewChat);
@@ -2484,9 +2859,11 @@ ui.message.addEventListener("blur", fitKeyboard);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     clearTimeout(refreshTimer);
+    syncScreenViewer(false);
     void phoneVoice.stop({ upload: false });
   } else if (token) {
     if (connection === "ready" && (chat?.status === "running" || Date.now() - refreshedAt > 5000)) disconnect("loading");
+    syncScreenViewer(connection === "ready" && workspaceView === "screens");
     refresh();
   }
 });

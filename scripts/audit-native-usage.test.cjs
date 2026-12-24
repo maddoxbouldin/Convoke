@@ -42,6 +42,24 @@ test('the historical audit never treats a missing ID, linked session, or estimat
   assert.deepEqual(prepare(report.candidates,{format:'Convoke reconciliation v1',records:[]}).dailyAggregates,[]);
 });
 
+test('Claude reconciliation keeps historical versions separate and rejects aliases or conflicting evidence', async t => {
+  const {roots,add} = await fixture(t);
+  roots[0].provider = 'claude';
+  const header = {provider:'claude', model:'opus'};
+  const connected = version => ({type:'status',text:'Connected to claude-opus-5-' + version + '.'});
+  for (const version of [5,6]) await add({header,events:[connected(version)]});
+  await add({header,events:[connected(5),connected(6)]});
+  const {candidates,skipped} = await audit(roots);
+  assert.equal(skipped.conflictingModels,1);
+  assert.deepEqual(candidates.map(c=>c.resolvedModel).sort(),['claude-opus-5-5','claude-opus-5-6']);
+  const rows = override => prepare(candidates,{format:'Convoke reconciliation v1',
+    records:candidates.map(call=>({...call,day,disposition:'never-counted',persistence:'ephemeral',
+      persistenceReference:'archive',exclusionReference:'ledger',...override}))}).dailyAggregates;
+  assert.equal(rows({resolvedModel:'opus'}).length,0);
+  assert.equal(rows({resolvedModel:'claude-opus-5-6'}).length,1);
+  assert.equal(rows({}).length,2);
+});
+
 test('conflicting copies in old conversations are quarantined',async t=>{
   const {roots,add} = await fixture(t);
   const id = await add();

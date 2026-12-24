@@ -25,7 +25,7 @@ function mockCli() {
     }
     const prompt = frame.message.content;
     send({ type: 'system', subtype: 'init', parent_tool_use_id: 'child', session_id: randomUUID() });
-    if (prompt !== 'Result only') send({ type: 'system', subtype: 'init', session_id: id });
+    if (prompt !== 'Result only') send({ type: 'system', subtype: 'init', session_id: id, model: 'claude-haiku-5-5' });
     send({ type: 'result', subtype: prompt === 'Fail' ? 'error_during_execution' : 'success', is_error: prompt === 'Fail',
       session_id: id, result: prompt === '/usage' ? 'Current session: 3% used' : prompt === 'Fail' ? 'Fixture failure' : 'Answer' });
   });
@@ -48,6 +48,7 @@ test('logged Claude auxiliaries use independent CLI sessions and task lists alon
   const lead = await run({ nativeSession: {}, logNativeUsage: true });
   const leadEvent = events.find(event => event.type === 'native_session');
   assert.ok(leadEvent);
+  assert.ok(events.some(event => event.type === 'status' && event.resolvedModel === 'claude-haiku-5-5'));
   assert.equal(lead.nativeUsage, undefined);
   const worker = await run({ logNativeUsage: true });
   const planner = await run({ logNativeUsage: true, toolsDisabled: true, prompt: 'Result only' });
