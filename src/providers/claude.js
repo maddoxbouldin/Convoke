@@ -404,7 +404,12 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
   const family = /^claude-(?:haiku|sonnet|opus|fable)-(\d+)/i.exec(model);
   const summariesRequested = reasoningMode !== 'off' && Number(family?.[1]) >= 4;
   if (summariesRequested) args.push('--thinking-display=summarized');
-  const reasoning = createReasoningFeed(onEvent);
+  // Keep summaries out of the answer, tool parser and conversation context.
+  // Claude can send a user-facing update solely through this display channel.
+  const reasoning = createReasoningFeed(event => {
+    if (summariesRequested && event.type === 'reasoning_delta') event.displaySummary = true;
+    onEvent(event);
+  });
   const observeChecklist = createChecklistFeed(onEvent);
   if (reasoningMode && reasoningMode !== 'off') args.push('--effort', reasoningMode);
   const readRequests = new Map();

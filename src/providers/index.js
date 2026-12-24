@@ -371,7 +371,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         ...(provider === 'claude' && { claudeQuota }),
         ...(!nativeSession && logNativeUsage === true && ['worker', 'coordination', 'agent_chat'].includes(sessionInfo?.phase) &&
           { logNativeUsage: true }),
-        ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false }),
+        ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false, soundGeneration: false }),
         registerNativeSteer: registerSteer, registerNativeWorkerSteer: registerWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
         onEvent: event => {
           if (registerWorkerSteer && event.type === 'codex_worker' && event.worker.model) workerModels.set(event.worker.id, event.worker.model);

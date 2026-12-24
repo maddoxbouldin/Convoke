@@ -87,6 +87,10 @@ function server() {
       return reply({ account: missingAccount ? null : { type: 'chatgpt' }, requiresOpenaiAuth: true });
     }
     if (msg.method === 'config/read') {
+      if (mode === 'sound-disabled') return reply({ config: { apps: { connector_openai_audiogen: { enabled: false } } } });
+      if (mode === 'sound') return reply({ config: { apps: {
+        [msg.params.cwd === originalCwd ? 'projectConnector' : 'profileConnector']: { enabled: true },
+      } } });
       if (mode === 'parallel-preflight') {
         configRequested.resolve();
         await accountRequested.promise;
@@ -392,6 +396,73 @@ test('Codex steers an image and then text into the same turn while an early tool
     finishTool.resolve('Finished');
     await answer;
   }
+});
+
+test('Codex enables only Sound on new, resumed and adopted chats', async t => {
+  for (const native of [undefined, { group: false }, { id }, { id, adopted: true }]) {
+    const f = await setup(t, 'sound', native);
+    await f.invoke();
+    const { params } = (await f.requests()).find(row => ['thread/start', 'thread/resume'].includes(row.method));
+    assert.equal(params.config.features.apps, true);
+    assert.equal(params.config.features.plugins, false);
+    assert.deepEqual(params.config.apps, {
+      _default: { enabled: false }, connector_openai_audiogen: { enabled: true },
+      profileConnector: { enabled: false }, ...(native?.adopted && { projectConnector: { enabled: false } }),
+    });
+    assert.match(params.developerInstructions, /sound\.generate_audio/);
+    if (!native?.id) assert.ok(params.dynamicTools.some(tool => tool.name === 'sound_files'));
+  }
+});
+
+test('Codex respects disabled Sound, restricted chat and planning sessions', async t => {
+  for (const [mode, options] of [['sound-disabled', {}], ['start', { toolsDisabled: true }], ['start', { soundGeneration: false }]]) {
+    const f = await setup(t, mode, undefined, options);
+    await f.invoke();
+    const { params } = (await f.requests()).find(row => row.method === 'thread/start');
+    assert.equal(params.config.features.apps, false);
+    assert.doesNotMatch(params.developerInstructions, /sound\.generate_audio/);
+    if (mode === 'start') assert.ok(!params.dynamicTools.some(tool => tool.name === 'sound_files'));
+  }
+});
+
+test('Sound downloads a matching pair once, keeps signed links private and rejects invalid or partial files', async t => {
+  const { createSoundFiles } = require('./codex-sound');
+  const privateCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-sound-'));
+  t.after(() => fs.rm(privateCwd, { recursive: true, force: true }));
+  const events = [], requests = [];
+  const audio = createSoundFiles({ privateCwd, onEvent: event => events.push(event) }, async (url, options) => {
+    requests.push(options.redirect);
+    return new Response('data');
+  });
+  const wav = { type: 'resource_link', mimeType: 'audio/wav', uri: 'sediment://wav', size: 4,
+    name: 'sound-1s-123456abcdef.wav', _meta: { 'openai/downloadUrl': 'https://sdmnt1.oaiusercontent.com/private' } };
+  const dat = { ...wav, mimeType: 'application/octet-stream', uri: 'sediment://dat', name: wav.name.replace('.wav', '.dat') };
+  const item = { type: 'mcpToolCall', server: 'codex_apps', tool: 'sound.generate_audio', id: 'first', status: 'completed',
+    result: { content: [wav, dat] } };
+  audio.observe({ ...item, server: 'unrelated' }, true);
+  assert.equal(events.length, 0);
+  audio.observe(item, false);
+  audio.observe(item, true);
+  audio.observe(item, true);
+  const result = await audio.saved();
+  assert.equal(result.failed, false);
+  assert.deepEqual(result.paths.map(file => path.basename(file)), [wav.name, dat.name]);
+  assert.deepEqual(requests, ['error', 'error']);
+  assert.deepEqual(events.map(e => e.status), ['running', 'completed']);
+  const links = await audio.links('');
+  assert.equal(links.length, 1);
+  assert.match(links[0], /Download WAV/);
+  assert.deepEqual(await audio.links(links[0]), []);
+  assert.equal((await audio.links(wav.name)).length, 1);
+  assert.doesNotMatch(JSON.stringify({ events, links, result }), /sdmnt1|sediment:/);
+  audio.observe({ ...item, id: 'second', result: { content: [
+    { ...wav, uri: 'sediment://short', name: 'sound-2s-123456abcdef.wav', size: 10 },
+    { ...wav, uri: 'sediment://outside', name: '../outside.wav' },
+    { ...wav, uri: 'sediment://other', _meta: { 'openai/downloadUrl': 'https://sdmnt1.oaiusercontent.com.example.org/bad' } },
+  ] } }, true);
+  assert.equal((await audio.saved()).failed, true);
+  assert.equal(requests.length, 3);
+  assert.deepEqual((await fs.readdir(path.dirname(result.paths[0]))).sort(), [dat.name, wav.name]);
 });
 
 test('Codex enables native image generation for chat and returns only that turn’s saved artifact', async t => {

@@ -810,6 +810,21 @@ window.convokeResponseActivity = (() => {
     return row;
   }
 
+  function claudeProgress(row) {
+    const part = row.parts[0];
+    if (part?.provider !== 'claude' || part.phase === 'planning' || part.phase === 'review') return '';
+    // Before displaySummary was recorded, the Claude display feed used
+    // [messageId, blockIndex] or [messageId, uuid, index, "thinking"].
+    if (part.displaySummary !== true) {
+      if (part.displaySummary != null || typeof part.sectionId !== 'string' || !part.sectionId.startsWith('["')) return '';
+      let id;
+      try { id = JSON.parse(part.sectionId); } catch { return ''; }
+      if (!(id.length === 2 && Number.isInteger(id[1]) ||
+          id.length === 4 && Number.isInteger(id[2]) && id[3] === 'thinking')) return '';
+    }
+    return readableReasoning(row.parts.map(fragment => fragment.text).join(''));
+  }
+
   function drawRows(box, rows, options) {
     const { key, live, reveal, makeChatLink, makeSteerMessage = window.convokeMessageActions?.user } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
@@ -818,6 +833,18 @@ window.convokeResponseActivity = (() => {
       if (row.type === 'question') return !live;
       return row.type !== 'reply' && row.type !== 'commentary' || row.text.trim();
     });
+    // Only format visible work, never while counting rows in collapsed history.
+    // Keep this separate from reply reconciliation so a summary can't become
+    // the final answer or consume text from a later assistant message.
+    const answer = options.answer?.trim();
+    for (const [index, row] of visible.entries()) {
+      if (row.type !== 'reasoning') continue;
+      const text = claudeProgress(row);
+      if (!text) continue;
+      const next = visible[index + 1];
+      if (text === answer || (next?.type === 'reply' || next?.type === 'commentary') && next.text.trim() === text) continue;
+      visible[index] = { type: 'progress', key: row.key, text };
+    }
     const currentThinking = live && visible.findLast(row => row.type === 'reasoning' && !row.section.finished);
     let start = 0;
     let after = 'start';
@@ -865,9 +892,10 @@ window.convokeResponseActivity = (() => {
         after = row.key;
         continue;
       }
-      if (row.type !== 'reply' && row.type !== 'commentary') continue;
+      if (row.type !== 'reply' && row.type !== 'commentary' && row.type !== 'progress') continue;
       flushActivity(index);
-      const markup = reveal(row.key, options.formatAnswer(row.text));
+      const markup = reveal(row.key, row.type === 'progress' ? options.formatMarkup(row.text) : options.formatAnswer(row.text));
+      if (row.type === 'progress') markup.title = 'Claude progress summary';
       if (row.type === 'commentary') markup.classList.add('response-commentary');
       box.append(markup);
       start = index + 1;
@@ -922,7 +950,7 @@ window.convokeResponseActivity = (() => {
       const { rows, elapsed } = timeline(run, agentId, steers);
       if (live) {
         answer = reconcileLiveReply(rows, text);
-        drawRows(box, rows, { run, key, live, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal });
+        drawRows(box, rows, { run, key, live, answer, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal });
         // Keep the response heading next to the assistant's first visible activity.
         while (box.firstElementChild?.classList.contains('response-steer-message')) {
           leadingSteers.push(box.firstElementChild);
@@ -955,7 +983,7 @@ window.convokeResponseActivity = (() => {
     const work = omitTranscript ? archivedTranscript(rows, text, steers).history : archiveRows(rows, finalText(rows, text));
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
-    drawRows(body, work, { run, key, live: false, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });
+    drawRows(body, work, { run, key, live: false, answer: text, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });
     return { body, elapsed };
   }
 

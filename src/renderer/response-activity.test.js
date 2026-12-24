@@ -157,6 +157,49 @@ test('live thoughts gain a collapsed disclosure when a summary arrives and updat
   assert.deepEqual(labels(renderThought()), ['Thought for 2s', 'Checking the settings. Found them.']);
 });
 
+test('Claude display updates stay in the chat between tools, without becoming the answer', () => {
+  const part = { type: 'reasoning_delta', provider: 'claude', displaySummary: true,
+    phase: 'direct', sectionId: 'block', text: 'Checking ' };
+  const events = [command, part];
+  const options = { run: { ...run, events }, key: 'claude-update', agentId: 'lead', live: true,
+    formatMarkup, formatAnswer: value => formatMarkup('reply: ' + value) };
+  const activity = window.convokeResponseActivity;
+  assert.deepEqual(labels(activity.render(options).activity), ['Activity', 'Checking']);
+  events.push({ ...part, text: 'the account.' },
+    { type: 'reasoning_status', sectionId: part.sectionId, status: 'completed' },
+    { ...command, commandId: 'next' }, { type: 'text_delta', text: 'Done.' });
+  options.text = 'Done.';
+  const view = activity.render(options).activity;
+  assert.deepEqual(labels(view), ['Activity', 'Checking the account.', 'Activity', 'reply: Done.']);
+  assert.equal(view.children[1].title, 'Claude progress summary');
+  const archived = { ...options, live: false, run: { ...options.run, status: 'completed' } };
+  assert.deepEqual(labels(activity.render(archived).activity), ['reply: Done.']);
+  assert.ok(labels(activity.history(archived).body).includes('Checking the account.'));
+});
+
+test('a matching Claude answer is shown only once in the live transcript', () => {
+  const text = 'The files are ready.';
+  const events = [{ type: 'reasoning_delta', provider: 'claude', displaySummary: true, text },
+    { type: 'text_delta', text }];
+  const { activity } = window.convokeResponseActivity.render({ run: { ...run, events },
+    agentId: 'lead', key: 'claude-duplicate', live: true, text, formatMarkup });
+  assert.deepEqual(labels(activity), ['Thought', text]);
+});
+
+test('older Claude stream and snapshot summaries render inline for sub-agents, keeping internal phases collapsed', () => {
+  const part = { type: 'reasoning_delta', provider: 'claude', agentId: 'worker', phase: 'worker',
+    sectionId: '["msg",0]', text: 'Checking files.' };
+  const options = { key: 'worker-update', agentId: 'worker', live: true, formatMarkup };
+  const render = patch => labels(window.convokeResponseActivity.render({ ...options,
+    run: { ...run, events: [{ ...part, ...patch }] } }).activity);
+  assert.deepEqual(render({}), ['Checking files.']);
+  assert.deepEqual(render({ sectionId: '["msg","uuid",0,"thinking"]' }), ['Checking files.']);
+  for (const patch of [{ phase: 'planning' }, { phase: 'review' }, { provider: 'codex' },
+    { displaySummary: false }, { sectionId: '["msg","uuid",0,"redacted_thinking"]' }]) {
+    assert.deepEqual(render(patch), ['Thinking']);
+  }
+});
+
 test('live and archived progress use the reply media renderer for ordinary image links', () => {
   const text = '[Here’s the garage marker preview](WreckHunters/GarageOwner/GarageOwner.png).';
   const update = { type: 'assistant_commentary_delta', agentId: 'lead', sectionId: 'update', text };

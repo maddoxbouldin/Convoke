@@ -54,6 +54,9 @@
       if (toolLabel) {
         const id = event.commandId ?? event.searchId ?? event.activityId ?? event.id ?? event.type;
         if (event.type === 'mcp_tool_activity' && event.listing) toolLabel = 'Listing MCP tools…';
+        if (event.type === 'mcp_tool_activity' && event.server === 'Sound') {
+          toolLabel = event.tool === 'sound.get_audio_result' ? 'Checking audio…' : 'Generating audio…';
+        }
         if (event.type === 'computer_activity' && event.title === 'Capturing the desktop') toolLabel = 'Capturing the desktop…';
         if (event.type === 'computer_activity' && event.title === 'Starting PC Control') toolLabel = 'Starting PC Control…';
         if (event.status === 'running') tools.set(id, toolLabel);
