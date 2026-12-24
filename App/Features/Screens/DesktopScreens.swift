@@ -10,7 +10,7 @@ struct DesktopScreens: View {
     let onExpired: @MainActor () -> Void
 
     @Environment(\.scenePhase) private var phase
-    @State private var monitors: [DesktopDisplay] = []
+    @State private var monitors: [DesktopMonitor] = []
     @State private var selectedID: String?
     @State private var needsSelection = false
     @State private var attempt = UUID()
