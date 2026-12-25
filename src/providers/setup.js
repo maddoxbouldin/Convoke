@@ -10,6 +10,7 @@ const { locateGemini } = require('./gemini-connection');
 const { locateAntigravity, antigravityEnvironment } = require('./antigravity-connection');
 const { findOpenCode } = require('./opencode-connection');
 const { browserSignIn } = require('./codex');
+const { signInCopilot } = require('./copilot-connection');
 
 const login = {
   claude: ['auth', 'login'],
@@ -60,19 +61,12 @@ async function loginCommand(kind) {
   if (kind === 'gemini-cli') return locateGemini();
   if (kind === 'antigravity-cli') return locateAntigravity();
   if (kind === 'opencode-cli') return { file: await findOpenCode(), prefix: [] };
-  if (kind !== 'copilot-cli') return locate(kind);
-  for (const entry of (process.env.PATH || '').split(path.delimiter)) {
-    const folder = entry.replace(/^"|"$/g, '');
-    if (!path.isAbsolute(folder)) continue;
-    const file = path.join(folder, process.platform === 'win32' ? 'copilot.exe' : 'copilot');
-    if ((await fs.stat(file).catch(() => null))?.isFile()) return { file, prefix: [] };
-  }
-  return null;
+  return locate(kind);
 }
 
 const pending = new Map();
 const terminals = new Set();
-let codexLogin;
+const browserLogins = new Map();
 
 async function openCodexLogin(command, cwd, openExternal, cancelled) {
   const timeout = AbortSignal.timeout(10 * 60_000);
@@ -124,10 +118,15 @@ async function openMacTerminal(command, args, cwd, overrides) {
   return { message: 'Complete sign-in in Terminal, then check the connection here.' };
 }
 
-async function start(kind, { dataDir, openExternal, codexSignal, manual }) {
+async function start(kind, { dataDir, openExternal, signal, manual }) {
+  if (kind === 'copilot-cli' && !manual) {
+    const cwd = path.join(dataDir, 'provider-workspace');
+    await fs.mkdir(cwd, { recursive: true });
+    return signInCopilot({ cwd, openExternal, signal });
+  }
   const native = Object.hasOwn(login, kind);
   const command = !manual && native && ['win32', 'darwin'].includes(process.platform) ? await loginCommand(kind).catch(() => null) : null;
-  if (codexSignal?.aborted) return { failed: true, message: 'Codex sign-in was cancelled.' };
+  if (signal?.aborted) return { failed: true, message: 'Sign-in was cancelled.' };
   if (!command) {
     await openExternal(destinations[kind]);
     const message = native ? 'Official setup opened. Complete CLI sign-in, then check the connection.'
@@ -138,7 +137,7 @@ async function start(kind, { dataDir, openExternal, codexSignal, manual }) {
 
   const cwd = path.join(dataDir, 'provider-workspace');
   await fs.mkdir(cwd, { recursive: true });
-  if (codexSignal) return openCodexLogin(command, cwd, openExternal, codexSignal);
+  if (signal) return openCodexLogin(command, cwd, openExternal, signal);
   const overrides = kind === 'antigravity-cli' ? await antigravityEnvironment(cwd) : {};
   if (process.platform === 'darwin') return openMacTerminal(command, login[kind], cwd, overrides);
   const env = environment(command);
@@ -189,10 +188,11 @@ async function start(kind, { dataDir, openExternal, codexSignal, manual }) {
 function providerSetup(kind, options) {
   if (typeof kind !== 'string' || !Object.hasOwn(destinations, kind)) throw new Error('No official setup is available for this provider.');
   if (!pending.has(kind)) {
-    const controller = kind === 'codex' && process.platform === 'win32' ? new AbortController() : undefined;
-    if (controller) codexLogin = controller;
-    pending.set(kind, start(kind, { ...options, codexSignal: controller?.signal }).finally(() => {
-      if (controller) codexLogin = undefined;
+    const browser = kind === 'copilot-cli' || (kind === 'codex' && process.platform === 'win32');
+    const controller = browser ? new AbortController() : undefined;
+    if (controller) browserLogins.set(kind, controller);
+    pending.set(kind, start(kind, { ...options, signal: controller?.signal }).finally(() => {
+      browserLogins.delete(kind);
       pending.delete(kind);
     }));
   }
@@ -200,9 +200,12 @@ function providerSetup(kind, options) {
 }
 
 function closeSetup() {
-  const login = codexLogin && pending.get('codex');
-  codexLogin?.abort();
-  return Promise.allSettled([...terminals].map(endProcess).concat(login ? [login] : []));
+  const closing = [...terminals].map(endProcess);
+  for (const [kind, controller] of browserLogins) {
+    closing.push(pending.get(kind));
+    controller.abort();
+  }
+  return Promise.allSettled(closing);
 }
 
 module.exports = { providerSetup, setupLabel, closeSetup };

@@ -201,7 +201,7 @@ function createCliDispatch({ workspace, remoteControl, attachmentStore, isShared
     if (method === 'answer' && current.run?.question && runId === current.run.id && current.run.question.id === questionId) {
       await workspace.answerQuestion({ id, agentId, runId, questionId, text, clientMessageId: randomUUID() }, { saveAsync: true });
     } else if (method === 'stop' && current.run?.running && current.run.id === runId) {
-      workspace.cancelRun({ id, runId });
+      workspace.cancelRun({ id, runId, allAgents: !agentId || agentId === 'lead' });
     } else if (method === 'approve' && current.run?.approval && current.run.approval.id === approvalId && ['allow','deny'].includes(decision)) {
       workspace.resolveActionApproval({ conversationId: id, id: approvalId, decision }, { returnState: false });
     } else throw new Error('Unknown command or expired turn. Refresh the chat and try again.');

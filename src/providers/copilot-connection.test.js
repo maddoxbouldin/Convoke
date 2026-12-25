@@ -6,8 +6,68 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { runCopilot } = require('./copilot-connection');
+const { runCopilot, discoverCopilot } = require('./copilot-connection');
+const { providerSetup } = require('./setup');
 const { createProviderImport } = require('../provider-import');
+
+test('Copilot authorizes with the chat runtime and verifies a saved login from a fresh client', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-copilot-login-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const { CopilotClient } = await import('@microsoft/copilot-sdk');
+  const proto = CopilotClient.prototype;
+  const clients = [], deleted = [], opened = [], cancelled = [];
+  let authenticated = false, status = 'completed', policy = 'enabled';
+  let url = 'https://github.com/login/oauth/authorize?state=test';
+  t.mock.method(proto, 'start', async function () {
+    clients.push(this);
+    assert.notEqual(this.buildRuntimeEnv().COPILOT_DISABLE_KEYTAR, '1');
+  });
+  t.mock.method(proto, 'stop', async () => {});
+  t.mock.method(proto, 'getAuthStatus', async () => ({ isAuthenticated: authenticated }));
+  t.mock.method(proto, 'listModels', async () => [{ id: 'model', policy: { state: policy } }]);
+  t.mock.method(proto, 'deleteSession', async id => deleted.push(id));
+  t.mock.method(proto, 'createSession', async options => {
+    assert.deepEqual(options.tools.availableTools, []);
+    assert.equal(options.enableConfigDiscovery, false);
+    return { sessionId: 'setup', async disconnect() {}, rpc: {
+      options: { async update() {} },
+      accounts: { login: {
+        async begin(request) {
+          assert.deepEqual(request, { kind: 'gitHub', method: 'web' });
+          return { flowId: 'flow', step: { kind: 'open-url', url } };
+        },
+        async advance(request) {
+          assert.deepEqual(request, { flowId: 'flow' });
+          assert.equal(opened.at(-1), url);
+          authenticated = status === 'completed';
+          return { kind: 'completed', result: { status } };
+        },
+        async cancel({ flowId }) { cancelled.push(flowId); },
+      } },
+    } };
+  });
+  const signIn = () => providerSetup('copilot-cli', { dataDir, openExternal: async value => opened.push(value) });
+  const discover = () => discoverCopilot({ cwd: dataDir });
+  assert.deepEqual(await Promise.all([signIn(), signIn()]), [{ verify: true }, { verify: true }]);
+  assert.equal((await discover()).status, 'ready');
+  assert.equal(clients.length, 2);
+  assert.notEqual(clients[0], clients[1]);
+  assert.equal(clients[0].buildRuntimeEnv().COPILOT_HOME, clients[1].buildRuntimeEnv().COPILOT_HOME);
+  assert.deepEqual(await signIn(), { verify: true });
+  assert.deepEqual(opened, [url]);
+  policy = 'disabled';
+  const blocked = await discover();
+  assert.equal(blocked.authenticated, true);
+  assert.match(blocked.message, /no models/);
+  authenticated = false;
+  status = 'needs-plaintext-consent';
+  assert.match((await signIn()).message, /securely/);
+  url = 'https://github.com.example.org/login/oauth/authorize';
+  assert.equal((await signIn()).failed, true);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(cancelled, ['flow', 'flow']);
+  assert.deepEqual(deleted, ['setup', 'setup', 'setup']);
+});
 
 test('Copilot keeps linked history, resumes the same session, and only executes managed tools', async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-copilot-test-'));
@@ -27,6 +87,7 @@ test('Copilot keeps linked history, resumes the same session, and only executes 
   const session = sessionId => {
     let emit;
     return {
+      rpc: { options: { async update(patch) { assert.deepEqual(patch, { plugins: { installed: [] } }); } } },
       sessionId, on(listener) { emit = listener; }, async disconnect() {},
       async send(turn) {
         immediate.push(turn);

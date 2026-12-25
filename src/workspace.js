@@ -2154,6 +2154,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         if (live.claudeReceipts) await Promise.allSettled(live.claudeReceipts);
       });
       if (run.status !== 'running') return;
+      controller.signal.throwIfAborted();
       const pendingQuestion = live.question;
       let reply = result;
       if (pendingQuestion) {
@@ -2261,6 +2262,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return clientMessageId;
   }
 
+  // File persistence and serialized composer sends can finish after Stop.
+  // Keep a follow-up for a cancelled turn in its queue instead of starting a new turn.
+  function stoppedTarget(conversation, lane, id) {
+    if (!id) return;
+    const target = lane?.runs.findLast(run => run.id === id) ?? conversation.runs.findLast(run => run.id === id);
+    if (target?.status === 'cancelled' || liveRuns.get(target?.id)?.controller.signal.aborted) return target;
+  }
+
   function submitFollowUp(conversation, lane, run, mode, text, {
     attachments = [], clientMessageId, remoteAccess, questionId, saveAsync = false,
   } = {}) {
@@ -2268,6 +2277,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const entry = { id: followUpMessageId(lane, clientMessageId), text, createdAt: new Date().toISOString(), afterRunId: run.id,
       ...(attachments.length && { attachments }), ...(remoteAccess && { participant: REMOTE_PHONE }),
       ...(questionId && { questionId }) };
+    if (run.status === 'cancelled' || liveRuns.get(run.id)?.controller.signal.aborted) lane.queuePaused ||= 'The turn was stopped.';
+    if (lane.queuePaused) mode = 'queue';
     if (remoteAccess) remoteQueueAccess.set(entry, remoteAccess);
     (lane.queuedMessages ??= []).push(entry);
     function discardEntry() {
@@ -3120,9 +3131,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (patch.requireIdle === true && (running || waitingQuestion(conversation) || conversation.queuedMessages?.length)) {
       throw new Error('This conversation is busy. Resume it interactively or start another chat.');
     }
-    if (running) {
-      if (shared || !patch.followUpMode || liveRuns.get(running.id)?.collaboration) throw new Error('This conversation already has a running turn.');
-      return submitFollowUp(conversation, conversation, running, patch.followUpMode, text,
+    const stopped = !shared && patch.followUpMode && stoppedTarget(conversation, conversation, patch.followUpRunId);
+    if (running || stopped) {
+      if (shared || !patch.followUpMode || liveRuns.get(running?.id)?.collaboration) throw new Error('This conversation already has a running turn.');
+      return submitFollowUp(conversation, conversation, stopped || running, patch.followUpMode, text,
         { attachments, clientMessageId: patch.clientMessageId, saveAsync });
     }
     const settings = settingsFor(conversation, patch);
@@ -3250,7 +3262,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const conversation = remoteConversation(id, access.active, access.signal);
     const run = activeLaneRun(conversation, conversation);
     if (run?.id !== runId || !canControlRemoteRun(conversation, run, access)) throw new Error('This running turn is unavailable.');
-    liveRuns.get(runId).controller.abort();
+    stopTurns(conversation, run, true, access);
   }
 
   function sendRemoteText({ id, text, attachments = [], followUpMode = 'queue', questionRunId, questionId, ...access }) {
@@ -3441,7 +3453,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     const worker = edit?.worker ?? workerFor(conversation, agentId);
     if (!worker) throw new Error('This sub-agent could not be found.');
-    const running = activeLaneRun(conversation, lane, agentId);
+    const running = stoppedTarget(conversation, lane, patch.followUpRunId) ?? activeLaneRun(conversation, lane, agentId);
     if (running && followUpMode) {
       if (!lane) {
         lane = { id: agentId, label: worker.label, provider: worker.provider, model: worker.model,
@@ -3831,11 +3843,42 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return [...prior.values()];
   }
 
-  function cancelRun({ id, runId }) {
+  function stopTurns(conversation, target, wholeChat, access) {
+    if (target.status !== 'running' || !liveRuns.has(target.id)) return;
+    const lanes = [conversation, ...(conversation.agentChats ?? [])];
+    const stopping = new Map();
+    for (const lane of lanes) {
+      const run = lane.runs.at(-1);
+      if (run?.status !== 'running' || (!wholeChat && run !== target)) continue;
+      if (access && !canControlRemoteRun(conversation, run, access)) continue;
+      const live = liveRuns.get(run.id);
+      if (live) stopping.set(run.id, live);
+    }
+    if (!stopping.has(target.id)) return;
+    // Freeze queues before any abort listener, pending save or sibling's
+    // completion can hand work to the next agent. Keep manual resume per lane.
+    const pauseAll = wholeChat && (!access || access.allowDesktopActions?.());
+    for (const lane of lanes) {
+      const run = lane.runs.at(-1);
+      const dependsOnTurn = lane.queuedMessages?.some(entry => stopping.has(entry.afterRunId));
+      if (!pauseAll && !stopping.has(run?.id) && !dependsOnTurn) continue;
+      if (nextFollowUp(lane)) lane.queuePaused ||= 'The turn was stopped.';
+      const limit = usageLimitTurn(lane)?.usageLimit;
+      if (pauseAll && limit?.autoContinue) limit.autoContinue = false;
+    }
+    for (const live of stopping.values()) live.controller.abort();
+    scheduleUsageContinuations();
+    checkpoint();
+    announce(true, conversation);
+  }
+
+  function cancelRun({ id, runId, allAgents = false }) {
     const conversation = conversationFor(id);
     const lanes = [conversation, ...(conversation.agentChats || [])];
-    if (!lanes.some(lane => lane.runs.some(run => run.id === runId))) throw new Error('This run could not be found.');
-    liveRuns.get(runId)?.controller.abort();
+    const owner = lanes.find(lane => lane.runs.some(run => run.id === runId));
+    if (!owner) throw new Error('This run could not be found.');
+    const run = owner.runs.at(-1);
+    if (run?.id === runId) stopTurns(conversation, run, allAgents === true);
     return getState();
   }
 

@@ -57,6 +57,27 @@ test('Claude checklist ignores model prose, background notifications, nested too
   assert.deepEqual(events, []);
 });
 
+test('only the most recently confirmed active task gets dots, even when revisiting earlier tasks', () => {
+  const { call, reply, events } = fixture();
+  for (const id of ['1', '2', '3']) {
+    call(id, 'TaskCreate', { subject: 'Task ' + id });
+    reply(id, { task: { id } });
+  }
+  function update(taskId, status = 'in_progress', success = true) {
+    call('change', 'TaskUpdate', { taskId, status });
+    reply('change', { success });
+    return events.at(-1).map(item => item.status);
+  }
+  update(1, 'completed');
+  update('3');
+  const old = events.at(-1);
+  assert.deepEqual(update('2'), ['completed', 'in_progress', 'pending']);
+  assert.equal(old[2].status, 'in_progress');
+  assert.deepEqual(update('3', 'in_progress', false), ['completed', 'in_progress', 'pending']);
+  assert.deepEqual(update('2', 'completed'), ['completed', 'completed', 'pending']);
+  assert.deepEqual(update('3'), ['completed', 'completed', 'in_progress']);
+});
+
 test('legacy TodoWrite reports successful replacements and clears', () => {
   const { call, reply, events } = fixture();
   const todos = [{ content: 'Inspect fixtures', status: 'completed' }, { content: 'Run tests', status: 'in_progress' }];

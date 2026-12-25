@@ -1255,6 +1255,7 @@ window.convokeAgentTabs = (() => {
       if (!queueRequest) followUpMode = 'steer';
     }
     const queueing = running && followUpMode === 'queue';
+    const followUpRunId = runningAgent(tab)?.id;
     const clientMessageId = crypto.randomUUID();
     if (!group) {
       group = { entries: new Map() };
@@ -1270,7 +1271,7 @@ window.convokeAgentTabs = (() => {
       const deliveryStatus = queueing ? null : running ? 'Steering…' : 'Sending…';
       const after = tab?.lane?.messages?.at(-1)?.id;
       const operation = window.convokeFollowUpQueue.enqueueComposerSend(group, { id: clientMessageId, text, attachments, deliveryStatus, after },
-        () => send(record.id, text, attachmentIds, followUpMode, clientMessageId, other ? undefined : sentDraft.text, reply));
+        () => send(record.id, text, attachmentIds, followUpMode, clientMessageId, other ? undefined : sentDraft.text, reply, followUpRunId));
       if (queueing) {
         unstage = window.convokeFollowUpQueue.stage(record.key, clientMessageId, text, attachmentIds.length, tab?.lane);
         refreshQueue(record);

@@ -22,21 +22,21 @@ window.ConvokeChecklist = {
     const states = { pending: 'Pending', in_progress: 'In progress', completed: 'Completed' };
     const list = document.createElement('ul');
     let completed = 0;
-    let inProgress = false;
+    // Saved checklists can still contain several historical active rows.
+    const current = live && items.findLast(item => item?.status === 'in_progress' &&
+      typeof item.text === 'string' && item.text.trim());
     for (const item of items) {
       if (!item || !Object.hasOwn(states, item.status) || typeof item.text !== 'string' || !item.text.trim()) continue;
       const row = document.createElement('li');
-      row.dataset.status = item.status;
+      const status = item.status === 'in_progress' && item !== current ? 'pending' : item.status;
+      row.dataset.status = status;
       const icon = document.createElement('span');
       icon.className = 'checklist-state';
       icon.setAttribute('aria-hidden', 'true');
-      if (item.status === 'in_progress') {
-        icon.append(checklistDots());
-        inProgress = true;
-      }
+      if (status === 'in_progress') icon.append(checklistDots());
       const state = document.createElement('span');
       state.className = 'sr-only';
-      state.textContent = states[item.status] + '. ';
+      state.textContent = states[status] + '. ';
       const text = document.createElement('span');
       text.textContent = item.text;
       row.append(icon, state, text);
@@ -51,7 +51,7 @@ window.ConvokeChecklist = {
     count.textContent = `${completed} of ${list.childElementCount} complete`;
     group.append(heading, count);
     // Claude can keep its unfinished tasks pending throughout an active turn.
-    if (live && !inProgress && completed < list.childElementCount) {
+    if (live && !current && completed < list.childElementCount) {
       const progress = document.createElement('span');
       progress.className = 'checklist-progress';
       const label = document.createElement('span');

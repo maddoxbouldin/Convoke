@@ -189,6 +189,10 @@ function activeRun() {
   return currentConversation()?.runs?.findLast(run => run.status === 'running');
 }
 
+function stoppableRun(chat) {
+  return activeRun() ?? chat?.agentChats?.find(lane => lane.runs?.at(-1)?.status === 'running')?.runs.at(-1);
+}
+
 function provider(id) {
   return state.providers.find(candidate => candidate.id === id);
 }
@@ -318,7 +322,7 @@ function updateComposerAction(button, { stopTurn, label, busy, disabled }) {
     button.classList.toggle('stop-button', stopTurn);
     button.querySelector('use').setAttribute('href', stopTurn ? '#i-stop' : '#i-arrow-up');
   }
-  const title = stopTurn ? 'Stop current turn' : label;
+  const title = stopTurn ? 'Stop all agents in this conversation and pause queues' : label;
   if (button.title !== title) button.title = title;
   if (button.getAttribute('aria-label') !== title) button.setAttribute('aria-label', title);
   const busyState = String(busy);
@@ -620,7 +624,7 @@ function adjustPrompt() {
     return;
   }
   prompt.removeAttribute('aria-label');
-  const stopTurn = running && !archived && !edit && !hasDraft && !sendBusy && !sending && !leadAttachments?.busy;
+  const stopTurn = Boolean(stoppableRun(chat)) && !archived && !edit && !hasDraft && !sendBusy && !sending && !leadAttachments?.busy;
   updateComposerAction(byId('send'), { stopTurn, label: sendLabel, busy: sendBusy,
     disabled: !started || historyPending || (!stopTurn && (archived || !hasDraft || Boolean(edit?.pending) || leadAttachments?.busy ||
       sendBusy || dictation?.state === 'requesting')) });
@@ -2043,6 +2047,7 @@ async function sendMessage(followUpMode = followUpBehavior, queueRequest) {
   const reply = queueRequest || (!sending ? window.convokeAgentQuestion.composerReply(currentConversation(), text) : undefined);
   if (reply && !queueRequest) followUpMode = 'steer';
   const queueing = running && followUpMode === 'queue';
+  const followUpRunId = activeRun()?.id;
   const clientMessageId = crypto.randomUUID();
   let group = pendingSends.get(draftKey);
   if (!group) {
@@ -2071,7 +2076,7 @@ async function sendMessage(followUpMode = followUpBehavior, queueRequest) {
         if (group.creationError) throw group.creationError;
         try {
           const result = await mutate('sendMessage', { id: group.id, projectId: originalProject, text, reply, attachmentIds, lead, workers,
-            autoDelegate: settings.autoDelegate !== false, followUpMode, clientMessageId, composerDraft: other ? undefined : originalDraft });
+            autoDelegate: settings.autoDelegate !== false, followUpMode, followUpRunId, clientMessageId, composerDraft: other ? undefined : originalDraft });
           assignPendingLeadChat(group, result.conversationId);
           return result;
         } catch (error) {
@@ -2647,8 +2652,8 @@ function render() {
     state, conversation: chat, formatMarkup, formatReplyMarkup, checklistFor, providerIcon, copyButton, statusTag, showModelChange, modelDivider,
     openSource: viewExternal, makeChatLink,
     readCodexWorker: api.readCodexWorker && (workerId => api.readCodexWorker({ id: chat?.id, workerId })),
-    onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft, reply) => mutate('sendAgentMessage',
-      { id: chat?.id, agentId, text, reply, attachmentIds, followUpMode, clientMessageId, composerDraft }),
+    onSend: (agentId, text, attachmentIds, followUpMode, clientMessageId, composerDraft, reply, followUpRunId) => mutate('sendAgentMessage',
+      { id: chat?.id, agentId, text, reply, attachmentIds, followUpMode, followUpRunId, clientMessageId, composerDraft }),
     onResumeQueue: agentId => mutate('resumeQueue', { id: chat?.id, agentId }),
     onReorderQueued: (agentId, messageId, targetId) => mutate('reorderQueuedMessage', { id: chat.id, agentId, messageId, targetId }),
     onRemoveQueued: (agentId, messageId) => api.removeQueuedMessage({ id: chat?.id, agentId, messageId }),
@@ -2811,9 +2816,9 @@ byId('composer').addEventListener('submit', event => {
 byId('send').addEventListener('click', event => {
   if (event.currentTarget.type !== 'button') return;
   const chat = currentConversation();
-  const run = activeRun();
+  const run = stoppableRun(chat);
   if (!chat || !run) return;
-  report(mutate('cancelRun', { id: chat.id, runId: run.id }));
+  report(mutate('cancelRun', { id: chat.id, runId: run.id, allAgents: true }));
 });
 
 leadSlash = window.convokeSlashCommands.attach({

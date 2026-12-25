@@ -2387,6 +2387,117 @@ test('a pending steer becomes the next turn if the current turn finishes before 
   await workspace.close();
 });
 
+test('main Stop freezes every queue before aborting independent agents, including late composer sends', { timeout: 5000 }, async t => {
+  const dataDir = tempDir(t);
+  const workers = [worker, { ...worker, id: 'reviewer', label: 'Reviewer' }];
+  const ready = gate();
+  let active = 0, hold = false;
+  const { workspace, calls, finished, until } = await open(dataDir, async ({ signal }) => {
+    if (hold) {
+      if (++active === 3) ready.release();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      signal.throwIfAborted();
+    }
+    return { text: 'Done' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Initial setup', workers, autoDelegate: false });
+  await finished(id);
+  const chat = workspace.exportData({ id }).conversation;
+  hold = true;
+  workspace.sendMessage({ id, text: 'Main work', workers: [], autoDelegate: false });
+  for (const { id: agentId } of workers) workspace.sendAgentMessage({ id, agentId, text: 'Private work' });
+  await ready.promise;
+  const runId = chat.runs.at(-1).id;
+  const lanes = [chat, ...chat.agentChats];
+  for (let i = 0; i < 5; i++) {
+    workspace.sendMessage({ id, text: 'Main ' + i, followUpMode: 'queue' });
+    for (const { id: agentId } of workers) workspace.sendAgentMessage({ id, agentId, text: 'Private ' + i, followUpMode: 'queue' });
+  }
+  const before = calls.length;
+  workspace.cancelRun({ id, runId, allAgents: true });
+  for (const lane of lanes) assert.equal(lane.queuePaused, 'The turn was stopped.');
+  await until(() => lanes.every(lane => lane.runs.at(-1).status === 'cancelled'));
+  workspace.sendMessage({ id, text: 'Delayed file', followUpMode: 'steer', followUpRunId: runId });
+  for (const lane of chat.agentChats) workspace.sendAgentMessage({ id, agentId: lane.id, text: 'Delayed file',
+    followUpMode: 'queue', followUpRunId: lane.runs.at(-1).id });
+  assert.equal(calls.length, before);
+  for (const lane of lanes) assert.equal(lane.queuedMessages.length, 6);
+  await workspace.close();
+  const reopened = await open(dataDir, async () => ({ text: 'Resumed' }));
+  const saved = reopened.workspace.exportData({ id }).conversation;
+  for (const lane of [saved, ...saved.agentChats]) assert.ok(lane.queuePaused);
+  reopened.workspace.resumeQueue({ id, agentId: worker.id });
+  await reopened.until(() => saved.agentChats.find(lane => lane.id === worker.id).runs.at(-1).finishedAt &&
+    !saved.agentChats.find(lane => lane.id === worker.id).queuedMessages.length);
+  assert.equal(reopened.calls.length, 6);
+  assert.equal(saved.queuedMessages.length, 6);
+  assert.equal(saved.agentChats.find(lane => lane.id !== worker.id).queuedMessages.length, 6);
+  await reopened.workspace.close();
+});
+
+test('a stale Stop cannot cancel a newer turn and authorized remote Stop pauses its backlog', { timeout: 5000 }, async t => {
+  const ready = gate();
+  const { workspace, calls, finished } = await open(tempDir(t), async ({ signal }, number) => {
+    if (number === 1) return { text: 'Done' };
+    ready.release();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    return { text: 'Late reply' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  const chat = workspace.exportData({ id }).conversation;
+  workspace.sendMessage({ id, text: 'First', autoDelegate: false });
+  await finished(id);
+  workspace.sendMessage({ id, text: 'Second', autoDelegate: false });
+  await ready.promise;
+  workspace.sendMessage({ id, text: 'Next', followUpMode: 'queue' });
+  workspace.cancelRun({ id, runId: chat.runs[0].id, allAgents: true });
+  const access = { id, runId: chat.runs[1].id, active: () => true };
+  assert.throws(() => workspace.stopRemoteText(access), /unavailable/);
+  assert.equal(calls[1].signal.aborted, false);
+  assert.equal(chat.queuePaused, undefined);
+  workspace.stopRemoteText({ ...access, allowDesktopActions: () => true });
+  assert.ok(chat.queuePaused);
+  await finished(id);
+  assert.equal(chat.runs[1].status, 'cancelled');
+  assert.equal(chat.queuedMessages[0].text, 'Next');
+  assert.equal(calls.length, 2);
+  await workspace.close();
+});
+
+test('typed stop and pause reach the agent as ordinary desktop and phone follow-ups', { timeout: 5000 }, async t => {
+  const started = gate(), finish = gate();
+  const received = [];
+  const { workspace, calls, finished, until } = await open(tempDir(t), async (input, n) => {
+    if (n === 1) {
+      input.registerNativeSteer(entry => { received.push(entry.text); return true; });
+      started.release();
+      await finish.promise;
+      return { text: 'Work saved.' };
+    }
+    return { text: 'Queued request received.' };
+  });
+  const id = workspace.createConversation().activeConversationId;
+  workspace.sendMessage({ id, text: 'Record', autoDelegate: false });
+  await started.promise;
+  const chat = workspace.exportData({ id }).conversation;
+  const access = { id, active: () => true, allowDesktopActions: () => true };
+  assert.equal(workspace.sendMessage({ id, text: 'stop and pause', followUpMode: 'steer' }).followUpResult.mode, 'steering');
+  assert.equal(workspace.sendRemoteText({ ...access, text: 'pause', followUpMode: 'steer' }).followUpResult.mode, 'steering');
+  await until(() => received.length === 2);
+  assert.deepEqual(received, ['stop and pause', 'pause']);
+  assert.equal(workspace.sendMessage({ id, text: 'stop', followUpMode: 'queue' }).followUpResult.mode, 'queue');
+  assert.equal(chat.queuedMessages.at(-1).text, 'stop');
+  assert.equal(chat.queuePaused, undefined);
+  assert.equal(calls[0].signal.aborted, false);
+  finish.release();
+  await until(() => chat.runs.length === 2);
+  await finished(id);
+  assert.equal(chat.runs[0].status, 'completed');
+  assert.equal(chat.messages.at(-3).text, 'Work saved.');
+  await workspace.close();
+});
+
 test('queued main and worker follow-ups never compete for the same active assignment', { timeout: 5000 }, async t => {
   const first = gate(), next = gate(), finishFirst = gate(), finishNext = gate();
   let assignments = 0;

@@ -3,13 +3,14 @@
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { setTimeout: wait } = require('node:timers/promises');
 const { nativeIdPattern } = require('../native-conversations');
 const { environment, findCommand } = require('./process');
 const { screenshotResult } = require('./screenshot-result');
 
 const copilotOption = {
   kind: 'copilot-cli', label: 'GitHub Copilot CLI', group: 'Agent CLIs', authMode: 'cli',
-  description: 'Connect your GitHub Copilot login. Sign in with copilot login, then check the connection.',
+  description: 'Sign in with GitHub in your browser to connect your Copilot account.',
 };
 
 async function locateCopilot() {
@@ -46,7 +47,9 @@ async function withClient({ cwd, signal, timeout }, task) {
   const env = copilotEnvironment();
   const home = path.resolve(env.COPILOT_HOME || path.join(os.homedir(), '.copilot'));
   const client = new CopilotClient({
-    mode: 'empty', github: { useLoggedInUser: true },
+    // Empty mode forces COPILOT_DISABLE_KEYTAR=1, even for useLoggedInUser.
+    // Keep the OS credential store available and restrict each session below.
+    mode: 'coding-agent', github: { useLoggedInUser: true },
     runtime: RuntimeConnection.forSpawnedStdio({
       baseDirectory: home,
       workingDirectory: cwd, path: packagedRuntime(), env,
@@ -57,7 +60,7 @@ async function withClient({ cwd, signal, timeout }, task) {
   try {
     await client.start();
     lifetime.throwIfAborted();
-    const result = await task(client, home);
+    const result = await task(client, home, lifetime);
     lifetime.throwIfAborted();
     return result;
   } finally {
@@ -66,20 +69,87 @@ async function withClient({ cwd, signal, timeout }, task) {
   }
 }
 
+function sessionOptions(cwd, definitions = []) {
+  return {
+    workingDirectory: cwd, enableConfigDiscovery: false,
+    github: { telemetryEnabled: false }, mcp: { oauthTokenStorage: 'in-memory' },
+    instructions: { skipCustomInstructions: true, onDemandDiscovery: false },
+    hooks: { enableRepositoryHooks: false }, git: { enableHostGitOperations: false, coauthorEnabled: false },
+    agents: { localDiscoveryOnly: true }, skills: { enabled: false, includedBuiltinSkills: [] },
+    tools: { availableTools: definitions.map(tool => 'custom:' + tool.name), definitions, manageScheduleEnabled: false },
+    permissions: { onRequest: () => ({ kind: 'denied-by-rules' }) },
+    state: { infiniteSessions: { enabled: false }, enableCrossSessionStore: false, skipEmbeddingRetrieval: true,
+      embeddingCacheStorage: 'in-memory', memory: { enabled: false } },
+  };
+}
+
+// Use the same runtime and profile for login, discovery and chat. An executable
+// named copilot on PATH can be a VS Code launcher with a different login.
+async function signInCopilot({ cwd, openExternal, signal }) {
+  try {
+    return await withClient({ cwd, signal, timeout: 600_000 }, async (client, home, lifetime) => {
+      if ((await client.getAuthStatus()).isAuthenticated) return { verify: true };
+      const session = await client.createSession(sessionOptions(cwd));
+      let flowId;
+      try {
+        await session.rpc.options.update({ plugins: { installed: [] } });
+        const login = session.rpc.accounts.login;
+        const flow = await login.begin({ kind: 'gitHub', method: 'web' });
+        flowId = flow.flowId;
+        if (flow.step.kind !== 'open-url') throw new Error('Unexpected authorization step');
+        const url = new URL(flow.step.url);
+        if (url.origin !== 'https://github.com' || url.pathname !== '/login/oauth/authorize' ||
+            url.username || url.password) throw new Error('Unexpected authorization URL');
+        lifetime.throwIfAborted();
+        await openExternal(url.href);
+        lifetime.throwIfAborted();
+        let step = await login.advance({ flowId });
+        while (step.kind === 'awaiting') {
+          await wait(500, undefined, { signal: lifetime });
+          step = await login.advance({ flowId });
+        }
+        if (step.kind !== 'completed') throw new Error('Authorization incomplete');
+        if (step.result.status === 'needs-plaintext-consent') {
+          return { failed: true, message: 'Copilot could not save your login securely. Unlock your system credential store and try again.' };
+        }
+        if (step.result.status === 'needs-account-selection') {
+          return { failed: true, message: 'Select your active GitHub account in Copilot CLI, then check the connection here.' };
+        }
+        if (step.result.status !== 'completed') throw new Error('Login incomplete');
+        flowId = undefined;
+        return { verify: true };
+      } finally {
+        if (flowId) await session.rpc.accounts.login.cancel({ flowId }).catch(() => {});
+        await session.disconnect().catch(() => {});
+        await client.deleteSession(session.sessionId).catch(() => {});
+      }
+    });
+  } catch {
+    return { failed: true, message: signal?.aborted ? 'Copilot sign-in was cancelled.'
+      : 'GitHub authorization did not finish. Retry sign-in and keep Convoke open until the browser confirms authorization.' };
+  }
+}
+
 async function discoverCopilot({ cwd }) {
+  let signedIn = false;
   try {
     return await withClient({ cwd, timeout: 14000 }, async client => {
       const auth = await client.getAuthStatus();
       if (!auth.isAuthenticated) return { installed: true, authenticated: false, models: [], status: 'sign-in-required',
-        message: 'Sign in with copilot login, then check this connection again.' };
+        message: 'Select Log in to authorize GitHub Copilot in your browser.' };
+      signedIn = true;
       const models = (await client.listModels()).filter(model => model.policy?.state !== 'disabled').map(model => ({
         id: model.id, label: model.name || model.id,
         reasoningModes: (model.supportedReasoningEfforts ?? []).map(id => ({ id, label: id[0].toUpperCase() + id.slice(1) })),
         ...(model.defaultReasoningEffort && { defaultReasoningMode: model.defaultReasoningEffort }),
       }));
+      if (!models.length) return { installed: true, authenticated: true, status: 'unavailable', models,
+        message: 'Signed in to GitHub, but no models are enabled. Check your Copilot plan and organization policies.' };
       return { installed: true, authenticated: true, status: 'ready', nativeSessions: true, models };
     });
   } catch {
+    if (signedIn) return { installed: true, authenticated: true, status: 'unavailable', models: [],
+      message: 'Signed in to GitHub, but Copilot could not load models. Check your connection and retry.' };
     return { installed: false, authenticated: false, status: 'unavailable', models: [],
       message: 'The Copilot runtime could not start. Check the installation and refresh.' };
   }
@@ -124,14 +194,10 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
     const definitions = managedTools(bridge, signal);
     const instructions = [nativeSession?.instructions, bridge?.computerInstructions].filter(Boolean).join('\n\n');
     const config = {
-      model, workingDirectory: cwd, enableConfigDiscovery: false,
+      ...sessionOptions(cwd, definitions), model,
       ...(reasoningMode && { inference: { reasoningEffort: reasoningMode } }),
       ...(instructions && { systemMessage: { mode: 'append', content: instructions } }),
-      tools: { availableTools: definitions.map(tool => 'custom:' + tool.name), definitions },
-      permissions: { onRequest: () => ({ kind: 'denied-by-rules' }) },
       events: { streaming: true },
-      state: { infiniteSessions: { enabled: false }, enableCrossSessionStore: false, skipEmbeddingRetrieval: true,
-        embeddingCacheStorage: 'in-memory' },
     };
     const name = typeof nativeSession?.title === 'string' && nativeSession.title
       .replace(/["\p{Cc}]+/gu, ' ').trim().slice(0, 100).trimEnd();
@@ -186,6 +252,7 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
       }
     });
     try {
+      await session.rpc.options.update({ plugins: { installed: [] } });
       if (nativeSession) {
         if (session.sessionId !== id) throw new Error('Copilot did not confirm the linked chat.');
         if (nativeSession.id) await requireIdle(client, id);
@@ -209,4 +276,4 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
   });
 }
 
-module.exports = { copilotOption, copilotEnvironment, discoverCopilot, locateCopilot, runCopilot };
+module.exports = { copilotOption, copilotEnvironment, discoverCopilot, locateCopilot, runCopilot, signInCopilot };

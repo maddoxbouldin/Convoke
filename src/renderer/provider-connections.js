@@ -267,6 +267,7 @@
     const manual = option.managed && option.installed === false;
     setStatus(!manual && option.setupLabel === 'Log in'
       ? (option.kind === 'codex' ? 'Complete ChatGPT sign-in in your browser. Convoke will check the connection when sign-in finishes.'
+        : option.kind === 'copilot-cli' ? 'Authorize GitHub Copilot in your browser. Convoke will check your login automatically.'
         : option.kind === 'gemini-cli' || option.kind === 'antigravity-cli'
         ? 'Complete Google sign-in, then select Check connection.'
         : 'Complete sign-in in the browser or terminal. Convoke will check the connection when the sign-in command finishes.')
