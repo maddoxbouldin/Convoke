@@ -7,6 +7,7 @@ const { realpath } = require('node:fs/promises');
 const { communicate } = require('./process');
 const { nativeIdPattern } = require('../native-conversations');
 const { questionFromReply, questionToolName } = require('../user-question');
+const { workerLaunchToolName } = require('./worker-launch-tool');
 const { imageUrl } = require('../attachments');
 const { hasReference } = require('../renderer/markdown');
 const { screenshotResult } = require('./screenshot-result');
@@ -274,7 +275,7 @@ async function run(command, options) {
   const receiveWorkerEvent = createCodexWorkerFeed(onEvent, (workerId, activeTurn) => {
     if (!options.registerNativeWorkerSteer || !callWorker) return;
     const available = deliverySignal => !turnFinished && !signal?.aborted && !deliverySignal?.aborted && Boolean(callWorker);
-    const release = options.registerNativeWorkerSteer(workerId, async ({ id, text = '', images = [], attachments }, deliverySignal) => {
+    const release = options.registerNativeWorkerSteer(workerId, async ({ id, text = '', images = [], attachments }, deliverySignal, transport) => {
       if (!available(deliverySignal) || attachments?.length || (!text.trim() && !images.length)) return false;
       let expectedTurnId = activeTurn();
       if (!expectedTurnId) {
@@ -285,6 +286,7 @@ async function run(command, options) {
       }
       if (!available(deliverySignal)) return false;
       try {
+        transport?.onSubmitted?.();
         const receipt = await callWorker('turn/steer', { threadId: workerId, expectedTurnId,
           clientUserMessageId: id, input: turnInput(text, images) });
         if (receipt.turnId !== expectedTurnId) throw new Error('Unexpected Codex worker steering receipt.');
@@ -396,6 +398,8 @@ async function run(command, options) {
           ...(image.text ? [{ type: 'inputText', text: image.text }] : []),
           { type: 'inputImage', imageUrl: imageUrl(image) },
         ] : [{ type: 'inputText', text }];
+        const reminder = options.mcp?.chatReminder?.(p.tool);
+        if (reminder) contentItems.push({ type: 'inputText', text: reminder });
         send({ id: msg.id, result: { contentItems, success } });
       } else {
         send({ id: msg.id, error: { code: -32601, message: 'This request is unavailable in Convoke.' } });
@@ -461,7 +465,7 @@ async function run(command, options) {
   try {
     if (typeof nativeSession?.id === 'string') claimSession(nativeSession.id);
     if (nativeSession?.id && nativeSession.adopted && dynamicTools.length) {
-      hostBridge = await openCodexHostBridge({ tools: dynamicTools, signal, execute(name, input, toolSignal) {
+      hostBridge = await openCodexHostBridge({ tools: dynamicTools, signal, chatReminder: options.mcp?.chatReminder, execute(name, input, toolSignal) {
         if (!activeTurnId || turnFinished) throw new Error('This Convoke turn is unavailable.');
         return executeHostTool(name, input, toolSignal);
       } });
@@ -508,6 +512,8 @@ async function run(command, options) {
         (sound.apps && nativeSession.id ? ' If sound_files is missing, call it through convoke_tools.' : '') +
         (mcpTools.some(tool => tool.name === questionToolName) ? ` If ${questionToolName} is missing from the thread’s direct tools, call it through convoke_tools to show clickable choices.` : '') +
         (mcpTools.some(tool => tool.name === 'list_subagents') ? ' If list_subagents or read_subagent is missing from this thread’s direct tools, call it through convoke_tools to look up prior worker history.' : '') +
+        (mcpTools.some(tool => tool.name === 'send_convoke_chat_message') ? ' If chat messaging tools or replyToMessageId are missing, call the current tools through convoke_tools.' : '') +
+        (mcpTools.some(tool => tool.name === workerLaunchToolName) ? ` If ${workerLaunchToolName} is missing from this thread’s direct tools, call it through convoke_tools for independent assignments, including during PC Control.` : '') +
         (mcpTools.some(tool => tool.name === 'computer_start')
           ? ' If a PC Control tool or its current arguments are missing from this thread, list the tools with convoke_tools({}) and use its current PC Control entries. Respect denials and stop requests.' : '') +
         (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
@@ -547,9 +553,10 @@ async function run(command, options) {
       // Dispatch buffered messages like live stdio events. An early tool call may
       // wait for approval while the user sends more input to the active turn.
       const replay = Promise.all(queued.map(([msg, send]) => onMessage(msg, send)));
-      if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text, images }, deliverySignal) => {
+      if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text, images }, deliverySignal, transport) => {
         if (turnFinished || signal?.aborted || deliverySignal?.aborted) return false;
         try {
+          transport?.onSubmitted?.();
           const reply = await call('turn/steer', { threadId, expectedTurnId, clientUserMessageId: id,
             input: turnInput(text, images) });
           if (reply.turnId !== expectedTurnId) throw new Error('Unexpected Codex steering receipt.');

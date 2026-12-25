@@ -6,7 +6,9 @@ window.convokeResponseActivity = (() => {
   const chatDeliveryLabels = new Map([
     ['queued', 'Queued a message to '],
     ['steering', 'Requested a steer in '],
-    ['steered', 'Steered '],
+    ['steered', 'Sent to '],
+    ['replied', 'Received a reply from '],
+    ['cancelled', 'Cancelled message to '],
     ['manual', 'Message awaiting Send in '],
     ['unconfirmed', 'Message delivery unconfirmed in '],
     ['not_delivered', 'Could not steer '],

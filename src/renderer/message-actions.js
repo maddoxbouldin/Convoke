@@ -286,6 +286,18 @@ window.convokeMessageActions = (() => {
       const delivery = node('span', 'message-delivery-status', deliveryStatus);
       delivery.setAttribute('role', 'status');
       controls.append(delivery);
+      if (message.cancelTarget) {
+        const cancel = node('button', 'message-cancel-steer', 'Cancel');
+        cancel.type = 'button';
+        cancel.title = 'Cancel steering and remove this unsent message';
+        cancel.setAttribute('aria-label', cancel.title);
+        cancel.addEventListener('click', async () => {
+          cancel.disabled = true;
+          try { await window.convoke.removeQueuedMessage(message.cancelTarget); }
+          catch (error) { cancel.disabled = false; showError(error); }
+        });
+        controls.append(cancel);
+      }
     } else {
       controls.setAttribute('role', 'group');
       controls.setAttribute('aria-label', 'Message actions');

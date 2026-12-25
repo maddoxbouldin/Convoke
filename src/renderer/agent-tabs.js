@@ -1558,7 +1558,7 @@ window.convokeAgentTabs = (() => {
     const previous = record.steering;
     if (previous && previous.messages === messages && previous.queue === queue && previous.paused === paused &&
         sameItems(previous.optimistic, optimistic)) return previous.value;
-    const value = window.convokeFollowUpQueue.timelineSteers(lane, optimistic);
+    const value = window.convokeFollowUpQueue.timelineSteers(lane, optimistic, chatKey, record.id);
     record.steering = { messages, queue, paused, optimistic, value };
     return value;
   }

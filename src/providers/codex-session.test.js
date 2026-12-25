@@ -664,7 +664,7 @@ test('Codex explains and routes approved host writes while its own sandbox stays
 test('a resumed Codex conversation receives the current PC screenshot and frame ID through the tool directory', async t => {
   const image = Buffer.from('fixture frame');
   const f = await setup(t, 'screen-resume', { id }, {
-    mcp: { tools: [{ name: 'computer_start' }, { name: 'computer_screenshot' }], execute: async name => {
+    mcp: { tools: [{ name: 'computer_start' }, { name: 'computer_screenshot' }, { name: 'launch_convoke_worker' }], execute: async name => {
       assert.equal(name, 'computer_screenshot');
       return { image, text: 'frameId: 0123456789abcdef' };
     } },
@@ -672,6 +672,7 @@ test('a resumed Codex conversation receives the current PC screenshot and frame 
   await f.invoke();
   const requests = await f.requests();
   assert.match(requests.find(row => row.method === 'thread/resume').params.developerInstructions, /current PC Control entries/);
+  assert.match(requests.find(row => row.method === 'thread/resume').params.developerInstructions, /launch_convoke_worker .*through convoke_tools/);
   assert.deepEqual(requests.find(row => row.id === 101).result.contentItems, [
     { type: 'inputText', text: 'frameId: 0123456789abcdef' },
     { type: 'inputImage', imageUrl: 'data:image/png;base64,' + image.toString('base64') },

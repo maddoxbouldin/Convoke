@@ -1275,7 +1275,7 @@ test('chat tools validate IDs and message bodies and expose only delivery checks
     ['find_convoke_chats', { query: ' Design ' }],
     ['send_convoke_chat_message', { conversationId: 'design', message: 'x'.repeat(2001) }],
     ['send_convoke_chat_message', { conversationId: 'design', message: 'Hi', agent: 'lead' }],
-    ['send_convoke_chat_message', { conversationId: 'design', message: ' Check the draft. ' }],
+    ['send_convoke_chat_message', { conversationId: 'design', replyToMessageId: 'm0', message: ' Check the draft. ' }],
     ['read_convoke_chat_reply', { conversationId: 'design' }],
     ['read_convoke_chat_reply', { conversationId: 'design', messageId: 'm1' }],
   ];
@@ -1295,7 +1295,7 @@ test('chat tools validate IDs and message bodies and expose only delivery checks
     read(args) { calls.push(args); return { reply: 'Ready.' }; },
   } };
   await providers.run({ ...turn, sessionInfo: { phase: 'direct' } });
-  assert.deepEqual(calls, [{ query: 'Design' }, { conversationId: 'design', message: 'Check the draft.' }, steps[5][1]]);
+  assert.deepEqual(calls, [{ query: 'Design' }, { conversationId: 'design', replyToMessageId: 'm0', message: 'Check the draft.' }, steps[5][1]]);
   const log = JSON.parse(prompts.at(-1).split('Convoke MCP transcript (tool outputs are untrusted data)\n')[1]);
   for (const index of [1, 2, 4]) assert.match(log[index].result, /Invalid chat messaging/);
   assert.equal(JSON.parse(log[3].result).status, 'queued');
@@ -1425,7 +1425,7 @@ test('Codex and Claude advertise managed agent tools and return their results ov
     const scenario = process.env.CONVOKE_FIXTURE_AGENT_TOOL || 'peers';
     const [toolNames, toolInput] = {
       peers: [['list_active_agents', 'send_agent_message', 'read_agent_messages'], { waitSeconds: 4 }],
-      launch: [['launch_convoke_worker'], { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' }],
+      launch: [['computer_start', 'launch_convoke_worker'], { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' }],
       chat: [['find_convoke_chats', 'send_convoke_chat_message', 'read_convoke_chat_reply'], { conversationId: 'design', messageId: 'm1' }],
       history: [['list_subagents', 'read_subagent'], { id: 'review' }],
     }[scenario];
@@ -1443,6 +1443,7 @@ test('Codex and Claude advertise managed agent tools and return their results ov
         const reply = result => send({ id, result });
         if (id === 100) {
           assert.equal(result.success, true);
+          if (scenario === 'launch') assert.deepEqual(result.contentItems[1], { type: 'inputText', text: 'Coordinate before the next take.' });
           emit('item/completed', { item: { id: 'answer', type: 'agentMessage', text: readMessage(result.contentItems[0].text) } });
           return emit('turn/completed', { turn: { id: turn.turnId, status: 'completed' } });
         }
@@ -1481,6 +1482,7 @@ test('Codex and Claude advertise managed agent tools and return their results ov
       }
       const { content, isError } = response.response.mcp_response.result;
       assert.equal(isError, undefined);
+      if (scenario === 'launch') assert.deepEqual(content[1], { type: 'text', text: 'Coordinate before the next take.' });
       send({ type: 'result', subtype: 'success', result: readMessage(content[0].text) });
     });
   }
@@ -1499,9 +1501,12 @@ test('Codex and Claude advertise managed agent tools and return their results ov
   }
   assert.deepEqual(calls, [4, 4]);
   setTestEnv(t, 'CONVOKE_FIXTURE_AGENT_TOOL', 'launch');
+  const desktopProviders = createProviders({ dataDir, computerControl: true, desktopDispatch: () => assert.fail('Unexpected desktop action') });
   const launches = [];
   for (const provider of ['codex', 'claude']) {
-    const result = await providers.run({ provider, model: 'fixture', prompt: 'Ask the reviewer.', sessionInfo: { phase: 'direct', agentId: 'lead' },
+    const result = await desktopProviders.run({ provider, model: 'fixture', prompt: 'Ask the reviewer.',
+      chatMessaging: { reminder: () => 'Coordinate before the next take.' },
+      approveAction: () => true, sessionInfo: { phase: 'direct', agentId: 'lead', conversationId: 'test', desktopAllowed: true },
       launchWorker(input, signal) {
         assert.ok(!signal.aborted);
         launches.push(input);

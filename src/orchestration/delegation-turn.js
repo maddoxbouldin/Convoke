@@ -32,7 +32,12 @@ function instructions(text) {
     .replace(/^[ \t]*>.*$/gm, '')
     .replace(/`[^`\r\n]*`/g, '')
     .split(/[.!?]\s+|[\r\n]+/)
-    .map(part => part.trim().replace(/^(?:(?:[-*]|\d+[.)])\s+|(?:please|now|also|let's)\s+|(?:can|could|would|will) you\s+(?:still\s+)?|(?:I want|I['’]d like) you to\s+)+/i, ''));
+    .map(part => part.trim().replace(/^(?:(?:[-*]|\d+[.)])\s+|(?:please|now|also|let's)\s+|(?:can|could|would|will) you\s+(?:still\s+)?|(?:I want|I['’]d like) you to\s+)+/i, ''))
+    // Recognize a separate instruction after "use PC Control and ...".
+    // Keep quoted examples and descriptions of what is on screen out of grants.
+    .flatMap(part => /^(?:(?:use|start|using) (?:the |your )?)?(?:pc control|computer use)\b/i.test(part) && !/["“”]/.test(part)
+      ? part.split(/(?:,\s*|\s+)(?:and|but|then)\s+(?:then\s+)?(?:also\s+)?(?=(?:ask|use|launch|start|spawn|dispatch|have|reuse|delegate|do not|don['’]t|no|never)\b)/i)
+      : [part]);
 }
 
 function requestsSolo(text) {

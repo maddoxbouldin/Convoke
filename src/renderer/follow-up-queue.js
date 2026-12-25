@@ -384,7 +384,7 @@
     return { box, render };
   }
 
-  function timelineSteers(lane, optimistic = []) {
+  function timelineSteers(lane, optimistic = [], conversationId = lane?.id, agentId = 'lead') {
     const byRun = new Map();
     const seen = new Set();
     const queued = new Set();
@@ -400,7 +400,11 @@
     for (const entry of lane?.queuedMessages ?? []) {
       queued.add(entry.id);
       const sender = window.convokeMessageActions.crossChatSender(entry.participant);
-      if (!lane.queuePaused && (entry.sending || !sender && entry.steerDeferred) && !seen.has(entry.id)) pending.set(entry.id, entry);
+      if (!lane.queuePaused && (entry.sending || !sender && entry.steerDeferred) && !seen.has(entry.id)) {
+        pending.set(entry.id, conversationId && !entry.steerSubmitted ? { ...entry,
+          cancelTarget: { id: conversationId, agentId, messageId: entry.id, cancelSteer: true },
+        } : entry);
+      }
     }
     for (const entry of optimistic) {
       if (seen.has(entry.id) || queued.has(entry.id) && !entry.fromQueue) continue;
@@ -421,7 +425,7 @@
       const entry = tail.get(event.messageId);
       if (!entry || entry.steerDeferred) continue;
       const rows = byRun.get(run.id) ?? [];
-      rows.push({ ...entry, createdAt: event.at, deliveryStatus: 'Steering…' });
+      rows.push({ ...entry, createdAt: event.at, deliveryStatus: entry.steerSubmitted ? 'Awaiting confirmation…' : 'Steering…' });
       byRun.set(run.id, rows);
       tail.delete(entry.id);
     }
@@ -433,7 +437,8 @@
     const attachments = entry.attachments;
     const text = entry.text || (!attachments?.length && count ? (count === 1 ? '1 attachment' : count + ' attachments') : '');
     const message = window.convokeMessageActions.user({
-      message: { ...entry, text }, key, deliveryStatus: entry.steerDeferred ? 'Queued for next turn' : 'Steering…',
+      message: { ...entry, text }, key, deliveryStatus: entry.steerDeferred ? 'Queued for next turn' :
+        entry.steerSubmitted ? 'Awaiting confirmation…' : 'Steering…',
     });
     message.classList.add('response-steer-message');
     return message;

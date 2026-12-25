@@ -309,6 +309,8 @@ function createLocalModels({ onProgress = () => {}, localFetch = fetch, catalogF
           if (signal?.aborted) throw Object.assign(canceled(), { usage });
           content = 'Tool error: ' + error.message;
         }
+        const reminder = mcp.chatReminder?.(name);
+        if (reminder) content += '\n\n' + reminder;
         messages.push({ role: 'tool', tool_name: name, content, ...(typeof call.id === 'string' && { tool_call_id: call.id }) });
       }
     }

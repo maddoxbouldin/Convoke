@@ -95,8 +95,10 @@ function managedTools(mcp, signal) {
       active.throwIfAborted();
       const value = await mcp.execute(name, input, active);
       const image = screenshotResult(name, value);
-      if (!image) return value;
-      return { resultType: 'success', textResultForLlm: image.text || '',
+      const reminder = mcp.chatReminder?.(name);
+      const notice = reminder ? '\n\n' + reminder : '';
+      if (!image) return notice ? value + notice : value;
+      return { resultType: 'success', textResultForLlm: (image.text || '') + notice,
         binaryResultsForLlm: [{ type: 'image', mimeType: image.mime, data: image.base64 }] };
     },
   }));
@@ -142,8 +144,9 @@ function runCopilot({ cwd, model, reasoningMode, prompt, signal, onEvent, regist
     let releaseSteer;
     let finished = false;
     const pending = new Map();
-    function sendSteer({ id, text }) {
-      if (finished || signal?.aborted) return false;
+    function sendSteer({ id, text }, deliverySignal, transport) {
+      if (finished || signal?.aborted || deliverySignal?.aborted) return false;
+      transport?.onSubmitted?.();
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         session.send({ prompt: text, mode: 'immediate', clientTurnId: id }).catch(error => {

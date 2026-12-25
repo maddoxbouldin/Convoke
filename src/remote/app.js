@@ -1815,15 +1815,15 @@ function queueActionButton(entry, kind, label, icon) {
   if (icon) {
     action.className = "follow-up-icon";
     action.append(svgIcon(icon));
-  } else action.textContent = entry.steering ? "Steering…" : "Steer";
-  action.disabled = entry.steering;
+  } else action.textContent = kind === "cancel" ? "Cancel" : entry.submitted ? "Confirming…" : entry.steering ? "Steering…" : "Steer";
+  action.disabled = entry.steering && kind !== "cancel";
   return action;
 }
 
 function renderQueue(canSteer) {
   const paused = chat?.queuePaused === true;
-  const entries = Array.isArray(chat?.queue) ? chat.queue.map(({ id, text, fileNames, steering: active, version }) => ({
-    id, text, version, fileNames, steering: active || steering.has(id)
+  const entries = Array.isArray(chat?.queue) ? chat.queue.map(({ id, text, fileNames, steering: active, submitted, version }) => ({
+    id, text, version, fileNames, submitted, cancellable: active && !submitted, steering: active || steering.has(id)
   })) : [];
   const key = JSON.stringify([activeId, canSteer, paused, entries]);
   if (renderedQueue === key) return;
@@ -1851,7 +1851,8 @@ function renderQueue(canSteer) {
     actions.className = "follow-up-actions";
     const steer = queueActionButton(entry, "steer", entry.steering ? "Steering queued message" : "Steer with this queued message");
     steer.disabled ||= !canSteer || paused;
-    actions.append(steer, queueActionButton(entry, "edit", "Edit queued message", "#i-queue-edit"),
+    if (entry.cancellable) actions.append(queueActionButton(entry, "cancel", "Cancel steering"));
+    else actions.append(steer, queueActionButton(entry, "edit", "Edit queued message", "#i-queue-edit"),
       queueActionButton(entry, "remove", "Remove queued message", "#i-queue-remove"));
     if (focused.queuedMessageId === entry.id) {
       restoreFocus = [...actions.children].find(action => action.dataset.queueAction === focused.queueAction && !action.disabled);
@@ -2522,11 +2523,12 @@ async function steerQueuedMessage(messageId) {
 
 function openQueuedMessageAction(messageId, action) {
   const entry = chat?.queue?.find(message => message.id === messageId);
-  if (!entry || entry.steering || steering.has(messageId) || ui.queuedMessageDialog.open) return;
+  if (!entry || ui.queuedMessageDialog.open || entry.submitted) return;
+  if (action === "cancel" ? !entry.steering : entry.steering || steering.has(messageId)) return;
   const editing = action === "edit";
   queuedMessageAction = { id: activeId, messageId, version: entry.version ?? 0, action, saving: false };
   ui.queuedMessageDialog.dataset.action = action;
-  ui.queuedMessageTitle.textContent = editing ? "Edit queued message" : "Remove queued message?";
+  ui.queuedMessageTitle.textContent = editing ? "Edit queued message" : action === "cancel" ? "Cancel steering?" : "Remove queued message?";
   ui.queuedMessageEdit.hidden = !editing;
   ui.queuedMessageEdit.value = editing ? entry.text : "";
   ui.queuedMessageConfirm.hidden = editing;

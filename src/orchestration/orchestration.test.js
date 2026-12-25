@@ -811,7 +811,7 @@ test('implicit desktop tasks reach the lead through the direct route even with a
   assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead']);
 });
 
-test('the planner respects desktop intent on a mixed request and discards the proposed roster', async () => {
+test('a mixed desktop plan runs only explicitly assigned workers and leaves control with the lead', async () => {
   const { run, calls, snapshots } = setup(({ sessionInfo, prompt }) => {
     if (sessionInfo.phase === 'planning') {
       assert.match(prompt, /"computerUse": true/);
@@ -819,9 +819,119 @@ test('the planner respects desktop intent on a mixed request and discards the pr
     }
     return { text: 'Finished' };
   });
-  await run({ text: 'Ask the team for a sanity check before bringing the spreadsheet forward.', desktopAllowed: true, autoDelegate: true, workers: [worker] });
+  await run({ text: 'Ask the team for a sanity check before bringing the spreadsheet forward.', desktopAllowed: true,
+    autoDelegate: true, workers: [worker, { ...worker, id: 'unused', label: 'Unused' }] });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'worker', 'synthesis']);
+  assert.deepEqual(calls.map(call => call.sessionInfo.desktopAllowed), [false, false, true]);
+  assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead', 'editor']);
+  assert.doesNotMatch(calls[1].prompt, /spreadsheet/);
+  assert.match(calls[2].prompt, /spreadsheet/);
+  assert.match(calls[2].prompt, /"unused"/);
+});
+
+test('a lead can use PC Control and launch independent workers in either order, even after starting dynamically', async () => {
+  for (const text of ['Use PC Control to check the private dashboard.', 'Check the private dashboard.']) {
+    const { run, events } = setup(async input => {
+      if (input.sessionInfo.phase === 'worker') {
+        assert.equal(input.launchWorker, undefined);
+        assert.equal(input.sessionInfo.desktopAllowed, false);
+        assert.equal(input.desktopTurnSignal, undefined);
+        assert.equal(input.attachments, undefined);
+        assert.doesNotMatch(input.prompt, /private dashboard|old screen/);
+        assert.match(input.prompt, /Review the wording/);
+        return { text: 'Checked.' };
+      }
+      assert.equal(input.sessionInfo.desktopAllowed, true);
+      assert.match(input.prompt, /same turn as PC Control/);
+      if (text.startsWith('Use')) assert.match(input.prompt, /"editor"/);
+      const start = async () => assert.equal(await input.approveAction({ kind: 'computer_start' }), true);
+      if (!text.startsWith('Use')) await start();
+      const result = await input.launchWorker({ ...worker, id: undefined });
+      assert.equal(result.status, 'completed', result.error);
+      assert.equal(result.text, 'Checked.');
+      if (text.startsWith('Use')) {
+        assert.equal(result.id, worker.id);
+        await start();
+        assert.equal((await input.launchWorker({ ...other, label: 'QA', instructions: 'Review the wording again.' })).status, 'completed');
+      }
+      return { text: 'Finished' };
+    });
+    await run({ text, accessMode: 'full', desktopAllowed: true, autoDelegate: true,
+      workers: text.startsWith('Use') ? [worker] : [], history: [{ role: 'assistant', text: 'old screen', computerUse: true }] });
+    assert.equal(events.filter(event => event.type === 'computer_use_turn').length, 1);
+  }
+});
+
+test('reconnecting a worker provider during PC Control reuses the existing chat instead of requiring a new slot', async () => {
+  const editor = { ...worker, provider: 'claude', model: 'opus' };
+  const { run, calls } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Checked.' };
+    const report = await input.launchWorker({ ...editor, model: 'claude-opus-5-6' });
+    assert.equal(report.id, editor.id);
+    assert.equal(report.text, 'Checked.');
+    return { text: 'Done.' };
+  });
+  await run({ text: 'Use PC Control.', desktopAllowed: true, autoDelegate: true, accessMode: 'ask', workers: [editor],
+    refreshWorkerCatalog: async () => [...catalog, { id: 'claude', installed: true, authenticated: true,
+      models: [{ id: 'opus', resolvedModel: 'claude-opus-5-6' }] }] });
+  assert.deepEqual(calls.map(call => call.sessionInfo.agentId), ['lead', editor.id]);
+});
+
+test('a bad mixed plan never distributes the desktop job to the configured roster', async () => {
+  const { calls, run } = setup(({ sessionInfo }) => sessionInfo.phase === 'planning'
+    ? { text: JSON.stringify({ computerUse: true, agents: [{ ...worker, id: 'missing' }] }) }
+    : { text: 'Finished.' });
+  await run({ desktopAllowed: true, autoDelegate: true, workers: [worker], text: 'Ask the team to review before bringing the window forward.' });
   assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'direct']);
-  assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead']);
+  assert.match(calls[1].prompt, /"editor"/);
+});
+
+test('a mixed live steer reaches the active lead with its requested worker allowance', async () => {
+  const steers = new Map();
+  const { run } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Reviewed.' };
+    input.registerNativeSteer(() => true);
+    const steer = steers.get('lead');
+    const text = 'Use PC Control to check Settings and launch one worker to review the draft.';
+    assert.equal(await steer({ text, fromConvokeAgent: true }), true);
+    const launch = selection => input.launchWorker({ ...selection, instructions: 'Review the draft.', label: 'Reviewer' });
+    await assert.rejects(launch(other), /reuse only/);
+    assert.equal(await steer({ text }), true);
+    assert.equal(await input.approveAction({ kind: 'computer_start' }), true);
+    assert.equal((await launch(other)).text, 'Reviewed.');
+    await assert.rejects(launch(lead), /requested team size/);
+    return { text: 'Finished.' };
+  });
+  await run({ desktopAllowed: true, autoDelegate: true, requestAction: async () => true,
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+});
+
+test('a desktop steer during a worker wait is saved for the lead with desktop tools', async () => {
+  const steers = new Map();
+  const { run, calls } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      assert.equal(await steers.get('lead')({ text: 'Use PC Control to open Settings.' }), true);
+    }
+    return { text: 'Done.' };
+  });
+  await run({ desktopAllowed: true, autoDelegate: true, workers: [worker],
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['worker', 'synthesis']);
+  assert.equal(calls[1].sessionInfo.desktopAllowed, true);
+  assert.match(calls[1].prompt, /open Settings/);
+});
+
+test('PC Control respects solo requests and does not silently expand a restricted roster', async () => {
+  const { run, calls } = setup(() => ({ text: 'Done.' }));
+  await run({ text: 'Use PC Control. Do not delegate.', accessMode: 'full', desktopAllowed: true, autoDelegate: true });
+  assert.equal(calls[0].launchWorker, undefined);
+  await run({ text: 'Use PC Control but do not delegate.', accessMode: 'full', desktopAllowed: true, autoDelegate: true });
+  assert.equal(calls[1].launchWorker, undefined);
+  const restricted = setup(async input => {
+    await assert.rejects(input.launchWorker({ ...other, label: 'QA', instructions: 'Test.' }), /reuse only/);
+    return { text: 'Done.' };
+  });
+  await restricted.run({ text: 'Use PC Control.', accessMode: 'ask', desktopAllowed: true, autoDelegate: true });
 });
 
 test('configured workers can run without a planning call and a direct request skips the roster for one turn', async () => {

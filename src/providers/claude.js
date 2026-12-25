@@ -323,6 +323,10 @@ async function commandMessage(message, options) {
       } catch (err) {
         reply.result = { isError: true, content: [{ type: 'text', text: err.message }] };
       }
+      if (!options.signal?.aborted) {
+        const reminder = options.mcp?.chatReminder?.(params?.name);
+        if (reminder) reply.result.content.push({ type: 'text', text: reminder });
+      }
       break;
     default:
       reply.error = { code: -32601, message: 'Unknown Convoke method.' };

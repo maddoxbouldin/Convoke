@@ -5,7 +5,7 @@ const states = new Set(['started', 'running', 'queued', 'planning', 'completed',
   'canceled', 'interrupted', 'waiting_for_input', 'approved', 'denied', 'pending', 'reviewing', 'skipped', 'idle']);
 const activityTypes = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened',
   'mcp_tool_activity', 'computer_activity', 'convoke_chat_message', 'action_approval']);
-const chatDeliveryStates = new Set(['sent', 'steering', 'steered', 'not_delivered']);
+const chatDeliveryStates = new Set(['sent', 'steering', 'steered', 'replied', 'not_delivered']);
 // Only fixed UI labels may cross the phone boundary. Never forward a window
 // title, raw provider error, screenshot reference or typed text here.
 const computerLabels = new Set(['Capturing the desktop', 'Viewed a desktop screenshot', 'Could not capture the desktop',

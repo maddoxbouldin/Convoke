@@ -221,6 +221,32 @@ test('keeps the same transcript rows through equivalent workspace snapshots and 
   assert.equal(sameSnapshotValue(initial, snapshot), false);
 });
 
+test('Cancel reaches only the pending steer, including inside a running timeline', async () => {
+  const removed = [];
+  const window = { convoke: { removeQueuedMessage: request => removed.push(request) },
+    convokeStreamingText: { forTurn: () => (_key, markup) => markup } };
+  const context = { window, markdown: require('./markdown'), document: { createElement: element, createElementNS: element } };
+  for (const file of ['./message-actions', './follow-up-queue', './response-activity']) {
+    vm.runInNewContext(fs.readFileSync(require.resolve(file), 'utf8'), context);
+  }
+  const queue = window.convokeFollowUpQueue;
+  const lane = { id: 'main-chat', queuedMessages: [{ ...steer, sending: true }] };
+  const { byRun, pending } = queue.timelineSteers(lane);
+  const active = { ...run, events: [command, { type: 'user_steer_pending', messageId: steer.id, at: steeredAt }] };
+  queue.anchorPendingSteers(active, byRun, pending);
+  const { activity } = window.convokeResponseActivity.render({ run: active, key: 'cancel', agentId: 'lead',
+    live: true, text: '', steers: byRun.get(run.id), formatMarkup });
+  const find = node => node.className === 'message-cancel-steer' ? node : node.children.map(find).find(Boolean);
+  const button = find(activity);
+  assert.equal(button.textContent, 'Cancel');
+  await button.dispatch('click');
+  assert.deepEqual({ ...removed[0] }, { id: lane.id, agentId: 'lead', messageId: steer.id, cancelSteer: true });
+  lane.queuedMessages[0].steerSubmitted = true;
+  const waiting = queue.steeringMessage(queue.timelineSteers(lane).pending.get(steer.id), 'submitted');
+  assert.equal(find(waiting), undefined);
+  assert.ok(labels(waiting).includes('Awaiting confirmation…'));
+});
+
 test('renders a steer while a live command is still running', () => {
   const result = window.convokeResponseActivity.render({ run, agentId: 'lead', key: 'live', live: true, text: '',
     steers: [steer], formatMarkup });
@@ -279,6 +305,8 @@ test('records cross-chat delivery status and destination in the source turn', ()
     { ...message, status: 'manual', conversationId: 'implementation', conversationTitle: 'Implementation',
       recipientAgentId: 'worker', messageId: 'retained-message' },
     { ...message, status: 'unconfirmed', conversationId: 'review', conversationTitle: 'Review', messageId: 'unconfirmed-message' },
+    { ...message, status: 'steered', conversationId: 'design', conversationTitle: 'Design', messageId: 'accepted' },
+    { ...message, status: 'replied', conversationId: 'design', conversationTitle: 'Design', messageId: 'answered' },
   ];
   const finished = { ...run, status: 'completed', finishedAt, events };
   const targets = [];
@@ -294,10 +322,12 @@ test('records cross-chat delivery status and destination in the source turn', ()
     'Cross-chat messages', 'Sent a message to Research', 'Open chat', 'Queued a message to Design', 'Chat unavailable',
     'Requested a steer in Implementation', 'Chat unavailable', 'Message awaiting Send in Implementation', 'Chat unavailable',
     'Message delivery unconfirmed in Review', 'Chat unavailable',
+    'Sent to Design', 'Chat unavailable', 'Received a reply from Design', 'Chat unavailable',
   ]);
   assert.deepEqual(targets, [
     ['research', undefined, 'sent-message'], ['design', undefined, 'queued-message'], ['implementation', undefined, 'steer-request'],
     ['implementation', 'worker', 'retained-message'], ['review', undefined, 'unconfirmed-message'],
+    ['design', undefined, 'accepted'], ['design', undefined, 'answered'],
   ]);
 });
 

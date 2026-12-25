@@ -178,7 +178,8 @@ function publicQueue(chat) {
     if (entry.participant?.id !== 'remote-phone' || !CHAT_ID.test(entry.id ?? '') || typeof entry.text !== 'string') continue;
     if (queue.length >= MESSAGE_LIMIT || entry.text.length > remaining) break;
     const text = field(entry.text, TEXT_LIMIT);
-    queue.push({ id: entry.id, text, ...phoneFileNames(entry, true), steering: Boolean(entry.sending || entry.steerDeferred), version: entry.editRevision ?? 0 });
+    queue.push({ id: entry.id, text, ...phoneFileNames(entry, true), steering: Boolean(entry.sending || entry.steerDeferred),
+      ...(entry.steerSubmitted && { submitted: true }), version: entry.editRevision ?? 0 });
     remaining -= text.length;
   }
   return queue;
@@ -1032,6 +1033,7 @@ function createPhoneSession({
     const { turn, ...access } = phoneAccess(current, id);
     try {
       const result = workspace.changeRemoteQueuedMessage({ id, messageId, version: body.version, ...access,
+        ...(action === 'cancel' && { cancelSteer: true }),
         ...(editing && { text: body.text.trim() }) });
       return respond(res, 200, { accepted: true, ...(editing && { version: result.version }) });
     } catch {
@@ -1321,7 +1323,7 @@ function createPhoneSession({
     if (segments.length === 4 && resource === 'queue' && CHAT_ID.test(segments[2]) && req.method === 'POST') {
       const [, , messageId, action] = segments;
       if (action === 'steer') return followUpAction(req, res, current, id, messageId);
-      if (action === 'edit' || action === 'remove') return changeQueuedMessage(req, res, current, id, messageId, action);
+      if (['edit', 'remove', 'cancel'].includes(action)) return changeQueuedMessage(req, res, current, id, messageId, action);
     }
     if (segments.length === 2 && req.method === 'POST' && ['permissions', 'approvals'].includes(resource)) {
       return changePhonePermission(req, res, current, id, resource);

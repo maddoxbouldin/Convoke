@@ -13,9 +13,9 @@ function tool(name, description, properties, required) {
 const tools = [
   tool(findName, 'Find other private Convoke chats with an active turn. Search by title or project. Returns chat metadata only.',
     { query: { type: 'string', maxLength: 160 } }, []),
-  tool(sendName, 'Steer an active turn in another Convoke chat. Omit agentId to contact its lead, or use an agentId from chat discovery or an incoming message to contact that agent. Cannot start a new turn.',
-    { conversationId: id, agentId: id, message: { type: 'string', minLength: 1, maxLength: 2000 } }, ['conversationId', 'message']),
-  tool(readName, 'Check delivery and any reply to a message sent from this chat. Use both IDs returned by the send tool.',
+  tool(sendName, 'Message an active Convoke chat. Omit agentId for its lead. When answering a coordination request, copy conversationId, agentId and replyToMessageId from the request so the sender can read your answer. Cannot start a new turn.',
+    { conversationId: id, agentId: id, replyToMessageId: id, message: { type: 'string', minLength: 1, maxLength: 2000 } }, ['conversationId', 'message']),
+  tool(readName, 'Check the message using both IDs from the send tool. Steered means the input was accepted only. Replied includes the latest explicit answer. Stop checking on ended_without_reply. Only rely on a handoff when the answer confirms it.',
     { conversationId: id, messageId: id }, ['conversationId', 'messageId']),
 ];
 
@@ -25,6 +25,9 @@ function withConversationTools(mcp, messaging, signal) {
   if (!messaging) return mcp;
   return {
     ...mcp,
+    chatReminder(name) {
+      if (!signal?.aborted && !isConversationTool(name)) return messaging.reminder?.();
+    },
     tools: [...tools, ...(mcp?.tools ?? [])],
     async execute(name, input = {}, callSignal) {
       const definition = tools.find(tool => tool.name === name);

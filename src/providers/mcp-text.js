@@ -165,7 +165,8 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
       if (signal?.aborted) throw Object.assign(new Error('Run stopped.'), { name: 'AbortError', usage });
       value = 'Tool error: ' + error.message;
     }
-    messages.push({ name: request?.name, input: request?.input, result: value });
+    const reminder = mcp.chatReminder?.(request?.name);
+    messages.push({ name: request?.name, input: request?.input, result: value, ...(reminder && { reminder }) });
   }
 }
 

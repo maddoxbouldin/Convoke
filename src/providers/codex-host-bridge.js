@@ -23,7 +23,7 @@ function textResult(text, isError = false) {
   return { content: [{ type: 'text', text: limited }], ...(isError && { isError }) };
 }
 
-async function openCodexHostBridge({ tools, execute, signal }) {
+async function openCodexHostBridge({ tools, execute, signal, chatReminder }) {
   signal?.throwIfAborted();
   const nonce = randomBytes(8).toString('hex');
   const name = 'convoke_workspace_' + nonce;
@@ -51,11 +51,13 @@ async function openCodexHostBridge({ tools, execute, signal }) {
       const value = await execute(params.name, input, active);
       active.throwIfAborted();
       const image = screenshotResult(params.name, value);
+      const reminder = chatReminder?.(params.name);
+      const notice = reminder ? [{ type: 'text', text: reminder }] : [];
       if (image && image.base64.length <= maxImageLength) {
         return { content: [...(image.text ? [{ type: 'text', text: image.text }] : []),
-          { type: 'image', data: image.base64, mimeType: image.mime }] };
+          { type: 'image', data: image.base64, mimeType: image.mime }, ...notice] };
       }
-      if (typeof value === 'string') return textResult(value);
+      if (typeof value === 'string') return { content: [...textResult(value).content, ...notice] };
       return textResult(image ? 'The screenshot exceeds the MCP response limit.' : 'The tool returned unsupported content.', true);
     } catch (error) {
       const detail = typeof error?.message === 'string' && error.message;

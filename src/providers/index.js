@@ -293,9 +293,9 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         const service = catalog.local ? localModels : connections;
         if (!service) throw new Error('Unsupported provider.');
         const directions = [];
-        const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(async (entry, deliverySignal) => {
+        const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(async (entry, deliverySignal, transport) => {
           deliverySignal?.throwIfAborted();
-          const delivered = await handler(entry, deliverySignal);
+          const delivered = await handler(entry, deliverySignal, transport);
           if (delivered === true) directions.push(steerDirection(entry));
           return delivered;
         }));
