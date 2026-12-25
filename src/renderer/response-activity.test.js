@@ -177,6 +177,38 @@ test('Claude display updates stay in the chat between tools, without becoming th
   assert.ok(labels(activity.history(archived).body).includes('Checking the account.'));
 });
 
+test('Claude keeps the opening and concrete next step visible, with deliberation under Thought', () => {
+  const intro = 'I’m thinking the refusal is probably because the folder sits under AppData.';
+  const internal = ['I’m weighing whether making copies is acceptable.', 'I’m weighing whether the avatar should change. I’ll ask later.'];
+  const next = 'Next I’ll set up the folder and ask the question without blocking.';
+  const reply = 'Please share the new folder while that runs.';
+  const part = { type: 'reasoning_delta', provider: 'claude', displaySummary: true, sectionId: 'a' };
+  const events = [{ ...part, text: [intro, ...internal, next].join('\n\n') },
+    { type: 'reasoning_status', status: 'completed', sectionId: 'a' }, { type: 'text_delta', text: reply }];
+  const view = window.convokeResponseActivity.render({ run: { ...run, events }, agentId: 'lead',
+    key: 'claude-mixed-summary', live: true, text: reply, formatMarkup }).activity;
+  assert.deepEqual(labels(view), [intro, 'Thought', next, reply]);
+  view.children[1].expand();
+  assert.deepEqual(labels(view), [intro, 'Thought', internal.join('\n\n'), next, reply]);
+});
+
+test('Claude does not restart the opening allowance after a tool or expose partial deliberation', () => {
+  const part = { type: 'reasoning_delta', provider: 'claude', displaySummary: true };
+  const events = [{ type: 'assistant_commentary', text: 'Checking your project.' }, command,
+    { ...part, sectionId: 'a', text: "I'll check" }];
+  const render = () => labels(window.convokeResponseActivity.render({ run: { ...run, events }, agentId: 'lead',
+    key: 'claude-stream-filter', live: true, formatMarkup }).activity);
+  assert.deepEqual(render(), ['Checking your project.', 'Thinking']);
+  events.push({ ...part, sectionId: 'a', text: ' whether I should change the folder.' },
+    { type: 'reasoning_status', status: 'completed', sectionId: 'a' },
+    { ...part, sectionId: 'b', text: 'I’m considering the options.' },
+    { ...part, sectionId: 'c', text: 'Create the API key under your own account.' },
+    { type: 'reasoning_status', status: 'completed', sectionId: 'c' });
+  assert.deepEqual(render(), ['Checking your project.', 'Activity', 'Create the API key under your own account.']);
+  events.push({ type: 'text_delta', text: 'I’m weighing the options you asked me to compare.' });
+  assert.equal(render().at(-1), 'I’m weighing the options you asked me to compare.');
+});
+
 test('a matching Claude answer is shown only once in the live transcript', () => {
   const text = 'The files are ready.';
   const events = [{ type: 'reasoning_delta', provider: 'claude', displaySummary: true, text },

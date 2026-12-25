@@ -812,7 +812,7 @@ window.convokeResponseActivity = (() => {
     return row;
   }
 
-  function claudeProgress(row) {
+  function claudeSummary(row) {
     const part = row.parts[0];
     if (part?.provider !== 'claude' || part.phase === 'planning' || part.phase === 'review') return '';
     // Before displaySummary was recorded, the Claude display feed used
@@ -827,26 +827,78 @@ window.convokeResponseActivity = (() => {
     return readableReasoning(row.parts.map(fragment => fragment.text).join(''));
   }
 
+  // Claude can mix several paragraphs of deliberation and a short progress
+  // update in the same display block. Be conservative after the opening.
+  function isProgressUpdate(text) {
+    const line = text.replace(/^[*_\s]+/, '').replaceAll('’', "'");
+    if (line.length > 420 || /\b(?:weighing|debating|wondering|considering|thinking (?:about|through)|trying to decide|I (?:could|might|should|need to))\b/i.test(line)) return false;
+    return /^(?:(?:next|first|now|then|after that)[,:]?\s+)?(?:I'll|I will|I'm going to|we'll)\s+(?!think\b|consider\b|decide\b|weigh\b)\w+/i.test(line) ||
+      /^(?:please\s+|(?:can|could|would) you\s+|you (?:can|need to)\s+|(?:create|open|select|choose|set|save|add|enable|copy|share|upload)\b.*\byour\b)/i.test(line);
+  }
+
+  function progressRows(rows, answer) {
+    const result = [];
+    let opening = true;
+    for (const [index, row] of rows.entries()) {
+      if (row.type !== 'reasoning') {
+        if (row.type === 'reply' || row.type === 'commentary') opening = false;
+        result.push(row);
+        continue;
+      }
+      const text = claudeSummary(row);
+      if (!text) {
+        result.push(row);
+        continue;
+      }
+      const next = rows[index + 1];
+      const following = next?.type === 'reply' || next?.type === 'commentary' ? next.text.trim() : '';
+      if (text === answer || text === following) {
+        result.push(row);
+        opening = false;
+        continue;
+      }
+      const paragraphs = text.split(/\r?\n[ \t]*\r?\n+/);
+      let hidden = [];
+      function flushHidden(end) {
+        if (!hidden.length) return;
+        const start = end - hidden.length;
+        result.push(paragraphs.length === 1 ? row : {
+          ...row, key: row.key + '/thought/' + start, parts: [{ text: hidden.join('\n\n') }],
+          section: { finished: end < paragraphs.length || row.section.finished },
+        });
+        hidden = [];
+      }
+      for (const [i, paragraph] of paragraphs.entries()) {
+        const content = paragraph.trim();
+        // Wait for subsequent paragraphs to finish before classifying them.
+        // A speculative sentence shouldn't flash inline while streaming.
+        const complete = row.section.finished || i < paragraphs.length - 1;
+        const show = opening || (complete && isProgressUpdate(content));
+        opening = false;
+        if (!show || content === answer || content === following) {
+          hidden.push(paragraph);
+          continue;
+        }
+        flushHidden(i);
+        result.push({ type: 'progress', key: i ? row.key + '/progress/' + i : row.key, text: content });
+      }
+      flushHidden(paragraphs.length);
+    }
+    return result;
+  }
+
   function drawRows(box, rows, options) {
     const { key, live, reveal, makeChatLink, makeSteerMessage = window.convokeMessageActions?.user } = options;
     // Reconciliation can consume a streamed reply completely, leaving no
     // visible text to divide the surrounding activity.
-    const visible = rows.filter(row => {
+    const filtered = rows.filter(row => {
       if (row.type === 'question') return !live;
       return row.type !== 'reply' && row.type !== 'commentary' || row.text.trim();
     });
     // Only format visible work, never while counting rows in collapsed history.
     // Keep this separate from reply reconciliation so a summary can't become
     // the final answer or consume text from a later assistant message.
-    const answer = options.answer?.trim();
-    for (const [index, row] of visible.entries()) {
-      if (row.type !== 'reasoning') continue;
-      const text = claudeProgress(row);
-      if (!text) continue;
-      const next = visible[index + 1];
-      if (text === answer || (next?.type === 'reply' || next?.type === 'commentary') && next.text.trim() === text) continue;
-      visible[index] = { type: 'progress', key: row.key, text };
-    }
+    const visible = progressRows(filtered, options.answer?.trim());
     const currentThinking = live && visible.findLast(row => row.type === 'reasoning' && !row.section.finished);
     let start = 0;
     let after = 'start';
