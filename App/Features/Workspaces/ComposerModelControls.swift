@@ -7,6 +7,7 @@ struct ComposerModelControls: View {
     let chatID: String
     @State private var sheet: SettingsSheet?
     @State private var opening: Task<Void, Never>?
+    @State private var pending: SettingsSheet?
 
     private enum SettingsSheet: String, Identifiable {
         case model, permissions
@@ -40,6 +41,7 @@ struct ComposerModelControls: View {
                 .accessibilityLabel("Model")
                 .accessibilityValue(current.model ?? "Desktop default")
                 .disabled(!current.canChangeModel)
+                .overlay { if pending == .model { loading } }
 
                 Button {
                     present(.permissions)
@@ -51,6 +53,7 @@ struct ComposerModelControls: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Computer access")
+                .overlay { if pending == .permissions { loading } }
             }
             .buttonStyle(.plain)
             .disabled(opening != nil)
@@ -70,10 +73,18 @@ struct ComposerModelControls: View {
         }
     }
 
+    private var loading: some View {
+        ProgressView().controlSize(.small)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.regularMaterial, in: Capsule())
+            .allowsHitTesting(false)
+    }
+
     private func present(_ destination: SettingsSheet) {
         guard opening == nil, sheet == nil else { return }
+        pending = destination
         opening = Task { @MainActor in
-            defer { opening = nil }
+            defer { opening = nil; pending = nil }
             guard await session.beginComposerSettings(in: chatID) else { return }
             guard !Task.isCancelled else {
                 session.endComposerSettings(in: chatID)

@@ -27,7 +27,7 @@ final class ChatSession {
         case decide(Decision, Approval)
     }
 
-    struct Transcript {
+    struct Transcript: Equatable {
         let detail: ChatDetail
         let canSend: Bool
         let canSteer: Bool
@@ -274,7 +274,7 @@ final class ChatSession {
                             self.confirmation = nil
                             notice = "This action changed. Review the latest chat."
                         }
-                        transcript = fresh
+                        if transcript != fresh { transcript = fresh }
                         if fresh.detail.summary.status == "running" { interval = 2 }
                     }
                     busy = false

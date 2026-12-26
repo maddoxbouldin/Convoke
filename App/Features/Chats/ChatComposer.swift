@@ -14,6 +14,7 @@ struct ChatComposer: View {
     @State private var dictation = ComposerDictation()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var question: ChatQuestion? { current.detail.question }
 
@@ -86,13 +87,20 @@ struct ChatComposer: View {
                     .foregroundStyle(ConvokeStyle.text)
                     .tint(yellow)
                     .focused(focused)
-                    .disabled(!canEdit)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if canEdit && !session.busy && !focused.wrappedValue { focused.wrappedValue = true }
+                    })
+                    .disabled(!canEdit)
+                    .accessibilityIdentifier("chat-composer")
                     .padding(.leading, isExpanded || !canAttach ? 10 : 48)
                     .padding(.trailing, isExpanded ? 10 : showsPrimaryAction ? 92 : 46)
+                    .zIndex(1)
                     .privacySensitive()
                 toolbar
             }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: isExpanded)
             if draft.wrappedValue.utf16.count > 20_000 {
                 Label("Message too long. Shorten it to send.", systemImage: "exclamationmark.circle")
                     .font(.footnote)

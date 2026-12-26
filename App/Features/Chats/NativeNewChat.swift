@@ -103,15 +103,6 @@ struct NativeNewChat: View {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Cancel") { showingModel = false }
                         }
-                        if draftState.model != nil {
-                            ToolbarItem(placement: .topBarTrailing) {
-                                Button("Use Desktop Default") {
-                                    draftState.model = nil
-                                    draftState.selectedLabel = nil
-                                    showingModel = false
-                                }
-                            }
-                        }
                     }
             }
             .presentationDragIndicator(.visible)
@@ -168,6 +159,11 @@ struct NativeNewChat: View {
                     .focused(focused)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .padding(.horizontal, 10)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if draftState.delivery == .ready && !focused.wrappedValue { focused.wrappedValue = true }
+                    })
+                    .accessibilityIdentifier("new-chat-composer")
                     .privacySensitive()
                     .accessibilityLabel("First message")
                 HStack(spacing: 2) {
