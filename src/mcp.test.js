@@ -52,12 +52,18 @@ test('skill tools read only enabled IDs and deliver full instructions through ho
   const prompt = 'Review the draft.';
   const instructions = preferences.promptInstructions(prompt);
   const read = '[[CONVOKE_MCP]]\n' + JSON.stringify({ name: 'read_convoke_skill', input: { id: skill.id } });
-  for (const [kind, nativeSession] of [['openai', undefined], ['gemini-cli', {}], ['gemini-cli', { id: 'native-fixture' }]]) {
+  for (const [kind, nativeSession] of [['compatible', undefined], ['openai', undefined], ['gemini-cli', {}], ['gemini-cli', { id: 'native-fixture' }]]) {
     const calls = [];
     const providers = createProviders({ dataDir, mcp, connections: {
       get: async () => ({ kind, nativeSessions: kind === 'gemini-cli', authenticated: true, models: [{ id: 'fixture' }] }),
       async run(options) {
         calls.push(options);
+        if (kind === 'openai') {
+          assert.ok(options.mcp.tools.some(tool => tool.name === 'read_convoke_skill'));
+          const result = await options.mcp.execute('read_convoke_skill', { id: skill.id }, options.signal);
+          assert.ok(result.endsWith(skill.body));
+          return { text: 'Draft reviewed.' };
+        }
         if (options.nativeSession) options.onEvent({ type: 'native_session', sessionId: 'native-fixture' });
         return { text: calls.length === 1 ? read : 'Draft reviewed.' };
       },
@@ -68,8 +74,9 @@ test('skill tools read only enabled IDs and deliver full instructions through ho
     assert.equal(response.text, 'Draft reviewed.');
     const start = calls[0].nativeSession?.instructions || calls[0].prompt;
     assert.match(start, /Check wording/);
-    assert.match(start, /read_convoke_skill/);
     assert.doesNotMatch(start, /Use the draft rubric/);
+    if (kind === 'openai') continue;
+    assert.match(start, /read_convoke_skill/);
     assert.match(calls[1].prompt, /Review structure\.\\n\\nUse the draft rubric\./);
     if (nativeSession) {
       assert.equal(calls[0].prompt, prompt);

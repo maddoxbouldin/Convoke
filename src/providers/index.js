@@ -316,14 +316,15 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
           directions.push(...additional);
           return [];
         });
-        const directTools = (link && catalog.kind === 'copilot-cli') || (managed && ollama?.tools);
+        const directTools = (link && catalog.kind === 'copilot-cli') ||
+          (managed && (ollama?.tools || catalog.kind === 'openai' && !toolsDisabled));
         const stagedHistory = link && catalog.kind === 'aider-cli';
         const nativeToolHistory = link && catalog.kind === 'gemini-cli';
         const invoke = (text, receive, image, instructions) => {
           const input = link ? text : text + formatSteerDirections(directions);
           return service.run({ provider, model: selected.id, reasoningMode, prompt: input,
             registerNativeSteer: rememberSteer, media: image ? [...(media || []), image] : media, signal: runSignal,
-            preventSteerRestart, ...(directTools && { mcp: managed, takePendingSteers }),
+            preventSteerRestart, ...(directTools && { mcp: managed, takePendingSteers, supportsDesktopImages }),
             ...(link && { nativeSession: { ...link, deferCommit: Boolean(stagedHistory),
               instructions: [link.instructions, instructions].filter(Boolean).join('\n\n') } }),
             onEvent(event) {

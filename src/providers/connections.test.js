@@ -9,6 +9,8 @@ const os = require('node:os');
 const { createConnections } = require('./connections');
 const { endpoint } = require('./hosted-catalog');
 const { streamTurn, discover, accountUsage } = require('./hosted-http');
+const { createProviders } = require('./index');
+const { modelRow } = require('./hosted-catalog');
 
 function sse(records) {
   const text = records.map(value => 'data: ' + (typeof value === 'string' ? value : JSON.stringify(value)) + '\r\n\r\n').join('');
@@ -18,6 +20,106 @@ function sse(records) {
     c.close();
   }}));
 }
+
+test('OpenAI effort options cover GPT-6 snapshots and respect narrower catalog metadata', () => {
+  const modes = (id, extra) => modelRow('openai', { id, ...extra }).reasoningModes.map(m => m.id);
+  const standard = ['low', 'medium', 'high', 'xhigh', 'max'];
+  assert.deepEqual(modes('gpt-6.3-astra-2026-12-01'), standard);
+  assert.deepEqual(modes('gpt-6.2-sol'), standard);
+  assert.deepEqual(modes('gpt-6-luna'), ['none', ...standard]);
+  assert.deepEqual(modes('gpt-6.3-astra', { supported_reasoning_efforts: ['low', 'high'] }), ['low', 'high']);
+  assert.deepEqual(modes('gpt-4o'), []);
+});
+
+test('OpenAI API uses one native tool call, preserving effort, phases, steering and usage', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-api-tools-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const model = 'gpt-6.3-astra';
+  const connections = createConnections({ dataDir, encrypt: async s => Buffer.from(s), decrypt: async b => b.toString() });
+  const requests = [], calls = [], events = [];
+  const call = { type: 'function_call', call_id: 'call-1', name: 'list_mcp_tools', arguments: '{"server":"studio"}' };
+  const progress = { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'Checking Studio.' }] };
+  const reasoning = { type: 'reasoning', encrypted_content: 'opaque-test-data', summary: [] };
+  t.mock.method(global, 'fetch', async (url, opts) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: model }] });
+    requests.push(JSON.parse(opts.body));
+    if (requests.length === 1) return sse([
+      { type: 'response.output_text.delta', delta: 'Checking Studio.' },
+      { type: 'response.output_item.done', item: call },
+      { type: 'response.completed', response: { output: [reasoning, progress, call], usage: { total_tokens: 15 } } },
+    ]);
+    return sse([{ type: 'response.output_text.delta', delta: 'Found it.' },
+      { type: 'response.completed', response: { output: [], usage: { total_tokens: 9 } } }]);
+  });
+  const row = await connections.add({ kind: 'openai', apiKey: 'test-only' });
+  const providers = createProviders({ dataDir, connections, mcp: { forTurn: async () => ({
+    tools: [{ name: call.name, description: 'List tools', inputSchema: { type: 'object' } }],
+    execute: async (name, input) => { calls.push([name, input]); return 'Studio tools'; },
+    close() {},
+  }) } });
+  let locked = false;
+  const result = await providers.run({ provider: row.id, model, prompt: 'Inspect the model', reasoningMode: 'high',
+    onEvent: e => events.push(e), preventSteerRestart: () => { locked = true; }, takePendingSteers: async () => ['Check the rig'] });
+  assert.deepEqual(result, { text: 'Found it.', usage: { totalTokens: 24 } });
+  assert.ok(locked);
+  assert.deepEqual(calls, [[call.name, { server: 'studio' }]]);
+  assert.equal(requests.length, 2);
+  for (const body of requests) {
+    assert.deepEqual(body.reasoning, { effort: 'high' });
+    assert.equal(body.store, false);
+    assert.equal(body.tools[0].name, call.name);
+    assert.equal(body.tools[0].strict, false);
+    assert.ok(!JSON.stringify(body).includes('CONVOKE_MCP'));
+  }
+  assert.deepEqual(requests[1].input.slice(1, 5), [reasoning, progress, call,
+    { type: 'function_call_output', call_id: 'call-1', output: 'Studio tools' }]);
+  assert.match(requests[1].input.at(-1).content, /Check the rig/);
+  assert.ok(!JSON.stringify(events).includes('opaque-test-data'));
+  assert.deepEqual(events.filter(e => e.type === 'usage').map(e => e.usage.totalTokens), [15, 24]);
+  assert.equal(events.filter(e => e.type === 'text_delta').map(e => e.text).join(''), 'Checking Studio.\n\nFound it.');
+});
+
+test('OpenAI screenshot tools require image support and return typed images only to capable models', async t => {
+  let captures = 0;
+  const mcp = { tools: [{ name: 'computer_screenshot', inputSchema: { type: 'object' } }],
+    execute() { captures++; return { image: Buffer.from('example'), text: 'Frame' }; } };
+  const results = [];
+  t.mock.method(global, 'fetch', async (_url, opts) => {
+    const last = JSON.parse(opts.body).input.at(-1);
+    if (last.type !== 'function_call_output') return sse([{ type: 'response.completed', response: { output: [
+      { type: 'function_call', name: 'computer_screenshot', arguments: '{}', call_id: 'capture' },
+    ] } }]);
+    results.push(last.output);
+    return sse([{ type: 'response.output_text.delta', delta: 'Finished' }, { type: 'response.completed', response: {} }]);
+  });
+  for (const supportsDesktopImages of [false, true]) {
+    await streamTurn({ kind: 'openai', baseUrl: 'https://example.com' }, { model: 'test', prompt: 'test', mcp, supportsDesktopImages });
+  }
+  assert.equal(captures, 1);
+  assert.match(results[0], /cannot receive screenshots/);
+  assert.equal(results[1][1].image_url, 'data:image/png;base64,ZXhhbXBsZQ==');
+});
+
+test('OpenAI never dispatches partial, repeated or invalid requests and can continue tool-only output', async t => {
+  let executions = 0;
+  const options = { model: 'gpt-6.3-astra', prompt: 'inspect', mcp: {
+    tools: [{ name: 'inspect', inputSchema: { type: 'object' } }], execute() { executions++; return 'ok'; },
+  } };
+  const call = { type: 'function_call', call_id: 'one', name: 'inspect', arguments: '{}' };
+  const replies = [
+    [{ type: 'response.output_item.done', item: call }],
+    [{ type: 'response.incomplete', response: { output: [call] } }],
+    ...[{ ...call, call_id: 'bad', arguments: '[' }, { ...call, call_id: 'other', name: 'unknown' }, call, call]
+      .map(item => [{ type: 'response.completed', response: { output: [item], usage: { total_tokens: 2 } } }]),
+  ];
+  t.mock.method(global, 'fetch', async () => sse(replies.shift()));
+  const run = () => streamTurn({ kind: 'openai', baseUrl: 'https://example.com' }, options);
+  await assert.rejects(run(), /before a completion/);
+  await assert.rejects(run(), /incomplete/);
+  assert.equal(executions, 0);
+  await assert.rejects(run(), { message: /duplicate tool call/, usage: { totalTokens: 8 } });
+  assert.equal(executions, 1);
+});
 
 test('loopback setup verifies models, persists encrypted origin-bound credentials and supports remove', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(),'convoke-connections-'));

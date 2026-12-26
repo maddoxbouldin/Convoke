@@ -1826,7 +1826,7 @@ test('text-only adapters expose the Computer Use tools authorized by the local i
 test('text-only connections decline screenshot requests before capture even if a bridge lists them', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-text-tools-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
-  for (const [kind, supportsImageInput] of [['gemini-cli', true], ['cohere', true], ['openai', false], ['compatible', undefined]]) {
+  for (const [kind, supportsImageInput] of [['gemini-cli', true], ['cohere', true], ['anthropic', false], ['compatible', undefined]]) {
     const turns = [];
     const providers = createProviders({ dataDir, connections: {
       get: async () => ({ kind, authenticated: true, models: [{ id: 'fixture', supportsImageInput }] }),

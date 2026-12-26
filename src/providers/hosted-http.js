@@ -4,6 +4,7 @@ const { kinds, modelRow } = require('./hosted-catalog');
 const { isContextOverflow } = require('./context-overflow');
 const { normalizedUsage } = require('./claude');
 const { anthropicContent, chatImageContent, imageUrl } = require('../attachments');
+const { runOpenAITools } = require('./openai-tools');
 
 function headers(kind, apiKey) {
   if (!apiKey) return {};
@@ -201,11 +202,20 @@ function usageFields(kind, raw) {
   });
 }
 
-async function streamTurn(conn, { model, reasoningMode, prompt, media, signal, onEvent = () => {} }) {
+async function streamTurn(conn, options) {
+  const { model, reasoningMode, prompt, media, signal, onEvent = () => {} } = options;
   const [route, body] = turnRequest(conn, model, prompt, reasoningMode, media);
+  if (conn.kind === 'openai' && !options.toolsDisabled && options.mcp?.tools?.length) {
+    return runOpenAITools(body, options, receive => streamRequest(conn, route, body, signal, receive));
+  }
+  return streamRequest(conn, route, body, signal, onEvent);
+}
+
+async function streamRequest(conn, route, body, signal, onEvent) {
   const response = await request(conn, route, { body, signal, stream: true });
   const protocol = kinds[conn.kind].protocol || 'chat';
   let text = '', rawUsage = {}, finished = false, failure = '';
+  let output;
   function append(chunk) {
     if (typeof chunk !== 'string' || !chunk) return;
     text += chunk;
@@ -226,7 +236,9 @@ async function streamTurn(conn, { model, reasoningMode, prompt, media, signal, o
         if (e.type === 'response.completed' || e.type === 'response.incomplete') {
           finished = true;
           Object.assign(rawUsage, e.response?.usage);
+          if (body.tools && Array.isArray(e.response?.output)) output = e.response.output;
           if (e.type === 'response.incomplete') failure = 'The provider marked its answer incomplete.';
+          break;
         }
       } else if (protocol === 'anthropic') {
         Object.assign(rawUsage, e.message?.usage, e.usage);
@@ -261,10 +273,10 @@ async function streamTurn(conn, { model, reasoningMode, prompt, media, signal, o
     }
     if (failure) throw new Error(failure);
     if (!finished) throw new Error('Provider stream ended before a completion event.');
-    if (!text.trim()) throw new Error('The provider finished without a text answer.');
+    if (!text.trim() && !output?.some(item => item.type === 'function_call')) throw new Error('The provider finished without a text answer.');
     const usage = usageFields(conn.kind, rawUsage);
     onEvent({ type: 'usage', usage });
-    return { text, usage };
+    return { text, usage, ...(output && { output }) };
   } catch (err) {
     err.usage = usageFields(conn.kind, rawUsage);
     throw err;
