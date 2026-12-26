@@ -26,6 +26,60 @@ final class PrototypeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testWideTableScrollDoesNotOpenDrawer() {
+        let app = launch(layout: "table")
+        let header = app.staticTexts["What"]
+        XCTAssertTrue(header.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["Size"].exists)
+        XCTAssertFalse(app.staticTexts["|---|---|---|"].exists)
+        header.swipeRight()
+        XCTAssertFalse(app.buttons["Close conversations"].waitForExistence(timeout: 1))
+    }
+
+    func testImageViewerOffersDownloadCopyAndSystemShare() {
+        let app = launch(layout: "image")
+        let preview = app.buttons["Open image Harbor.png"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 20))
+        preview.tap()
+        XCTAssertTrue(app.buttons["Download to Photos"].waitForExistence(timeout: 5))
+        let menu = app.buttons["Image options"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        menu.tap()
+        XCTAssertTrue(app.buttons["Copy Image"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Share…"].exists)
+        XCTAssertTrue(app.buttons["Save to Files"].exists)
+    }
+
+    func testRunningChatShowsCommandBetweenUpdates() {
+        let app = launch(layout: "running")
+        let command = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Ran command")).firstMatch
+        XCTAssertTrue(command.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["I’ll check the harbor route."].exists)
+        XCTAssertTrue(app.staticTexts["The route starts at the station."].exists)
+        command.tap()
+        XCTAssertTrue(app.staticTexts["Read Route.swift"].waitForExistence(timeout: 5))
+    }
+
+    func testSingleTapExpandsComposerAndModelOptionsStayInline() {
+        let app = launch(layout: "chat")
+        let field = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 20))
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.25)).tap()
+        let tutorial = NSPredicate(format: "label CONTAINS[c] %@", "Speed up your typing")
+        if app.staticTexts.matching(tutorial).firstMatch.waitForExistence(timeout: 2) {
+            app.buttons["Continue"].firstMatch.tap()
+        }
+        let model = app.buttons["Model"]
+        XCTAssertTrue(model.waitForExistence(timeout: 5))
+        model.tap()
+        let astra = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "GPT-6.3 Astra")).firstMatch
+        XCTAssertTrue(astra.waitForExistence(timeout: 10))
+        astra.tap()
+        XCTAssertTrue(app.buttons["Medium"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Reasoning"].exists)
+        XCTAssertTrue(astra.exists)
+    }
+
     func testScreensIsReachableWithoutOpeningAChat() {
         let app = launch(layout: "home")
         let screens = app.buttons["Screens"]
