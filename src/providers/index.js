@@ -29,6 +29,15 @@ const pdfKinds = new Set(['openai', 'anthropic', 'gemini', 'vertex']);
 const labels = { codex: 'Codex', claude: 'Claude' };
 const interactivePhases = new Set(['direct', 'agent_chat', 'synthesis']);
 
+// These calls start with orchestration instructions, which otherwise become
+// the title of every transcript. Keep prompt text out of CLI arguments.
+function usageLogName({ phase, agentLabel, callId }) {
+  const kind = phase === 'coordination' ? 'coordination' : phase === 'agent_chat' ? 'follow-up' : 'worker';
+  const label = typeof agentLabel === 'string' && agentLabel.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 72);
+  const suffix = typeof callId === 'string' && callId.replace(/[^a-z0-9]/gi, '').slice(-8);
+  return ['Convoke ' + kind, label, suffix].filter(Boolean).join(' · ');
+}
+
 function createProviders({ dataDir, connections, localModels, mcp, webFetch, desktopDispatch, computerControl, attachmentStore, retainActivityScreenshot,
   onTurnCatalog } = {}) {
   const privateCwd = path.resolve(dataDir || path.join(os.tmpdir(), 'Convoke'), 'provider-workspace');
@@ -370,7 +379,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
         ...(provider === 'claude' && { claudeQuota }),
         ...(!nativeSession && logNativeUsage === true && ['worker', 'coordination', 'agent_chat'].includes(sessionInfo?.phase) &&
-          { logNativeUsage: true }),
+          { logNativeUsage: true, usageLogName: usageLogName(sessionInfo) }),
         ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false, soundGeneration: false }),
         registerNativeSteer: registerSteer, registerNativeWorkerSteer: registerWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession,
         onEvent: event => {

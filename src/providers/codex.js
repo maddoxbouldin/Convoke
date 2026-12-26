@@ -75,9 +75,9 @@ async function connect(command, options, work) {
   if (!options.soundGeneration) launchArgs.push('-c', 'features.apps=false');
   const open = retryRead => communicate(command, launchArgs, options, async ({ ask, send }) => {
     let seq = 0;
-    const call = (method, params) => {
+    const call = (method, params, timeout) => {
       const id = ++seq;
-      return ask(id, { id, method, params });
+      return ask(id, { id, method, params }, timeout);
     };
     const initialized = await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
       capabilities: { experimentalApi: true } });
@@ -110,6 +110,20 @@ async function connect(command, options, work) {
     await delay(750, undefined, { signal: options.signal });
     return open(false);
   }
+}
+
+// Cancellation closes the stdio server before turn/completed. Only clean up
+// a confirmed log if the same home still has just our original, inactive turn.
+async function archiveInterruptedLog(command, cwd, home, { sessionId: threadId, turnId }) {
+  if (!path.isAbsolute(home || '')) return;
+  await connect(command, { cwd, metadataOnly: true, signal: AbortSignal.timeout(3000) }, async (call, _, currentHome) => {
+    if (!currentHome || path.relative(home, currentHome)) return;
+    const { thread } = await call('thread/read', { threadId });
+    if (thread?.id !== threadId || thread.ephemeral !== false || thread.status?.type === 'active') return;
+    const { data, nextCursor } = await call('thread/turns/list', { threadId, limit: 2, itemsView: 'notLoaded' });
+    if (nextCursor || data?.length !== 1 || data[0].id !== turnId || data[0].status === 'inProgress') return;
+    await call('thread/archive', { threadId });
+  });
 }
 
 async function browserSignIn(command, { cwd, signal, openExternal }) {
@@ -529,6 +543,12 @@ async function run(command, options) {
         throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
       }
       threadId = started.thread.id;
+      if (logNativeUsage) {
+        // A live worker can briefly appear in Codex before it is archived.
+        // Older servers may not support naming a thread before its first turn.
+        try { await call('thread/name/set', { threadId, name: options.usageLogName || 'Convoke worker' }, 1500); }
+        catch { signal?.throwIfAborted(); }
+      }
       callWorker = call;
       onEvent({ type: 'status', code: 'codex_workspace_connected', text: `Connected to ${started.model || 'Codex'}.` });
       queuedMessages = [];
@@ -568,6 +588,15 @@ async function run(command, options) {
       });
       await replay;
       const turn = await completed;
+      // Only archive the new, single-use logging thread, never a linked
+      // conversation or a provider-owned child. Keep the rollout for Tokscale.
+      if (nativeUsage && turn.id === nativeUsage.turnId) {
+        try { await call('thread/archive', { threadId }, 3000); }
+        catch {
+          onEvent({ type: 'status', code: 'codex_usage_archive_failed',
+            text: 'The usage log was saved but could not be archived in Codex.' });
+        }
+      }
       if (turn.status !== 'completed') {
         const error = new Error(turn.error?.message || `Codex turn ${turn.status}.`);
         error.code = turn.error?.codexErrorInfo;
@@ -594,6 +623,10 @@ async function run(command, options) {
       return { text, usage, ...(nativeUsage && { nativeUsage }) };
     });
   } catch (error) {
+    if (nativeUsage && !turnFinished) {
+      try { await archiveInterruptedLog(command, privateCwd, imageHome, nativeUsage); }
+      catch { /* Preserve the original interruption and its usage receipt. */ }
+    }
     const writerConflict = claimedSession && /\balready has an active writer\b/i.test(error.message);
     const failure = error instanceof WorkspaceRoutingTimeout
       ? new Error(error.message + ' The message was not sent.', { cause: error })

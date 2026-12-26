@@ -773,6 +773,28 @@ test('the Claude CLI Haiku alias exposes visual control with its pinned image mo
   assert.deepEqual(claude.modelCatalog({ models: [{ value: 'haiku' }] }), []);
 });
 
+test('usage log names distinguish calls without copying the prompt or naming regular chats', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-log-names-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const providers = createProviders({ dataDir });
+  for (const [provider, adapter] of Object.entries({ codex, claude })) {
+    setTestEnv(t, 'CONVOKE_' + provider.toUpperCase() + '_PATH', process.execPath);
+    t.mock.method(adapter, 'discover', async () => ({ authenticated: true, models: [{ id: 'test', isDefault: true }] }));
+    const dispatch = t.mock.method(adapter, 'run', async () => ({ text: 'Done' }));
+    const turn = { provider, model: 'test', prompt: 'As soon as you need information', toolsDisabled: true };
+    for (const [phase, logNativeUsage, expected] of [
+      ['worker', true, 'worker'], ['agent_chat', true, 'follow-up'], ['coordination', true, 'coordination'],
+      ['direct', true], ['planning', true], ['worker', false],
+    ]) {
+      const sessionInfo = { phase, agentLabel: 'UI\nReview', callId: 'call-12345678' };
+      await providers.run({ ...turn, logNativeUsage, sessionInfo });
+      const options = dispatch.mock.calls.at(-1).arguments[1];
+      assert.equal(options.usageLogName, expected && 'Convoke ' + expected + ' · UI Review · 12345678');
+      assert.equal(options.logNativeUsage, expected && true);
+    }
+  }
+});
+
 test('turns wait for their selected catalog, reject removed models and cancel during discovery', { timeout: 5000 }, async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-provider-selection-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));

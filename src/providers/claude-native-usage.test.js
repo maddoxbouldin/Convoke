@@ -50,9 +50,11 @@ test('logged Claude auxiliaries use independent CLI sessions and task lists alon
   assert.ok(leadEvent);
   assert.ok(events.some(event => event.type === 'status' && event.resolvedModel === 'claude-haiku-5-5'));
   assert.equal(lead.nativeUsage, undefined);
-  const worker = await run({ logNativeUsage: true });
+  const worker = await run({ logNativeUsage: true, usageLogName: 'Convoke worker · Review · 12345678' });
   const planner = await run({ logNativeUsage: true, toolsDisabled: true, prompt: 'Result only' });
   const [leadCall, workerCall, plannerCall] = await calls();
+  assert.ok(workerCall.args.includes('--name=Convoke worker · Review · 12345678'));
+  assert.ok(!leadCall.args.some(arg => arg.startsWith('--name=')));
   assert.equal(leadCall.id, leadEvent.sessionId);
   assert.equal(new Set([leadCall.id, workerCall.id, plannerCall.id]).size, 3);
   assert.deepEqual([worker.nativeUsage, planner.nativeUsage], [{ sessionId: workerCall.id }, { sessionId: plannerCall.id }]);

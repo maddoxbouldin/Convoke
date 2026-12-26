@@ -104,7 +104,8 @@ function server() {
       if (mode === 'invalid-thread-id') thread.id = '';
       return reply({ thread: { ...thread, ephemeral: mode === 'forced-ephemeral' || msg.params.ephemeral }, ...permissions });
     }
-    if (msg.method === 'thread/name/set') return reply({});
+    if (msg.method === 'thread/name/set') return mode === 'no-archive' ? error('Cannot name') : reply({});
+    if (msg.method === 'thread/archive') return mode === 'no-archive' ? error('Cannot archive') : reply({});
     if (msg.method === 'thread/read') {
       if (mode === 'restored-titles') {
         const threadId = msg.params.threadId;
@@ -116,6 +117,9 @@ function server() {
     }
     if (mode === 'native-worker-steer' && msg.method === 'thread/turns/list' && msg.params.threadId !== id) {
       return reply({ data: [{ id: 'worker-turn', status: msg.params.threadId.endsWith('11') ? 'inProgress' : 'completed' }] });
+    }
+    if (msg.method === 'thread/turns/list' && mode.startsWith('dropped')) {
+      return reply({ data: [{ id: mode === 'dropped-reused' ? 'another' : 'turn', status: 'interrupted' }] });
     }
     if (msg.method === 'thread/turns/list') return reply({ data: [{ status: mode === 'busy' ? 'inProgress' : 'completed' }] });
     if (msg.method === 'thread/resume') {
@@ -187,6 +191,7 @@ function server() {
           { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Main answer.' }] } });
       }
       reply({ turn: { id: 'turn' } });
+      if (mode.startsWith('dropped')) return setTimeout(() => process.exit(1), 30);
       if (mode === 'failed-turn') {
         return emit('turn/completed', { turn: { id: 'turn', status: 'failed', error: { message: 'Failed during turn.' } } });
       }
@@ -316,6 +321,7 @@ test('Codex creates, groups, and names new durable sessions with the exact user 
   const get = method => requests.find(r => r.method === method).params;
   assert.deepEqual(get('project/create').roots, []);
   assert.equal(get('project/create').name, 'Convo');
+  assert.ok(!requests.some(row => row.method === 'thread/archive'));
   assert.equal(get('thread/start').ephemeral, false);
   assert.equal(get('thread/start').projectId, 'project');
   assert.equal(get('thread/start').sandbox, 'read-only');
@@ -327,15 +333,37 @@ test('Codex creates, groups, and names new durable sessions with the exact user 
   assert.equal(get('turn/start').input[0].text, 'Current message');
 });
 
-test('Codex records native usage for an unlinked opt-in turn using the server receipts', async t => {
-  const f = await setup(t, 'start', undefined, { logNativeUsage: true });
+test('Codex archives only the unlinked usage thread and retains both server receipts', async t => {
+  const name = 'Convoke worker · Review · 01234567';
+  const f = await setup(t, 'start', undefined, { logNativeUsage: true, usageLogName: name });
   const nativeUsage = { sessionId: id, turnId: 'turn' };
   assert.deepEqual(await f.invoke(), { text: 'Answer', usage: { totalTokens: 60 }, nativeUsage });
   assert.deepEqual(f.events.filter(event => event.type.startsWith('native_')), [{ type: 'native_usage_session', ...nativeUsage }]);
   const requests = await f.requests();
   assert.equal(requests.find(row => row.method === 'thread/start').params.ephemeral, false);
   assert.equal(requests.find(row => row.method === 'turn/start').params.threadId, id);
-  assert.ok(requests.every(row => !['project/create', 'thread/resume', 'thread/name/set'].includes(row.method)));
+  assert.deepEqual(requests.find(row => row.method === 'thread/name/set').params, { threadId: id, name });
+  assert.deepEqual(requests.filter(row => row.method === 'thread/archive').map(row => row.params), [{ threadId: id }]);
+  assert.equal(requests.at(-1).method, 'thread/archive');
+  assert.ok(requests.every(row => !['project/create', 'thread/resume'].includes(row.method)));
+});
+
+test('unsupported Codex log naming and archiving never replay a worker or lose the result', async t => {
+  const f = await setup(t, 'no-archive', undefined, { logNativeUsage: true });
+  assert.deepEqual(await f.invoke(), { text: 'Answer', usage: { totalTokens: 60 }, nativeUsage: { sessionId: id, turnId: 'turn' } });
+  assert.equal((await f.requests()).filter(row => row.method === 'turn/start').length, 1);
+  assert.ok(f.events.some(event => event.code === 'codex_usage_archive_failed'));
+});
+
+test('interrupted usage cleanup only archives the original single-turn thread', async t => {
+  for (const mode of ['dropped', 'dropped-reused']) {
+    const f = await setup(t, mode, undefined, { logNativeUsage: true });
+    await assert.rejects(f.invoke(), /Local CLI exited/);
+    const requests = await f.requests();
+    assert.equal(requests.filter(row => row.method === 'turn/start').length, 1);
+    assert.deepEqual(requests.filter(row => row.method === 'thread/archive').map(row => row.params),
+      mode === 'dropped' ? [{ threadId: id }] : []);
+  }
 });
 
 test('Codex keeps unlinked calls ephemeral by default, including probes', async t => {
@@ -343,6 +371,7 @@ test('Codex keeps unlinked calls ephemeral by default, including probes', async 
     const f = await setup(t, 'start', undefined, overrides);
     assert.deepEqual(await f.invoke(), { text: 'Answer', usage: { totalTokens: 60 } });
     assert.equal((await f.requests()).find(row => row.method === 'thread/start').params.ephemeral, true);
+    assert.ok(!(await f.requests()).some(row => ['thread/name/set', 'thread/archive'].includes(row.method)));
     assert.ok(f.events.every(event => !event.type.startsWith('native_')));
   }
 });
@@ -360,6 +389,7 @@ test('Codex attaches native usage to a failed turn only after both IDs are confi
     assert.deepEqual(f.events.filter(event => event.type.startsWith('native_')),
       nativeUsage ? [{ type: 'native_usage_session', ...nativeUsage }] : []);
     assert.equal((await f.requests()).some(row => row.method === 'turn/start'), ['no-turn-id', 'failed-turn'].includes(mode));
+    assert.equal((await f.requests()).some(row => row.method === 'thread/archive'), mode === 'failed-turn');
   }
 });
 

@@ -376,7 +376,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
   // An auxiliary usage log gets a fresh CLI-assigned session without linking
   // it to the lead's conversation, task list or steer queue.
   const logNativeUsage = !sessionId && runOptions.logNativeUsage === true && !historyDisabled();
-  sessionArgs ??= logNativeUsage ? [...transportArgs, '--system-prompt-snapshot', 'off'] : ephemeralArgs;
+  sessionArgs ??= logNativeUsage ? [...transportArgs, '--system-prompt-snapshot', 'off',
+    '--name=' + (runOptions.usageLogName || 'Convoke worker')] : ephemeralArgs;
   // Native conversations use Claude's own session-scoped task list, including
   // after a Desktop handoff. Auxiliary calls keep their independent task lists.
   const envOverrides = { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', CLAUDE_CODE_TASK_LIST_ID: sessionId ? null : randomUUID() };
