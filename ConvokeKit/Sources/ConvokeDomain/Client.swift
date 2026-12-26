@@ -43,14 +43,35 @@ public struct ChatArtifact: Identifiable, Sendable, Equatable {
     }
 }
 
+public enum ReplyBlock: Sendable, Equatable {
+    public struct Action: Sendable, Equatable {
+        public let title, symbol: String
+        public let details: [String]
+        public let running, failed: Bool
+
+        public init(_ title: String, symbol: String, details: [String], running: Bool, failed: Bool) {
+            self.title = title
+            self.symbol = symbol
+            self.details = details
+            self.running = running
+            self.failed = failed
+        }
+    }
+
+    case text(String)
+    case activity([Action])
+}
+
 public struct ChatMessage: Identifiable, Sendable, Equatable {
     public enum Role: String, Sendable, Decodable { case user, assistant }
     public let id, chatID, text: String
     public let role: Role
     public let fileNames: [String]
     public let artifacts: [ChatArtifact]
+    public let blocks: [ReplyBlock]
     public init(id: String, chatID: String, text: String, role: Role,
-                artifacts: [ChatArtifact] = [], fileNames: [String] = []) {
+                artifacts: [ChatArtifact] = [], fileNames: [String] = [], blocks: [ReplyBlock] = []) {
+        self.blocks = blocks
         self.fileNames = fileNames
         self.artifacts = artifacts
         self.id = id
@@ -74,13 +95,15 @@ public struct ChatDetail: Sendable, Equatable {
     public let canSend: Bool
     public let question: ChatQuestion?
     public let pendingText, pendingUpdate: String?
+    public let pendingBlocks: [ReplyBlock]
     public let canSteer: Bool
     public var canStop: Bool { stopRunId != nil }
 
     public init(summary: ChatSummary, messages: [ChatMessage], canStop: Bool = false, stopRunId: String? = nil,
                 agents: [AgentSummary] = [], canSend: Bool = false,
                 question: ChatQuestion? = nil, pendingText: String? = nil,
-                pendingUpdate: String? = nil, canSteer: Bool = false) {
+                pendingUpdate: String? = nil, canSteer: Bool = false, pendingBlocks: [ReplyBlock] = []) {
+        self.pendingBlocks = pendingBlocks
         self.question = question
         self.pendingText = pendingText
         self.pendingUpdate = pendingUpdate

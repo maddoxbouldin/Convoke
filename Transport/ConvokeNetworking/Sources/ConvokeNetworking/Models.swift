@@ -66,8 +66,20 @@ public struct Turn: Codable, Sendable {
 }
 
 public struct Activity: Codable, Sendable {
+  public struct File: Codable, Sendable {
+    public let action, path: String
+    public let added, removed: Int?
+  }
+  public struct TaskItem: Codable, Sendable {
+    public let status, text: String
+  }
   public let type: String
   public let text, status, title, kind, path: String?
+  public let callId, sectionId, activityId, commandId, phase: String?
+  public let exitCode: Int?
+  public let files: [File]?
+  public let items: [TaskItem]?
+  public let listing: Bool?
 }
 
 public struct Message: Codable, Identifiable, Sendable {
@@ -77,7 +89,7 @@ public struct Message: Codable, Identifiable, Sendable {
   public let fileNames: [String]?
 }
 
-public struct Artifact: Codable, Sendable, CustomStringConvertible, CustomReflectable {
+public struct Artifact: Codable, Sendable, Equatable, CustomStringConvertible, CustomReflectable {
   let id: String
   let url: String?
   public var downloadable: Bool { url != nil && kind != "folder" }
@@ -90,6 +102,7 @@ public struct Artifact: Codable, Sendable, CustomStringConvertible, CustomReflec
 }
 
 public struct Question: Codable, Sendable, Equatable {
+  public internal(set) var artifacts: [Artifact]? = nil
   public let runId, prompt: String
   public let questionId: String?
   public let options: [String]?
@@ -114,6 +127,20 @@ public struct Snapshot: Codable, Sendable {
   public let directory: Directory
   public let chat: Chat?
   public let fetchedAt: Date
+
+  // Local identity only. Never accept a cache identity from the wire or from disk.
+  private enum CodingKeys: String, CodingKey { case directory, chat, fetchedAt }
+  public internal(set) var historyID = UUID()
+
+  public func leadChat(reusing previous: UUID?) -> Chat? {
+    guard var lead = chat else { return nil }
+    lead.agent = nil
+    if previous == historyID {
+      lead.messages = nil
+      lead.turns = nil
+    }
+    return lead
+  }
 }
 
 struct Detail: Decodable { var chat: Chat }

@@ -43,7 +43,11 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
     public nonisolated let isLAN: Bool
     public nonisolated let origin: URL
     private let writes: Bool
-    private var closed = false
+    private let pairingID = UUID()
+    private var history: (id: UUID, snapshot: DesktopV1.Snapshot)?
+    private var closed = false {
+        didSet { if closed { history = nil } }
+    }
     public nonisolated let allowsFileDownloads: Bool
     private enum Operation { case other, polling, download }
     private var active: Operation?
@@ -175,10 +179,15 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
         let snapshot = try await client.refresh(chatID: id, agentID: agentID)
         guard !closed else { throw CancellationError() }
         try Task.checkCancellation()
-        guard let chat = snapshot.chat else { throw ConvokeError.chatNotFound }
-        let decoder = try DesktopV1(index: JSONEncoder().encode(snapshot.directory))
+        guard let chat = snapshot.chat, let lead = snapshot.leadChat(reusing: history?.id) else {
+            throw ConvokeError.chatNotFound
+        }
+        let decoder = try DesktopV1(index: JSONEncoder().encode(snapshot.directory), pairing: pairingID)
         guard !requireKnownScope || decoder.recognized else { throw DesktopActionError.rejected }
-        return (try decoder.decode(JSONEncoder().encode(Envelope(chat: chat)), requestedID: id, writable: writes), chat)
+        let decoded = try decoder.decode(JSONEncoder().encode(Envelope(chat: lead)), requestedID: id,
+                                         cached: history?.snapshot, writable: writes)
+        history = (snapshot.historyID, decoded)
+        return (decoded, chat)
     }
 
     public func chat(id: String) async throws -> ChatDetail {
@@ -255,6 +264,13 @@ extension DesktopBridge: AttachmentService {
 }
 
 extension DesktopBridge: ArtifactService {
+    public func preview(_ item: ChatArtifact, chatID: String, messageID: String?) async throws -> Data {
+        guard !closed, allowsFileDownloads, item.exportFilename != nil else { throw DesktopActionError.rejected }
+        let bytes = try await client.imagePreview(reference: item.id, chatID: chatID, messageID: messageID)
+        guard !closed else { throw CancellationError() }
+        return bytes
+    }
+
     public func download(_ artifact: ChatArtifact, chatID: String, messageID: String) async throws -> Data {
         try await withSession(kind: .download) {
             guard allowsFileDownloads, artifact.exportFilename != nil,

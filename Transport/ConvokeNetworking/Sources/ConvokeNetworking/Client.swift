@@ -18,6 +18,7 @@ public actor DesktopClient {
   var active: UUID?
   var cancelRequest: (@Sendable () -> Void)?
   var screenRequest: (id: UUID, cancel: @Sendable () -> Void)?
+  var previewRequests: [UUID: Task<HTTPReply, Error>] = [:]
   var limitedUntil: Date?
   var reachable = true
   var confirmedLAN = false
@@ -150,12 +151,14 @@ public actor DesktopClient {
     try persist(record)
     screenRequest?.cancel()
     screenRequest = nil
+    cancelPreviews()
     invitation = scanned
     update(Snapshot(directory: directory, chat: nil, fetchedAt: now()))
     state = .online
   }
 
   private func interrupt() {
+    cancelPreviews()
     catalog = nil
     active = nil
     cancelRequest?()

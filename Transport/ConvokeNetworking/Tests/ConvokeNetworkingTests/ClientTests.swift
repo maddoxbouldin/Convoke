@@ -30,6 +30,19 @@ private func make(_ transport: MockTransport, _ vault: TestVault = TestVault(), 
     pause: { _ in try Task.checkCancellation() })
 }
 
+@Test func historyIdentityFollowsOnlyValidatedReuse() async throws {
+  let client = make(MockTransport([directory, directory, detail(), directory, detail(false), directory, detail()]))
+  try await client.pair(Invitation(relay))
+  let original = try await client.refresh(chatID: "a")
+  let delta = try await client.refresh(chatID: "a")
+  #expect(delta.historyID == original.historyID)
+  #expect(delta.leadChat(reusing: original.historyID)?.messages == nil)
+  #expect(delta.chat?.messages?.first?.text == "fixture")
+  let replacement = try await client.refresh(chatID: "a")
+  #expect(replacement.historyID != original.historyID)
+  #expect(replacement.leadChat(reusing: original.historyID)?.messages?.first?.text == "fixture")
+}
+
 @Test func strictInvitations() throws {
   for bad in [
     "http://127.0.0.1:54321", "https://test-only.trycloudflare.com.evil",

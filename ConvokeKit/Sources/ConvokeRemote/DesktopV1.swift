@@ -1,6 +1,7 @@
 import Foundation
 import ConvokeDomain
 import struct ConvokeNetworking.Artifact
+import struct ConvokeNetworking.Turn
 
 /// One instance per pairing. The transport validates status, origin and X-Convoke-Phone first.
 public struct DesktopV1: Sendable {
@@ -18,6 +19,11 @@ public struct DesktopV1: Sendable {
     }
 
     public init(index: Data) throws {
+        try self.init(index: index, pairing: UUID())
+    }
+
+    init(index: Data, pairing: UUID) throws {
+        self.pairing = pairing
         let list = try JSONDecoder().decode(Index.self, from: index)
         guard list.chats.allSatisfy({ isRemoteID($0.id) }),
               Set(list.chats.map(\.id)).count == list.chats.count else { throw ConvokeError.incompatible }
@@ -38,11 +44,12 @@ public struct DesktopV1: Sendable {
         let canWrite, canOpen: Bool
         fileprivate let pairing: UUID
     }
-    private let pairing = UUID()
+    private let pairing: UUID
 
     private struct Envelope: Decodable { let chat: Row }
     private struct Row: Decodable {
         struct Message: Decodable {
+            let runId: String?
             let id, text: String
             let role: ChatMessage.Role
             let artifacts: [Artifact]?
@@ -53,6 +60,7 @@ public struct DesktopV1: Sendable {
             let approvals: [Approval]
         }
         struct Question: Decodable {
+            let artifacts: [Artifact]?
             let runId, prompt: String
             let questionId: String?
             let options: [String]?
@@ -63,6 +71,8 @@ public struct DesktopV1: Sendable {
         struct Worker: Decodable { let id, label, status: String }
         let agents: [Worker]?
         let messages: [Message]?
+        let turns: [String: Turn]?
+        let turn: Turn?
         let canStop, canSteer, canChangeModel, queuePaused: Bool?
         let pendingText, pendingUpdate: String?
         let stopRunId: String?
@@ -81,7 +91,9 @@ public struct DesktopV1: Sendable {
                 let items = (message.artifacts ?? []).map(\.domain)
                 guard Set(items.map(\.id)).count == items.count else { throw ConvokeError.incompatible }
                 return ChatMessage(id: message.id, chatID: row.id, text: message.text,
-                                   role: message.role, artifacts: items, fileNames: message.fileNames ?? [])
+                                   role: message.role, artifacts: items, fileNames: message.fileNames ?? [],
+                                   blocks: roleBlocks(message.role, message.runId, in: row.turns,
+                                                      agent: "lead", text: message.text))
             }
         } else if let cached, cached.pairing == pairing, cached.detail.summary.id == row.id,
                   cached.historyVersion == row.historyVersion {
@@ -98,16 +110,20 @@ public struct DesktopV1: Sendable {
         if let item = row.question, isRemoteID(item.runId), item.questionId.map(isRemoteID) != false,
            !item.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let options = item.options ?? []
+            let images = (item.artifacts ?? []).filter { $0.kind == "image" }.map(\.domain)
+            guard Set(images.map(\.id)).count == images.count else { throw ConvokeError.incompatible }
             question = ChatQuestion(runId: item.runId, questionId: item.questionId, prompt: item.prompt,
                                     options: options, recommended: item.recommended.flatMap { options.indices.contains($0) ? $0 : nil },
-                                    answerPending: item.answerPending == true)
+                                    answerPending: item.answerPending == true, artifacts: images)
         }
         let canSteer = known && row.status == "running" && row.canSteer == true
             && row.question == nil && row.queuePaused != true
         let detail = ChatDetail(summary: summary, messages: messages,
                                 canStop: known && row.canStop == true, stopRunId: row.stopRunId,
                                 agents: agents, canSend: known && row.question == nil, question: question,
-                                pendingText: row.pendingText, pendingUpdate: row.pendingUpdate, canSteer: canSteer)
+                                pendingText: row.pendingText, pendingUpdate: row.pendingUpdate, canSteer: canSteer,
+                                pendingBlocks: row.turn?.replyBlocks(agent: "lead", text: row.pendingText,
+                                                                     update: row.pendingUpdate) ?? [])
         var features: [Capability] = [.listChats, .readChat]
         var approvals: [Approval] = []
         if known {

@@ -7,6 +7,7 @@ import ConvokeNetworking
 private actor ArtifactHTTP: HTTPTransport {
     enum Change {
         case none, missing, moved, renamed, replaced, unsigned, wrongOrigin, invalidHandle, revoked, unknownScope
+        case image, expiredImage
     }
 
     private let lan: Bool
@@ -32,10 +33,11 @@ private actor ArtifactHTTP: HTTPTransport {
         let handle = "0-0-" + String(repeating: "a", count: 22) + "-"
             + String(repeating: change == .replaced ? "c" : "b", count: 43)
         let path = base + "/chat/artifacts/" + handle
-        if url.path == path {
+        if url.path == path || url.path == path.replacingOccurrences(of: "/0-0-", with: "/q-0-") {
             downloads += 1
             guard !authenticated, !lan, limit == 32 * 1024 * 1024 else { throw ConnectionError.invalidInput }
             try await Task.sleep(for: delay)
+            if change == .expiredImage { return HTTPReply(status: 404) }
             return HTTPReply(status: 200, data: Data([0, 42, 255]), mime: "application/octet-stream")
         }
         reads += 1
@@ -55,6 +57,14 @@ private actor ArtifactHTTP: HTTPTransport {
                     "name": change == .renamed ? "changed.txt" : "Report.pdf"]
         if change != .unsigned {
             item["url"] = change == .wrongOrigin ? "https://invalid.example/file" : path
+        }
+        if change == .image || change == .expiredImage {
+            item["kind"] = "image"
+            item["name"] = "Map.png"
+            var questionFile = item
+            questionFile["id"] = "q" + String(handle.dropFirst())
+            questionFile["url"] = path.replacingOccurrences(of: "/0-0-", with: "/q-0-")
+            chat["question"] = ["runId": "run", "prompt": "Use this?", "artifacts": [questionFile]] as [String: Any]
         }
         chat["historyVersion"] = String(repeating: "h", count: 43)
         let message: [String: Any] = ["id": change == .moved ? "other" : "message",
@@ -76,6 +86,44 @@ private func paired(lan: Bool = false, initial: ArtifactHTTP.Change = .none) asy
 }
 
 struct ArtifactExportTests {
+    @Test func loadsSignedImagesOnlyInTheirOriginalLocation() async throws {
+        let (bridge, server, item) = try await paired(initial: .image)
+        let state = try await bridge.desktopState(chatID: "chat", agentID: nil)
+        let questionImage = try #require(state.detail.question?.artifacts.first)
+        let data = try await bridge.preview(item, chatID: "chat", messageID: "message")
+        #expect(data == Data([0, 42, 255]))
+        let questionData = try await bridge.preview(questionImage, chatID: "chat", messageID: nil)
+        #expect(questionData == data)
+        await #expect(throws: ConnectionError.stale) {
+            try await bridge.preview(questionImage, chatID: "chat", messageID: "message")
+        }
+        await #expect(throws: ConnectionError.stale) {
+            try await bridge.preview(item, chatID: "other", messageID: "message")
+        }
+        #expect(await server.downloads == 2)
+    }
+
+    @Test func unavailablePreviewDoesNotInvalidateSession() async throws {
+        let (bridge, _, item) = try await paired(initial: .expiredImage)
+        await #expect(throws: ConnectionError.invalidResponse) {
+            try await bridge.preview(item, chatID: "chat", messageID: "message")
+        }
+        let state = try await bridge.desktopState(chatID: "chat", agentID: nil)
+        #expect(state.detail.summary.id == "chat")
+    }
+
+    @Test func replacingTranscriptDiscardsLatePreviewWithoutBlockingRefresh() async throws {
+        let (bridge, server, item) = try await paired(initial: .image)
+        await server.update(.image, delay: .milliseconds(300))
+        let preview = Task { try await bridge.preview(item, chatID: "chat", messageID: "message") }
+        for _ in 0..<100 where await server.downloads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await server.downloads == 1)
+        await server.update(.missing)
+        let state = try await bridge.desktopState(chatID: "chat", agentID: nil)
+        #expect(state.detail.messages.isEmpty)
+        await #expect(throws: ConnectionError.stale) { try await preview.value }
+    }
+
     @Test func readOnlyHTTPS() async throws {
         let (bridge, server, item) = try await paired()
         #expect(bridge.allowsFileDownloads)

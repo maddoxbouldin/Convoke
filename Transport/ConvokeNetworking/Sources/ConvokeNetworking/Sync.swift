@@ -12,6 +12,7 @@ extension DesktopClient {
       let directory = try await list(token)
       guard active == token else { throw CancellationError() }
       var selected: Chat?
+      var reusedHistory: UUID?
       if let chatID {
         guard directory.chats.contains(where: { $0.id == chatID }) else {
           update(Snapshot(directory: directory, chat: nil, fetchedAt: now()))
@@ -38,6 +39,7 @@ extension DesktopClient {
           }
           chat.messages = messages
           chat.turns = old?.turns
+          reusedHistory = snapshot?.historyID
         }
         if var lane = chat.agent {
           guard lane.id == agentID else { throw ConnectionError.invalidResponse }
@@ -58,7 +60,8 @@ extension DesktopClient {
         selected = chat
       }
       try Task.checkCancellation()
-      let result = Snapshot(directory: directory, chat: selected, fetchedAt: now())
+      var result = Snapshot(directory: directory, chat: selected, fetchedAt: now())
+      if let reusedHistory { result.historyID = reusedHistory }
       update(result)
       state = .online
       return result

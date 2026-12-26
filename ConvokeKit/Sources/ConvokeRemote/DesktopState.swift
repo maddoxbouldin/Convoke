@@ -11,14 +11,17 @@ extension DesktopV1.Snapshot {
             }
             let messages = try (lane.messages ?? []).map { message -> ChatMessage in
                 guard let role = ChatMessage.Role(rawValue: message.role) else { throw ConvokeError.incompatible }
-                return ChatMessage(id: message.id, chatID: chat.id, text: message.text, role: role, fileNames: message.fileNames ?? [])
+                return ChatMessage(id: message.id, chatID: chat.id, text: message.text, role: role,
+                                   fileNames: message.fileNames ?? [],
+                                   blocks: roleBlocks(role, message.runId, in: lane.turns, agent: id, text: message.text))
             }
             guard Set(messages.map(\.id)).count == messages.count else { throw ConvokeError.incompatible }
             let known = ["ready", "queued", "planning", "running", "completed", "failed",
                          "waiting_for_input", "cancelled"].contains(agent.status)
             return WorkerDetail(id: id, assignment: lane.assignment, text: lane.text, messages: messages,
                                 canSend: canWrite && known && lane.canSend == true,
-                                model: agent.model?.label, activity: lane.activity, update: lane.update)
+                                model: agent.model?.label, activity: lane.activity, update: lane.update,
+                                blocks: lane.turn?.replyBlocks(agent: id, text: lane.text, update: lane.update) ?? [])
         }
         let queue = (chat.queue ?? []).map {
             QueueItem(id: $0.id, text: $0.text, steering: $0.steering, version: $0.version, fileNames: $0.fileNames ?? [])

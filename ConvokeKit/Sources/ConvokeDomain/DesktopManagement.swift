@@ -26,6 +26,7 @@ public protocol DesktopManagement: Sendable {
 }
 
 public struct ChatQuestion: Sendable, Equatable {
+    public let artifacts: [ChatArtifact]
     public let runId: String
     public let questionId: String?
     public let prompt: String
@@ -38,7 +39,8 @@ public struct ChatQuestion: Sendable, Equatable {
                 prompt: String,
                 options: [String],
                 recommended: Int?,
-                answerPending: Bool) {
+                answerPending: Bool, artifacts: [ChatArtifact] = []) {
+        self.artifacts = artifacts
         self.runId = runId
         self.questionId = questionId
         self.prompt = prompt
@@ -104,6 +106,7 @@ public struct DesktopState: Sendable, Equatable {
 }
 
 public struct WorkerDetail: Sendable, Equatable, Identifiable {
+    public let blocks: [ReplyBlock]
     public let id: String
     public let model, activity, update: String?
     public let assignment: String
@@ -116,7 +119,8 @@ public struct WorkerDetail: Sendable, Equatable, Identifiable {
                 text: String,
                 messages: [ChatMessage],
                 canSend: Bool,
-                model: String? = nil, activity: String? = nil, update: String? = nil) {
+                model: String? = nil, activity: String? = nil, update: String? = nil, blocks: [ReplyBlock] = []) {
+        self.blocks = blocks
         self.model = model
         self.activity = activity
         self.update = update
