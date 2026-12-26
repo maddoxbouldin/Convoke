@@ -1,11 +1,32 @@
 import SwiftUI
 
+// A sideways pan in a wide table or code sample belongs to that scroll view.
+// Store hit regions without re-rendering the shell on every vertical scroll.
+@MainActor @Observable private final class HorizontalRegions {
+    @ObservationIgnored var frames: [UUID: CGRect] = [:]
+    func contains(_ point: CGPoint) -> Bool { frames.values.contains { $0.contains(point) } }
+}
+
+struct TranscriptHorizontalScroll: ViewModifier {
+    @Environment(HorizontalRegions.self) private var regions: HorizontalRegions?
+    @State private var id = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                regions?.frames[id] = frame
+            }
+            .onDisappear { regions?.frames[id] = nil }
+    }
+}
+
 struct DesktopConversationDrawerContainer<Content: View, Drawer: View>: View {
     @Binding var isOpen: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
     @GestureState private var drag: DrawerDrag = .undecided
+    @State private var regions = HorizontalRegions()
 
     private let content: Content
     private let drawer: Drawer
@@ -29,6 +50,7 @@ struct DesktopConversationDrawerContainer<Content: View, Drawer: View>: View {
 
     var body: some View {
         content
+            .environment(regions)
             .accessibilityHidden(isOpen)
             .overlay {
                 GeometryReader { geometry in
@@ -87,6 +109,10 @@ struct DesktopConversationDrawerContainer<Content: View, Drawer: View>: View {
                 transaction.animation = nil
                 switch state {
                 case .undecided:
+                    if !isOpen && regions.contains(value.startLocation) {
+                        state = .vertical
+                        return
+                    }
                     state = abs(translation) >= abs(value.translation.height) * 1.35
                         ? .horizontal(translation) : .vertical
                 case .horizontal:
@@ -96,6 +122,7 @@ struct DesktopConversationDrawerContainer<Content: View, Drawer: View>: View {
                 }
             }
             .onEnded { value in
+                if !isOpen && regions.contains(value.startLocation) { return }
                 if case .vertical = drag { return }
                 guard abs(value.translation.width) >= abs(value.translation.height) * 1.35 else { return }
                 let direction = horizontalDirection * (isOpen ? -1 : 1)

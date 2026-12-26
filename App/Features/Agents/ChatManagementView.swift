@@ -50,13 +50,15 @@ struct ChatManagementView: View {
                         } else {
                             ManagementHint(title: "To change the model, wait for the lead to finish and check desktop permissions.")
                         }
-                        if let update = state.detail.pendingUpdate, !update.isEmpty {
+                        if !state.detail.pendingBlocks.isEmpty {
+                            ReplyTimeline(blocks: state.detail.pendingBlocks).equatable().padding(14)
+                        } else if let update = state.detail.pendingUpdate, !update.isEmpty {
                             Text(verbatim: update)
                                 .font(.subheadline)
                                 .foregroundStyle(ConvokeStyle.muted)
                                 .padding(14)
                         }
-                        if let pending = state.detail.pendingText, !pending.isEmpty {
+                        if state.detail.pendingBlocks.isEmpty, let pending = state.detail.pendingText, !pending.isEmpty {
                             Text(verbatim: pending).textSelection(.enabled).padding(14)
                         }
                     }

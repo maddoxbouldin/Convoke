@@ -52,7 +52,7 @@ struct NativeChatShell: View {
         #if DEBUG && targetEnvironment(simulator)
         if let sample = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] {
             _drawerOpen = State(initialValue: sample == "drawer")
-            if ["chat", "compose", "drawer", "running"].contains(sample) {
+            if ["chat", "compose", "drawer", "running", "image", "table"].contains(sample) {
                 _chat = State(initialValue: ChatSummary(id: "chat0", title: "Map design", status: "idle", updatedAt: ""))
             }
         }

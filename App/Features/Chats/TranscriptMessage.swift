@@ -44,7 +44,10 @@ struct TranscriptMessage<Artifacts: View>: View {
 
     private var assistantMessage: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !message.text.isEmpty {
+            if !message.blocks.isEmpty {
+                ReplyTimeline(blocks: message.blocks).equatable()
+                    .contextMenu { messageActions }
+            } else if !message.text.isEmpty {
                 ChatResponseText(source: message.text)
                     .equatable()
                     .contextMenu { messageActions }
@@ -91,7 +94,7 @@ struct ChatResponseText: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+            ForEach(Array(ReplyMarkdown.parse(source).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .prose(let text):
                     Text(inlineMarkdown(text))
@@ -103,6 +106,28 @@ struct ChatResponseText: View, Equatable {
                         .font(level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
                         .accessibilityAddTraits(.isHeader)
                         .textSelection(.enabled)
+                case .table(let rows):
+                    ReplyTable(rows: rows)
+                case .rule:
+                    Divider().padding(.vertical, 3)
+                case .quote(let quote):
+                    Text(inlineMarkdown(quote))
+                        .foregroundStyle(ConvokeStyle.muted)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                        .padding(.leading, 12)
+                        .overlay(alignment: .leading) { Rectangle().fill(ConvokeStyle.line).frame(width: 3) }
+                case .list(let items, let start):
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(verbatim: start.map { "\($0 + index)." } ?? "•")
+                                Text(inlineMarkdown(item)).textSelection(.enabled).lineSpacing(3)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                    .padding(.leading, 6)
                 case .code(let language, let text):
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
@@ -122,6 +147,7 @@ struct ChatResponseText: View, Equatable {
                                 .textSelection(.enabled)
                                 .padding(12)
                         }
+                        .modifier(TranscriptHorizontalScroll())
                     }
                     .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 12))
                     .overlay {
@@ -139,63 +165,47 @@ struct ChatResponseText: View, Equatable {
         })
     }
 
-    private enum Block {
-        case prose(String)
-        case heading(Int, String)
-        case code(String, String)
-    }
+}
 
-    private func inlineMarkdown(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-    }
+private func inlineMarkdown(_ text: String) -> AttributedString {
+    let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+}
 
-    private var blocks: [Block] {
-        let lines = source.components(separatedBy: "\n")
-        var output: [Block] = []
-        var part: [String] = []
-        var fence: String?
-        var language = ""
-        func flushProse() {
-            let text = part.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            if !text.isEmpty { output.append(.prose(text)) }
-            part.removeAll(keepingCapacity: true)
+private struct ReplyTable: View {
+    let rows: [[String]]
+    @ScaledMetric(relativeTo: .subheadline) private var unit: CGFloat = 8
+
+    var body: some View {
+        let widths = (rows.first ?? []).indices.map { column in
+            let longest = rows.map { $0[column].prefix(28).count }.max() ?? 0
+            return CGFloat(min(27, max(10, longest + 2))) * unit
         }
-        for line in lines {
-            let marker = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let open = fence {
-                if marker.count >= open.count && marker.allSatisfy({ $0 == open.first }) {
-                    output.append(.code(language, part.joined(separator: "\n")))
-                    part.removeAll(keepingCapacity: true)
-                    fence = nil
-                } else {
-                    part.append(line)
-                }
-            } else if let character = marker.first, character == "`" || character == "~",
-                      marker.prefix(while: { $0 == character }).count >= 3 {
-                flushProse()
-                fence = String(marker.prefix(while: { $0 == character }))
-                let info = marker.drop(while: { $0 == character }).split(whereSeparator: { $0.isWhitespace }).first
-                language = info.map { String($0.prefix(40)) } ?? ""
-            } else {
-                let hashes = line.prefix(while: { $0 == "#" }).count
-                if (1...6).contains(hashes), line.dropFirst(hashes).first?.isWhitespace == true {
-                    flushProse()
-                    let title = line.dropFirst(hashes).trimmingCharacters(in: .whitespaces)
-                    output.append(.heading(hashes, title))
-                } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
-                    part.append("• " + line.dropFirst(2))
-                } else {
-                    part.append(line)
+        return ScrollView(.horizontal) {
+            Grid(alignment: .topLeading, horizontalSpacing: 1, verticalSpacing: 1) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { row, values in
+                    GridRow {
+                        ForEach(values.indices, id: \.self) { column in
+                            Text(inlineMarkdown(values[column]))
+                                .font(row == 0 ? .subheadline.weight(.semibold) : .subheadline)
+                                .lineSpacing(2)
+                                .textSelection(.enabled)
+                                .padding(9)
+                                .frame(width: widths[column], alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxHeight: .infinity, alignment: .topLeading)
+                                .background(row == 0 ? ConvokeStyle.raised : ConvokeStyle.panel)
+                                .accessibilityLabel(Text(verbatim: row == 0 ? values[column] : "\(rows[0][column]), \(values[column])"))
+                                .accessibilityAddTraits(row == 0 ? .isHeader : [])
+                        }
+                    }
                 }
             }
+            .background(ConvokeStyle.line)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(ConvokeStyle.line).allowsHitTesting(false) }
         }
-        if fence != nil {
-            output.append(.code(language, part.joined(separator: "\n")))
-        } else {
-            flushProse()
-        }
-        return output
+        .modifier(TranscriptHorizontalScroll())
     }
 }
 

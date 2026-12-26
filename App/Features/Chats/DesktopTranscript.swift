@@ -6,6 +6,7 @@ struct DesktopTranscript: View {
     @Bindable var session: ChatSession
     let chat: ChatSummary
     @State private var fileRequest: ArtifactRequest?
+    @State private var images = ChatImageStore()
     @State private var nearLatest = true
     @State private var latestRequest = 0
     @State private var measuredHeight: CGFloat?
@@ -29,6 +30,7 @@ struct DesktopTranscript: View {
         let lastMessage: ChatMessage?
         let status: String
         let partial: String?
+        let blocks: [ReplyBlock]
         let activity: String?
         let question: ChatQuestion?
         let approvals: [Approval]
@@ -46,11 +48,11 @@ struct DesktopTranscript: View {
         guard let current else { return nil }
         let detail = current.detail
         return Tail(messageCount: detail.messages.count, lastMessage: detail.messages.last, status: detail.summary.status,
-                    partial: detail.pendingText, activity: detail.pendingUpdate, question: detail.question,
+                    partial: detail.pendingText, blocks: detail.pendingBlocks, activity: detail.pendingUpdate, question: detail.question,
                     approvals: current.approvals, unconfirmed: session.uncertain[chat.id]?.id)
     }
 
-    private var fileService: (any ArtifactService)? {
+    private var fileService: DesktopBridge? {
         guard let bridge = session.management as? DesktopBridge, bridge.allowsFileDownloads else { return nil }
         return bridge
     }
@@ -58,6 +60,12 @@ struct DesktopTranscript: View {
     var body: some View {
         VStack(spacing: 0) {
             timeline
+                .overlay(alignment: .bottom) {
+                    if let current, fileRequest == nil {
+                        navigationActions(agentCount: current.detail.agents.count)
+                            .padding(.bottom, 8)
+                    }
+                }
             bottomBar
         }
             .background(ConvokeStyle.canvas)
@@ -75,6 +83,7 @@ struct DesktopTranscript: View {
             }
             .modifier(ChatPolling(session: session, screen: .chat(chat.id)))
             .modifier(ArtifactExporter(session: session, service: fileService, request: $fileRequest))
+            .onDisappear { images.clear() }
     }
 
     private var timeline: some View {
@@ -92,7 +101,7 @@ struct DesktopTranscript: View {
                             .frame(maxWidth: 700)
                             .padding(.horizontal, 20)
                             .padding(.top, 20)
-                            .padding(.bottom, 16)
+                            .padding(.bottom, current?.detail.agents.isEmpty == false ? 60 : 16)
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: current == nil ? height : 0)
                         Color.clear.frame(height: 1)
@@ -168,7 +177,7 @@ struct DesktopTranscript: View {
         let detail = current.detail
         let running = detail.summary.status == "running"
         let hasPartial = detail.pendingText?.isEmpty == false
-        let hasActivity = detail.pendingUpdate?.isEmpty == false
+        let hasActivity = !detail.pendingBlocks.isEmpty || detail.pendingUpdate?.isEmpty == false
         let waitingForDesktop = running && detail.question == nil && current.approvals.isEmpty
         return LazyVStack(alignment: .leading, spacing: 24) {
             if detail.messages.isEmpty && !running && !hasPartial && !hasActivity &&
@@ -185,7 +194,14 @@ struct DesktopTranscript: View {
             ForEach(detail.messages) { message in
                 TranscriptMessage(message: message) {
                     ForEach(message.artifacts) { item in
-                        fileRow(item, in: message)
+                        if let service = fileService, item.isPreviewImage {
+                            ChatImagePreview(store: images, bridge: service, chatID: chat.id,
+                                             messageID: message.id, item: item) {
+                                fileRow(item, in: message)
+                            }
+                        } else {
+                            fileRow(item, in: message)
+                        }
                     }
                 }
                 .background {
@@ -198,28 +214,20 @@ struct DesktopTranscript: View {
                 }
                 .id(message.id)
             }
-            if let update = detail.pendingUpdate, !update.isEmpty {
-                DisclosureGroup {
-                    Text(verbatim: update)
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .padding(.top, 4)
-                } label: {
-                    Label(update, systemImage: "terminal")
-                        .lineLimit(1)
+            if !detail.pendingBlocks.isEmpty {
+                ReplyTimeline(blocks: detail.pendingBlocks).equatable()
+            } else {
+                if let update = detail.pendingUpdate, !update.isEmpty, update != detail.pendingText {
+                    ChatResponseText(source: update).equatable().privacySensitive()
                 }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(ConvokeStyle.muted)
-                .tint(ConvokeStyle.muted)
-                .privacySensitive()
+                if let partial = detail.pendingText, !partial.isEmpty {
+                    ChatResponseText(source: partial).equatable().privacySensitive()
+                }
             }
-            if let partial = detail.pendingText, !partial.isEmpty {
-                ChatResponseText(source: partial)
-                    .equatable()
-                    .foregroundStyle(ConvokeStyle.text)
-                    .privacySensitive()
-            }
-            if waitingForDesktop && (hasPartial || !hasActivity) {
+            if waitingForDesktop && !detail.pendingBlocks.contains(where: { block in
+                if case .activity(let actions) = block { return actions.contains(where: \.running) }
+                return false
+            }) {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
@@ -238,7 +246,7 @@ struct DesktopTranscript: View {
         }
     }
 
-    // Keep navigation outside the transcript so it never obstructs Copy or a link.
+    // Floating controls do not resize the scroll viewport when the arrow appears.
     @ViewBuilder private func navigationActions(agentCount: Int) -> some View {
         let showLatest = positionedTail != nil && !nearLatest
         if agentCount > 0 || showLatest {
@@ -261,9 +269,10 @@ struct DesktopTranscript: View {
                         Image(systemName: "arrow.down")
                             .font(.body.weight(.semibold))
                             .frame(width: 44, height: 44)
-                            .background(ConvokeStyle.raised, in: Circle())
-                            .overlay { Circle().strokeBorder(ConvokeStyle.line) }
+                            .contentShape(Circle())
+                            .modifier(JumpButtonGlass())
                     }
+                    .transition(.scale(scale: reduceMotion ? 1 : 0.85).combined(with: .opacity))
                     .accessibilityLabel("Jump to latest message")
                 }
             }
@@ -293,7 +302,6 @@ struct DesktopTranscript: View {
                         .padding(.horizontal, 6)
                 }
                 if let current {
-                    navigationActions(agentCount: current.detail.agents.count)
                     if session.management != nil, current.queueCount > 0 || current.queuePaused {
                         Button(action: manage) {
                             HStack {
@@ -409,6 +417,12 @@ struct DesktopTranscript: View {
     private func questionCard(_ question: ChatQuestion, current: ChatSession.Transcript) -> some View {
         ChatContextCard("Desktop question", symbol: "questionmark.bubble", color: ConvokeStyle.accent) {
             Text(verbatim: question.prompt).textSelection(.enabled)
+            if let service = fileService, !question.answerPending {
+                ForEach(question.artifacts.filter(\.isPreviewImage)) { item in
+                    ChatImagePreview(store: images, bridge: service, chatID: chat.id,
+                                     messageID: nil, item: item) { EmptyView() }
+                }
+            }
             if question.answerPending {
                 Text("Desktop is processing an answer.").foregroundStyle(ConvokeStyle.muted)
             } else if current.canAnswer {

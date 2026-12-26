@@ -46,7 +46,7 @@ struct WorkerView: View {
                             if let activity = worker.activity {
                                 Text(verbatim: activity).font(.subheadline).foregroundStyle(ConvokeStyle.muted)
                             }
-                            if let update = worker.update {
+                            if worker.blocks.isEmpty, let update = worker.update {
                                 Text(verbatim: update).font(.subheadline).foregroundStyle(ConvokeStyle.muted)
                             }
                         }
@@ -58,9 +58,11 @@ struct WorkerView: View {
                         .accessibilityAddTraits(.isHeader)
 
                     ForEach(worker.messages) { message in
-                        WorkerMessage(text: message.text, files: message.fileNames, fromUser: message.role == .user)
+                        WorkerMessage(text: message.text, files: message.fileNames, fromUser: message.role == .user, blocks: message.blocks)
                     }
-                    if !worker.text.isEmpty && worker.messages.last?.text != worker.text {
+                    if !worker.blocks.isEmpty {
+                        ReplyTimeline(blocks: worker.blocks).equatable()
+                    } else if !worker.text.isEmpty && worker.messages.last?.text != worker.text {
                         WorkerMessage(text: worker.text, files: [], fromUser: false)
                     } else if worker.messages.isEmpty {
                         ManagementHint(title: "This worker’s messages will appear here.", icon: "bubble.left")
@@ -124,14 +126,20 @@ private struct WorkerMessage: View {
     let text: String
     let files: [String]
     let fromUser: Bool
+    var blocks: [ReplyBlock] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(fromUser ? "You" : "Worker")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(ConvokeStyle.muted)
-            Text(verbatim: text)
-                .textSelection(.enabled)
+            if !blocks.isEmpty {
+                ReplyTimeline(blocks: blocks).equatable()
+            } else if !fromUser {
+                ChatResponseText(source: text).equatable()
+            } else {
+                Text(verbatim: text).textSelection(.enabled)
+            }
             if !files.isEmpty {
                 Label {
                     Text(verbatim: files.joined(separator: ", "))
@@ -142,7 +150,7 @@ private struct WorkerMessage: View {
                 .foregroundStyle(ConvokeStyle.muted)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .padding(fromUser ? 13 : 0)
         .background {
             if fromUser {
