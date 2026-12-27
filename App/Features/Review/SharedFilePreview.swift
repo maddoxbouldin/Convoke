@@ -8,6 +8,8 @@ struct SharedFilePreview: View {
     let service: DesktopBridge
     let request: ArtifactRequest
     @State private var bytes: Data?
+    @State private var image: ChatImage?
+    @State private var viewingImage = false
     @State private var exporting = false
     @State private var retry = 0
     @State private var error: String?
@@ -23,6 +25,20 @@ struct SharedFilePreview: View {
         Group {
             if !available {
                 ContentUnavailableView("File unavailable", systemImage: "lock")
+            } else if let image {
+                Button { viewingImage = true } label: {
+                    Image(decorative: image.image, scale: 1)
+                        .resizable().scaledToFit()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open image \(request.item.name)")
+                .accessibilityHint("Zoom, copy, share or save to Photos")
+                .fullScreenCover(isPresented: $viewingImage) {
+                    ChatImageViewer(item: request.item, thumbnail: image) {
+                        guard available, let bytes else { throw DesktopConnectionError.expired }
+                        return bytes
+                    }
+                }
             } else if let bytes {
                 preview(bytes)
             } else if let error {
@@ -79,7 +95,9 @@ struct SharedFilePreview: View {
         error = nil
         do {
             let data = try await service.download(request.item, chatID: request.chatID, messageID: request.messageID)
+            let thumbnail = request.item.isPreviewImage ? try? await ChatImage.decode(data, pixels: 1280) : nil
             guard !Task.isCancelled, available, phase == .active else { return }
+            image = thumbnail
             bytes = data
         } catch {
             guard !Task.isCancelled else { return }
@@ -93,6 +111,8 @@ struct SharedFilePreview: View {
     }
 
     private func clear() {
+        viewingImage = false
+        image = nil
         exporting = false
         bytes = nil
         dismiss()

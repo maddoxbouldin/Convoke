@@ -79,7 +79,7 @@ struct ChatReviewView: View {
                             NavigationLink {
                                 SharedFilePreview(session: session, service: service, request: request)
                             } label: {
-                                Label(file.name, systemImage: file.isPatch ? "doc.badge.gearshape" : "doc")
+                                Label(file.name, systemImage: request.item.isPreviewImage ? "photo" : file.isPatch ? "doc.badge.gearshape" : "doc")
                             }
                             .disabled(session.busy)
                         } else {
