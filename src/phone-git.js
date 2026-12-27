@@ -30,25 +30,26 @@ function executable(name) {
   throw new Issue(name === 'gh' ? 'Sign in with GitHub CLI or set a GitHub token on the desktop.' : 'Install Git on the computer.');
 }
 
-function command(name, cwd, argv, input) {
+function command(name, cwd, argv, input, signal) {
+  signal?.throwIfAborted();
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(?:GIT_|GH_HOST|GH_REPO)/i.test(k)));
   Object.assign(env, { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GCM_INTERACTIVE: 'never',
     GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', LC_ALL: 'C' });
   return new Promise((resolve, reject) => {
     const child = execFile(executable(name), argv, {
-      cwd, env, timeout: 20000, maxBuffer: 5 * 1024 * 1024, windowsHide: true,
+      cwd, env, signal, timeout: 20000, maxBuffer: 5 * 1024 * 1024, windowsHide: true,
     }, (error, stdout) => error ? reject(error) : resolve(stdout));
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
 }
 
-async function git(cwd, args) {
+async function git(cwd, args, signal) {
   return command('git', cwd, ['--no-pager', '--literal-pathspecs',
     '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + (windows ? 'NUL' : '/dev/null'),
     '-c', 'submodule.recurse=false', '-c', 'push.followTags=false',
     '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'protocol.ssh.allow=always',
-    ...args]);
+    ...args], undefined, signal);
 }
 
 function allowed(file) {
@@ -150,7 +151,7 @@ async function patch(cwd, state, input) {
     proof: mutable ? digest([state.version, file, input.staged, result.text]) : undefined };
 }
 
-async function mutate(cwd, state, action, input) {
+async function mutate(cwd, state, action, input, signal) {
   requireThat(state.writable && input.version === state.version);
   const branch = input.branch;
   // Do not run custom smudge/clean or merge drivers on behalf of the phone.
@@ -158,7 +159,7 @@ async function mutate(cwd, state, action, input) {
   requireThat(!config.some(key => /\t(?:merge\..*\.driver|filter\..*\.(?:clean|smudge|process))$/i.test(key)
     && !/^(system|global)\tfilter\.lfs\./i.test(key)),
     'This repository uses custom Git drivers. Make changes on the desktop.');
-  const call = args => git(cwd, args);
+  const call = args => git(cwd, args, signal);
   switch (action) {
     case 'stage':
     case 'unstage': {
@@ -203,16 +204,17 @@ async function mutate(cwd, state, action, input) {
 
 // Resolve the GitHub target only from the server-side origin. Never pass credentials
 // to a client or a URL received in a GitHub response.
-async function github(route, method = 'GET', body) {
+async function github(route, method = 'GET', body, signal) {
   const token = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim();
   const payload = body && JSON.stringify(body);
   if (!token) {
     const stdout = await command('gh', process.env.SystemRoot || path.parse(process.cwd()).root,
-      ['api', '--hostname', 'github.com', '--method', method, ...(payload ? ['--input', '-'] : []), route], payload);
+      ['api', '--hostname', 'github.com', '--method', method, ...(payload ? ['--input', '-'] : []), route], payload, signal);
     return JSON.parse(stdout);
   }
+  const timeout = AbortSignal.timeout(15000);
   const response = await fetch('https://api.github.com' + route, {
-    method, body: payload, redirect: 'error', signal: AbortSignal.timeout(15000),
+    method, body: payload, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
   });
@@ -281,10 +283,11 @@ async function pullRequest(state, action, input, request) {
 function createPhoneGit({ request = github } = {}) {
   const busy = new Set();
   return {
-    async run({ cwd, action, input = {} }) {
+    async run({ cwd, action, input = {}, signal }) {
       let lock;
       const remote = ['pulls', 'pullFiles', 'approve', 'requestChanges', 'mergePull'].includes(action);
       try {
+        signal?.throwIfAborted();
         requireThat(supported.has(action) && input && typeof input === 'object' && !Array.isArray(input));
         requireThat(typeof cwd === 'string' && path.isAbsolute(cwd), 'Link this chat to a project folder first.');
         cwd = await files.realpath(cwd);
@@ -301,9 +304,13 @@ function createPhoneGit({ request = github } = {}) {
           const state = await repository(cwd);
           if (action === 'status') result = state;
           else if (action === 'patch') result = await patch(cwd, state, input);
-          else if (remote) result = await pullRequest(state, action, input, request);
-          else result = await mutate(cwd, state, action, input);
+          else if (remote) result = await pullRequest(state, action, input, (route, method, body) => {
+            signal?.throwIfAborted();
+            return request(route, method, body, signal);
+          });
+          else result = await mutate(cwd, state, action, input, signal);
         }
+        signal?.throwIfAborted();
         requireThat(Buffer.byteLength(JSON.stringify(result)) < 2.8 * 1024 * 1024, 'Open this large result on the computer.');
         return result;
       } catch (error) {

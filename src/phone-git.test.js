@@ -123,3 +123,21 @@ test('GitHub review and merge pin the origin, PR, reviewed head and base. No rea
   assert.equal(sent[1].body.event, 'REQUEST_CHANGES');
   assert.deepEqual(sent[2], { method: 'PUT', body: { sha, merge_method: 'merge' } });
 });
+
+test('revocation between a GitHub read and review suppresses the write', async t => {
+  const { cwd, git, run } = fixture(t);
+  git('remote', 'add', 'origin', 'https://github.com/example/test.git');
+  const repo = await run('status');
+  const controller = new AbortController();
+  const sha = 'd'.repeat(40);
+  let calls = 0;
+  const service = createPhoneGit({ request: async () => {
+    calls++;
+    controller.abort();
+    return { state: 'open', head: { sha }, base: { ref: 'main' } };
+  } });
+  const result = await service.run({ cwd, action: 'approve', signal: controller.signal,
+    input: { version: repo.version, repository: repo.repository, number: 1, base: 'main', sha, confirm: true } });
+  assert.ok(result.error);
+  assert.equal(calls, 1);
+});
