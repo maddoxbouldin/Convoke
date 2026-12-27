@@ -119,8 +119,8 @@ begin
         WizardForm.StatusLabel.Caption := 'Waiting for Windows to release ' + ExtractFileName(Target) + '...';
       end;
       if Attempt >= 60 then begin
-        if SuppressibleMsgBox(Format('Windows blocked the update of %s (error %d).', [Target, Code]) +
-          #13#10#13#10 + 'Close any app using this file and retry. If Convoke is already closed, check folder permissions or restart Windows and run Setup again.',
+        if SuppressibleMsgBox(Format('Windows blocked the update of %s (error %d).'#13#10#13#10, [Target, Code]) +
+          'Close any app using this file and retry. If Convoke is already closed, check folder permissions or restart Windows and run Setup again.',
           mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then Abort;
         Attempt := 0;
       end;
