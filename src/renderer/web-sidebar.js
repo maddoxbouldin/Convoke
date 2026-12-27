@@ -4,6 +4,7 @@
   const byId = id => document.getElementById(id);
   const sourceButtons = [...document.querySelectorAll('#workbench-panel-chats .sidebar-web-open')];
   const filter = byId('sidebar-source-filter');
+  const chatFilter = byId('chat-filter');
   const checkboxes = [...filter.querySelectorAll('input[data-source]')];
   const importButton = byId('sidebar-import-chatgpt');
   const error = byId('sidebar-source-error');
@@ -90,9 +91,11 @@
   function renderRows(source, view) {
     if (view.section.hidden) return;
     const entries = snapshot.entries.filter(entry => entry.source === source && typeof entry.url === 'string');
-    view.searchButton.hidden = !entries.length && view.search.hidden;
-    const query = view.search.value.trim().toLowerCase();
-    const matching = query ? entries.filter(entry => entry.title?.toLowerCase().includes(query)) : entries;
+    const globalQuery = chatFilter.value.trim().toLowerCase();
+    view.searchButton.hidden = Boolean(globalQuery) || (!entries.length && view.search.hidden);
+    view.search.classList.toggle('source-filtered', Boolean(globalQuery));
+    const query = globalQuery || view.search.value.trim().toLowerCase();
+    const matching = query ? entries.filter(entry => (entry.title || 'Untitled chat').toLowerCase().includes(query)) : entries;
     matching.sort((a, b) => (new Date(b.updatedAt).valueOf() || 0) - (new Date(a.updatedAt).valueOf() || 0));
     const shown = matching.slice(0, view.limit);
     const next = matching[view.limit];
@@ -148,6 +151,12 @@
   function setup(options) {
     if (!window.convokeWeb?.open) return;
     controls = options;
+    chatFilter.addEventListener('input', () => {
+      for (const [source, view] of webSources) {
+        view.limit = pageSize;
+        renderRows(source, view);
+      }
+    });
     byId('sidebar-source-filter-toggle').hidden = false;
     for (const button of sourceButtons) {
       const source = button.dataset.source;

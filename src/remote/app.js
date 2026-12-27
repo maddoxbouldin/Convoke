@@ -2,6 +2,7 @@
 
 const ui = Object.fromEntries([
   "open-chats", "close-chats", "chat-drawer", "chat-title", "connection", "workspace",
+  "toggle-chat-filter", "chat-filter",
   "conversation", "messages", "conversation-empty", "empty-title", "empty-description",
   "composer-area", "composer-context", "composer-status", "composer", "message", "send", "shield",
   "attach-files", "attachment-input", "attachment-previews", "attachment-status",
@@ -388,6 +389,7 @@ function setConnection(next) {
   runningSince = 0;
   renderedChats = [];
   renderedMessages = [];
+  showChatFilter(false);
   ui.chatList.replaceChildren();
   ui.messages.replaceChildren();
   ui.message.value = "";
@@ -1161,14 +1163,26 @@ function chatIndicator(status) {
   return mark;
 }
 
+function showChatFilter(open) {
+  ui.chatFilter.hidden = !open;
+  ui.toggleChatFilter.setAttribute("aria-expanded", String(open));
+  ui.toggleChatFilter.setAttribute("aria-label", open ? "Close chat search" : "Search by chat name");
+  ui.toggleChatFilter.querySelector("use").setAttribute("href", open ? "#i-close" : "#i-search");
+  if (open) ui.chatFilter.focus();
+  else ui.chatFilter.value = "";
+}
+
 function renderDrawer() {
-  const rows = chats.map(item => ({ id: item.id, title: titleOf(item), status: item.sidebarStatus ?? (item.status === "running" ? "running" : "") }));
+  const query = ui.chatFilter.value.trim().toLowerCase();
+  const matches = query ? chats.filter(item => titleOf(item).toLowerCase().includes(query)) : chats;
+  const rows = matches.map(item => ({ id: item.id, title: titleOf(item), status: item.sidebarStatus ?? (item.status === "running" ? "running" : "") }));
   const changed = rows.length !== renderedChats.length || rows.some((row, index) => {
     const previous = renderedChats[index];
     return row.id !== previous.id || row.title !== previous.title || row.status !== previous.status;
   });
 
-  if (changed || !ui.chatList.firstChild) {
+  if (changed || !ui.chatList.firstChild || !rows.length && ui.chatList.dataset.filtered !== String(Boolean(query))) {
+    ui.chatList.dataset.filtered = String(Boolean(query));
     const focusedId = document.activeElement?.dataset.chatId;
     const tree = document.createDocumentFragment();
     for (const row of rows) {
@@ -1189,7 +1203,7 @@ function renderDrawer() {
     if (!rows.length) {
       const empty = document.createElement("li");
       empty.className = "drawer-empty";
-      empty.textContent = "No chats available";
+      empty.textContent = query ? "No matching chats." : "No chats available";
       tree.append(empty);
     }
     ui.chatList.replaceChildren(tree);
@@ -2276,6 +2290,7 @@ async function openChat(id) {
     showChatListStatus("");
   }
   selectChat(id);
+  showChatFilter(false);
   renderDrawer();
   closeDrawer();
   ui.chatTitle.focus({ preventScroll: true });
@@ -2287,6 +2302,7 @@ function startNewChat() {
   newChatDraft ||= { projectId: "", text: "", error: "", sending: false, attempt: null };
   closeDrawer();
   selectChat("", { newChat: true });
+  showChatFilter(false);
   renderDrawer();
   ui.chatTitle.focus({ preventScroll: true });
 }
@@ -2633,6 +2649,24 @@ document.addEventListener("keydown", event => {
 });
 
 ui.openChats.addEventListener("click", browseChats);
+ui.toggleChatFilter.addEventListener("click", () => {
+  showChatFilter(ui.chatFilter.hidden);
+  renderDrawer();
+});
+ui.chatFilter.addEventListener("input", renderDrawer);
+ui.chatFilter.addEventListener("keydown", event => {
+  if (event.isComposing) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    showChatFilter(false);
+    renderDrawer();
+    ui.toggleChatFilter.focus();
+  } else if (event.key === "Enter" && ui.chatFilter.value.trim()) {
+    event.preventDefault();
+    ui.chatList.querySelector("button[data-chat-id]")?.click();
+  }
+});
 ui.closeChats.addEventListener("click", closeDrawer);
 ui.newChat.addEventListener("click", startNewChat);
 ui.chatDrawer.addEventListener("close", () => ui.openChats.setAttribute("aria-expanded", "false"));

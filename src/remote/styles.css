@@ -540,7 +540,10 @@ svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke:
 .drawer-brand { display: flex; align-items: center; gap: 7px; font-size: 18px; font-weight: 685; letter-spacing: -.035em; }
 .drawer-nav { min-height: 0; flex: 1; overflow: auto; padding: 6px 11px max(14px, env(safe-area-inset-bottom)) max(11px, env(safe-area-inset-left)); }
 .drawer-nav h2 { padding: 7px 8px 6px; color: var(--muted); font-size: 12px; font-weight: 650; }
-.new-chat { display: flex; width: 100%; min-height: 44px; align-items: center; gap: 8px; margin-block-end: 7px; text-align: start; }
+.chat-tools { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-block-end: 7px; }
+.chat-tools .icon-button { width: 44px; height: 44px; }
+#chat-filter { width: 100%; min-height: 44px; margin-bottom: 8px; padding-inline: 12px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface); color: var(--ink); font: 16px var(--ui); }
+.new-chat { display: flex; flex: 1; min-height: 44px; align-items: center; gap: 8px; text-align: start; }
 .new-chat svg { width: 16px; height: 16px; }
 .new-chat:disabled { opacity: .55; }
 .chat-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }

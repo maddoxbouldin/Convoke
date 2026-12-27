@@ -197,14 +197,18 @@
       </div>
       <div class="sidebar-workbench" id="sidebar-workbench">
         <div id="workbench-panel-chats">
-          <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
+          <div class="sidebar-chat-tools">
+            <button class="new-chat" id="new-chat" type="button"><svg><use href="#i-compose"></use></svg><span>New chat</span><span class="key-hint" aria-hidden="true">Ctrl N</span></button>
+            <button class="icon-button" type="button" id="toggle-chat-filter" aria-label="Search by chat name" title="Search by chat name" aria-expanded="false" aria-controls="chat-filter"><svg aria-hidden="true"><use href="#i-search"></use></svg></button>
+          </div>
+          <input type="search" id="chat-filter" placeholder="Search chat names" aria-label="Search chat names" autocomplete="off" spellcheck="false" hidden>
           <p class="sidebar-source-error" id="sidebar-source-error" role="alert" hidden></p>
           <div class="sidebar-scroll">
             <section id="pinned-section" data-local-chat-section aria-labelledby="pinned-title" hidden>
               <div class="sidebar-section-heading"><h2 id="pinned-title">Pinned chats</h2></div>
               <div class="sidebar-list" id="pinned-list"></div>
             </section>
-            <section data-local-chat-section aria-labelledby="projects-title">
+            <section id="projects-section" data-local-chat-section aria-labelledby="projects-title">
               <div class="sidebar-section-heading"><h2 id="projects-title">Projects</h2><button class="icon-button compact" id="new-project" type="button" title="Create project" aria-label="Create project"><svg><use href="#i-plus"></use></svg></button></div>
               <div class="sidebar-list" id="project-list"></div>
             </section>

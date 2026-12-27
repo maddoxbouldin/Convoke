@@ -42,6 +42,7 @@
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5.5 4.5h13a2 2 0 0 1 2 2v8.3a2 2 0 0 1-2 2H10l-4.5 3v-3a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2Z"/></symbol>
     <symbol id="i-new-chat" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7a2 2 0 0 1 2-2H10l2 2h6.5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/></symbol>
     <symbol id="i-follow-up-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21c-4.6-2-7.5-5.4-7.5-9.8V6L12 3l7.5 3v5.2c0 4.4-2.9 7.8-7.5 9.8Z"/></symbol>
@@ -231,10 +232,16 @@
       <nav class="drawer-nav" id="drawer-nav" aria-labelledby="drawer-title">
         <h2 id="drawer-title">Chats</h2>
         <div id="chat-navigation">
-          <button class="outline-button new-chat" id="new-chat" type="button" hidden>
-            <svg aria-hidden="true"><use href="#i-new-chat"></use></svg>
-            <span>New chat</span>
-          </button>
+          <div class="chat-tools">
+            <button class="outline-button new-chat" id="new-chat" type="button" hidden>
+              <svg aria-hidden="true"><use href="#i-new-chat"></use></svg>
+              <span>New chat</span>
+            </button>
+            <button type="button" class="icon-button" id="toggle-chat-filter" aria-label="Search by chat name" aria-expanded="false" aria-controls="chat-filter">
+              <svg aria-hidden="true"><use href="#i-search"></use></svg>
+            </button>
+          </div>
+          <input id="chat-filter" type="search" placeholder="Search chat names" aria-label="Search chat names" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" hidden>
           <p class="workspace-chat-status" id="workspace-chat-status" role="status" hidden></p>
           <ul id="chat-list" class="chat-list"></ul>
         </div>

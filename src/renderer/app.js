@@ -1460,10 +1460,64 @@ function revealSidebarChat(id) {
   if (index >= shown) projectChatLimits.set(chat.projectId, Math.ceil((index + 1) / projectChatPageSize) * projectChatPageSize);
 }
 
-function renderSidebar(agentsByChat) {
+const chatFilter = byId('chat-filter');
+const toggleChatFilter = byId('toggle-chat-filter');
+
+function updateChatFilter() {
+  renderChatNavigation(currentConversation(), currentProject());
+  byId('sidebar').querySelector('.sidebar-scroll').scrollTop = 0;
+}
+
+function showChatFilter(open) {
+  chatFilter.hidden = !open;
+  toggleChatFilter.setAttribute('aria-expanded', String(open));
+  toggleChatFilter.querySelector('use').setAttribute('href', open ? '#i-close' : '#i-search');
+  toggleChatFilter.title = open ? 'Close chat search' : 'Search by chat name';
+  toggleChatFilter.setAttribute('aria-label', toggleChatFilter.title);
+  if (open) chatFilter.focus();
+  else if (chatFilter.value) {
+    chatFilter.value = '';
+    chatFilter.dispatchEvent(new Event('input'));
+  }
+}
+
+toggleChatFilter.addEventListener('click', () => showChatFilter(chatFilter.hidden));
+chatFilter.addEventListener('input', updateChatFilter);
+chatFilter.addEventListener('keydown', event => {
+  if (event.isComposing) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    showChatFilter(false);
+    toggleChatFilter.focus();
+  } else if (event.key === 'Enter' && chatFilter.value.trim()) {
+    event.preventDefault();
+    byId('sidebar').querySelector('.sidebar-scroll section:not([hidden], .source-filtered) .row-main')?.click();
+  }
+});
+
+function renderSidebar(agentsByChat, query) {
   const projectList = byId('project-list');
   const chatList = byId('chat-list');
   const sorted = sortSidebarChats(state.conversations.filter(chat => !chat.archived));
+  byId('projects-section').hidden = Boolean(query);
+  if (query) {
+    // Search the full directory, even when a project's rows are collapsed or paginated.
+    closeChatContext();
+    byId('pinned-section').hidden = true;
+    byId('pinned-list').replaceChildren();
+    projectList.replaceChildren();
+    const matches = sorted.filter(chat => chatDisplayTitle(chat).toLowerCase().includes(query));
+    const projects = new Map(state.projects.map(project => [project.id, project.name]));
+    const rows = matches.map(chat => {
+      const row = makeChatRow(chat);
+      row.draggable = false;
+      const project = projects.get(chat.projectId);
+      if (project) row.querySelector('.row-main').title = project + ' / ' + chatDisplayTitle(chat);
+      return row;
+    });
+    chatList.replaceChildren(...(rows.length ? rows : [element('p', 'list-empty', 'No matching chats.')]));
+    return;
+  }
   const pinned = sorted.filter(chat => chat.pinned);
   const unpinned = sorted.filter(chat => !chat.pinned);
   const loose = unpinned.filter(chat => !chat.projectId || !state.projects.some(project => project.id === chat.projectId));
@@ -1538,6 +1592,7 @@ function renderSidebar(agentsByChat) {
 
 async function newChat(projectId = null) {
   if (!started) return;
+  if (!chatFilter.hidden) showChatFilter(false);
   closeWebChat();
   window.convokeSettings.close();
   window.convokeWorkbench.showChats?.();
@@ -1581,6 +1636,10 @@ async function selectSidebarConversation(id) {
 
 async function selectChat(id, agentId = 'main') {
   if (!await selectSidebarConversation(id)) return;
+  if (!chatFilter.hidden) {
+    revealSidebarChat(id);
+    showChatFilter(false);
+  }
   window.convokeAgentTabs.openAgent(agentId);
   if (window.matchMedia('(max-width: 720px)').matches) setSidebar(false);
 }
@@ -2587,10 +2646,11 @@ function renderChatNavigation(chat, project) {
   if (draggedProject) return;
   const sidebarChats = state.conversations.filter(item => !item.archived);
   const agentsByChat = showSidebarAgents ? new Map(sidebarChats.map(item => [item.id, sidebarAgents(item)])) : null;
-  renderOnce('sidebar', [state.projects, sidebarChats.map(item => [item.id, chatDisplayTitle(item), item.projectId,
+  const query = chatFilter.value.trim().toLowerCase();
+  renderOnce('sidebar', [query, state.projects, sidebarChats.map(item => [item.id, chatDisplayTitle(item), item.projectId,
     item.updatedAt, item.sidebarUpdatedAt, item.pinned, item.markedUnread, sidebarStatus(item), agentsByChat?.get(item.id)]),
     sidebarProjects, [...projectExpansion], [...projectChatLimits]], () => {
-    renderSidebar(agentsByChat);
+    renderSidebar(agentsByChat, query);
     syncSidebarSelection(chat?.id, window.convokeAgentTabs.selectedAgent(chat?.id));
   });
 }
@@ -3008,6 +3068,7 @@ setRightPanel(rightPanelExpanded);
 window.convokeWebSidebar.setup({
   makeButton, errorMessage, loadPreference, savePreference,
   beforeOpen() {
+    if (!chatFilter.hidden) showChatFilter(false);
     window.convokeSettings.close();
     closeMenu();
     closeChatContext();

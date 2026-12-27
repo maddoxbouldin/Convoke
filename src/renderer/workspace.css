@@ -82,6 +82,11 @@
 .new-chat:hover { background: var(--hover); border-color: var(--border); }
 .new-chat .key-hint { opacity: 0; transition: opacity 130ms ease; }
 .new-chat:hover .key-hint, .new-chat:focus-visible .key-hint { opacity: 1; }
+.sidebar-chat-tools { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.sidebar-chat-tools .new-chat { flex: 1; min-width: 0; white-space: nowrap; }
+#toggle-chat-filter { flex: none; }
+#toggle-chat-filter[aria-expanded="true"] { background: var(--active); color: var(--ink); }
+#chat-filter { flex: none; min-width: 0; margin: 0 3px 8px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font-size: 13px; }
 .new-chat + .sidebar-scroll { border-block-start: 1px solid var(--border); padding-block-start: 6px; }
 .app.empty-chat .conversation { justify-content: center; padding-bottom: clamp(16px, 7vh, 76px); }
 .app.empty-chat .conversation-scroll { flex: 0 0 auto; overflow: visible; }
