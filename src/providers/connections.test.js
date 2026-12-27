@@ -279,6 +279,22 @@ test('rejects insecure or credential-bearing endpoints, cloud spoofing and redir
   assert.equal(mock.mock.callCount(),1);
 });
 
+test('OpenAI API prices the served model, cache lifetimes and tier separately from reported costs', async t => {
+  t.mock.method(global, 'fetch', async () => sse([
+    { type: 'response.output_text.delta', delta: 'Done' },
+    { type: 'response.completed', response: { model: 'gpt-6.3-astra', service_tier: 'priority', usage: {
+      input_tokens: 272000, output_tokens: 1000, input_tokens_details: {
+        cached_tokens: 200000, cache_write_tokens: 2000, cache_write_tokens_details: { ttl_12h_tokens: 1000, ttl_30m_tokens: 1000 },
+      },
+    } } },
+  ]));
+  const { usage } = await streamTurn({ kind: 'openai', baseUrl: 'https://example.com', apiKey: 'test' },
+    { model: 'gpt-6.2-sol', prompt: 'test' });
+  assert.equal(usage.estimatedCostUsd, 1.42);
+  assert.equal(usage.cacheCreationInputTokens, 2000);
+  assert.equal(usage.reportedCostUsd, undefined);
+});
+
 test('native protocols stream text across split UTF-8 and CRLF and preserve usage',async t=>{
   const cases = [
     ['openai','responses','authorization',[

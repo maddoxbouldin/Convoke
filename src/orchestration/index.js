@@ -15,7 +15,7 @@ const { steerDirection, attributedDirection, formatSteerDirections } = require('
 
 const usageFields = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
-  'reasoningTokens', 'totalTokens', 'reportedCostUsd',
+  'reasoningTokens', 'totalTokens', 'reportedCostUsd', 'estimatedCostUsd',
 ];
 const inputMarker = '[[CONVOKE_NEEDS_INPUT]]';
 const browserMarker = '[[CONVOKE_OPEN_BROWSER]]';

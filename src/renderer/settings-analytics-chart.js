@@ -64,7 +64,7 @@
   function prepareSeries(model, { first, last, historyStart }, metric, smoothing) {
     const measured = metric === 'cost' ? 'priced' : 'counted';
     const days = [...model.daily.keys()].sort((a, b) => a - b);
-    const sums = [{ value: 0, measured: 0, records: 0 }];
+    const sums = [{ value: 0, measured: 0, records: 0, estimates: 0 }];
     const sampleDays = new Set([first, last]);
     function addSample(day) {
       if (day > first && day - 1 <= last) sampleDays.add(day - 1);
@@ -73,7 +73,8 @@
     for (const day of days) {
       const total = model.daily.get(day);
       const prior = sums.at(-1);
-      sums.push({ value: prior.value + total[metric], measured: prior.measured + total[measured], records: prior.records + total.records });
+      sums.push({ value: prior.value + total[metric], measured: prior.measured + total[measured],
+        records: prior.records + total.records, estimates: prior.estimates + total.estimates });
       addSample(day);
       addSample(day + smoothing);
     }
@@ -91,6 +92,7 @@
         value: !available || (!count && records) ? null : Math.max(0, through.value - before.value) / (day - start + 1),
         count,
         partial: count < records,
+        ...(metric === 'cost' && through.estimates > before.estimates && { estimated: true }),
       };
     }
     const samples = available ? [...sampleDays].sort((a, b) => a - b).map(day => ({ day, ...at(day) })) : [];
@@ -237,11 +239,11 @@
       element.setAttribute('aria-hidden', 'true');
       plot.append(element);
     }
-    const metricLabel = metric === 'cost' ? 'Reported cost' : 'Tokens';
+    const metricLabel = metric === 'cost' ? 'Cost' : 'Tokens';
     const averageLabel = smoothing === 1 ? '' : ` · ${smoothing}-day average`;
     const sortLabel = metric === 'cost' || smoothing !== 1 ? ' · Sorted by daily tokens' : '';
     const modelCaption = metricLabel + averageLabel + sortLabel;
-    const costCaption = 'Reported cost that day';
+    const costCaption = 'Cost that day';
     plot.tabIndex = 0;
     plot.setAttribute('role', 'slider');
     plot.setAttribute('aria-label', 'Usage chart date');
@@ -264,11 +266,13 @@
         let combined = null;
         let combinedCount = 0;
         let combinedPartial = false;
+        let combinedEstimated = false;
         for (const model of details.series) {
-          const { value, count, partial } = model.at(day);
+          const { value, count, partial, estimated } = model.at(day);
           combinedPartial ||= partial;
+          combinedEstimated ||= estimated;
           if (!(value > 0)) continue;
-          const text = metricText(metric, value) + (partial ? ' · partial' : '');
+          const text = (estimated ? '≈' : '') + metricText(metric, value) + (partial ? ' · partial' : '');
           const daily = model.daily.get(day);
           const dailyTokens = daily && !daily.counted ? -1 : daily?.tokens ?? 0;
           modelRows.push({ model, text, dailyTokens });
@@ -297,13 +301,13 @@
         const combinedList = create('dl', 'cva-tooltip-combined');
         const combinedLabel = `Total ${metricLabel.toLowerCase()}`;
         const combinedText = combined == null || (combinedPartial && !combinedCount) ? unavailable
-          : metricText(metric, combined) + (combinedPartial ? ' · partial' : '');
+          : (combinedEstimated ? '≈' : '') + metricText(metric, combined) + (combinedPartial ? ' · partial' : '');
         addDetail(create, combinedList, combinedLabel, '', combinedText);
         const providerList = create('dl');
         for (const [id, total] of details.dailyCosts.get(day) ?? []) {
           if (!total.priced) continue;
           const label = providerLabel(catalog, id);
-          const text = dollars.format(total.cost) + (total.priced < total.records ? ' · partial' : '');
+          const text = (total.estimates ? '≈' : '') + dollars.format(total.cost) + (total.priced < total.records ? ' · partial' : '');
           addDetail(create, providerList, label, '', text);
           costs.push(`${label}, ${text}`);
         }
@@ -420,9 +424,11 @@
       average.value = String(smoothing);
       toggle.select(metric);
       const measured = details.total[metric === 'cost' ? 'priced' : 'counted'];
-      totalLabel.textContent = metric === 'cost' ? 'Reported cost in range' : 'Tokens in range';
-      totalValue.textContent = measured ? metricText(metric, details.total[metric]) : '—';
-      totalValue.title = measured ? `${measured} of ${details.total.records} usage records reported` : 'No values reported';
+      const estimated = metric === 'cost' && details.total.estimates;
+      totalLabel.textContent = metric === 'cost' ? 'Cost in range' : 'Tokens in range';
+      totalValue.textContent = measured ? (estimated ? '≈' : '') + metricText(metric, details.total[metric]) : '—';
+      totalValue.title = measured ? `${measured} of ${details.total.records} usage records` +
+        (estimated ? ` · ${estimated} estimated at OpenAI API rates` : '') : 'No values reported';
       body.replaceChildren(plotView(create, dateRange, data, details, metric, smoothing));
     }
 

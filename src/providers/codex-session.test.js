@@ -143,6 +143,18 @@ function server() {
       if (mode === 'turn-routing-timeout') return error('workspace routing discovery timed out');
       if (mode === 'writer-start') return error(`thread-store conflict: thread ${id} already has an active writer`);
       // These notifications may arrive alongside the turn/start receipt.
+      if (mode === 'cost') {
+        reply({ turn: { id: 'turn' } });
+        const first = { inputTokens: 200000, cachedInputTokens: 100000, outputTokens: 1000 };
+        const last = { inputTokens: 300000, cachedInputTokens: 200000, outputTokens: 1000 };
+        const total = { inputTokens: 500000, cachedInputTokens: 300000, outputTokens: 2000 };
+        emit('thread/tokenUsage/updated', { tokenUsage: { total: first, last: first } });
+        emit('thread/tokenUsage/updated', { tokenUsage: { total, last } });
+        emit('thread/tokenUsage/updated', { tokenUsage: { total, last } });
+        return emit('turn/completed', { turn: { id: 'turn', status: 'completed', items: [
+          { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Done.' },
+        ] } });
+      }
       if (mode === 'summary-snapshot') {
         const item = { type:'reasoning', id:'step', summary:[], content:['private fixture'] };
         emit('item/started', { item });
@@ -283,6 +295,13 @@ function server() {
     emit('turn/completed', { turn: { id: 'turn', status: 'completed' } });
   });
 }
+
+test('Codex prices individual requests and ignores duplicate usage notifications', async t => {
+  const f = await setup(t, 'cost', undefined, { model: 'gpt-6.3-astra' });
+  const { usage } = await f.invoke();
+  assert.equal(usage.estimatedCostUsd, 0.88 + 1.82);
+  assert.equal(usage.reportedCostUsd, undefined);
+});
 
 async function setup(t, mode, nativeSession, overrides = {}) {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-native-codex-'));

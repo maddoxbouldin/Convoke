@@ -20,6 +20,7 @@ const workspace = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
 const { reasoningModes, usageWindow, usageSummary, imageInputCapability } = require('./capabilities');
 const { detectUsageLimit } = require('../usage-limit');
+const { estimate } = require('../renderer/openai-pricing');
 
 // Use a private stdio server, never the shared daemon or its thread list.
 const args = ['app-server', '--stdio', '-c', 'web_search="disabled"', '-c', 'notify=[]'];
@@ -319,6 +320,7 @@ async function run(command, options) {
   let nativeUsage;
   let claimedSession;
   let priorUsage;
+  let pricingModel = model;
   let threadId;
   let imageHome;
   let activeTurnId;
@@ -454,22 +456,37 @@ async function run(command, options) {
     }
     if (msg.method === 'thread/tokenUsage/updated') {
       const total = normalizedUsage(p.tokenUsage?.total);
+      const last = normalizedUsage(p.tokenUsage?.last);
+      const previous = usage;
       if (nativeSession?.id) {
         // Totals cover the lifetime of a thread. The first update of this
         // turn gives both the cumulative total and the latest model call.
-        const last = normalizedUsage(p.tokenUsage?.last);
         priorUsage ??= Object.fromEntries(Object.entries(total).filter(([key]) => key in last)
           .map(([key, count]) => [key, Math.max(0, count - last[key])]));
         usage = Object.fromEntries(Object.entries(total).filter(([key]) => key in priorUsage)
           .map(([key, count]) => [key, Math.max(0, count - priorUsage[key])]));
       } else usage = total;
+      // Price only the change since the previous notification. Replays add
+      // nothing, and missed notifications cannot turn a sum into a long prompt.
+      const delta = {};
+      for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens']) {
+        if (key in usage) delta[key] = usage[key] - (previous[key] ?? 0);
+      }
+      const request = delta.inputTokens === last.inputTokens && delta.outputTokens === last.outputTokens;
+      const usd = estimate(pricingModel, delta, { tier: options.serviceTier, request });
+      if (usd != null && (previous.estimatedCostUsd != null || !(previous.inputTokens || previous.outputTokens))) {
+        usage.estimatedCostUsd = (previous.estimatedCostUsd ?? 0) + usd;
+      }
       if (Number.isSafeInteger(p.tokenUsage?.modelContextWindow)) {
         onEvent({ type: 'context_window', tokens: p.tokenUsage.modelContextWindow });
       }
       onEvent({ type: 'usage', usage });
     }
     if (msg.method === 'error' && p.willRetry) onEvent({ type: 'status', text: 'Codex is reconnecting.' });
-    if (msg.method === 'model/rerouted') onEvent({ type: 'status', text: `Codex routed this request to ${p.toModel}.` });
+    if (msg.method === 'model/rerouted') {
+      pricingModel = p.toModel;
+      onEvent({ type: 'status', text: `Codex routed this request to ${p.toModel}.` });
+    }
     if (msg.method === 'turn/completed') {
       turnFinished = true;
       releaseSteer?.();

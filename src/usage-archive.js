@@ -28,7 +28,8 @@ function pickRun(run) {
       ...(event.resolvedModel && { resolvedModel: event.resolvedModel }),
       ...(event.nativeUsage?.sessionId && { nativeUsage: { sessionId: event.nativeUsage.sessionId,
         ...(event.nativeUsage.turnId && { turnId: event.nativeUsage.turnId }) } }),
-      usage: summarize(event.usage) };
+      usage: { ...summarize(event.usage), ...(Number.isFinite(event.usage?.estimatedCostUsd) && event.usage.estimatedCostUsd >= 0 &&
+        { estimatedCostUsd: event.usage.estimatedCostUsd }) } };
   });
   const agents = (run.agents ?? []).map(agent => ({ id: agent.id, role: agent.role, ...selectionFor(agent), usage: summarize(agent.usage) }));
   const usage = summarize(run.usage);
@@ -62,7 +63,8 @@ function selectionLabels(catalog, selections) {
     if (!selection?.provider) continue;
     const { provider, model, reasoningMode, serviceTier } = selection;
     const current = available.get(provider);
-    if (!referenced.has(provider)) referenced.set(provider, { id: provider, label: current?.label || provider, models: new Map() });
+    if (!referenced.has(provider)) referenced.set(provider, { id: provider, label: current?.label || provider,
+      ...(current?.kind === 'openai' && { kind: 'openai' }), models: new Map() });
     const { models } = referenced.get(provider);
     if (!model) continue;
     const item = current?.models?.find(entry => entry.id === model);
@@ -136,7 +138,7 @@ function validateArchive(value) {
       const labels = entries => entries.map(({ id, label }) => ({ id, label }));
       return { id: model.id, label: model.label, reasoningModes: labels(model.reasoningModes), serviceTiers: labels(model.serviceTiers) };
     });
-    return { id: provider.id, label: provider.label, models };
+    return { id: provider.id, label: provider.label, ...(provider.kind === 'openai' && { kind: 'openai' }), models };
   });
   return { runs: [...runs.values()], providers };
 }

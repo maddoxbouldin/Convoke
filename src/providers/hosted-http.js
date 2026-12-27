@@ -5,6 +5,7 @@ const { isContextOverflow } = require('./context-overflow');
 const { normalizedUsage } = require('./claude');
 const { anthropicContent, chatImageContent, imageUrl } = require('../attachments');
 const { runOpenAITools } = require('./openai-tools');
+const { estimate } = require('../renderer/openai-pricing');
 
 function headers(kind, apiKey) {
   if (!apiKey) return {};
@@ -200,6 +201,7 @@ function usageFields(kind, raw) {
   return finite({
     inputTokens: raw.prompt_tokens ?? raw.input_tokens, outputTokens: raw.completion_tokens ?? raw.output_tokens, totalTokens: raw.total_tokens,
     cachedInputTokens: raw.prompt_tokens_details?.cached_tokens ?? raw.input_tokens_details?.cached_tokens ?? raw.prompt_cache_hit_tokens,
+    cacheCreationInputTokens: kind === 'openai' ? raw.input_tokens_details?.cache_write_tokens : undefined,
     reasoningTokens: raw.completion_tokens_details?.reasoning_tokens ?? raw.output_tokens_details?.reasoning_tokens,
     reportedCostUsd: kind === 'openrouter' ? raw.cost : undefined,
   });
@@ -219,6 +221,16 @@ async function streamRequest(conn, route, body, signal, onEvent) {
   const protocol = kinds[conn.kind].protocol || 'chat';
   let text = '', rawUsage = {}, finished = false, failure = '';
   let output;
+  let responseModel, responseTier;
+  function readUsage() {
+    const usage = usageFields(conn.kind, rawUsage);
+    if (conn.kind === 'openai') {
+      const usd = estimate(responseModel || body.model, usage, { request: true, tier: responseTier,
+        writes12h: rawUsage.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens });
+      if (usd != null) usage.estimatedCostUsd = usd;
+    }
+    return usage;
+  }
   function append(chunk) {
     if (typeof chunk !== 'string' || !chunk) return;
     text += chunk;
@@ -239,6 +251,8 @@ async function streamRequest(conn, route, body, signal, onEvent) {
         if (e.type === 'response.completed' || e.type === 'response.incomplete') {
           finished = true;
           Object.assign(rawUsage, e.response?.usage);
+          responseModel = e.response?.model;
+          responseTier = e.response?.service_tier;
           if (body.tools && Array.isArray(e.response?.output)) output = e.response.output;
           if (e.type === 'response.incomplete') failure = 'The provider marked its answer incomplete.';
           break;
@@ -277,11 +291,11 @@ async function streamRequest(conn, route, body, signal, onEvent) {
     if (failure) throw new Error(failure);
     if (!finished) throw new Error('Provider stream ended before a completion event.');
     if (!text.trim() && !output?.some(item => item.type === 'function_call')) throw new Error('The provider finished without a text answer.');
-    const usage = usageFields(conn.kind, rawUsage);
+    const usage = readUsage();
     onEvent({ type: 'usage', usage });
     return { text, usage, ...(output && { output }) };
   } catch (err) {
-    err.usage = usageFields(conn.kind, rawUsage);
+    err.usage = readUsage();
     throw err;
   }
 }

@@ -161,6 +161,7 @@
 .cva-ranking thead th { color: var(--muted); font-size: 11px; vertical-align: bottom; }
 .cva-ranking tbody tr:last-child > * { border-bottom: 0; }
 .cva-ranking td { overflow-wrap: anywhere; }
+.cva-ranking td small { display: block; margin-top: 1px; font-size: 11px; }
 .cva-ranking-name { display: block; overflow-wrap: anywhere; }
 .cva-ranking-name + small { display: block; margin-top: 1px; font-weight: 400; overflow-wrap: anywhere; }
 .cva-share { display: block; min-width: 25px; height: 3px; margin: 4px 0 0 auto; border-radius: 2px; background: var(--panel); }

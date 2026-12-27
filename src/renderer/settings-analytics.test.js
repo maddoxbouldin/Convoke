@@ -6,6 +6,7 @@ const { readHistory, tally, add, grouped } = require('./settings-analytics');
 const { chartData } = require('./settings-analytics-chart');
 const { usageCatalog } = require('./usage-data');
 const { pickRun } = require('../usage-archive');
+const { estimate } = require('./openai-pricing');
 
 const at = '2026-12-21T12:00:00';
 const call = (provider, model, totalTokens, reportedCostUsd) => ({
@@ -18,6 +19,48 @@ function seriesFor(snapshot, metric = 'tokens') {
   const catalog = new Map(usageCatalog(snapshot).map(provider => [provider.id, provider]));
   return chartData({ records, catalog, first: day, last: day, historyStart: day }, '', metric, 1, tally, add).series;
 }
+
+test('historical Codex and API costs share model prices but keep provider totals separate', () => {
+  const priced = (provider, model) => ({ ...call(provider, model), usage: {
+    inputTokens: 1000000, cachedInputTokens: 900000, outputTokens: 10000, reasoningTokens: 5000,
+  } });
+  const snapshot = { providers: [{ id: 'connection-123', label: 'Custom name', kind: 'openai', models: [] }],
+    usageArchive: { runs: [{ id: 'run', events: [
+      priced('codex', 'GPT-6.3 Astra'), priced('codex', 'gpt-6.2-sol'), priced('codex', 'gpt-6.1-terra'),
+      priced('connection-123', 'gpt-6.3-astra'), priced('other', 'gpt-6.3-astra'),
+      call('codex', 'gpt-6.3-astra', 105), call('codex', 'gpt-6.3-astra', 7, 0),
+    ] }] } };
+  const rows = readHistory(snapshot);
+  assert.deepEqual(rows.map(row => row.cost), [1.56, 0.39, 0.195, 1.56, null, null, 0]);
+  const providers = grouped(rows, row => row.provider);
+  assert.equal(providers.get('codex').estimates, 3);
+  assert.equal(providers.get('codex').priced, 4);
+  assert.equal(providers.get('connection-123').estimatedUsd, 1.56);
+  const point = seriesFor(snapshot, 'cost').find(line => line.label === 'GPT-6.3 Astra').at(rows[0].day);
+  assert.deepEqual(point, { value: 1.56, partial: true, estimated: true, count: 2 });
+  assert.equal(snapshot.usageArchive.runs[0].events[0].usage.estimatedCostUsd, undefined);
+});
+
+test('real charges take precedence over stored estimates and legacy agent breakdowns', () => {
+  const usage = { inputTokens: 5000, outputTokens: 50, estimatedCostUsd: 0.33 };
+  const event = { ...call('codex', 'gpt-6.2-sol'), usage };
+  const archived = pickRun({ id: 'archived', events: [event, { ...event, usage: { ...usage, reportedCostUsd: 0.12 } }] });
+  const records = readHistory({ usageArchive: { runs: [archived,
+    { id: 'legacy', createdAt: at, agents: [event], usage: { reportedCostUsd: 0.1 } },
+  ] } });
+  assert.deepEqual(records.map(r => r.cost), [0.33, 0.12, null, 0.1]);
+  assert.equal(records.filter(r => r.estimated).length, 1);
+});
+
+test('OpenAI pricing separates reads and writes and applies long context only per request', () => {
+  const tokens = { inputTokens: 272000, cachedInputTokens: 200000, cacheCreationInputTokens: 2000, outputTokens: 1000 };
+  const model = 'gpt-6.3-astra-2026-12-01';
+  assert.equal(estimate(model, tokens, { request: true, writes12h: 1000 }), 0.71);
+  assert.equal(estimate(model, { ...tokens, inputTokens: 300000 }, { request: true, tier: 'priority' }), 3.656);
+  assert.equal(estimate(model, { ...tokens, cachedInputTokens: 275000 }), null);
+  assert.equal(estimate('gpt-6.3-astra-unknown', tokens), null);
+  assert.equal(estimate(model, { totalTokens: 15 }), null);
+});
 
 test('the Opus alias and exact ID share one daily line and ranking across live and archived calls', () => {
   const snapshot = {

@@ -2,6 +2,7 @@
 
 (() => {
   const { usageRuns, usageCatalog } = typeof module === 'object' ? require('./usage-data') : window.convokeUsageData;
+  const { estimate } = typeof module === 'object' ? require('./openai-pricing') : window.convokeOpenAIPricing;
   const dayMs = 24 * 60 * 60 * 1000;
   const periods = [['lifetime', 'Lifetime'], ['30', '30 days'], ['7', '7 days'], ['this-month', 'This month'], ['last-month', 'Last month']];
   const number = new Intl.NumberFormat();
@@ -17,7 +18,7 @@
     ['output', 'Output'],
     ['cacheRead', 'Cache read'],
     ['reasoning', 'Reasoning'],
-    ['cost', 'Reported cost'],
+    ['cost', 'Cost'],
   ];
   let calendarCount = 0;
 
@@ -116,9 +117,24 @@
 
   function readHistory(snapshot, catalog = usageCatalog(snapshot)) {
     const modelId = analyticsModelIds(catalog);
-    function readRecord(entry, day, call) {
+    const openai = new Set(['codex', 'openai']);
+    for (const provider of catalog) {
+      if (provider.kind === 'openai' || (!provider.kind && provider.label === 'OpenAI API')) openai.add(provider.id);
+    }
+    function readRecord(entry, day, call, allowEstimate = true) {
       const record = recordFor(entry, day, call);
-      record.model = modelId(record.provider, entry.resolvedModel || record.model);
+      const resolved = entry.resolvedModel || record.model;
+      record.model = modelId(record.provider, resolved);
+      if (record.cost == null && allowEstimate) {
+        const saved = quantity(entry.usage?.estimatedCostUsd);
+        const options = { tier: entry.serviceTier, at: entry.at ?? day * dayMs };
+        const usd = saved ?? (openai.has(record.provider) ?
+          estimate(resolved, entry.usage, options) ?? estimate(record.model, entry.usage, options) : null);
+        if (usd != null) {
+          record.cost = usd;
+          record.estimated = true;
+        }
+      }
       return record;
     }
     const records = [];
@@ -129,13 +145,15 @@
         for (const call of calls) records.push(readRecord(call, localDay(call.at) ?? runDay, true));
       } else if (run.status !== 'running') {
         const roster = run.agents ?? [];
-        const agents = roster.map(agent => readRecord(agent, runDay)).filter(hasUsage);
+        // An aggregate charge may already cover agents with no separate price.
+        const estimateAgents = quantity(run.usage?.reportedCostUsd) == null;
+        const agents = roster.map(agent => readRecord(agent, runDay, false, estimateAgents)).filter(hasUsage);
         const selections = [run.model, ...roster];
         const providers = new Set(selections.map(selection => selection?.provider).filter(Boolean));
         const models = new Set(selections.map(selection => modelId(selection?.provider, selection?.model)).filter(Boolean));
         const provider = providers.size === 1 ? providers.values().next().value : undefined;
         const model = provider && models.size === 1 ? models.values().next().value : undefined;
-        const aggregate = recordFor({ provider, model, usage: run.usage }, runDay);
+        const aggregate = readRecord({ provider, model, usage: run.usage, serviceTier: run.model?.serviceTier }, runDay, false, !agents.length);
         // Older runs can store an aggregate alongside a partial agent breakdown.
         // Count only the difference after including the individually attributed usage.
         if (!agents.length) records.push(aggregate);
@@ -175,7 +193,7 @@
   }
 
   function tally() {
-    return { records: 0, calls: 0, tokens: 0, counted: 0, cost: 0, priced: 0 };
+    return { records: 0, calls: 0, tokens: 0, counted: 0, cost: 0, priced: 0, estimates: 0, estimatedUsd: 0 };
   }
 
   function add(total, record) {
@@ -188,6 +206,10 @@
     if (record.cost != null) {
       total.priced += 1;
       total.cost += record.cost;
+      if (record.estimated) {
+        total.estimates += 1;
+        total.estimatedUsd += record.cost;
+      }
     }
   }
 
@@ -242,11 +264,26 @@
     return card;
   }
 
+  function costText(value, estimated) {
+    const dollars = value > 0 && value < 0.0001 ? '<' + cost.format(0.0001) : cost.format(value);
+    return (estimated ? '≈' : '') + dollars;
+  }
+
+  function costDetail(total) {
+    if (!total.priced) return 'No reported cost or supported token breakdown available';
+    const lines = [];
+    if (total.priced > total.estimates) lines.push(cost.format(total.cost - total.estimatedUsd) + ' reported');
+    if (total.estimates) lines.push(cost.format(total.estimatedUsd) + ' estimated at OpenAI API rates');
+    if (total.priced < total.records) lines.push('Cost available for ' + total.priced + ' of ' + total.records + ' records');
+    return lines.join(' · ');
+  }
+
   function totalsView(host, total, activeDays, span) {
     const countNote = label => label === total.records ? 'Saved usage records' : `${number.format(label)} of ${number.format(total.records)} records`;
     host.replaceChildren(
       metric('Tokens used', total.counted ? compact.format(total.tokens) : '—', total.counted ? countNote(total.counted) : 'No totals reported', total.counted ? number.format(total.tokens) : ''),
-      metric('Reported cost', total.priced ? cost.format(total.cost) : '—', total.priced ? countNote(total.priced) : 'No costs reported'),
+      metric(total.estimates ? 'Cost incl. estimates' : 'Reported cost', total.priced ? costText(total.cost, total.estimates) : '—',
+        total.priced ? countNote(total.priced) : 'No costs available', costDetail(total)),
       metric('Provider calls', total.calls ? number.format(total.calls) : '0', 'Finished calls on record'),
       metric('Active days', number.format(activeDays), `Out of ${span} days`),
     );
@@ -269,7 +306,7 @@
       let value = '—';
       if (values.length) {
         partial ||= values.length < records.length;
-        if (key === 'cost') value = total > 0 && total < 0.0001 ? `<${cost.format(0.0001)}` : cost.format(total);
+        if (key === 'cost') value = costText(total, records.some(record => record.estimated));
         else value = number.format(total);
       }
       metrics.append(create('dt', '', label), create('dd', '', value));
@@ -519,7 +556,7 @@
     const table = create('table', 'cva-ranking');
     table.setAttribute('aria-label', byModel ? 'Token usage ranked by model' : 'Token usage ranked by provider');
     const header = create('tr');
-    for (const name of [byModel ? 'Model' : 'Provider', 'Tokens', 'Reported cost', 'Calls']) {
+    for (const name of [byModel ? 'Model' : 'Provider', 'Tokens', 'Cost (USD)', 'Calls']) {
       const cell = create('th', '', name);
       cell.scope = 'col';
       header.append(cell);
@@ -544,8 +581,14 @@
         track.style.setProperty('--share', `${100 * total.tokens / max}%`);
         tokens.append(track);
       } else tokens.title = 'Token count unavailable';
-      const reported = create('td', '', total.priced ? cost.format(total.cost) : '—');
-      if (!total.priced) reported.title = 'Cost unavailable';
+      const reported = create('td', '', total.priced ? costText(total.cost, total.estimates) : '—');
+      reported.title = costDetail(total);
+      if (total.priced && (total.estimates || total.priced < total.records)) {
+        const notes = [];
+        if (total.estimates) notes.push(total.estimates === total.priced ? 'Estimated' : 'Includes estimates');
+        if (total.priced < total.records) notes.push('Partial');
+        reported.append(create('small', 'cva-caption', notes.join(' · ')));
+      }
       const calls = create('td', '', number.format(total.calls));
       const row = create('tr');
       row.append(name, tokens, reported, calls);
@@ -563,7 +606,7 @@
       drawPeriod(view);
     } });
     view.calendar = panel('Activity calendar', 'Daily token usage over the past year.');
-    view.ranking = panel('Usage breakdown', 'Ranked by reported token usage.');
+    view.ranking = panel('Usage breakdown', '≈ shows estimated token value at OpenAI API rates. Older records use short-context rates. Your actual bill may differ.');
     view.groups = segmented([['models', 'Models'], ['providers', 'Providers']], 'Usage breakdown', grouping => {
       view.grouping = grouping;
       drawRankings(view);
