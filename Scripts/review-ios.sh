@@ -26,6 +26,8 @@ xcodebuild -project Convoke.xcodeproj -scheme Convoke -configuration Debug \
   -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$RUNNER_TEMP/visual" \
   -parallel-testing-enabled NO ONLY_ACTIVE_ARCH=YES \
   -only-testing:ConvokeUITests/PrototypeTests/testAttachmentSources \
+  -only-testing:ConvokeUITests/PrototypeTests/testInboxShowsWorkerRequestAndOpensItsChat \
+  -only-testing:ConvokeUITests/PrototypeTests/testActivityAndFileReviewFromChat \
   -only-testing:ConvokeUITests/PrototypeTests/testComposersStayAboveTabs \
   -only-testing:ConvokeUITests/PrototypeTests/testDrawerCanOpenAndDismiss \
   -only-testing:ConvokeUITests/PrototypeTests/testSingleTapExpandsComposerAndModelOptionsStayInline \
@@ -35,13 +37,13 @@ xcodebuild -project Convoke.xcodeproj -scheme Convoke -configuration Debug \
   -only-testing:ConvokeUITests/PrototypeTests/testWorkspaceOpensTranscriptAndSearchesMessages \
   test >"$RUNNER_TEMP/convoke-ui.log" 2>&1 || interaction_status=$?
 grep -E "Test [Cc]ase|Executed [0-9]+ tests|error:|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/convoke-ui.log" | cut -c1-500 || true
-if [[ $interaction_status == 0 ]] && ! grep -q "Executed 8 tests, with 0 failures" "$RUNNER_TEMP/convoke-ui.log"; then
-  echo "Expected eight simulator interaction tests to pass."
+if [[ $interaction_status == 0 ]] && ! grep -q "Executed 10 tests, with 0 failures" "$RUNNER_TEMP/convoke-ui.log"; then
+  echo "Expected ten simulator interaction tests to pass."
   interaction_status=1
 fi
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
-for scene in home chat compose drawer light workspace running table image; do
+for scene in home chat compose drawer light workspace inbox running table image; do
   mode=dark
   screen="$scene"
   if [[ "$scene" == light ]]; then mode=light; screen=chat; fi

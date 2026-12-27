@@ -21,9 +21,11 @@ struct SimulatorReview: View {
         .task {
             do {
                 let (invite, bridge) = try await DesktopBridge.layoutSample()
-                hub.tab = screen == "workspace" ? .workspace : .chats
-                desktop = ActiveDesktop(bridge: bridge, invite: invite, savedID: nil,
-                                        name: "Studio Mac", controls: true)
+                let sample = ActiveDesktop(bridge: bridge, invite: invite, savedID: nil,
+                                           name: "Studio Mac", controls: true)
+                hub.preview(sample)
+                hub.tab = screen == "workspace" ? .workspace : screen == "inbox" ? .inbox : .chats
+                desktop = sample
             } catch { failed = true }
         }
     }

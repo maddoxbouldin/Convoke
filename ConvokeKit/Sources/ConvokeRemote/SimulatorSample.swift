@@ -26,8 +26,14 @@ private struct LayoutTransport: HTTPTransport {
         let titles = ["Map design", "Playtest notes", "Fix jump timing", "Lighting studies", "Level editor",
                       "Profile cards", "Weekly changelog", "Accessibility review", "Audio cues", "Scoreboard"]
         let now = "2026-01-01T12:00:00Z"
+        let inbox = ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] == "inbox"
         let rows = titles.enumerated().map { index, title in
-            ["id": "chat\(index)", "title": title, "status": index == 2 ? "running" : "idle", "updatedAt": now]
+            var row = ["id": "chat\(index)", "title": title, "status": index == 2 ? "running" : "idle", "updatedAt": now]
+            if inbox {
+                row["sidebarStatus"] = [0: "waiting_for_input", 1: "running", 3: "running", 4: "failed"][index]
+                row["updatedAt"] = Date.now.addingTimeInterval(-Double(index + 1) * 150).ISO8601Format()
+            }
+            return row
         }
         let result: [String: Any]
         if path.hasSuffix("/model") || path.hasSuffix("/models") {

@@ -26,6 +26,32 @@ final class PrototypeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testInboxShowsWorkerRequestAndOpensItsChat() {
+        let app = launch(layout: "inbox")
+        let request = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS %@ AND label CONTAINS %@", "Map design", "Needs input"
+        )).firstMatch
+        XCTAssertTrue(request.waitForExistence(timeout: 15))
+        request.tap()
+        XCTAssertTrue(app.buttons["Dictate message"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["Inbox"].isHittable)
+    }
+
+    func testActivityAndFileReviewFromChat() {
+        let app = launch(layout: "running")
+        let command = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Ran command")).firstMatch
+        XCTAssertTrue(command.waitForExistence(timeout: 20))
+        app.buttons["More options"].tap()
+        app.buttons["Command activity"].tap()
+        XCTAssertTrue(app.navigationBars["Command activity"].waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        app.buttons["More options"].tap()
+        app.buttons["Files & changes"].tap()
+        XCTAssertTrue(app.navigationBars["Files & changes"].waitForExistence(timeout: 5))
+        app.segmentedControls.buttons["Files"].tap()
+        XCTAssertTrue(app.staticTexts["Route.swift"].waitForExistence(timeout: 5))
+    }
+
     func testWideTableScrollDoesNotOpenDrawer() {
         let app = launch(layout: "table")
         let header = app.staticTexts["What"]
