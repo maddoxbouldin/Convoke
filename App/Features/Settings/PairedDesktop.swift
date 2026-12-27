@@ -28,7 +28,7 @@ struct PairedDesktop: View {
                         Button("Enable controls") { Task { await hub.enableRemote(session) } }
                     } message: {
                         if hasDrafts {
-                            Text("Reconnecting discards drafts and unconfirmed sends on this iPhone. Controls allow messages and approvals within your desktop permissions. Messages may use paid credits.")
+                            Text("Temporary drafts, attachments and answers are cleared when reconnecting. Controls allow messages and approvals within your desktop permissions. Messages may use paid credits.")
                         } else {
                             Text("Allow messages and approvals within your desktop permissions for this session. Messages may use paid credits.")
                         }
@@ -49,11 +49,11 @@ struct PairedDesktop: View {
             }
         }
         .disabled(hub.isBusy)
-        .confirmationDialog("Disconnect and discard drafts?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+        .confirmationDialog("Disconnect from computer?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { hub.disconnect(session) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Drafts and unconfirmed sends from this session will be removed from this iPhone. Messages may already have reached your computer.")
+            Text("Saved computers keep text drafts and pause Outbox. Temporary drafts, attachments and answers are cleared. Unconfirmed messages may already have arrived.")
         }
     }
 

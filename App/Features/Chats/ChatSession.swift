@@ -1,4 +1,5 @@
 import ConvokeDomain
+import ConvokeRemote
 import Foundation
 import Observation
 
@@ -90,9 +91,10 @@ final class ChatSession {
     private(set) var uncertain: [String: SendIntent] = [:]
     private var drafts: [String: Drafts] = [:]
     private var approvalsByChat: [String: String] = [:]
-    var hasUnsent: Bool { !uncertain.isEmpty || drafts.keys.contains { hasDraft($0) } }
+    var hasUnsent: Bool { outboxCount > 0 || !uncertain.isEmpty || drafts.keys.contains { hasDraft($0) } }
 
     func hasDraft(_ id: String) -> Bool {
+        if hasPending(in: id) { return true }
         guard let draft = drafts[id] else { return false }
         return draft.attachment != nil || !draft.message.isEmpty || draft.answer?.text.isEmpty == false
     }
@@ -106,9 +108,25 @@ final class ChatSession {
     private var screen: Screen?
     @ObservationIgnored private var work: Task<Void, Never>?
 
+    private let outboxDevice: UUID?
+    let allowOffline: Bool
+    @ObservationIgnored private var outboxChats: [String: ChatSummary]
+    private(set) var outbox = PhoneOutbox()
+    private(set) var offlineChat: String?
+    private(set) var storageWarning = false
+    private var checkingOutbox = false
+    @ObservationIgnored private var loaded = false
+    @ObservationIgnored private var storage: OutboxDisk?
+    @ObservationIgnored private var shelf: NewChatDraft?
+    @ObservationIgnored private var saving: Task<Void, Never>?
+
     init(client: any ConvokeClient & ApprovalService, directory: WorkspaceState? = nil,
+         outboxDevice: UUID? = nil, allowOffline: Bool = false,
          onExpired: @escaping @MainActor () -> Void) {
         self.client = client
+        self.outboxDevice = outboxDevice
+        self.allowOffline = allowOffline
+        self.outboxChats = Dictionary((directory?.chats ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.canCreateChat = directory?.canCreateChat == true
         self.sections = directory.map { ChatSection.grouped($0.chats) }
         self.onExpired = onExpired
@@ -128,6 +146,7 @@ final class ChatSession {
             drafts[id, default: Drafts()].answer = (question, text)
         } else if transcript.canSend {
             drafts[id, default: Drafts()].message = text
+            saveLater()
         }
     }
 
@@ -139,6 +158,7 @@ final class ChatSession {
             guard (1...AttachmentLimits.maxBytes).contains(attachment.data.count) else { return }
         }
         drafts[id, default: Drafts()].attachment = attachment
+        saveLater()
     }
 
     func open(_ target: Screen) {
@@ -149,6 +169,7 @@ final class ChatSession {
         transcript = nil
         confirmation = nil
         failed = false
+        offlineChat = nil
         busy = false
         schedule(target)
     }
@@ -224,6 +245,7 @@ final class ChatSession {
         let rows = try await client.listChats()
         try Task.checkCancellation()
         sections = ChatSection.grouped(rows)
+        outboxChats = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         directoryFailed = false
     }
 
@@ -231,6 +253,10 @@ final class ChatSession {
         guard screen == .chat(id), !busy, transcript?.permits(action) == true else { return }
         if case .send(let text, let destination) = action {
             guard draft(in: id, answering: destination.question) == text, uncertain[id] == nil else { return }
+            if hasPending(in: id), destination.question == nil {
+                notice = "Review earlier messages in Outbox first."
+                return
+            }
             switch destination {
             case .file(let name, let data):
                 guard attachment(in: id) == Attachment(name: name, data: data) else { return }
@@ -253,6 +279,7 @@ final class ChatSession {
 
     private func clear(_ intent: SendIntent, in id: String) {
         guard uncertain[id]?.id == intent.id else { return }
+        defer { saveNow() }
         uncertain[id] = nil
         if let question = intent.destination.question {
             if drafts[id]?.answer?.question == question { drafts[id]?.answer = nil }
@@ -270,10 +297,19 @@ final class ChatSession {
             await previous?.value
             guard !Task.isCancelled else { return }
             if let action, case .chat(let id) = target {
+                // A queued preflight can be between calls on this single-flight bridge.
+                // Yield to it before issuing an unrelated user action.
+                while checkingOutbox {
+                    do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                }
                 await perform(action, in: id)
             }
             var backoff = 7
             while !Task.isCancelled {
+                if checkingOutbox {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    continue
+                }
                 var interval = 5
                 do {
                     switch target {
@@ -293,9 +329,14 @@ final class ChatSession {
                     }
                     busy = false
                     failed = false
+                    offlineChat = nil
                     backoff = 7
                 } catch {
                     guard !Task.isCancelled else { return }
+                    offlineChat = nil
+                    if case .chat(let id) = target, isConnectionLoss(error) {
+                        offlineChat = id
+                    }
                     transcript = nil
                     confirmation = nil
                     if target == .list { directoryFailed = true }
@@ -349,6 +390,7 @@ final class ChatSession {
         }
         guard detail.summary.id == id else { throw ConvokeError.incompatible }
         try Task.checkCancellation()
+        outboxChats[id] = detail.summary
         let latest = await client.capabilities
         guard latest.supports(.readChat) else { throw ConvokeError.unsupported(.readChat) }
         func enabled(_ feature: Capability) -> Bool {
@@ -379,7 +421,13 @@ final class ChatSession {
                 return
             }
         } catch {
-            if !Task.isCancelled { notice = "Couldn’t verify this action. Nothing was sent." }
+            guard !Task.isCancelled else { return }
+            if case .send(let text, .lead) = action, isConnectionLoss(error),
+               queueOffline(text, in: id, beforeDispatch: true) {
+                notice = "In Outbox. Sending when this connection returns."
+            } else {
+                notice = "Couldn’t verify this action. Nothing was sent."
+            }
             return
         }
 
@@ -389,6 +437,7 @@ final class ChatSession {
                 // Fence the intent before dispatch. A matching message in history is not a receipt.
                 let intent = SendIntent(text: text, destination: destination)
                 uncertain[id] = intent
+                saveNow()
                 switch destination {
                 case .file(let name, let data):
                     guard let service = client as? any AttachmentService else { throw DesktopActionError.rejected }
@@ -417,7 +466,7 @@ final class ChatSession {
             case DesktopActionError.rejected, ConvokeError.unsupported, ConvokeError.chatNotFound,
                  ConvokeError.emptyMessage, ConvokeError.tooLong, ConvokeError.staleRun, ConvokeError.staleApproval:
                 // Even after navigation a definite rejection makes this draft safe to edit.
-                if case .send = action { uncertain[id] = nil }
+                if case .send = action { uncertain[id] = nil; saveLater() }
                 if !Task.isCancelled {
                     if case .send(_, .file) = action {
                         notice = "File declined. Check that Convoke Desktop supports phone attachments."
@@ -431,5 +480,162 @@ final class ChatSession {
                 notice = "Couldn’t confirm the result. Check the desktop before trying again."
             }
         }
+    }
+}
+
+extension ChatSession {
+    var outboxCount: Int { outbox.items.count }
+
+    func hasPending(in id: String) -> Bool {
+        outbox.items.contains { $0.chatID == id }
+    }
+
+    func outboxTitle(_ id: String) -> String {
+        if let current = transcript?.detail.summary, current.id == id { return current.title }
+        return outboxChats[id]?.title ?? "Shared chat"
+    }
+
+    func restoreDrafts(_ shelf: NewChatDraft) {
+        guard allowOffline, !loaded, let outboxDevice else { return }
+        loaded = true
+        let disk = OutboxDisk(device: outboxDevice) { [weak self] in self?.saveNow() }
+        do {
+            let contents = try disk.load()
+            let authorized = Set(outboxChats.keys)
+            if let data = contents.newChats, canCreateChat { try shelf.restore(from: data) }
+            outbox = contents.queue
+            outbox.restore(allowed: authorized)
+            for (chatID, text) in contents.messages where authorized.contains(chatID) {
+                drafts[chatID, default: Drafts()].message = text
+            }
+            self.shelf = shelf
+            storage = disk
+            shelf.persist = { [weak self] immediate in
+                if immediate { self?.saveNow() } else { self?.saveLater() }
+            }
+        } catch {
+            // Never overwrite an inaccessible backup with an empty snapshot.
+            storageWarning = true
+        }
+    }
+
+    private func saveLater() {
+        guard storage != nil else { return }
+        saving?.cancel()
+        saving = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            self?.saveNow()
+        }
+    }
+
+    @discardableResult
+    func saveNow() -> Bool {
+        saving?.cancel()
+        saving = nil
+        guard let storage else { return outboxDevice == nil }
+        do {
+            var text = [String: String]()
+            for (id, draft) in drafts where !draft.message.isEmpty && draft.attachment == nil
+                && draft.message.utf16.count <= 20_000 && uncertain[id] == nil {
+                text[id] = draft.message
+            }
+            try storage.write(.init(queue: outbox, messages: text, newChats: try shelf?.backup()))
+            storageWarning = false
+            return true
+        } catch {
+            storageWarning = true
+            return false
+        }
+    }
+
+    private func isConnectionLoss(_ error: Error) -> Bool {
+        switch error as? DesktopConnectionError {
+        case .offline, .timeout, .interrupted, .relayUnavailable: return true
+        default: return false
+        }
+    }
+
+    func offlineComposer(in id: String) -> Bool {
+        allowOffline && screen == .chat(id) && offlineChat == id && uncertain[id] == nil
+            && attachment(in: id) == nil && outboxChats[id] != nil
+    }
+
+    func editOffline(_ text: String, in id: String) {
+        guard offlineComposer(in: id), !busy else { return }
+        drafts[id, default: Drafts()].message = text
+        saveLater()
+    }
+
+    @discardableResult
+    func queueOffline(_ text: String, in id: String, beforeDispatch: Bool = false) -> Bool {
+        guard allowOffline, screen == .chat(id), draft(in: id) == text, uncertain[id] == nil,
+              attachment(in: id) == nil, offlineComposer(in: id) || (beforeDispatch && transcript?.canSend == true)
+        else { return false }
+        let previous = outbox
+        guard outbox.enqueue(text, chatID: id) else { return false }
+        drafts[id]?.message = ""
+        guard saveNow() else {
+            outbox = previous
+            drafts[id]?.message = text
+            return false
+        }
+        return true
+    }
+
+    func changeOutbox(_ item: PhoneOutbox.Item, resume: Bool) {
+        guard outbox.items.contains(item), item.status != .sending,
+              !resume || item.status == .held else { return }
+        let previous = outbox
+        if outbox.update(item.id, to: resume ? .waiting : nil), !saveNow() { outbox = previous }
+    }
+
+    /// Drain only from the original interactive session while it is foreground.
+    /// Preflight reads may be retried, the first write crosses a durable fence.
+    func drainOutbox(active: @MainActor () -> Bool) async {
+        guard allowOffline, active(), !busy, !checkingOutbox, suspendedChat == nil,
+              confirmation == nil, let item = outbox.next(excluding: Set(uncertain.keys)) else { return }
+        checkingOutbox = true
+        defer { checkingOutbox = false }
+        let fresh: Transcript
+        do {
+            fresh = try await read(item.chatID)
+        } catch {
+            guard !Task.isCancelled, active(), outbox.items.contains(item) else { return }
+            if isConnectionLoss(error) { return }
+            switch error as? DesktopConnectionError {
+            case .busy, .rateLimited: return
+            default: break
+            }
+            outbox.update(item.id, to: .held)
+            saveNow()
+            return
+        }
+        guard !Task.isCancelled, active(), !busy, suspendedChat == nil, confirmation == nil,
+              uncertain[item.chatID] == nil, outbox.items.contains(item) else { return }
+        guard outbox.isCurrent(item), fresh.permits(.send(item.text)), !fresh.queuePaused,
+              fresh.approvals.isEmpty else {
+            outbox.update(item.id, to: .held)
+            saveNow()
+            return
+        }
+        guard outbox.update(item.id, to: .sending) else { return }
+        guard saveNow() else {
+            outbox.update(item.id, to: .held)
+            return
+        }
+        do {
+            try await client.send(item.text, chatID: item.chatID, operationID: item.id)
+            outbox.update(item.id, to: nil)
+        } catch {
+            switch error {
+            case DesktopActionError.rejected, ConvokeError.unsupported, ConvokeError.chatNotFound,
+                 ConvokeError.emptyMessage, ConvokeError.tooLong, DesktopConnectionError.busy:
+                outbox.update(item.id, to: .held)
+            default:
+                // A lost acknowledgement can mean the desktop already accepted it.
+                outbox.update(item.id, to: .uncertain)
+            }
+        }
+        saveNow()
     }
 }

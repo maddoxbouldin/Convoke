@@ -169,6 +169,8 @@ struct PairComputer: View {
                         .padding(14).background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 14))
                     Text("The private link stays in Keychain on this iPhone. Turn on Resume private access on the desktop to reconnect after it restarts.")
                         .font(.footnote).foregroundStyle(ConvokeStyle.muted)
+                    Text("This iPhone keeps text drafts and Outbox for saved computers. Replacing a saved link clears both.")
+                        .font(.footnote).foregroundStyle(ConvokeStyle.muted)
                 }
             }
         } else {

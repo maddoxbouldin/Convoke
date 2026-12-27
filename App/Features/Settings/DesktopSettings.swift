@@ -90,7 +90,7 @@ struct DesktopSettings: View {
             if hasDrafts && device.id == hub.session?.savedID {
                 Text("Forgetting this computer removes its link and discards drafts and unconfirmed sends on this iPhone. To revoke access everywhere, turn off sharing on the computer.")
             } else {
-                Text("This removes the link from this iPhone. To revoke access everywhere, turn off sharing on the computer.")
+                Text("This removes the link, saved drafts and Outbox for this computer. To revoke access everywhere, turn off sharing on the computer.")
             }
         }
         .confirmationDialog("Leave this session?", isPresented: Binding(
@@ -107,9 +107,9 @@ struct DesktopSettings: View {
             Button("Cancel", role: .cancel) {}
         } message: { change in
             if case .open(_, controls: true) = change {
-                Text("Connecting discards drafts and unconfirmed sends on this iPhone and enables the controls your computer allows. Messages may use paid credits.")
+                Text("Saved computers keep text drafts and pause Outbox. Temporary drafts, attachments and answers are cleared. Desktop controls can use paid credits.")
             } else {
-                Text("A successful connection will discard drafts and unconfirmed sends from the current session on this iPhone.")
+                Text("Saved computers keep text drafts and pause Outbox. Temporary drafts, attachments and answers are cleared. Replacing a link clears saved drafts and Outbox.")
             }
         }
         .task(id: "\(active)-\(hub.networkRevision)") {

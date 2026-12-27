@@ -65,7 +65,7 @@ struct InboxBrowser: View {
             Button("Cancel", role: .cancel) {}
         } message: { item in
             if session?.hasUnsent == true || hasNewDraft {
-                Text("Switching to \(item.deviceName) clears drafts and unconfirmed sends from this phone. Remote controls allow messages, approvals and stopping agents within desktop permissions. Messages may use paid credits.")
+                Text("Saved computers keep text drafts and pause Outbox. Temporary drafts, attachments and answers are cleared. Controls allow messages, approvals and stopping agents on \(item.deviceName). Messages may use paid credits.")
             } else {
                 Text("Open on \(item.deviceName). Remote controls allow messages, approvals and stopping agents within your desktop permissions. Messages may use paid credits.")
             }

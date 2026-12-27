@@ -82,7 +82,10 @@ struct ChatComposer: View {
     private var isSteering: Bool { followUp == "steer" && current.canSteer && attachment == nil }
     private var hasContent: Bool { !draft.wrappedValue.isEmpty || attachment != nil }
     private var isExpanded: Bool { focused.wrappedValue || hasContent || typeSize.isAccessibilitySize }
-    private var canSubmit: Bool { !importing && current.permits(send) && !session.busy && dictation.isIdle }
+    private var canSubmit: Bool {
+        !importing && current.permits(send) && !session.busy && dictation.isIdle
+            && (question != nil || !session.hasPending(in: chatID))
+    }
     private var showsPrimaryAction: Bool { hasContent || current.stopRunID != nil }
     private var yellow: Color { Color(red: 1, green: 0.79, blue: 0.08) }
 
@@ -210,6 +213,8 @@ struct ChatComposer: View {
             microphone
             if canSubmit {
                 primaryButton(send, icon: "arrow.up", label: sendLabel)
+            } else if hasContent && session.hasPending(in: chatID) {
+                primaryButton(send, icon: "arrow.up", label: sendLabel, enabled: false)
             } else if let runID = current.stopRunID {
                 primaryButton(.stop(runID), icon: "stop.fill", label: "Stop Run")
             } else if hasContent {

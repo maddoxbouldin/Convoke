@@ -29,9 +29,67 @@ final class NewChatDraft {
         }
     }
 
-    private(set) var active = Entry()
-    var delivery = Delivery.ready
-    private(set) var saved: [Entry] = []
+    private(set) var active = Entry() { didSet { persist?(false) } }
+    var delivery = Delivery.ready { didSet { persist?(true) } }
+    private(set) var saved: [Entry] = [] { didSet { persist?(false) } }
+    @ObservationIgnored var persist: ((Bool) -> Void)?
+
+    // Never restore a missing attachment as a text-only message. Successful
+    // sends remove the active entry. A lost receipt always requires review.
+    private struct Backup: Codable {
+        struct TextEntry: Codable {
+            let name: String?
+            let text: String
+            let projectID: String?
+            let provider, model, reasoning, tier, label: String?
+
+            init?(_ entry: Entry) {
+                guard !entry.isEmpty, entry.attachment == nil, entry.text.utf16.count <= 20_000 else { return nil }
+                name = entry.name
+                text = entry.text
+                projectID = entry.projectID
+                provider = entry.model?.provider
+                model = entry.model?.model
+                reasoning = entry.model?.reasoningMode
+                tier = entry.model?.serviceTier
+                label = entry.selectedLabel
+            }
+
+            var value: Entry {
+                var item = Entry(name: name, text: text, projectID: projectID)
+                if let provider, let model {
+                    item.model = ModelSelection(provider: provider, model: model, reasoningMode: reasoning, serviceTier: tier)
+                    item.selectedLabel = label
+                }
+                return item
+            }
+        }
+        let active: TextEntry?
+        let saved: [TextEntry]
+        let unconfirmed: UUID?
+    }
+
+    func backup() throws -> Data? {
+        let current = Backup.TextEntry(active)
+        let shelf = saved.compactMap(Backup.TextEntry.init)
+        guard current != nil || !shelf.isEmpty else { return nil }
+        let uncertain: UUID?
+        switch delivery {
+        case .ready: uncertain = nil
+        case .sending(let id), .uncertain(let id): uncertain = id
+        }
+        return try JSONEncoder().encode(Backup(active: current, saved: shelf, unconfirmed: uncertain))
+    }
+
+    func restore(from data: Data) throws {
+        guard !hasDrafts, delivery == .ready else { return }
+        let backup = try JSONDecoder().decode(Backup.self, from: data)
+        saved = backup.saved.prefix(7).map(\.value)
+        if let current = backup.active {
+            active = current.value
+            if let id = backup.unconfirmed { delivery = .uncertain(id) }
+        }
+    }
 
     // Ignore late editor updates while a send is in flight or awaiting review.
     var text: String {

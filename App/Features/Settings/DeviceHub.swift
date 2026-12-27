@@ -260,6 +260,9 @@ final class DeviceHub {
                 // and never open a session if we lost the foreground meanwhile.
                 saving = true
                 let device = try await library.save(invite, name: name, replacing: savedID)
+                // A replacement can retain the same saved ID, even if the
+                // roster has not loaded or the pairing screen was dismissed.
+                OutboxDisk.forget(device.id)
                 guard valid(attempt) else { throw CancellationError() }
                 deviceID = device.id
                 displayName = device.name
@@ -334,6 +337,7 @@ final class DeviceHub {
         if opening == device.id { cancelOpening() }
         do {
             try await library.forget(device.id)
+            OutboxDisk.forget(device.id)
             if let session {
                 AgentLiveStatus.shared.computer(device.id, name: "", rows: nil, session: session.id)
             }

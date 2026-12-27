@@ -9,6 +9,7 @@ struct DesktopTranscript: View {
     @State private var images = ChatImageStore()
     @State private var nearLatest = true
     @State private var latestRequest = 0
+    @State private var showingOutbox = false
     @State private var measuredHeight: CGFloat?
 
     private struct TailPosition: Equatable {
@@ -82,6 +83,9 @@ struct DesktopTranscript: View {
                 Text(verbatim: action.summary(for: title))
             }
             .modifier(ChatPolling(session: session, screen: .chat(chat.id)))
+            .sheet(isPresented: $showingOutbox) {
+                OutboxView(session: session)
+            }
             .modifier(ArtifactExporter(session: session, service: fileService, request: $fileRequest))
             .onDisappear { images.clear() }
     }
@@ -292,6 +296,32 @@ struct DesktopTranscript: View {
                         .frame(minWidth: 44, minHeight: 44)
                 }
             } else {
+                if session.storageWarning {
+                    Label("Can’t save drafts. Keep this session open.", systemImage: "exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(ConvokeStyle.attention)
+                }
+                if let first = session.outbox.items.first(where: { $0.chatID == chat.id }) {
+                    Button {
+                        focused.wrappedValue = false
+                        showingOutbox = true
+                    } label: {
+                        HStack {
+                            Label("Outbox", systemImage: "tray.and.arrow.up")
+                            Spacer()
+                            switch first.status {
+                            case .waiting: Text("Sends on reconnect")
+                            case .held: Text("Review required")
+                            case .sending: Text("Sending…")
+                            case .uncertain: Text("Delivery unconfirmed")
+                            }
+                            Image(systemName: "chevron.forward").accessibilityHidden(true)
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44).padding(.horizontal, 12)
+                        .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 13))
+                    }
+                    .buttonStyle(.plain)
+                }
                 if session.busy {
                     ProgressView("Updating chat…")
                         .font(.footnote)
@@ -301,7 +331,9 @@ struct DesktopTranscript: View {
                         .font(.footnote)
                         .padding(.horizontal, 6)
                 }
-                if let current {
+                if session.offlineComposer(in: chat.id) {
+                    OfflineComposer(session: session, chatID: chat.id, focused: focused)
+                } else if let current {
                     if session.management != nil, current.queueCount > 0 || current.queuePaused {
                         Button(action: manage) {
                             HStack {
