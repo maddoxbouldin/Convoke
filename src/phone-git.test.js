@@ -79,6 +79,17 @@ test('reviewed patches and staged changes must still match at confirmation, no o
   assert.equal(git('log', '-1', '--format=%s').trim(), 'new');
 });
 
+test('phone commits neither run nor skip project checks in a custom hooks directory', async t => {
+  const { run, git, write } = fixture(t);
+  write('src/pre-commit', '#!/bin/sh\nexit 1\n');
+  write('src/a file.txt', 'after\n');
+  git('add', 'src/a file.txt');
+  git('config', 'core.hooksPath', 'src');
+  const input = { confirm: true, version: (await run('status')).version, body: 'attempt' };
+  assert.match((await run('commit', input)).error, /local Git hooks/);
+  assert.equal(git('log', '-1', '--format=%s').trim(), 'first');
+});
+
 test('new branches, switching and fast-forward only integration require clean reviewed branch state', async t => {
   const { run, git, write } = fixture(t);
   const change = async (action, branch) => run(action, { version: (await run('status')).version, confirm: true, branch });

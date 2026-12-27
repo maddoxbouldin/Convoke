@@ -169,6 +169,16 @@ async function incoming(cwd, state, input, signal) {
 async function mutate(cwd, state, action, input, signal) {
   requireThat(state.writable && input.version === state.version);
   const branch = input.branch;
+  // Phone Git neither executes project scripts nor silently bypasses local
+  // checks. Ask the owner to use their normal Git client for hooked repos.
+  const hookDirectory = (await command('git', cwd,
+    ['rev-parse', '--path-format=absolute', '--git-path', 'hooks'], undefined, signal)).trimEnd();
+  const hooks = await files.readdir(hookDirectory).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  requireThat(!hooks.some(name => /^(?:pre-commit|prepare-commit-msg|commit-msg|post-commit|post-checkout|pre-merge-commit|post-merge|pre-push|reference-transaction|post-index-change)$/i.test(name)),
+    'This repository uses local Git hooks. Make changes on the desktop so those checks run.');
   // Do not run custom smudge/clean or merge drivers on behalf of the phone.
   const config = (await git(cwd, ['config', '--show-scope', '--name-only', '--list'])).split(/\r?\n/);
   requireThat(!config.some(key => /\t(?:merge\..*\.driver|filter\..*\.(?:clean|smudge|process))$/i.test(key)
