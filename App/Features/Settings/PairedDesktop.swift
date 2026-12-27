@@ -3,7 +3,9 @@ import SwiftUI
 struct PairedDesktop: View {
     let session: ActiveDesktop
     let hub: DeviceHub
+    var hasDrafts = false
     @State private var confirmControls = false
+    @State private var confirmDisconnect = false
     @State private var showBrowser = false
 
     var body: some View {
@@ -25,7 +27,11 @@ struct PairedDesktop: View {
                     .confirmationDialog("Enable desktop controls?", isPresented: $confirmControls, titleVisibility: .visible) {
                         Button("Enable controls") { Task { await hub.enableRemote(session) } }
                     } message: {
-                        Text("Allow messages and approvals within your desktop permissions for this session. Messages may use paid credits.")
+                        if hasDrafts {
+                            Text("Reconnecting discards drafts and unconfirmed sends on this iPhone. Controls allow messages and approvals within your desktop permissions. Messages may use paid credits.")
+                        } else {
+                            Text("Allow messages and approvals within your desktop permissions for this session. Messages may use paid credits.")
+                        }
                     }
                 }
             }
@@ -43,6 +49,12 @@ struct PairedDesktop: View {
             }
         }
         .disabled(hub.isBusy)
+        .confirmationDialog("Disconnect and discard drafts?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { hub.disconnect(session) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Drafts and unconfirmed sends from this session will be removed from this iPhone. Messages may already have reached your computer.")
+        }
     }
 
     private func actionLabel(_ title: LocalizedStringKey, symbol: String) -> some View {
@@ -60,7 +72,10 @@ struct PairedDesktop: View {
     }
 
     private var disconnect: some View {
-        Button(role: .destructive) { hub.disconnect(session) } label: {
+        Button(role: .destructive) {
+            if hasDrafts { confirmDisconnect = true }
+            else { hub.disconnect(session) }
+        } label: {
             Text("Disconnect")
                 .font(.subheadline.weight(.medium))
                 .frame(minHeight: 44)

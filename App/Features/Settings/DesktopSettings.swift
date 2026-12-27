@@ -3,13 +3,20 @@ import ConvokeRemote
 
 struct DesktopSettings: View {
     let hub: DeviceHub
+    var hasDrafts = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var pairing: PairDestination?
     @State private var rename: SavedDesktop?
     @State private var newName = ""
     @State private var removing: SavedDesktop?
+    @State private var pendingChange: SessionChange?
     @State private var showSetup = false
+
+    private enum SessionChange {
+        case open(SavedDesktop, controls: Bool)
+        case pair(PairDestination)
+    }
 
     private var active: Bool { phase == .active && (hub.session == nil || hub.tab == .devices) }
     private var firstRun: Bool { hub.devices.isEmpty && hub.session == nil }
@@ -58,7 +65,7 @@ struct DesktopSettings: View {
                         .disabled(hub.isBusy)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Add a computer", systemImage: "plus") { pairing = PairDestination() }
+                    Button("Add a computer", systemImage: "plus") { request(.pair(PairDestination())) }
                         .disabled(hub.isBusy)
                 }
             }
@@ -79,8 +86,31 @@ struct DesktopSettings: View {
             get: { removing != nil }, set: { if !$0 { removing = nil } }
         ), titleVisibility: .visible, presenting: removing) { device in
             Button("Forget \(device.name)", role: .destructive) { Task { await hub.forget(device) } }
-        } message: { _ in
-            Text("This removes the link from this iPhone. To revoke access everywhere, turn off sharing on the computer.")
+        } message: { device in
+            if hasDrafts && device.id == hub.session?.savedID {
+                Text("Forgetting this computer removes its link and discards drafts and unconfirmed sends on this iPhone. To revoke access everywhere, turn off sharing on the computer.")
+            } else {
+                Text("This removes the link from this iPhone. To revoke access everywhere, turn off sharing on the computer.")
+            }
+        }
+        .confirmationDialog("Leave this session?", isPresented: Binding(
+            get: { pendingChange != nil }, set: { if !$0 { pendingChange = nil } }
+        ), titleVisibility: .visible, presenting: pendingChange) { change in
+            switch change {
+            case .open(let device, let controls):
+                Button(controls ? "Open chats on \(device.name)" : "View \(device.name) read-only", role: .destructive) {
+                    perform(change)
+                }
+            case .pair:
+                Button("Continue to pairing") { perform(change) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { change in
+            if case .open(_, controls: true) = change {
+                Text("Connecting discards drafts and unconfirmed sends on this iPhone and enables the controls your computer allows. Messages may use paid credits.")
+            } else {
+                Text("A successful connection will discard drafts and unconfirmed sends from the current session on this iPhone.")
+            }
         }
         .task(id: "\(active)-\(hub.networkRevision)") {
             guard active else { return }
@@ -88,6 +118,21 @@ struct DesktopSettings: View {
                 if !hub.isBusy { await hub.refresh() }
                 do { try await Task.sleep(for: .seconds(25)) } catch { return }
             } while !Task.isCancelled
+        }
+    }
+
+    private func request(_ change: SessionChange) {
+        if hasDrafts && hub.session != nil { pendingChange = change }
+        else { perform(change) }
+    }
+
+    private func perform(_ change: SessionChange) {
+        guard !hub.isBusy else { return }
+        switch change {
+        case .open(let device, let controls):
+            Task { await hub.open(device, controls: controls) }
+        case .pair(let destination):
+            pairing = destination
         }
     }
 
@@ -164,7 +209,7 @@ struct DesktopSettings: View {
                     if let saved, let state = hub.status[saved.id] {
                         connection(saved, state: state)
                     }
-                    PairedDesktop(session: current, hub: hub)
+                    PairedDesktop(session: current, hub: hub, hasDrafts: hasDrafts)
                 }
                 .padding(16)
                 .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 18))
@@ -252,10 +297,17 @@ struct DesktopSettings: View {
 
     private func menu(_ device: SavedDesktop) -> some View {
         Menu {
-            Button("View read-only", systemImage: "eye") { Task { await hub.open(device, controls: false) } }
-                .disabled(hub.status[device.id] == .needsLink)
+            Button("View read-only", systemImage: "eye") {
+                if let current = hub.session, current.savedID == device.id, !current.controls,
+                   hub.status[device.id] == .online {
+                    hub.tab = .chats
+                } else {
+                    request(.open(device, controls: false))
+                }
+            }
+            .disabled(hub.status[device.id] == .needsLink)
             Button("Rename", systemImage: "pencil") { newName = device.name; rename = device }
-            Button("Replace link", systemImage: "qrcode") { pairing = PairDestination(replacing: device) }
+            Button("Replace link", systemImage: "qrcode") { request(.pair(PairDestination(replacing: device))) }
             Button("Forget device", systemImage: "trash", role: .destructive) { removing = device }
         } label: {
             Image(systemName: "ellipsis")
@@ -314,8 +366,8 @@ struct DesktopSettings: View {
             let progress = hub.opening == device.id
             let action = state == .needsLink ? "Pair again" : "Open chats"
             Button {
-                if state == .needsLink { pairing = PairDestination(replacing: device) }
-                else { Task { await hub.open(device, controls: true) } }
+                if state == .needsLink { request(.pair(PairDestination(replacing: device))) }
+                else { request(.open(device, controls: true)) }
             } label: {
                 HStack(spacing: 6) {
                     if progress { ProgressView().controlSize(.small) }
