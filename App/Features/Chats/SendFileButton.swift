@@ -12,8 +12,12 @@ struct SendFileButton: View {
 
     let onImportingChange: (Bool) -> Void
 
-    init(onImportingChange: @escaping (Bool) -> Void = { _ in },
+    private let attachmentSources: Binding<Bool>
+
+    init(attachmentSources: Binding<Bool> = .constant(false),
+         onImportingChange: @escaping (Bool) -> Void = { _ in },
          attach: @escaping (ChatSession.Attachment) -> Void) {
+        self.attachmentSources = attachmentSources
         self.onImportingChange = onImportingChange
         self.attach = attach
     }
@@ -28,17 +32,21 @@ struct SendFileButton: View {
     @State private var problem = false
     @Environment(\.openURL) private var openURL
 
+    @ViewBuilder private var sources: some View {
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            Button("Camera", systemImage: "camera") { checkingCamera = true }
+        }
+        Button("Photos", systemImage: "photo.on.rectangle") {
+            showingPhotos = true
+        }
+        Button("Files", systemImage: "folder") {
+            showingFiles = true
+        }
+    }
+
     var body: some View {
         Menu {
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("Camera", systemImage: "camera") { checkingCamera = true }
-            }
-            Button("Photos", systemImage: "photo.on.rectangle") {
-                showingPhotos = true
-            }
-            Button("Files", systemImage: "folder") {
-                showingFiles = true
-            }
+            sources
         } label: {
             Group {
                 if selectedFile != nil || selectedPhoto != nil {
@@ -53,6 +61,7 @@ struct SendFileButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .confirmationDialog("Add attachment", isPresented: attachmentSources) { sources }
         .disabled(selectedFile != nil || selectedPhoto != nil || checkingCamera)
         .onChange(of: selectedFile != nil || selectedPhoto != nil) { _, importing in
             onImportingChange(importing)

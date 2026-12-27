@@ -5,11 +5,12 @@ struct ComposerModelControls: View {
     let session: ChatSession
     let current: ChatSession.Transcript
     let chatID: String
+    var request: Binding<SettingsSheet?> = .constant(nil)
     @State private var sheet: SettingsSheet?
     @State private var opening: Task<Void, Never>?
     @State private var pending: SettingsSheet?
 
-    private enum SettingsSheet: String, Identifiable {
+    enum SettingsSheet: String, Identifiable {
         case model, permissions
         var id: Self { self }
     }
@@ -68,6 +69,12 @@ struct ComposerModelControls: View {
                 }
                 .presentationDragIndicator(.visible)
                 .presentationDetents([.fraction(0.65), .large])
+            }
+            .onChange(of: request.wrappedValue) { _, destination in
+                guard let destination else { return }
+                request.wrappedValue = nil
+                guard destination != .model || current.canChangeModel else { return }
+                present(destination)
             }
             .onDisappear { opening?.cancel() }
         }

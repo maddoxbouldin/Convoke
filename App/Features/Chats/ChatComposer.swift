@@ -10,6 +10,10 @@ struct ChatComposer: View {
 
     @AppStorage("convoke.followUp") private var followUp = "queue"
     @State private var importing = false
+    @Environment(\.chatShortcuts) private var shortcuts
+    @State private var suggesting = false
+    @State private var attachmentSources = false
+    @State private var requestedSettings: ComposerModelControls.SettingsSheet?
     @Environment(\.chatCovered) private var chatCovered
     @State private var dictation = ComposerDictation()
     @Environment(\.scenePhase) private var scenePhase
@@ -23,6 +27,47 @@ struct ChatComposer: View {
             get: { session.draft(in: chatID, answering: question) },
             set: { session.edit($0, in: chatID, answering: question) }
         )
+    }
+
+    private var textInput: Binding<String> {
+        Binding(get: { draft.wrappedValue }, set: { text in
+            if draft.wrappedValue.isEmpty {
+                suggesting = question == nil && attachment == nil && text == "/"
+            }
+            draft.wrappedValue = text
+        })
+    }
+
+    private var suggestions: [ComposerShortcut] {
+        guard suggesting, focused.wrappedValue, question == nil, attachment == nil, current.canSend,
+              !session.busy, !chatCovered, !importing, dictation.isIdle else { return [] }
+        let text = draft.wrappedValue
+        guard text.first == "/", text.utf8.count <= 12 else { return [] }
+        let prefix = text.dropFirst().lowercased()
+        var matches: [ComposerShortcut] = []
+        func add(_ id: String, _ symbol: String, _ label: LocalizedStringKey, _ action: (@MainActor () -> Void)?) {
+            if let action, id.hasPrefix(prefix) {
+                matches.append(ComposerShortcut(id: id, symbol: symbol, label: label, open: action))
+            }
+        }
+        add("commands", "terminal", "View command history", shortcuts.commands)
+        add("files", "folder", "View chat files", shortcuts.files)
+        if !current.detail.messages.isEmpty {
+            add("find", "magnifyingglass", "Find in chat", shortcuts.find)
+        }
+        if session.management != nil {
+            if current.canChangeModel {
+                add("model", "cpu", "Choose model") { requestedSettings = .model }
+            }
+            add("access", "shield.lefthalf.filled", "Review computer access") { requestedSettings = .permissions }
+            add("agents", "person.2", "View subagents", shortcuts.agents)
+            add("queue", "list.bullet", "Chat details and queue", shortcuts.manage)
+        }
+        if canAttach {
+            add("attach", "paperclip", "Add attachment") { attachmentSources = true }
+        }
+        add("dictate", "mic", "Dictate message", startDictation)
+        return matches
     }
 
     private var attachment: ChatSession.Attachment? {
@@ -71,7 +116,19 @@ struct ChatComposer: View {
         let layout = isExpanded ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(ZStackLayout(alignment: .center))
         let shape = RoundedRectangle(cornerRadius: isExpanded ? 24 : 28)
 
+        let matches = suggestions
+        let text = draft.wrappedValue
         VStack(alignment: .leading, spacing: 2) {
+            if !matches.isEmpty {
+                ComposerShortcuts(suggestions: matches, select: { shortcut in
+                    guard draft.wrappedValue == text, session.transcript == current,
+                          suggestions.contains(where: { $0.id == shortcut.id }) else { return }
+                    draft.wrappedValue = ""
+                    guard draft.wrappedValue.isEmpty else { return }
+                    suggesting = false
+                    shortcut.open()
+                }, dismiss: { suggesting = false })
+            }
             if let attachment {
                 ComposerAttachmentPreview(attachment: attachment) {
                     session.setAttachment(nil, in: chatID)
@@ -79,7 +136,7 @@ struct ChatComposer: View {
             }
             ComposerDictationStatus(dictation: dictation)
             layout {
-                TextField(placeholder, text: draft,
+                TextField(placeholder, text: textInput,
                           prompt: Text(placeholder).foregroundColor(ConvokeStyle.muted), axis: .vertical)
                     .font(.body)
                     .textFieldStyle(.plain)
@@ -137,12 +194,12 @@ struct ChatComposer: View {
     private var toolbar: some View {
         HStack(spacing: 2) {
             if canAttach {
-                SendFileButton(onImportingChange: { importing = $0 }) { attachment in
+                SendFileButton(attachmentSources: $attachmentSources, onImportingChange: { importing = $0 }) { attachment in
                     session.setAttachment(attachment, in: chatID)
                 }
                 .disabled(!dictation.isIdle)
             }
-            ComposerModelControls(session: session, current: current, chatID: chatID)
+            ComposerModelControls(session: session, current: current, chatID: chatID, request: $requestedSettings)
                 .disabled(!dictation.isIdle)
                 .frame(width: isExpanded ? nil : 0)
                 .clipped()
@@ -161,16 +218,20 @@ struct ChatComposer: View {
         }
     }
 
+    private func startDictation() {
+        dictation.start { phrase in
+            let existing = draft.wrappedValue
+            let separator = existing.isEmpty || existing.last?.isWhitespace == true ? "" : " "
+            draft.wrappedValue = existing + separator + phrase
+        }
+    }
+
     private var microphone: some View {
         Button {
             if dictation.isListening {
                 dictation.stop()
             } else {
-                dictation.start { phrase in
-                    let existing = draft.wrappedValue
-                    let separator = existing.isEmpty || existing.last?.isWhitespace == true ? "" : " "
-                    draft.wrappedValue = existing + separator + phrase
-                }
+                startDictation()
             }
         } label: {
             Image(systemName: dictation.isListening ? "stop.circle.fill" : "mic")
