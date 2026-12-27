@@ -76,6 +76,7 @@ public struct Activity: Codable, Sendable {
   public let type: String
   public let text, status, title, kind, path: String?
   public let callId, sectionId, activityId, commandId, phase: String?
+  public let at, updatedAt: String?
   public let exitCode: Int?
   public let files: [File]?
   public let items: [TaskItem]?

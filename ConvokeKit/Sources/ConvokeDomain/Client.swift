@@ -47,6 +47,21 @@ public struct ChatArtifact: Identifiable, Sendable, Equatable {
     }
 }
 
+/// Phone activity reports omit the shell invocation and its output.
+public struct CommandReport: Sendable, Equatable {
+    public enum State: String, Sendable {
+        case running, pending, succeeded, failed, denied, stopped, skipped, reported
+    }
+
+    public let state: State
+    public let reportedAt: Date?
+
+    public init(_ state: State, reportedAt: Date? = nil) {
+        self.state = state
+        self.reportedAt = reportedAt
+    }
+}
+
 public enum ReplyBlock: Sendable, Equatable {
     public struct Action: Sendable, Equatable {
         public let title, symbol: String
@@ -54,9 +69,11 @@ public enum ReplyBlock: Sendable, Equatable {
         public let running, failed: Bool
 
         public let files: [ReportedFile]
+        public let command: CommandReport?
 
         public init(_ title: String, symbol: String, details: [String], running: Bool, failed: Bool,
-                    files: [ReportedFile] = []) {
+                    files: [ReportedFile] = [], command: CommandReport? = nil) {
+            self.command = command
             self.files = files
             self.title = title
             self.symbol = symbol

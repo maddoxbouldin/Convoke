@@ -34,7 +34,8 @@ private func timelineDecoder() throws -> DesktopV1 {
     #expect(parts == [
         .text("Starting."),
         .activity([.init("Ran command", symbol: "terminal", details: ["Read test.swift", "Exit code 0"],
-                         running: false, failed: false, files: [.init(name: "test.swift", action: "read")])]),
+                         running: false, failed: false, files: [.init(name: "test.swift", action: "read")],
+                         command: .init(.succeeded))]),
         .text("I checked."), .text("Finished.")
     ])
 }
@@ -65,6 +66,41 @@ private func timelineDecoder() throws -> DesktopV1 {
     let newer = try decoder.decode(refresh, requestedID: "chat", cached: snapshot)
     #expect(newer.detail.messages == messages)
     #expect(newer.detail.pendingBlocks == [.activity([
-        .init("Running command", symbol: "terminal", details: [], running: true, failed: false)
+        .init("Running command", symbol: "terminal", details: [], running: true, failed: false,
+              command: .init(.running))
     ])])
+}
+
+@Test func commandReportsUseOnlySharedEventDetailsAndLatestReceipt() throws {
+    let decoder = try timelineDecoder()
+    let input = Data("""
+    {"chat":{"id":"chat","title":"Test","status":"idle","updatedAt":"now","historyVersion":"three",
+      "messages":[{"role":"assistant","id":"a","runId":"r","text":"Done","createdAt":"now"}],
+      "turns":{"r":{"id":"r","agentId":"lead","status":"completed","events":[
+        {"type":"command_activity","commandId":"1","status":"started"},
+        {"type":"command_activity","commandId":"1","status":"completed","exitCode":1,
+         "at":"1970-01-01T00:00:01Z","updatedAt":"1970-01-01T00:00:02.000Z",
+         "title":"ignored","text":"ignored","command":"ignored","output":"ignored"},
+        {"type":"command_activity","commandId":"2","status":"running","at":"invalid"},
+        {"type":"command_activity","commandId":"3","status":"canceled","at":"1970-01-01T00:00:03Z"},
+        {"type":"command_activity","commandId":"4","status":"denied"},
+        {"type":"command_activity","commandId":"5","phase":"review","status":"failed"},
+        {"type":"workspace_file","path":"Test.swift"}
+      ]}}}}
+    """.utf8)
+    struct Envelope: Codable { let chat: Chat }
+    let wire = try JSONDecoder().decode(Envelope.self, from: input)
+    let snapshot = try decoder.decode(JSONEncoder().encode(wire), requestedID: "chat")
+    guard case let .activity(actions) = snapshot.detail.messages.first?.blocks.first else {
+        Issue.record("Expected shared command activity")
+        return
+    }
+    #expect(actions.compactMap(\.command) == [
+        CommandReport(.failed, reportedAt: Date(timeIntervalSince1970: 2)),
+        CommandReport(.reported),
+        CommandReport(.stopped, reportedAt: Date(timeIntervalSince1970: 3)),
+        CommandReport(.denied)
+    ])
+    #expect(actions.first?.details == ["Exit code 1"])
+    #expect(actions.last?.command == nil)
 }

@@ -108,6 +108,7 @@ private extension Activity {
         let failed = ["failed", "denied"].contains(status ?? "") || (exitCode ?? 0) != 0
         let stopped = ["cancelled", "canceled", "interrupted"].contains(status ?? "")
         let running = live && ["started", "running", "pending", "reviewing", "steering"].contains(status ?? "")
+        var command: CommandReport?
         var reports: [ReportedFile] = []
         var details: [String] = []
         let label: String
@@ -117,6 +118,16 @@ private extension Activity {
             label = running ? "Running command" : failed ? "Command failed" : stopped ? "Command stopped" : "Ran command"
             symbol = "terminal"
             let completed = !failed && (status == "succeeded" || status == "completed")
+            let state: CommandReport.State
+            if status == "denied" { state = .denied }
+            else if failed { state = .failed }
+            else if stopped { state = .stopped }
+            else if status == "skipped" { state = .skipped }
+            else if running { state = status == "pending" ? .pending : .running }
+            else if completed || exitCode == 0 { state = .succeeded }
+            else { state = .reported }
+
+            command = CommandReport(state, reportedAt: Self.timestamp(updatedAt) ?? Self.timestamp(at))
             reports = (files ?? []).map {
                 ReportedFile(name: $0.path, action: $0.action, added: $0.added, removed: $0.removed,
                              completed: completed)
@@ -151,6 +162,13 @@ private extension Activity {
         if type != "command_activity", let status, !running {
             details.append(status.replacingOccurrences(of: "_", with: " ").capitalized)
         }
-        return .init(label, symbol: symbol, details: details, running: running, failed: failed, files: reports)
+        return .init(label, symbol: symbol, details: details, running: running, failed: failed,
+                     files: reports, command: command)
+    }
+
+    static func timestamp(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+            ?? (try? Date.ISO8601FormatStyle().parse(value))
     }
 }
