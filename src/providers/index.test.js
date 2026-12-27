@@ -617,6 +617,112 @@ test('Claude handles a priority question answer and a folded agent steer indepen
   }
 });
 
+test('Claude prioritizes the first human steer and preserves direct input across tool and agent receipts', { timeout: 20000 }, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-human-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const file = path.join(cwd, 'fixture.cjs');
+  function fixture() {
+    const assert = require('node:assert/strict');
+    const [mode, ...args] = process.argv.slice(2);
+    const send = frame => console.log(JSON.stringify(frame));
+    if (args[0] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
+    const session_id = require('node:crypto').randomUUID();
+    const tool = id => send({ type: 'control_request', request_id: String(id), request: {
+      subtype: 'mcp_message', server_name: 'convoke',
+      message: { id, method: 'tools/call', params: { name: 'fixture', arguments: { id } } },
+    } });
+    const incoming = [];
+    const result = id => send({ type: 'result', session_id, subtype: 'success', user_message_uuid: id, result: 'Done.' });
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const frame = JSON.parse(line);
+      if (frame.type === 'control_request') return send({ type: 'control_response', response: {
+        subtype: 'success', request_id: frame.request_id, response: { models: [{ value: 'claude-opus-5-6' }] } } });
+      if (frame.type === 'user') {
+        incoming.push(frame);
+        if (incoming.length === 1) {
+          send({ type: 'system', subtype: 'init', session_id, claude_code_version: '2.1.354' });
+          if (mode !== 'idle') tool(1);
+          return;
+        }
+        assert.equal(frame.session_id, session_id);
+        assert.equal(frame.priority, mode === 'idle' ? 'now' : 'next');
+        send({ type: 'command_lifecycle', session_id, command_uuid: frame.uuid, state: 'queued' });
+        if (frame.isSynthetic) {
+          assert.equal(frame.origin, undefined);
+          assert.equal(frame.message.content, 'Peer request');
+          send({ type: 'command_lifecycle', session_id, command_uuid: frame.uuid, state: 'completed' });
+        } else {
+          assert.equal(frame.origin.kind, 'human');
+          assert.equal(frame.message.content, 'Spawn another sub-agent for audio design.');
+          if (mode === 'idle') {
+            send({ type: 'result', subtype: 'error_during_execution', is_error: true,
+              session_id, user_message_uuid: incoming[0].uuid, queued_turn_count: 1 });
+            return result(frame.uuid);
+          }
+        }
+        return;
+      }
+      const { id, result: reply } = frame.response.response.mcp_response;
+      const human = incoming.find(item => item.origin?.kind === 'human');
+      const peer = incoming.find(item => item.isSynthetic);
+      if (id === 1) {
+        assert.equal(incoming.length, mode === 'alone' ? 2 : 3);
+        assert.deepEqual(JSON.parse(reply.content[1].text.split('\n').at(-1)), [{ id: human.uuid, text: human.message.content }]);
+        assert.equal(reply.content.length, 2);
+        if (mode === 'overlap') send({ type: 'command_lifecycle', session_id, command_uuid: human.uuid, state: 'completed' });
+        if (peer) send({ type: 'result', session_id, subtype: 'success', user_message_uuid: peer.uuid, result: 'Peer only.' });
+        return tool(2);
+      }
+      assert.equal(id, 2);
+      assert.deepEqual(reply.content.slice(1), peer ? [{ type: 'text', text: 'Peer context' }] : []);
+      result(human.uuid);
+    });
+  }
+  await fs.writeFile(file, '(' + fixture.toString() + ')();');
+  for (const mode of ['idle', 'alone', 'user-first', 'agent-first', 'overlap']) {
+    const controller = new AbortController();
+    const ready = Promise.withResolvers(), busy = Promise.withResolvers(), resume = Promise.withResolvers();
+    const second = Promise.withResolvers(), finish = Promise.withResolvers();
+    const hasPeer = mode.endsWith('-first') || mode === 'overlap';
+    let humanAcknowledged = false;
+    const run = claude.run({ file: process.execPath, prefix: [file, mode] }, {
+      cwd, model: 'claude-opus-5-6', prompt: 'Original', signal: controller.signal, onEvent() {},
+      registerNativeSteer(send) { ready.resolve(send); },
+      mcp: { tools: [{ name: 'fixture' }], chatReminder: () => hasPeer ? 'Peer context' : undefined,
+        async execute(_, { id }) {
+          if (id === 1) { busy.resolve(); await resume.promise; }
+          else { second.resolve(); await finish.promise; }
+          return 'Tool response';
+        } },
+    });
+    const receipts = [];
+    try {
+      const send = await Promise.race([ready.promise, run]);
+      if (mode !== 'idle') await Promise.race([busy.promise, run]);
+      const agent = () => receipts.push(send({ id: require('node:crypto').randomUUID(), text: 'Peer request', fromConvokeAgent: true }));
+      if (mode === 'agent-first') agent();
+      receipts.push(send({ id: require('node:crypto').randomUUID(), text: 'Spawn another sub-agent for audio design.' })
+        .then(accepted => { humanAcknowledged = accepted; return accepted; }));
+      if (mode === 'user-first' || mode === 'overlap') agent();
+      const all = Promise.all(receipts);
+      all.catch(() => {});
+      resume.resolve();
+      if (mode !== 'idle') {
+        await Promise.race([second.promise, run]);
+        assert.equal(humanAcknowledged, mode === 'overlap', mode);
+        finish.resolve();
+      }
+      assert.equal((await run).text, 'Done.');
+      assert.deepEqual(await all, hasPeer ? [true, true] : [true]);
+    } finally {
+      controller.abort();
+      resume.resolve();
+      finish.resolve();
+      await Promise.allSettled([run, ...receipts]);
+    }
+  }
+});
+
 test('Claude Pro can launch the exact Opus 5.6 ID when the 5.6 catalog still defaults to Sonnet 5.5', () => {
   const account = { apiProvider: 'firstParty', subscriptionType: 'Claude Pro' };
   const models = [{ value: 'default', resolvedModel: 'claude-sonnet-5-5' },

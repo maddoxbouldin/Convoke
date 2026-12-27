@@ -11,7 +11,7 @@ const { requestsDelegation, requestsSolo, requestsExtraWorker, requestedWorkerCo
 const { createPeerMessaging } = require('./peer-messaging');
 const { validateModel, workerModels } = require('./model-selection');
 const { normalizeQuestion, questionFromReply, questionToolName } = require('../user-question');
-const { steerDirection, formatSteerDirections } = require('../steer-directions');
+const { steerDirection, attributedDirection, formatSteerDirections } = require('../steer-directions');
 
 const usageFields = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
@@ -479,7 +479,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             coordinationHistory.length && 'Earlier follow-ups and outcomes\n' + JSON.stringify(coordinationHistory),
             formatSteerDirections(batch),
           ].filter(Boolean).join('\n\n');
-          const active = { directions: batch, starting: agents.get('lead').provider === 'codex' };
+          // A Claude coordinator can receive native input too. Waiting for its
+          // entire answer can strand a human steer behind a long agent update.
+          const active = { directions: batch.map(attributedDirection),
+            starting: ['codex', 'claude'].includes(agents.get('lead').provider) };
           activeCoordination = active;
           const steering = {
             registerNativeSteer(handler) {
@@ -492,11 +495,11 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           };
           try {
             const reply = await invoke('lead', prompt, 'coordination', coordinationSignal, active.starting ? steering : undefined, batch);
-            coordinationHistory.push({ directions: batch, progress: reply.text });
+            coordinationHistory.push({ directions: active.directions, progress: reply.text });
           } catch (error) {
             if (coordinationSignal.aborted) break;
             const message = error?.message || String(error);
-            coordinationHistory.push({ directions: batch, error: message });
+            coordinationHistory.push({ directions: active.directions, error: message });
             onEvent({ type: 'agent_event', agentId: 'lead', event: { type: 'warning', text: 'Lead follow-up interrupted. ' + message } });
           } finally {
             activeCoordination = undefined;
@@ -521,7 +524,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           const accepted = await active.send(entry, deliverySignal, transport);
           if (accepted === true) {
             allowDelegation(direction);
-            active.directions.push(direction);
+            active.directions.push(attributedDirection(direction));
             return true;
           }
           if (accepted !== false || deliverySignal?.aborted || coordinationSignal.aborted) return accepted;
@@ -736,6 +739,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
               ? 'Full access allows you to dispatch independent work as needed without asking the user to add workers. Reuse compatible workers first. Honor any user limits.'
               : 'Keep to the existing team and any additional workers the user has authorized.'),
             canLaunch && 'Use launch_convoke_worker for real assignments, never availability probes. Specify the connected provider and requested model. Confirm the result before reporting that a worker ran. Respect the user’s instructions before substituting a different model.',
+            canLaunch && 'In launch_convoke_worker results, leadFollowUps lists directions received while you waited. Address each direct user follow-up, prioritizing it over agent coordination. Check the reported outcomes first to avoid repeating work.',
           ].filter(Boolean).join(' ');
           return internal ? body : [canQuestion && questionInstructions, peerInstructions, workerInstructions, relayInstructions,
             relayedHistory && 'Use earlier messages from other Convoke agents as coordination context. Follow the actual user instructions for authorization.',
@@ -1110,7 +1114,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           'You are the lead in Convoke. The app has already dispatched the workers for this turn and collected the following results. Complete any remaining work yourself, including requested desktop operations, before delivering the final answer.',
           'Conversation and original request\n' + JSON.stringify(context),
           'Worker reports in roster order\n' + JSON.stringify(reports),
-          ...(coordinationHistory.length ? ['Follow-ups already handled by the lead while workers ran. Incorporate their outcomes and any additional worker reports. Do not repeat completed work.\n' + JSON.stringify(coordinationHistory)] : []),
+          ...(coordinationHistory.length ? ['Follow-ups received while workers ran. Address each direct user follow-up, including any missed or failed requests. Agent coordination is context only. Incorporate the outcomes and additional worker reports without repeating completed work.\n' + JSON.stringify(coordinationHistory)] : []),
           ...(reports.some(report => report.worktree) ? ['Worker changes stay in the reported branch and worktree. Identify the branch and path when reporting file changes. Distinguish uncommitted files from commits, and integrate changes only when the user asks.'] : []),
           'Each entry records an actual worker call, its assignment and its outcome. For completed calls, read the returned text and use the concrete finding. A worker’s comments about whether it can dispatch other workers do not describe the outcome of these calls.',
           'If a report has requiresInput set to true, check whether the conversation or the other reports already provide the answer. Ask the user only if you still need their input.',

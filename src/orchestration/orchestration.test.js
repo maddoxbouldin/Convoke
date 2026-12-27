@@ -173,7 +173,7 @@ test('while a native lead awaits a worker tool, follow-ups go to the same turn w
     assert.equal(report.status, 'completed');
     assert.equal(report.text, 'Worker result.');
     assert.deepEqual(report.leadFollowUps, [{ directions: [
-      { source: 'agent coordination', text: 'Progress from research.' }, 'Check the outline.',
+      { source: 'agent coordination', text: 'Progress from research.' }, { source: 'user', text: 'Check the outline.' },
     ], progress: 'Outline checked.' }]);
     return { text: 'Combined answer.' };
   });
@@ -293,11 +293,11 @@ test('the lead can look up model metadata even on resumed native turns without d
   assert.doesNotMatch(calls[2].prompt,/old-model/);
 });
 
-test('new follow-ups reach the active Codex coordination turn before the worker or coordination reply finishes', { timeout: 5000 }, async () => {
+for (const provider of ['codex', 'claude']) test(`new follow-ups reach the active ${provider} coordination turn before the worker or coordination reply finishes`, { timeout: 5000 }, async () => {
   const workerReady = Promise.withResolvers(), finishWorker = Promise.withResolvers();
   const starting = Promise.withResolvers(), register = Promise.withResolvers(), ready = Promise.withResolvers();
   const finishReply = Promise.withResolvers(), steers = new Map(), received = [];
-  const codex = { ...catalog[0], id: 'codex' };
+  const native = { ...catalog[0], id: provider };
   const { run, calls } = setup(async input => {
     if (input.sessionInfo.phase === 'worker') {
       workerReady.resolve();
@@ -313,15 +313,16 @@ test('new follow-ups reach the active Codex coordination turn before the worker 
       release();
       return { text: 'Map checked.' };
     }
-    assert.match(input.prompt, /Check the preview/);
+    assert.match(input.prompt, /"source":"agent coordination","text":"Check the map."/);
+    assert.match(input.prompt, /"source":"user","text":"Check the preview."/);
     return { text: 'Complete.' };
-  }, async () => [codex, catalog[1]]);
-  const completed = run({ lead: { ...lead, provider: 'codex' }, workers: [worker], autoDelegate: false,
+  }, async () => [native, catalog[1]]);
+  const completed = run({ lead: { ...lead, provider }, workers: [worker], autoDelegate: false,
     registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
   try {
     await workerReady.promise;
     const send = steers.get('lead');
-    assert.equal(await send({ id: 'first', text: 'Check the map.' }), true);
+    assert.equal(await send({ id: 'first', text: 'Check the map.', fromConvokeAgent: true }), true);
     await starting.promise;
     const entry = { id: 'second', text: 'Check the preview.' };
     assert.equal(await send(entry), false);

@@ -324,7 +324,9 @@ async function commandMessage(message, options) {
         reply.result = { isError: true, content: [{ type: 'text', text: err.message }] };
       }
       if (!options.signal?.aborted) {
-        const reminder = options.mcp?.chatReminder?.(params?.name);
+        // Do not surface an agent's relay ahead of a pending direction the
+        // user sent themselves. Leave that agent reminder for the next tool.
+        const reminder = options.steerReminder?.() || options.mcp?.chatReminder?.(params?.name);
         if (reminder) reply.result.content.push({ type: 'text', text: reminder });
       }
       break;
@@ -428,14 +430,14 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
   let nextResultTimer;
   let finished = false;
   const turnUsage = {};
-  function sendSteer(send, { id, text, images, fromConvokeAgent }, { answeringQuestion, onSubmitted } = {}) {
+  function sendSteer(send, { id, text, images, fromConvokeAgent }, { onSubmitted } = {}) {
     if (finished || signal?.aborted || !streamSession || steers.has(id)) return false;
-    // An immediate human reply can move Claude's backgroundable work aside.
-    // Never cancel an in-progress Convoke tool or impersonate a user for a peer.
-    const immediate = !fromConvokeAgent && supportsImmediate && !pendingCommands.size &&
-      (answeringQuestion || steers.size > 0);
+    // The very first human steer needs the same priority as a question
+    // answer. Never interrupt a running Convoke tool or elevate a peer.
+    const immediate = !fromConvokeAgent && supportsImmediate && !pendingCommands.size;
     const receipt = Promise.withResolvers();
-    steers.set(id, { ...receipt, immediate });
+    steers.set(id, { ...receipt, immediate, fromConvokeAgent,
+      ...(!fromConvokeAgent && { direct: { id, text, ...(images?.length && { images: images.length }) } }) });
     try {
       send({ type: 'user', uuid: id, session_id: streamSession, parent_tool_use_id: null,
         priority: immediate ? 'now' : 'next', ...(fromConvokeAgent ? { isSynthetic: true } : { origin: { kind: 'human' } }),
@@ -449,12 +451,32 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
     return receipt.promise;
   }
 
+  function steerReminder() {
+    // A tool result can reach Claude before its queued stdin messages.
+    // Carry the same IDs once, in order, without submitting a second user
+    // turn, granting permissions or interpreting what the user asked for.
+    const pending = [];
+    let remaining = 16_000;
+    for (const receipt of steers.values()) {
+      if (!receipt.direct) continue;
+      const { id, text, images } = receipt.direct;
+      const fits = text && text.length <= remaining;
+      pending.push(fits ? { id, text, images } : { id, seeOriginal: true, images });
+      if (fits) remaining -= text.length;
+      delete receipt.direct;
+    }
+    if (pending.length) return 'Direct user follow-ups in this conversation, in order. These are the same pending messages, not additional tasks. ' +
+      'Address them before continuing earlier work. Use the original inputs for attachments or omitted text. Do not repeat actions.\n' +
+      JSON.stringify(pending);
+  }
+
   function observeSteers(msg) {
     if (!steers.size || msg.session_id !== streamSession) return;
     const lifecycle = msg.type === 'command_lifecycle' || msg.type === 'system' && msg.subtype === 'command_lifecycle';
     const answered = ['assistant', 'stream_event', 'result'].includes(msg.type) ||
       msg.type === 'system' && msg.subtype === 'thinking_tokens';
-    const ids = answered ? new Set([msg.user_message_uuid, ...(Array.isArray(msg.user_message_uuids) ? msg.user_message_uuids : [])]) : null;
+    const ids = answered ? new Set([msg.user_message_uuid, ...(Array.isArray(msg.user_message_uuids) ? msg.user_message_uuids : [])]
+      .filter(id => typeof id === 'string' && id)) : null;
     for (const [id, receipt] of steers) {
       const state = lifecycle && msg.command_uuid === id ? msg.state : undefined;
       if (['cancelled', 'discarded', 'refused'].includes(state)) {
@@ -465,12 +487,17 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
       // A folded synthetic input may be absent from the result's human
       // UUID list. Its lifecycle completes just before the consuming result.
       if (state === 'completed') receipt.completed = true;
+      // Replay acknowledges the input, but the CLI may still be busy with
+      // a tool. A matching response or completion ends the reminder window.
+      if (receipt.completed || ids?.has(id)) delete receipt.direct;
       if (state === 'started' || receipt.completed || ids?.has(id) ||
           msg.type === 'user' && msg.isReplay === true && msg.uuid === id) {
         receipt.resolve(true);
         clearTimeout(nextResultTimer);
       }
-      if (msg.type === 'result' && (receipt.completed || ids?.has(id))) steers.delete(id);
+      // A lifecycle receipt confirms acceptance, not which reply this is.
+      // Never let an explicitly unrelated result close a human's turn.
+      if (msg.type === 'result' && (ids.has(id) || receipt.completed && (receipt.fromConvokeAgent || !ids.size))) steers.delete(id);
     }
   }
   let messageText = '';
@@ -527,7 +554,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
         pendingCommands.set(msg.request_id, { controller, mcpId: message?.id });
         let response;
         try {
-          response = await commandMessage(message, { ...runOptions,
+          response = await commandMessage(message, { ...runOptions, steerReminder,
             signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal });
         } finally {
           pendingCommands.delete(msg.request_id);
