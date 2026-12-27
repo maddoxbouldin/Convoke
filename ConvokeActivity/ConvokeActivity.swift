@@ -21,6 +21,7 @@ struct ConvokeActivity: Widget {
             .padding(.vertical, 12)
             .activityBackgroundTint(Color(white: 0.075).opacity(0.96))
             .activitySystemActionForegroundColor(.white)
+            .widgetURL(URL(string: "convoke-status://inbox"))
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
@@ -41,12 +42,13 @@ struct ConvokeActivity: Widget {
                 } else {
                     Text("\(context.state.active)")
                         .font(.subheadline.bold().monospacedDigit())
-                        .accessibilityLabel("\(context.state.active) active agents")
+                        .accessibilityLabel("\(context.state.active) active chats")
                 }
             } minimal: {
                 ActivityGlyph(snapshot: context.state, stale: context.isStale)
             }
             .keylineTint(.yellow)
+            .widgetURL(URL(string: "convoke-status://inbox"))
         }
     }
 }
@@ -75,7 +77,7 @@ private struct ActivityCount: View {
             } else if snapshot.active == 0 {
                 Text("Work complete")
             } else {
-                Text(snapshot.active == 1 ? "1 active agent" : "\(snapshot.active) active agents")
+                Text(snapshot.active == 1 ? "1 active chat" : "\(snapshot.active) active chats")
             }
         }
         .font(.system(size: 15, weight: .semibold))
@@ -146,7 +148,7 @@ private struct ActivityRow: View {
                 .frame(width: 16)
                 .foregroundStyle(style.tint)
                 .accessibilityHidden(true)
-            Text(row.title ?? "Agent \(number)")
+            Text(row.title ?? "Chat \(number)")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white)
                 .privacySensitive(row.title != nil)

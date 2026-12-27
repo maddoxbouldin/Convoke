@@ -35,6 +35,16 @@ struct AgentRosterTests {
         precondition(finished.rows.map(\.status) == [.working, .done])
         precondition(roster.snapshot(showTitles: true, now: now.addingTimeInterval(61)).rows.isEmpty)
 
+        let laptop = UUID()
+        roster.updateComputer(laptop, name: "Laptop", rows: [question, approval], at: now.addingTimeInterval(30))
+        let combined = roster.snapshot(showTitles: true, now: now.addingTimeInterval(31))
+        precondition(combined.active == 3 && combined.attention == 1)
+        precondition(combined.rows.first?.project == "Laptop")
+        precondition(roster.staleDate(now: now.addingTimeInterval(31)) == now.addingTimeInterval(60))
+        precondition(roster.snapshot(showTitles: false, now: now.addingTimeInterval(61)).active == 2)
+        roster.updateComputer(laptop, name: "", rows: nil, at: now.addingTimeInterval(62))
+        precondition(roster.snapshot(showTitles: true, now: now.addingTimeInterval(62)).rows.isEmpty)
+
         let longTitle = String(repeating: "🌐", count: 500)
         roster.replace((1...4).map { chat("\($0)\(longTitle)") }, now: now)
         let bounded = try JSONEncoder().encode(roster.snapshot(showTitles: true, now: now))

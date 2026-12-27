@@ -138,7 +138,7 @@ final class DeviceHub {
                         if inbox {
                             inboxNotice = chats == nil ? "Couldn’t refresh this computer. Pull down to retry." : nil
                         }
-                        if let chats { AgentLiveStatus.shared.directory(chats, session: current.id) }
+                        if let chats, !inbox { AgentLiveStatus.shared.directory(chats, session: current.id) }
                     } else if let current = session, !hiddenFromInbox.contains(id),
                               let device = rows.first(where: { $0.id == id }) {
                         AgentLiveStatus.shared.computer(id, name: device.name, rows: chats, session: current.id)

@@ -6,6 +6,8 @@ import ConvokeRemote
 struct ConvokeApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("convoke.appearance") private var appearance = "system"
+    @AppStorage("convoke.liveActivity") private var liveActivity = true
+    @AppStorage("convoke.liveTitles") private var liveTitles = false
     @State private var hub = DeviceHub()
 
     private func observePath() async {
@@ -51,6 +53,9 @@ struct ConvokeApp: App {
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .tint(ConvokeStyle.accent)
             .task { await observePath() }
+            .onChange(of: hub.session?.id, initial: true) { _, _ in configureStatus() }
+            .onChange(of: liveActivity) { _, _ in configureStatus() }
+            .onChange(of: liveTitles) { _, _ in configureStatus() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background {
                     hub.cancelOpening()
@@ -63,5 +68,9 @@ struct ConvokeApp: App {
                 }
             }
         }
+    }
+
+    private func configureStatus() {
+        AgentLiveStatus.shared.configure(session: hub.session?.id, enabled: liveActivity, showTitles: liveTitles)
     }
 }

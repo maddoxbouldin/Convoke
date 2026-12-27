@@ -19,12 +19,17 @@ struct NativeChatShell: View {
     @State private var session: ChatSession
     @State private var chat: ChatSummary?
     @State private var newDraft = NewChatDraft()
+    @State private var showingDrafts = false
     @State private var jump: MessageJump?
     private enum ReadingTarget: Hashable { case menu, title }
     @AccessibilityFocusState private var readingTarget: ReadingTarget?
     @State private var openedFromDrawer = false
     @State private var drawerOpen: Bool
     @State private var showingSettings = false
+    @State private var showingReview = false
+    @State private var showingCommands = false
+    @State private var cannotStart = false
+    @AppStorage("convoke.liveActivity") private var liveActivity = true
     @State private var panel: Panel?
     @State private var panelChat: String?
     @State private var renaming = false
@@ -78,7 +83,7 @@ struct NativeChatShell: View {
                     VStack(spacing: 0) {
                         header
                         thread
-                            .environment(\.chatCovered, drawerOpen || showingSettings || panel != nil || renaming)
+                            .environment(\.chatCovered, drawerOpen || showingSettings || panel != nil || renaming || showingReview || showingCommands)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         tabs
                     }
@@ -87,11 +92,28 @@ struct NativeChatShell: View {
                         pinScope: pinScope, isOpen: drawerOpen, onSelect: select,
                         onNewChat: newThread, onSettings: settings, onClose: { drawerOpen = false })
                 }
+            case .inbox:
+                NavigationStack {
+                    InboxBrowser(hub: hub, session: session, hasNewDraft: newDraft.hasDrafts,
+                                 select: select)
+                        .toolbar {
+                            if newDraft.hasDrafts && session.canCreateChat {
+                                ToolbarItem(placement: .topBarLeading) {
+                                    Button { openDrafts() } label: {
+                                        Label("\(newDraft.draftCount) drafts", systemImage: "square.and.pencil")
+                                    }
+                                    .accessibilityLabel("Open drafts, \(newDraft.draftCount) saved")
+                                    .disabled(hub.isBusy)
+                                }
+                            }
+                        }
+                        .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
+                }
             case .workspace:
                 NavigationStack {
                     WorkspaceView(client: desktop.bridge, onExpired: session.onExpired,
                                   openChat: select, startChat: { project in
-                        if newDraft.delivery == .ready { newDraft.projectID = project?.id }
+                        guard newDraft.start(projectID: project?.id) else { cannotStart = true; return }
                         newThread()
                     })
                         .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
@@ -104,12 +126,38 @@ struct NativeChatShell: View {
                 }
             case .devices:
                 NavigationStack {
-                    DesktopSettings(hub: hub)
+                    DesktopSettings(hub: hub, hasDrafts: session.hasUnsent || newDraft.hasDrafts)
                         .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
                 }
             }
         }
         .background(ConvokeStyle.canvas.ignoresSafeArea())
+        .onOpenURL { url in
+            guard url.absoluteString == "convoke-status://inbox",
+                  hub.session?.id == desktop.id, !hub.isBusy, !session.busy, !opening,
+                  panel == nil, !showingDrafts, !showingSettings, !showingCommands, !showingReview else { return }
+            if case .sending = newDraft.delivery { return }
+            focused = false
+            drawerOpen = false
+            hub.tab = .inbox
+        }
+        .task(id: "\(phase == .active)-\(liveActivity)-\(hub.networkRevision)") {
+            guard phase == .active else { return }
+            await observeStatus()
+        }
+        .task(id: "\(phase == .active)-\(hub.tab)-\(chat == nil)-\(hub.networkRevision)-\(liveActivity)") {
+            guard phase == .active, hub.tab != .inbox, hub.tab != .devices else { return }
+            while !Task.isCancelled {
+                let idleScreen = hub.tab == .screens || (hub.tab == .chats && chat == nil)
+                if !hub.isBusy, hub.devices.contains(where: {
+                    ($0.id == desktop.savedID && idleScreen) ||
+                    ($0.id != desktop.savedID && !hub.hiddenFromInbox.contains($0.id))
+                }) {
+                    await hub.refresh(otherComputers: !idleScreen)
+                }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
         #if DEBUG && targetEnvironment(simulator)
         .task {
             if ProcessInfo.processInfo.environment["CONVOKE_LAYOUT"] == "compose" {
@@ -133,6 +181,12 @@ struct NativeChatShell: View {
                 await session.refreshDirectory()
                 do { try await Task.sleep(for: .seconds(8)) } catch { break }
             }
+        }
+        .sheet(isPresented: $showingReview) {
+            if let chat { ChatReviewView(session: session, chatID: chat.id) }
+        }
+        .sheet(isPresented: $showingCommands) {
+            if let chat { ChatCommandsView(session: session, chatID: chat.id) }
         }
         .sheet(isPresented: $showingSettings) {
             ChatPreferences(device: deviceName) {
@@ -165,6 +219,12 @@ struct NativeChatShell: View {
                 .presentationDragIndicator(.visible)
             }
         }
+        .alert("Couldn’t start another draft", isPresented: $cannotStart) {
+            Button("Open drafts") { openDrafts() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Check your current draft or free up a saved slot before starting another.")
+        }
         .alert("Rename chat", isPresented: $renaming) {
             TextField("Title", text: $proposedTitle)
             Button("Cancel", role: .cancel) {}
@@ -182,10 +242,14 @@ struct NativeChatShell: View {
         if let chat {
             DesktopTranscript(session: session, chat: chat, focused: $focused,
                               manage: { show(.management) }, agents: { show(.agents) }, jump: jump)
+                .chatShortcuts(commands: { focused = false; showingCommands = true },
+                               files: { focused = false; showingReview = true },
+                               find: { show(.find) }, agents: { show(.agents) }, manage: { show(.management) })
                 .id(chat.id)
         } else if session.canCreateChat {
             NativeNewChat(client: desktop.bridge, focused: $focused,
-                          onExpired: session.onExpired, onCreated: select, draftState: newDraft)
+                          onExpired: session.onExpired, onCreated: select, draftState: newDraft,
+                          showingDrafts: $showingDrafts)
         } else {
             VStack(spacing: 20) {
                 ChatEmptyState(symbol: "bubble.left.and.bubble.right", title: "Your conversations",
@@ -254,6 +318,14 @@ struct NativeChatShell: View {
                         Section {
                             Button("Find in chat", systemImage: "magnifyingglass") { show(.find) }
                                 .disabled(current?.detail.messages.isEmpty != false)
+                            Button("Command activity", systemImage: "terminal") {
+                                focused = false
+                                showingCommands = true
+                            }
+                            Button("Files & changes", systemImage: "doc.on.doc") {
+                                focused = false
+                                showingReview = true
+                            }
                             Button("Subagents", systemImage: "person.2") { show(.agents) }
                             Button("Chat details and queue", systemImage: "list.bullet") { show(.management) }
                         }
@@ -283,13 +355,14 @@ struct NativeChatShell: View {
 
     @ViewBuilder private var tabs: some View {
         if !focused {
-            HStack {
-                tab(.chats, label: "Chats", icon: "house")
+            HStack(spacing: 2) {
+                tab(.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
+                tab(.inbox, label: "Inbox", icon: "tray")
                 tab(.workspace, label: "Workspace", icon: "folder")
                 tab(.screens, label: "Screens", icon: "display")
                 tab(.devices, label: "Devices", icon: "laptopcomputer.and.iphone")
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .frame(maxWidth: 560)
             .frame(maxWidth: .infinity)
@@ -303,19 +376,45 @@ struct NativeChatShell: View {
             if selected && value == .chats { drawerOpen = true }
             else { hub.tab = value }
         } label: {
-            Image(systemName: icon)
-                .symbolVariant(selected ? .fill : .none)
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(selected ? ConvokeStyle.text : ConvokeStyle.muted)
-                .frame(width: 66, height: 44)
-                .background(selected ? ConvokeStyle.panel : Color.clear, in: Capsule())
-                .frame(maxWidth: .infinity)
-                .contentShape(Rectangle())
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .symbolVariant(selected ? .fill : .none)
+                    .font(.system(size: 18, weight: .medium))
+                    .frame(height: 22)
+                Text(label).font(.caption2.weight(selected ? .semibold : .medium))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(selected ? ConvokeStyle.text : ConvokeStyle.muted)
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .background(selected ? ConvokeStyle.panel : Color.clear, in: Capsule())
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(opening || session.busy)
+        .disabled(opening || session.busy || hub.isBusy)
         .accessibilityLabel(Text(label))
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .modifier(InboxBadge(hub: hub, session: session, enabled: value == .inbox))
+    }
+
+    // Reuse the data gathered by each screen. No competing HTTP requests or
+    // repeated comparisons of the entire transcript as the composer changes.
+    private func observeStatus() async {
+        var observed = Date.distantPast
+        while !Task.isCancelled {
+            if let snapshot = await desktop.bridge.recentDirectory,
+               snapshot.date > observed, Date.now.timeIntervalSince(snapshot.date) < 15 {
+                guard !Task.isCancelled, hub.session?.id == desktop.id else { return }
+                observed = snapshot.date
+                hub.received(snapshot.chats, from: desktop)
+                let live = AgentLiveStatus.shared
+                live.directory(snapshot.chats, session: desktop.id, at: snapshot.date)
+                if hub.tab == .chats, !session.failed, let current, snapshot.chats.contains(current.detail.summary) {
+                    live.chat(current.detail, needsApproval: !current.approvals.isEmpty, session: desktop.id)
+                }
+            }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        }
     }
 
     private func agentList(id: String) -> some View {
@@ -393,6 +492,12 @@ struct NativeChatShell: View {
         LastConversation.save(selected.id, for: desktop.savedID)
         drawerOpen = false
         hub.tab = .chats
+    }
+
+    private func openDrafts() {
+        newThread()
+        focused = false
+        showingDrafts = newDraft.delivery == .ready && newDraft.hasDrafts
     }
 
     private func newThread() {

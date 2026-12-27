@@ -8,9 +8,35 @@ struct AgentRoster {
         let chat: ChatSummary
         let status: Status
         let observed: Date
+        var computer: String?
     }
 
     private var entries: [Entry] = []
+    private var others: [UUID: [Entry]] = [:]
+
+    /// A device may reuse an ID from another computer. Keep separate histories,
+    /// including their freshness timestamps, even when the chat IDs match.
+    mutating func updateComputer(_ id: UUID, name: String, rows: [ChatSummary]?, at date: Date) {
+        guard let rows else { others[id] = nil; return }
+        var local = AgentRoster()
+        local.entries = others[id] ?? []
+        local.replace(rows, now: date)
+        others[id] = local.entries.map { entry in
+            var row = entry
+            row.computer = name
+            return row
+        }
+    }
+
+    private func recentEntries(_ now: Date) -> [Entry] {
+        let external = others.keys.sorted { $0.uuidString < $1.uuidString }.flatMap { others[$0] ?? [] }
+        return (entries + external).filter { now.timeIntervalSince($0.observed) < 60 }
+    }
+
+    func staleDate(now: Date) -> Date {
+        let oldest = recentEntries(now).filter { $0.status != .done }.map(\.observed).min()
+        return (oldest ?? now).addingTimeInterval(60)
+    }
 
     mutating func replace(_ chats: [ChatSummary], now: Date) {
         let previous = Dictionary(uniqueKeysWithValues: entries.map { ($0.chat.id, $0) })
@@ -52,14 +78,14 @@ struct AgentRoster {
     }
 
     func snapshot(showTitles: Bool, now: Date) -> AgentActivityAttributes.ContentState {
-        let recent = entries.filter { now.timeIntervalSince($0.observed) < 60 }
+        let recent = recentEntries(now)
         let attention = recent.filter { $0.status == .approval || $0.status == .input }
         let running = recent.filter { $0.status == .working }
         let done = recent.filter { $0.status == .done }
         let rows = (attention + running + done).prefix(4).map { entry in
             AgentActivityAttributes.Row(
                 title: showTitles ? Self.label(entry.chat.title, bytes: 96) : nil,
-                project: showTitles ? Self.label(entry.chat.project?.name, bytes: 48) : nil,
+                project: showTitles ? Self.label(entry.computer ?? entry.chat.project?.name, bytes: 48) : nil,
                 status: entry.status
             )
         }

@@ -1,4 +1,4 @@
-import ActivityKit
+@preconcurrency import ActivityKit
 import ConvokeDomain
 import Foundation
 
@@ -44,10 +44,18 @@ final class AgentLiveStatus {
         schedule()
     }
 
-    func directory(_ chats: [ChatSummary], session: UUID) {
+    func directory(_ chats: [ChatSummary], session: UUID, at date: Date = .now) {
         guard enabled, self.session == session else { return }
-        lastRead = .now
-        roster.replace(chats, now: lastRead)
+        lastRead = max(lastRead, date)
+        roster.replace(chats, now: date)
+        schedule()
+    }
+
+    func computer(_ id: UUID, name: String, rows: [ChatSummary]?, session: UUID) {
+        guard enabled, self.session == session else { return }
+        let now = Date.now
+        lastRead = now
+        roster.updateComputer(id, name: name, rows: rows, at: now)
         schedule()
     }
 
@@ -108,7 +116,7 @@ final class AgentLiveStatus {
         }
         guard !dismissed else { return }
         let observed = lastRead
-        let content = ActivityContent(state: snapshot, staleDate: observed.addingTimeInterval(60))
+        let content = ActivityContent(state: snapshot, staleDate: roster.staleDate(now: now))
         if let activity {
             guard snapshot != lastSnapshot || lastRead.timeIntervalSince(published) >= 30 else { return }
             await activity.update(content)

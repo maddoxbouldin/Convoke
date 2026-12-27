@@ -12,7 +12,7 @@ struct NativeNewChat: View {
     @State private var importingAttachment = false
     @State private var reviewing = false
     @State private var reviewedMessage: NewChatDraft.Entry?
-    @State private var showingDrafts = false
+    @Binding var showingDrafts: Bool
     @State private var showingModel = false
     @Environment(\.chatCovered) private var chatCovered
     @State private var dictation = ComposerDictation()

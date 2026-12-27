@@ -5,6 +5,8 @@ struct ChatPreferences: View {
     let manageDevices: () -> Void
     @AppStorage("convoke.followUp") private var followUp = "queue"
     @AppStorage("convoke.appearance") private var appearance = "system"
+    @AppStorage("convoke.liveActivity") private var liveActivity = true
+    @AppStorage("convoke.liveTitles") private var liveTitles = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -26,6 +28,24 @@ struct ChatPreferences: View {
                     .pickerStyle(.menu)
                 } footer: {
                     Text("Queue waits for the current turn to finish. Steer sends your follow-up right away when supported. Attachments always queue.")
+                }
+                Section {
+                    if AgentLiveStatus.isInstalled {
+                        Toggle("Show agent activity", isOn: $liveActivity)
+                        if liveActivity {
+                            Toggle("Show titles and computer names", isOn: $liveTitles)
+                        }
+                    } else {
+                        Label("Activity extension unavailable", systemImage: "lock.iphone")
+                    }
+                } header: {
+                    Text("Lock Screen and Dynamic Island")
+                } footer: {
+                    if AgentLiveStatus.isInstalled {
+                        Text("Shows active chats and requests across your Inbox. Updates when Convoke refreshes your chats. Names are visible on the Lock Screen when enabled.")
+                    } else {
+                        Text("Install Convoke with the Live Activity extension to see agent status on your Lock Screen.")
+                    }
                 }
                 Section("Connected computer") {
                     Button(action: manageDevices) {
