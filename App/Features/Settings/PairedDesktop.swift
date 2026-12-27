@@ -7,52 +7,79 @@ struct PairedDesktop: View {
     @State private var showBrowser = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Current session", systemImage: "link").font(.caption.weight(.semibold))
+        VStack(alignment: .leading, spacing: 6) {
+            Label(session.controls ? "Desktop controls enabled" : "Read only",
+                  systemImage: session.controls ? "keyboard" : "eye")
+                .font(.subheadline)
                 .foregroundStyle(ConvokeStyle.muted)
-            Text(verbatim: hub.devices.first { $0.id == session.savedID }?.name ?? session.name)
-                .font(.headline).privacySensitive()
-            Text(session.controls ? "Desktop controls enabled" : "Read only")
-                .font(.subheadline).foregroundStyle(ConvokeStyle.muted)
-            if !session.invite.isLAN && !session.controls {
-                Button("Enable desktop controls", systemImage: "display") { confirmControls = true }
-                    .frame(minHeight: 44).disabled(hub.isBusy)
+            if !session.invite.isLAN {
+                if session.controls {
+                    Button { showBrowser = true } label: {
+                        actionLabel("Open browser tools", symbol: "safari")
+                    }
+                    .fullScreenCover(isPresented: $showBrowser) { browser }
+                } else {
+                    Button { confirmControls = true } label: {
+                        actionLabel("Enable desktop controls", symbol: "display")
+                    }
                     .confirmationDialog("Enable desktop controls?", isPresented: $confirmControls, titleVisibility: .visible) {
                         Button("Enable controls") { Task { await hub.enableRemote(session) } }
                     } message: {
                         Text("Allow messages and approvals within your desktop permissions for this session. Messages may use paid credits.")
                     }
+                }
             }
-            if session.controls && !session.invite.isLAN {
-                Button("Open browser tools", systemImage: "safari") { showBrowser = true }
-                    .font(.subheadline)
-                    .frame(minHeight: 44)
-                    .fullScreenCover(isPresented: $showBrowser) {
-                        NavigationStack {
-                            FullRemote(session: session) { expired in
-                                showBrowser = false
-                                hub.disconnect(session, expired: expired)
-                            }
-                            .navigationBarTitleDisplayMode(.inline)
-                            .toolbar {
-                                ToolbarItem(placement: .confirmationAction) {
-                                    Button("Done") { showBrowser = false }
-                                }
-                            }
-                        }
-                    }
+            Divider()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    chats
+                    Spacer(minLength: 0)
+                    disconnect
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    chats
+                    disconnect
+                }
             }
-            HStack {
-                Button("View chats") {
-                    hub.tab = .chats
-                }.foregroundStyle(ConvokeStyle.accent)
-                Spacer()
-                Button("Disconnect") { hub.disconnect(session) }
-            }
-            .font(.subheadline.weight(.semibold))
-            .frame(minHeight: 44)
         }
-        .padding(16)
-        .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 20))
+        .disabled(hub.isBusy)
+    }
+
+    private func actionLabel(_ title: LocalizedStringKey, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.subheadline.weight(.medium))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+    }
+
+    private var chats: some View {
+        Button { hub.tab = .chats } label: {
+            actionLabel("View chats", symbol: "bubble.left.and.bubble.right")
+                .foregroundStyle(ConvokeStyle.text)
+        }
+    }
+
+    private var disconnect: some View {
+        Button(role: .destructive) { hub.disconnect(session) } label: {
+            Text("Disconnect")
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+    }
+
+    private var browser: some View {
+        NavigationStack {
+            FullRemote(session: session) { expired in
+                showBrowser = false
+                hub.disconnect(session, expired: expired)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showBrowser = false }
+                }
+            }
+        }
     }
 }

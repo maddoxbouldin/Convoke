@@ -13,8 +13,8 @@ struct DesktopSettings: View {
 
     private var active: Bool { phase == .active && (hub.session == nil || hub.tab == .devices) }
     private var firstRun: Bool { hub.devices.isEmpty && hub.session == nil }
-    private var connectedCount: Int {
-        hub.devices.filter { hub.status[$0.id] == .online }.count
+    private var otherDevices: [SavedDesktop] {
+        hub.devices.filter { $0.id != hub.session?.savedID }
     }
 
     var body: some View {
@@ -31,32 +31,35 @@ struct DesktopSettings: View {
                     }
                 }
                 .frame(maxWidth: 590)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 22)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: firstRun ? .center : .top)
             }
             .refreshable { await hub.refresh() }
         }
         .background(ConvokeStyle.canvas.ignoresSafeArea())
         .foregroundStyle(ConvokeStyle.text)
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(firstRun ? "Convoke" : "Devices")
+        .navigationBarTitleDisplayMode(firstRun ? .inline : .large)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 6) {
-                    ConvokeMark(size: 23)
-                    Text("Convoke").font(.headline)
+            if firstRun {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 6) {
+                        ConvokeMark(size: 23)
+                        Text("Convoke").font(.headline)
+                    }
                 }
-            }
-            if !firstRun {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Setup guide", systemImage: "questionmark.circle") { showSetup = true }
+                }
+            } else {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Refresh devices", systemImage: "arrow.clockwise") { Task { await hub.refresh() } }
+                        .disabled(hub.isBusy)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Add a computer", systemImage: "plus") { pairing = PairDestination() }
-                }
-            } else {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Setup guide", systemImage: "questionmark.circle") { showSetup = true }
+                        .disabled(hub.isBusy)
                 }
             }
         }
@@ -89,140 +92,256 @@ struct DesktopSettings: View {
     }
 
     private var onboarding: some View {
-        VStack(spacing: 18) {
-            DeviceIllustration().aspectRatio(1.64, contentMode: .fit).frame(maxWidth: 320)
-            Text("Your desktop,\nin your pocket")
-                .font(.largeTitle.bold()).tracking(-0.7)
-                .multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
-            Text("Follow your agents, answer questions, and pick up any shared chat from your iPhone.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(ConvokeStyle.muted)
-                .frame(maxWidth: 350)
-            Button("Set up a lasting connection", systemImage: "arrow.up.right.circle") { showSetup = true }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ConvokeStyle.accent)
-                .frame(minHeight: 44)
-            VStack(spacing: 6) {
+        VStack(spacing: 20) {
+            DeviceIllustration().aspectRatio(1.64, contentMode: .fit).frame(maxWidth: 274)
+            VStack(spacing: 10) {
+                Text("Connect your computer")
+                    .font(.title.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("In Convoke on your computer, open Settings → Remote Control and turn on phone access.")
+                    .foregroundStyle(ConvokeStyle.muted)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 350)
+
+            VStack(spacing: 4) {
                 Button { pairing = PairDestination(scan: true) } label: {
                     Label("Scan QR Code", systemImage: "qrcode.viewfinder")
                 }
                 .buttonStyle(PrimaryAction())
-                Button("Paste a link", systemImage: "link") { pairing = PairDestination(paste: true) }
-                    .font(.body.weight(.medium)).frame(minHeight: 48)
+                Button { pairing = PairDestination(paste: true) } label: {
+                    Label("Paste a link", systemImage: "link")
+                        .font(.body.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .frame(maxWidth: 380)
+
+            Button { showSetup = true } label: {
+                Label("Set up a lasting connection", systemImage: "questionmark.circle")
+                    .font(.subheadline.weight(.medium))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
         }
-        .padding(.vertical, 14)
     }
 
     @ViewBuilder private var dashboard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Devices").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-            if !hub.devices.isEmpty {
-                Text("\(connectedCount) of \(hub.devices.count) online")
-                    .font(.subheadline).foregroundStyle(ConvokeStyle.muted)
+        if hub.session == nil && !hub.devices.isEmpty {
+            NavigationLink {
+                InboxBrowser(hub: hub)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "tray")
+                        .font(.title3)
+                        .frame(width: 38)
+                        .foregroundStyle(ConvokeStyle.accent)
+                        .accessibilityHidden(true)
+                    Text("Inbox").font(.headline)
+                    Spacer()
+                    Image(systemName: "chevron.forward")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(ConvokeStyle.muted)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 56)
+                .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 18))
+                .contentShape(Rectangle())
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .disabled(hub.isBusy)
+        }
 
         if let current = hub.session {
-            PairedDesktop(session: current, hub: hub)
-        }
-        VStack(spacing: 12) {
-            ForEach(hub.devices) { device in
-                tile(device)
+            let saved = hub.devices.first { $0.id == current.savedID }
+            VStack(alignment: .leading, spacing: 10) {
+                sectionTitle("Current session")
+                VStack(alignment: .leading, spacing: 12) {
+                    identity(name: saved?.name ?? current.name, host: current.invite.origin.host, saved: saved)
+                    if let saved, let state = hub.status[saved.id] {
+                        connection(saved, state: state)
+                    }
+                    PairedDesktop(session: current, hub: hub)
+                }
+                .padding(16)
+                .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 18))
             }
-            if !hub.devices.isEmpty {
-                Text("Open chats to use the controls your computer allows. Messages may use provider credits. For read-only access, use the device menu.")
+        }
+
+        let devices = otherDevices
+        if !devices.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    sectionTitle(hub.session == nil ? "Saved computers" : "Other computers")
+                    if devices.count > 1 {
+                        Spacer()
+                        let online = devices.filter { hub.status[$0.id] == .online }.count
+                        Text("\(online) online")
+                            .font(.subheadline)
+                            .foregroundStyle(ConvokeStyle.muted)
+                            .padding(.trailing, 4)
+                    }
+                }
+                VStack(spacing: 0) {
+                    ForEach(devices) { device in
+                        if device.id != devices.first?.id { Divider().padding(.leading, 16) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            identity(name: device.name, host: device.origin.host, saved: device)
+                            connection(device, state: hub.status[device.id] ?? .checking)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                }
+                .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 18))
+                .disabled(hub.isBusy)
+                Text("Opening chats turns on the controls your computer allows. Messages may use paid credits. To browse only, choose View read-only in the device menu.")
+                    .font(.footnote)
                     .foregroundStyle(ConvokeStyle.muted)
-                    .font(.footnote).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+                    .padding(.horizontal, 4)
+            }
+        }
+
+        Button { showSetup = true } label: {
+            Label("Connection guide", systemImage: "questionmark.circle")
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+    }
+
+    private func sectionTitle(_ title: LocalizedStringKey) -> some View {
+        Text(title)
+            .font(.headline)
+            .padding(.horizontal, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func identity(name: String, host: String?, saved: SavedDesktop?) -> some View {
+        HStack(spacing: 12) {
+            if !textSize.isAccessibilitySize {
+                Image(systemName: "desktopcomputer")
+                    .font(.title3)
+                    .frame(width: 38, height: 38)
+                    .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 11))
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: name).font(.body.weight(.semibold))
+                if let host, host != name {
+                    Text(verbatim: host).font(.caption.monospaced())
+                        .foregroundStyle(ConvokeStyle.muted)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .privacySensitive()
+            .accessibilityElement(children: .combine)
+            if let saved { menu(saved).disabled(hub.isBusy) }
+        }
+    }
+
+    private func menu(_ device: SavedDesktop) -> some View {
+        Menu {
+            Button("View read-only", systemImage: "eye") { Task { await hub.open(device, controls: false) } }
+                .disabled(hub.status[device.id] == .needsLink)
+            Button("Rename", systemImage: "pencil") { newName = device.name; rename = device }
+            Button("Replace link", systemImage: "qrcode") { pairing = PairDestination(replacing: device) }
+            Button("Forget device", systemImage: "trash", role: .destructive) { removing = device }
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundStyle(ConvokeStyle.text)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Manage \(device.name)")
+    }
+
+    @ViewBuilder private func connection(_ device: SavedDesktop, state: DeviceStatus) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                status(state)
+                Spacer(minLength: 0)
+                openButton(device, state: state)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                status(state)
+                openButton(device, state: state)
             }
         }
         .disabled(hub.isBusy)
-        VStack(spacing: 10) {
-            Button { pairing = PairDestination() } label: {
-                Label("Add a computer", systemImage: "plus")
-            }.buttonStyle(PrimaryAction())
-            Button("Connection guide", systemImage: "questionmark.circle") { showSetup = true }
-                .frame(minHeight: 44).font(.subheadline)
-        }.disabled(hub.isBusy)
+        if state == .offline {
+            VStack(alignment: .leading, spacing: 4) {
+                if let seen = hub.lastSeen[device.id] { Text("Last online \(seen, style: .relative) ago") }
+                Text("Wake the computer and check that Convoke and Tailscale are running.")
+            }
+            .font(.footnote)
+            .foregroundStyle(ConvokeStyle.muted)
+        } else if case .delayed(let until) = state {
+            Text("Try again after \(until, style: .time).")
+                .font(.footnote)
+                .foregroundStyle(ConvokeStyle.muted)
+        }
     }
 
-    private func tile(_ device: SavedDesktop) -> some View {
-        let state = hub.status[device.id] ?? .checking
-        let progress = hub.opening == device.id
-        let isLaptop = device.name.range(of: "book|laptop|notebook", options: [.regularExpression, .caseInsensitive]) != nil
-        let action = state == .needsLink ? "Pair again" : "Open chats"
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: isLaptop ? "laptopcomputer" : "desktopcomputer")
-                    .font(.system(size: 25, weight: .medium)).frame(width: 50, height: 50)
-                    .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 15))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: device.name).font(.headline).lineLimit(2)
-                    HStack(spacing: 6) {
-                        if state == .checking { ProgressView().controlSize(.mini) }
-                        else {
-                            Circle().fill(state == .online ? ConvokeStyle.online :
-                                            state == .needsLink ? ConvokeStyle.attention : ConvokeStyle.muted)
-                                .frame(width: 8, height: 8)
-                        }
-                        Text(state.label).font(.subheadline)
-                            .foregroundStyle(state == .online ? ConvokeStyle.online : ConvokeStyle.muted)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                Spacer(minLength: 0)
-                Menu {
-                    Button("View read-only", systemImage: "eye") { Task { await hub.open(device, controls: false) } }
-                        .disabled(state == .needsLink)
-                    Button("Rename", systemImage: "pencil") { newName = device.name; rename = device }
-                    Button("Replace link", systemImage: "qrcode") { pairing = PairDestination(replacing: device) }
-                    Button("Forget device", systemImage: "trash", role: .destructive) { removing = device }
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Manage \(device.name)")
+    private func status(_ state: DeviceStatus) -> some View {
+        HStack(spacing: 6) {
+            switch state {
+            case .checking: ProgressView().controlSize(.mini).accessibilityHidden(true)
+            case .online: Image(systemName: "checkmark.circle.fill").accessibilityHidden(true)
+            case .offline: Image(systemName: "wifi.slash").accessibilityHidden(true)
+            case .needsLink: Image(systemName: "exclamationmark.circle.fill").accessibilityHidden(true)
+            case .delayed: Image(systemName: "clock").accessibilityHidden(true)
             }
-            if state == .offline {
-                Text("Wake the computer and check that Convoke and Tailscale are running.")
-                    .font(.subheadline).foregroundStyle(ConvokeStyle.muted)
-            }
-            let layout = textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-            layout {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: device.origin.host ?? "").font(.caption).lineLimit(2).privacySensitive()
-                    if state == .offline, let seen = hub.lastSeen[device.id] {
-                        Text("Last online \(seen, style: .relative) ago").font(.caption)
-                    }
-                }
-                .foregroundStyle(ConvokeStyle.muted)
-                if !textSize.isAccessibilitySize { Spacer(minLength: 6) }
-                Button {
-                    if state == .needsLink { pairing = PairDestination(replacing: device) }
-                    else { Task { await hub.open(device, controls: true) } }
-                } label: {
-                    HStack(spacing: 5) {
-                        if progress { ProgressView().controlSize(.small) }
-                        Text(progress ? "Opening…" : action)
-                        if !progress { Image(systemName: "arrow.right").font(.caption) }
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 14).frame(minHeight: 44)
-                    .background(ConvokeStyle.raised, in: Capsule())
-                }.buttonStyle(.plain)
-            }
+            Text(state == .needsLink ? "New link needed" : state.label)
         }
-        .padding(16)
-        .background(ConvokeStyle.panel, in: RoundedRectangle(cornerRadius: 22))
-        .overlay { RoundedRectangle(cornerRadius: 22).stroke(ConvokeStyle.line).allowsHitTesting(false) }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(state == .online ? ConvokeStyle.online :
+                         state == .needsLink ? ConvokeStyle.attention : ConvokeStyle.muted)
+    }
+
+    @ViewBuilder private func openButton(_ device: SavedDesktop, state: DeviceStatus) -> some View {
+        if device.id != hub.session?.savedID || state == .needsLink {
+            let progress = hub.opening == device.id
+            let action = state == .needsLink ? "Pair again" : "Open chats"
+            Button {
+                if state == .needsLink { pairing = PairDestination(replacing: device) }
+                else { Task { await hub.open(device, controls: true) } }
+            } label: {
+                HStack(spacing: 6) {
+                    if progress { ProgressView().controlSize(.small) }
+                    Text(progress ? "Opening…" : action)
+                    if !progress { Image(systemName: "chevron.forward").font(.caption) }
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(progress ? "Opening" : action) on \(device.name)")
+        }
     }
 
     private func banner(_ text: String) -> some View {
-        HStack(alignment: .top) {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundStyle(ConvokeStyle.attention)
+                .accessibilityHidden(true)
             Text(text).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
-            Button("Dismiss", systemImage: "xmark") { hub.notice = nil }.labelStyle(.iconOnly)
+            Button { hub.notice = nil } label: {
+                Image(systemName: "xmark")
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Dismiss")
         }
-        .padding().background(ConvokeStyle.attention.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .background(ConvokeStyle.attention.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
     }
 }
