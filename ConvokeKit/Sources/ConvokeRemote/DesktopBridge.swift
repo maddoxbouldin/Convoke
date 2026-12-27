@@ -52,6 +52,9 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
         didSet { if closed { history = nil; recentDirectory = nil } }
     }
     public nonisolated let allowsFileDownloads: Bool
+    public nonisolated let allowsWorkbench: Bool
+    public nonisolated let allowsLiveUpdates: Bool
+    private var registeredActivity = false
     private enum Operation { case other, polling, download }
     private var active: Operation?
     private var waitingRead: CheckedContinuation<Void, Never>?
@@ -95,19 +98,48 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
         let client = DesktopClient(transport: transport, credentials: SessionOnly(), cacheURL: nil)
         let index = try await client.pair(invite.value, trustedLAN: trustedLAN)
         let profile = try DesktopV1(index: JSONEncoder().encode(index))
-        return DesktopBridge(client, invite: invite, writes: writes, profile: profile)
+        return DesktopBridge(client, invite: invite, writes: writes, profile: profile,
+                             workbench: index.workbench == true, liveUpdates: index.liveUpdates == true)
     }
 
-    private init(_ client: DesktopClient, invite: DesktopInvite, writes: Bool, profile: DesktopV1) {
+    private init(_ client: DesktopClient, invite: DesktopInvite, writes: Bool, profile: DesktopV1,
+                 workbench: Bool, liveUpdates: Bool) {
         self.isLAN = invite.isLAN
         self.origin = invite.origin
         self.client = client
         let secure = invite.origin.scheme == "https" && profile.recognized
         self.writes = writes && secure
+        self.allowsWorkbench = writes && secure && profile.workspace && workbench
+        self.allowsLiveUpdates = writes && secure && profile.workspace && liveUpdates
         self.allowsFileDownloads = secure
         self.recentDirectory = (profile.chats, .now)
         self.initialWorkspace = WorkspaceState(chats: profile.chats, projects: profile.projects,
                                                isWorkspace: profile.workspace, canWrite: writes && secure)
+    }
+
+    public func workbench<Response: Decodable & Sendable, Input: Encodable & Sendable>(
+        _ feature: String, action: String, chatID: String, input: Input
+    ) async throws -> Response {
+        guard !closed, allowsWorkbench else { throw ConnectionError.forbidden }
+        let data = try await workspaceRequest {
+            try await client.workbench(feature, action: action, chatID: chatID, input: input)
+        }
+        guard !closed else { throw CancellationError() }
+        return try JSONDecoder().decode(Response.self, from: data)
+    }
+
+    public func registerActivity(_ token: Data?, background: Bool) async throws {
+        guard !closed, allowsLiveUpdates else { throw ConnectionError.forbidden }
+        if token != nil { registeredActivity = true }
+        try await workspaceRequest { try await client.registerActivity(token, background: background) }
+    }
+
+    private func workspaceRequest<T: Sendable>(_ request: () async throws -> T) async throws -> T {
+        do { return try await request() }
+        catch let error as ConnectionError where error == .expired || error == .disconnected {
+            closed = true
+            throw error
+        }
     }
 
     public func monitorLAN() async {
@@ -117,6 +149,10 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
 
     public func disconnect() async throws {
         closed = true
+        if registeredActivity {
+            registeredActivity = false
+            try? await client.registerActivity(nil, background: false)
+        }
         try await client.disconnect()
     }
 
@@ -164,7 +200,7 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
             let result = try await operation()
             guard !closed else { throw CancellationError() }
             return result
-        } catch let error as ConnectionError where error == .expired || error == .forbidden || error == .untrustedNetwork || (isLAN && error == .offline) {
+        } catch let error as ConnectionError where error == .expired || error == .disconnected || error == .forbidden || error == .untrustedNetwork || (isLAN && error == .offline) {
             try await disconnect()
             throw error
         } catch ConnectionError.duplicate {

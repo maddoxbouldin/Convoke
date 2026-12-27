@@ -1,8 +1,16 @@
 @preconcurrency import ActivityKit
 import ConvokeDomain
+import ConvokeRemote
 import Foundation
+import Observation
 
-/// Foreground reads are the only source of truth. No extra polls or push tokens.
+@MainActor @Observable
+final class ActivityDelivery {
+    static let shared = ActivityDelivery()
+    var status = "Waiting for an active chat."
+}
+
+/// Fresh foreground data takes precedence over optional desktop updates.
 @MainActor
 final class AgentLiveStatus {
     static let shared = AgentLiveStatus()
@@ -27,14 +35,24 @@ final class AgentLiveStatus {
     private var needsCleanup = true
     private var pending = false
     private var publishing = false
+    private var bridge: DesktopBridge?
+    private var tokenStream: Task<Void, Never>?
+    private var registration: Task<Void, Never>?
+    private var token: Data?
+    private var background = false
 
     private init() {}
 
-    func configure(session: UUID?, enabled: Bool, showTitles: Bool) {
+    func configure(session: UUID?, enabled: Bool, showTitles: Bool, remote: DesktopBridge? = nil) {
         let enabled = enabled && Self.isInstalled
-        if self.session != session || self.enabled != enabled {
-            roster = AgentRoster()
-            lastRead = .distantPast
+        let next = enabled && remote?.allowsLiveUpdates == true ? remote : nil
+        if self.session != session || self.enabled != enabled || bridge !== next {
+            stopPush()
+            bridge = next
+            if self.session != session || self.enabled != enabled {
+                roster = AgentRoster()
+                lastRead = .distantPast
+            }
             dismissed = false
             needsCleanup = true
         }
@@ -42,6 +60,55 @@ final class AgentLiveStatus {
         self.enabled = enabled
         self.showTitles = showTitles
         schedule()
+    }
+
+    func setBackground(_ inactive: Bool) {
+        background = inactive
+        refreshRegistration()
+        // Wait for a fresh directory on return. A suspended phone's local
+        // snapshot can be older than the most recent push on the Lock Screen.
+    }
+
+    private func stopPush() {
+        ActivityDelivery.shared.status = "Waiting for an active chat."
+        tokenStream?.cancel()
+        registration?.cancel()
+        tokenStream = nil
+        registration = nil
+        if let bridge, token != nil {
+            Task { try? await bridge.registerActivity(nil, background: false) }
+        }
+        token = nil
+    }
+
+    private func observeToken(_ activity: Live) {
+        ActivityDelivery.shared.status = "Waiting for Apple to issue an activity token. Updates are local until then."
+        tokenStream = Task {
+            for await data in activity.pushTokenUpdates {
+                guard !Task.isCancelled, self.activity?.id == activity.id else { return }
+                token = data
+                refreshRegistration()
+            }
+        }
+    }
+
+    private func refreshRegistration() {
+        registration?.cancel()
+        guard let bridge, let token else { return }
+        registration = Task { [background] in
+            while !Task.isCancelled {
+                do {
+                    try await bridge.registerActivity(token, background: background)
+                    guard !Task.isCancelled else { return }
+                    ActivityDelivery.shared.status = "Registered with this computer for background updates."
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    ActivityDelivery.shared.status = "Registration failed. Using local updates and retrying when the app is open."
+                }
+                if background { return }
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            }
+        }
     }
 
     func directory(_ chats: [ChatSummary], session: UUID, at date: Date = .now) {
@@ -96,6 +163,7 @@ final class AgentLiveStatus {
         if snapshot.active == 0 || !ActivityAuthorizationInfo().areActivitiesEnabled {
             dismissed = false
             guard let current = activity else { return }
+            stopPush()
             activity = nil
             lastSnapshot = nil
             if snapshot.active == 0, !snapshot.rows.isEmpty {
@@ -109,9 +177,11 @@ final class AgentLiveStatus {
             return
         }
         if activity?.activityState == .dismissed {
+            stopPush()
             dismissed = true
             activity = nil
         } else if activity?.activityState == .ended {
+            stopPush()
             activity = nil
         }
         guard !dismissed else { return }
@@ -122,9 +192,16 @@ final class AgentLiveStatus {
             await activity.update(content)
         } else {
             // ActivityKit can decline a request, including after an app suspension.
-            guard let started = try? Live.request(attributes: AgentActivityAttributes(), content: content, pushType: nil)
-            else { return }
+            var pushed: Live?
+            if bridge != nil {
+                pushed = try? Live.request(attributes: AgentActivityAttributes(), content: content, pushType: .token)
+                if pushed == nil {
+                    ActivityDelivery.shared.status = "Apple push is unavailable. Updates are local. Check your app signing and Live Activity settings."
+                }
+            }
+            guard let started = pushed ?? (try? Live.request(attributes: AgentActivityAttributes(), content: content, pushType: nil)) else { return }
             activity = started
+            if pushed != nil { observeToken(started) }
         }
         published = observed
         lastSnapshot = snapshot

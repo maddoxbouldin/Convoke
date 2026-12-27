@@ -12,6 +12,7 @@ public enum ConnectionError: Error, Equatable, Sendable {
 }
 
 public struct Directory: Codable, Sendable {
+  public let workbench, liveUpdates, deliveryReceipts: Bool?
   public let chats: [Summary]
   public let mode: Mode
   public let scope: String?

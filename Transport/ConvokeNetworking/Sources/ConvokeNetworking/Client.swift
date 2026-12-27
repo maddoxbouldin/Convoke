@@ -19,6 +19,8 @@ public actor DesktopClient {
   var cancelRequest: (@Sendable () -> Void)?
   var screenRequest: (id: UUID, cancel: @Sendable () -> Void)?
   var previewRequests: [UUID: Task<HTTPReply, Error>] = [:]
+  var workspaceRequests: [UUID: Task<HTTPReply, Error>] = [:]
+  var activitySequence = 0
   var limitedUntil: Date?
   var reachable = true
   var confirmedLAN = false
@@ -152,12 +154,19 @@ public actor DesktopClient {
     screenRequest?.cancel()
     screenRequest = nil
     cancelPreviews()
+    cancelWorkspaceRequests()
     invitation = scanned
     update(Snapshot(directory: directory, chat: nil, fetchedAt: now()))
     state = .online
   }
 
+  private func cancelWorkspaceRequests() {
+    for request in workspaceRequests.values { request.cancel() }
+    workspaceRequests.removeAll()
+  }
+
   private func interrupt() {
+    cancelWorkspaceRequests()
     cancelPreviews()
     catalog = nil
     active = nil

@@ -8,6 +8,7 @@ struct ConvokeApp: App {
     @AppStorage("convoke.appearance") private var appearance = "system"
     @AppStorage("convoke.liveActivity") private var liveActivity = true
     @AppStorage("convoke.liveTitles") private var liveTitles = false
+    @AppStorage("convoke.liveBackground") private var liveBackground = false
     @State private var hub = DeviceHub()
 
     private func observePath() async {
@@ -56,7 +57,9 @@ struct ConvokeApp: App {
             .onChange(of: hub.session?.id, initial: true) { _, _ in configureStatus() }
             .onChange(of: liveActivity) { _, _ in configureStatus() }
             .onChange(of: liveTitles) { _, _ in configureStatus() }
+            .onChange(of: liveBackground) { _, _ in configureStatus() }
             .onChange(of: scenePhase) { _, phase in
+                AgentLiveStatus.shared.setBackground(phase == .background)
                 if phase == .background {
                     hub.cancelOpening()
                     if hub.session?.invite.isLAN == true { hub.networkChanged() }
@@ -71,6 +74,7 @@ struct ConvokeApp: App {
     }
 
     private func configureStatus() {
-        AgentLiveStatus.shared.configure(session: hub.session?.id, enabled: liveActivity, showTitles: liveTitles)
+        AgentLiveStatus.shared.configure(session: hub.session?.id, enabled: liveActivity, showTitles: liveTitles,
+                                         remote: liveBackground ? hub.session?.bridge : nil)
     }
 }
