@@ -505,6 +505,7 @@ async function run(command, options) {
       const common = {
         cwd: privateCwd, model: model === 'default' ? null : model, modelProvider: 'openai',
         approvalPolicy: 'never', sandbox: 'read-only', config: {
+          model_reasoning_summary: 'detailed',
           ...(sound.settings && { apps: sound.settings }),
           mcp_servers: servers, web_search: 'disabled', features: { image_generation: imageGeneration, remote_plugin: false,
             apps: sound.apps, plugins: false, computer_use: false, shell_tool: false, unified_exec: false },
@@ -531,6 +532,7 @@ async function run(command, options) {
         (mcpTools.some(tool => tool.name === 'computer_start')
           ? ' If a PC Control tool or its current arguments are missing from this thread, list the tools with convoke_tools({}) and use its current PC Control entries. Respect denials and stop requests.' : '') +
         (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
+      if (!toolsDisabled) common.developerInstructions += ' For multi-step work, give a short public progress update in commentary when starting a new stage. Describe the concrete action or result. Keep private reasoning out of these updates.';
       if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
       const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge, environments)
         : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: !logNativeUsage, environments,
@@ -553,7 +555,7 @@ async function run(command, options) {
       onEvent({ type: 'status', code: 'codex_workspace_connected', text: `Connected to ${started.model || 'Codex'}.` });
       queuedMessages = [];
       options.preventSteerRestart?.();
-      const startedTurn = await call('turn/start', { threadId, environments, summary: 'auto',
+      const startedTurn = await call('turn/start', { threadId, environments, summary: 'detailed',
         ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
         serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
         input: turnInput(prompt, options.media ?? []) });
@@ -607,6 +609,7 @@ async function run(command, options) {
         throw error;
       }
       for (const item of turn.items ?? []) {
+        if (item.type === 'reasoning') reasoning.codex('item/completed', { item });
         if (expectedTurnId && turn.id === expectedTurnId) audio?.observe(item, true);
         if (expectedTurnId && turn.id === expectedTurnId) recordGeneratedImage(item);
         if (item.type !== 'agentMessage') continue;

@@ -143,6 +143,17 @@ function server() {
       if (mode === 'turn-routing-timeout') return error('workspace routing discovery timed out');
       if (mode === 'writer-start') return error(`thread-store conflict: thread ${id} already has an active writer`);
       // These notifications may arrive alongside the turn/start receipt.
+      if (mode === 'summary-snapshot') {
+        const item = { type:'reasoning', id:'step', summary:[], content:['private fixture'] };
+        emit('item/started', { item });
+        emit('item/reasoning/summaryTextDelta', { itemId:'step', summaryIndex:0, delta:'Checking' });
+        emit('item/completed', { item });
+        reply({ turn: { id:'turn' } });
+        return emit('turn/completed', { turn: { id:'turn', status:'completed', items:[
+          { ...item, summary:['Checking the tests.', 'Reviewing results.'] },
+          { id:'final', type:'agentMessage', phase:'final_answer', text:'Done.' },
+        ] } });
+      }
       if (mode === 'steer-during-tool') {
         send({ id: 102, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'new_tool', arguments: {} } });
         return reply({ turn: { id: 'turn' } });
@@ -292,6 +303,18 @@ async function setup(t, mode, nativeSession, overrides = {}) {
   return { cwd, events, command, invoke: () => run(command, options),
     requests: async () => (await fs.readFile(path.join(cwd, 'requests.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('Codex requests public summaries and collects the final turn snapshot without replaying deltas', async t => {
+  for (const session of [undefined, { id }]) {
+    const f = await setup(t, 'summary-snapshot', session);
+    assert.equal((await f.invoke()).text, 'Done.');
+    const requests = await f.requests();
+    assert.equal(requests.find(r => r.method === 'turn/start').params.summary, 'detailed');
+    assert.equal(requests.find(r => r.method === (session ? 'thread/resume' : 'thread/start')).params.config.model_reasoning_summary, 'detailed');
+    assert.equal(f.events.filter(e => e.type === 'reasoning_delta').map(e => e.text).join(''), 'Checking the tests.\n\nReviewing results.');
+    assert.equal(JSON.stringify(f.events).includes('private fixture'), false);
+  }
+});
 
 test('Codex restores blank titles using local metadata calls without changing existing titles', async t => {
   const { command, cwd, requests } = await setup(t, 'restored-titles');

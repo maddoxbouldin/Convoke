@@ -129,6 +129,43 @@ test('status-only thoughts use plain timing labels in live and archived turns', 
   }
 });
 
+test('Codex step details are lazy and keep their position and open state when a summary arrives late', () => {
+  const events = [{ type: 'reasoning_status', status: 'started', sectionId: 'step', at: startedAt, provider: 'codex', callId: 'call' }];
+  const options = { run: { ...run, events }, key: 'codex-steps', agentId: 'lead', text: '', steers: [], formatMarkup };
+  const activity = window.convokeResponseActivity;
+  const thinking = activity.render({ ...options, live:true }).activity.firstElementChild;
+  assert.equal(thinking.tagName, 'details');
+  assert.equal(thinking.open, false);
+  assert.deepEqual(labels(thinking), ['Thinking']);
+  thinking.expand();
+  assert.deepEqual(labels(thinking), ['Thinking', 'Waiting for a Codex summary…']);
+  events.push({ type:'reasoning_status', status:'completed', sectionId:'step', at:finishedAt, callId:'call' },
+    { ...command, status:'succeeded' });
+  const history = () => activity.history({ ...options, run: { ...options.run, status:'completed', finishedAt } }).body;
+  const step = history().firstElementChild;
+  assert.equal(step.open, true);
+  assert.deepEqual(labels(step), ['Thought for 2s', 'Next activity', 'Get-Location']);
+  events.push({ type:'reasoning_delta', text:'Reviewing the folder.', sectionId:'step', callId:'call' });
+  assert.equal(history().children.length, 2);
+  assert.deepEqual(labels(history().firstElementChild), ['Thought for 2s', 'Reviewing the folder.']);
+});
+
+test('Codex dropdowns identify public progress and keep unrelated calls and replies out', () => {
+  const activity = window.convokeResponseActivity;
+  const step = { type:'reasoning_status', status:'started', sectionId:'step', at:startedAt, callId:'a' };
+  const update = { type:'assistant_commentary', text:'Checking the change.', callId:'a' };
+  const inspect = (key, next) => {
+    const task = { ...run, model:{ provider:'codex' }, status:'completed', finishedAt, events:[step, next] };
+    const row = activity.history({ run:task, agentId:'lead', key, text:'Done.', formatMarkup }).body.firstElementChild;
+    row.expand();
+    return labels(row);
+  };
+  assert.deepEqual(inspect('codex-progress', update), ['Thought', 'Codex progress update', update.text]);
+  for (const next of [{ ...update, callId:'b' }, { ...update, type:'text_delta', text:'Done.' }]) {
+    assert.deepEqual(inspect('codex-isolated-' + next.type, next), ['Thought', 'Codex didn’t send a summary for this step.']);
+  }
+});
+
 test('live thoughts gain a collapsed disclosure when a summary arrives and update while open', () => {
   const events = [{ type: 'reasoning_status', status: 'started', sectionId: 'a', at: startedAt }];
   const formatted = [];

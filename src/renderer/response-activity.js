@@ -473,6 +473,9 @@ window.convokeResponseActivity = (() => {
     const reasoning = new Map();
     const commentary = new Map();
     const entries = timelineEntries(run, agentId, steers);
+    const agentProvider = run?.agents?.find(agent => agent.id === (agentId ?? 'lead'))?.provider ??
+      ((!agentId || agentId === 'lead') ? run?.model?.provider : undefined);
+    let currentProvider;
     let currentCall;
     let legacyReasoning;
     let activeReasoning;
@@ -498,15 +501,20 @@ window.convokeResponseActivity = (() => {
         }
         if (!section) {
           finishReasoning(activeReasoning, event.at);
-          section = { id: id ?? 'legacy/' + index, startedAt: timestamp(event.at), finished: false, hasText: false };
+          section = { id: id ?? 'legacy/' + index, startedAt: timestamp(event.at), finished: false, hasText: false,
+            codex: (event.provider ?? currentProvider ?? agentProvider) === 'codex' };
           activeReasoning = section;
           reasoning.set(id ?? 'legacy/' + index, section);
           legacyReasoning = event.sectionId == null ? id ?? 'legacy/' + index : null;
         }
-        const row = previous?.section === section ? previous : {
-          key: 'reasoning/' + index, type: 'reasoning', section, parts: [],
-        };
-        if (row !== previous) rows.push(row);
+        // A final Codex snapshot can fill in a step after a tool has started.
+        // Keep the original disclosure in place and preserve its open state.
+        let row = section.rowIndex != null ? rows[section.rowIndex] : previous;
+        if (row?.section !== section) {
+          row = { key: 'reasoning/' + index, type: 'reasoning', call, section, parts: [] };
+          if (section.codex) section.rowIndex = rows.length;
+          rows.push(row);
+        }
         if (event.type === 'reasoning_delta') {
           // Keep references only. Collapsed history never assembles or formats summaries.
           row.parts.push(event);
@@ -526,9 +534,10 @@ window.convokeResponseActivity = (() => {
       activeReasoning = null;
       legacyReasoning = null;
       if (event.type === 'provider_call_started') {
+        currentProvider = event.provider;
         currentCall = event.callId ?? 'legacy-call/' + index;
       } else if (event.type === 'provider_call_finished') {
-        if (event.callId === currentCall || event.callId == null) currentCall = null;
+        if (event.callId === currentCall || event.callId == null) currentProvider = currentCall = null;
       } else if (event.type === 'user_steered') {
         rows.push({ key: 'steer/' + event.message.id, type: 'steer', message: event.message });
       } else if (event.type === 'user_question' && event.question?.prompt) {
@@ -553,7 +562,7 @@ window.convokeResponseActivity = (() => {
           delta = event.text.slice(section.text.length);
         }
         if (!delta) continue;
-        const row = previous === section.rows.at(-1) && previous ? previous : { key: 'commentary/' + index, type: 'commentary', text: '' };
+        const row = previous === section.rows.at(-1) && previous ? previous : { key: 'commentary/' + index, type: 'commentary', call, text: '' };
         if (row !== previous) {
           rows.push(row);
           section.rows.push(row);
@@ -561,7 +570,7 @@ window.convokeResponseActivity = (() => {
         row.text += delta;
         section.text += delta;
       } else if (event.type === 'workspace_file' && event.path) {
-        rows.push({ key: 'read/' + index, type: 'read', file: { action: 'read', path: event.path, kind: event.kind } });
+        rows.push({ key: 'read/' + index, type: 'read', call, file: { action: 'read', path: event.path, kind: event.kind } });
       } else if (activityTypes.has(event.type) && event.type !== 'workspace_file' &&
           (event.type !== 'browser_opened' || event.url) && (event.type !== 'computer_activity' || event.title)) {
         const eventId = event.commandId ?? event.searchId ?? event.activityId ?? event.id ??
@@ -570,15 +579,28 @@ window.convokeResponseActivity = (() => {
         const row = actions.get(id);
         if (row) row.event = { ...row.event, ...event };
         else {
-          const next = { key: id, type: event.type, event };
+          const next = { key: id, type: event.type, call, event };
           actions.set(id, next);
           rows.push(next);
         }
       }
     }
     if (run?.status !== 'running') finishReasoning(activeReasoning, run?.finishedAt);
-    const visibleRows = rows.filter(row => row.type === 'reasoning' ? row.parts.length || !row.section.hasText :
-      row.type !== 'commentary' && row.type !== 'reply' || row.text.trim());
+    // Capture neighbors before archiving removes replies and groups tools.
+    // Never cross a steer, another agent's call, or a different thought.
+    const visibleRows = rows.filter((row, i) => {
+      if (row.type !== 'reasoning') return row.type !== 'commentary' && row.type !== 'reply' || row.text.trim();
+      if (row.section.codex && !row.parts.length) {
+        for (const offset of [1, -1]) {
+          const neighbor = rows[i + offset];
+          if (neighbor?.call !== row.call || !(neighbor.event || neighbor.file || neighbor.type === 'commentary')) continue;
+          row.context = neighbor;
+          row.before = offset < 0;
+          break;
+        }
+      }
+      return row.parts.length || !row.section.hasText;
+    });
     const worker = agentId != null && agentId !== 'lead';
     const firstCall = entries.find(event => event.type === 'provider_call_started');
     const lastCall = entries.findLast(event => event.type === 'provider_call_finished');
@@ -684,7 +706,7 @@ window.convokeResponseActivity = (() => {
     const thinking = live && !finished;
     const completedLabel = elapsed >= 1000 ? 'Thought for ' + durationLabel(elapsed) : 'Thought';
     const label = thinking ? 'Thinking' : completedLabel;
-    if (!row.parts.length) {
+    if (!row.parts.length && !row.section.codex) {
       const text = node('p', 'response-thinking-label', label);
       if (thinking) {
         text.dataset.active = '';
@@ -697,6 +719,7 @@ window.convokeResponseActivity = (() => {
       body() {
         const summary = readableReasoning(row.parts.map(part => part.text).join(''));
         if (summary) return formatMarkup(summary);
+        if (row.section.codex) return codexStepDetails(row, thinking);
       },
     });
     details.classList.add('response-reasoning');
@@ -707,6 +730,21 @@ window.convokeResponseActivity = (() => {
       text.setAttribute('role', 'status');
     }
     return details;
+  }
+
+  function codexStepDetails(row, thinking) {
+    const body = node('div', 'response-activity-body');
+    const { context, before } = row;
+    const event = context?.event;
+    const description = context?.text || context?.file?.path || event?.command || event?.tool ||
+      event?.query || event?.url || event?.title || event?.conversationTitle;
+    if (typeof description === 'string' && description.trim()) {
+      const label = context.type === 'commentary' ? 'Codex progress update' : before ? 'Previous activity' : 'Next activity';
+      body.append(node('strong', '', label), node(event?.command ? 'code' : 'span', '', description));
+    } else {
+      body.append(node('span', '', thinking ? 'Waiting for a Codex summary…' : 'Codex didn’t send a summary for this step.'));
+    }
+    return body;
   }
 
   function activityGroup(key, label, glyph, children) {
