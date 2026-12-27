@@ -40,27 +40,32 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
     private let client: DesktopClient
     /// Authorized directory returned by pairing. Use only to choose the initial screen.
     public nonisolated let initialWorkspace: WorkspaceState
+    /// Reuse authenticated directory reads for the inbox and Lock Screen.
+    /// This never starts another request while the user is composing or sending.
+    public private(set) var recentDirectory: (chats: [ChatSummary], date: Date)?
     public nonisolated let isLAN: Bool
     public nonisolated let origin: URL
     private let writes: Bool
     private let pairingID = UUID()
     private var history: (id: UUID, snapshot: DesktopV1.Snapshot)?
     private var closed = false {
-        didSet { if closed { history = nil } }
+        didSet { if closed { history = nil; recentDirectory = nil } }
     }
     public nonisolated let allowsFileDownloads: Bool
     private enum Operation { case other, polling, download }
     private var active: Operation?
     private var waitingRead: CheckedContinuation<Void, Never>?
 
-    public static func probe(_ invite: DesktopInvite) async throws {
+    @discardableResult
+    public static func probe(_ invite: DesktopInvite) async throws -> [ChatSummary] {
         try await probe(invite, transport: DesktopTransport())
     }
 
+    @discardableResult
     static func probe(_ invite: DesktopInvite, transport: any HTTPTransport,
-                      timeout: Duration = .seconds(4)) async throws {
+                      timeout: Duration = .seconds(4)) async throws -> [ChatSummary] {
         guard invite.isPrivateNetwork else { throw ConnectionError.invalidInvitation }
-        try await withThrowingTaskGroup(of: Void.self) { tasks in
+        return try await withThrowingTaskGroup(of: [ChatSummary].self) { tasks in
             tasks.addTask {
                 let client = DesktopClient(transport: transport, credentials: SessionOnly(), cacheURL: nil)
                 let directory = try await client.pair(invite.value)
@@ -68,13 +73,14 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
                    !directory.chats.contains(where: { $0.id == id }) {
                     throw ConnectionError.stale
                 }
+                return try DesktopV1(index: JSONEncoder().encode(directory)).chats
             }
             tasks.addTask {
                 try await Task.sleep(for: timeout)
                 throw ConnectionError.timeout
             }
             defer { tasks.cancelAll() }
-            _ = try await tasks.next()
+            return try await tasks.next() ?? []
         }
     }
 
@@ -99,6 +105,7 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
         let secure = invite.origin.scheme == "https" && profile.recognized
         self.writes = writes && secure
         self.allowsFileDownloads = secure
+        self.recentDirectory = (profile.chats, .now)
         self.initialWorkspace = WorkspaceState(chats: profile.chats, projects: profile.projects,
                                                isWorkspace: profile.workspace, canWrite: writes && secure)
     }
@@ -166,10 +173,7 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
     }
 
     public func listChats() async throws -> [ChatSummary] {
-        try await withSession {
-            let result = try await client.refresh()
-            return try DesktopV1(index: JSONEncoder().encode(result.directory)).chats
-        }
+        try await withSession { try await directory().chats }
     }
 
     private struct Envelope: Encodable { let chat: Chat }
@@ -187,6 +191,7 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
         let decoded = try decoder.decode(JSONEncoder().encode(Envelope(chat: lead)), requestedID: id,
                                          cached: history?.snapshot, writable: writes)
         history = (snapshot.historyID, decoded)
+        recentDirectory = (decoder.chats, .now)
         return (decoded, chat)
     }
 
@@ -306,7 +311,9 @@ extension DesktopBridge: DesktopManagement, NewChatAttachmentService {
         let index = try await client.refresh()
         try Task.checkCancellation()
         guard !closed else { throw ConnectionError.disconnected }
-        return try DesktopV1(index: JSONEncoder().encode(index.directory))
+        let profile = try DesktopV1(index: JSONEncoder().encode(index.directory))
+        recentDirectory = (profile.chats, .now)
+        return profile
     }
 
     public func workspace() async throws -> WorkspaceState {

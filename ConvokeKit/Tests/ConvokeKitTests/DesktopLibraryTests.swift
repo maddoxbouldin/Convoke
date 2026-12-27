@@ -102,6 +102,15 @@ func onlyPrivateInvitationsCanBePersisted(origin: String) async throws {
     #expect(before == vault.read())
 }
 
+@Test func inboxProbeRetainsWorkerAttentionWithoutChangingLeadStatus() async throws {
+    let body = Data(#"{"chats":[{"id":"chat1","title":"Example","status":"completed","sidebarStatus":"waiting_for_input","updatedAt":""},{"id":"chat2","title":"Older desktop","status":"running","updatedAt":""}],"mode":"internet","scope":"workspace"}"#.utf8)
+    let transport = MockTransport([.reply(HTTPReply(status: 200, data: body))])
+    let rows = try await DesktopBridge.probe(testInvite(), transport: transport)
+    #expect(rows.map { $0.status } == ["completed", "running"])
+    #expect(rows.map { $0.sidebarStatus } == ["waiting_for_input", nil])
+    #expect(await transport.methods == ["GET"])
+}
+
 @Test func workspaceRemainsAvailableIfChatHintDisappears() async throws {
     let hinted = try testInvite(chat: "removed")
     let body = Data(#"{"chats":[],"mode":"internet","scope":"workspace"}"#.utf8)

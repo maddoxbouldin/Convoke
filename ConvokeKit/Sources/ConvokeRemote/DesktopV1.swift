@@ -68,6 +68,7 @@ public struct DesktopV1: Sendable {
             let answerPending: Bool?
         }
         let id, title, status, updatedAt, historyVersion: String
+        let sidebarStatus: String?
         struct Worker: Decodable { let id, label, status: String }
         let agents: [Worker]?
         let messages: [Message]?
@@ -101,7 +102,8 @@ public struct DesktopV1: Sendable {
         } else {
             throw ConvokeError.incompatible
         }
-        let summary = ChatSummary(id: row.id, title: row.title, status: row.status, updatedAt: row.updatedAt)
+        let summary = ChatSummary(id: row.id, title: row.title, status: row.status,
+                                  updatedAt: row.updatedAt, sidebarStatus: row.sidebarStatus)
         let agents = (row.agents ?? []).map { AgentSummary(id: $0.id, name: $0.label, state: $0.status) }
         guard Set(agents.map(\.id)).count == agents.count, agents.allSatisfy({ isRemoteID($0.id) }),
               Set(messages.map(\.id)).count == messages.count else { throw ConvokeError.incompatible }

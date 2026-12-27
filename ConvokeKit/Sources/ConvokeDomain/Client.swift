@@ -19,12 +19,16 @@ public enum ConvokeError: Error, Equatable {
 
 public struct ChatSummary: Identifiable, Sendable, Equatable, Decodable {
     public let id, title, status, updatedAt: String
+    /// Includes worker activity. Never use this presentation hint to authorize an action.
+    public let sidebarStatus: String?
     // Only an adapter with verified membership can supply a project.
-    private enum CodingKeys: String, CodingKey { case id, title, status, updatedAt }
+    private enum CodingKeys: String, CodingKey { case id, title, status, updatedAt, sidebarStatus }
     public private(set) var project: DesktopProject?
 
-    public init(id: String, title: String, status: String, updatedAt: String, project: DesktopProject? = nil) {
+    public init(id: String, title: String, status: String, updatedAt: String,
+                project: DesktopProject? = nil, sidebarStatus: String? = nil) {
         self.project = project
+        self.sidebarStatus = sidebarStatus
         self.id = id
         self.title = title
         self.status = status
