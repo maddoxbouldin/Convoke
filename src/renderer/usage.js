@@ -93,6 +93,7 @@
     return (usage?.balances ?? (usage?.balance ? [usage.balance] : [])).flatMap(balance => {
       if (!Number.isFinite(balance?.remaining)) return [];
       if (balance.kind === 'credits') {
+        if (usage.id === 'codex' && balance.remaining === 0) return [];
         return [{ label: 'Credit balance', text: creditCount.format(balance.remaining) + (balance.remaining === 1 ? ' credit' : ' credits') }];
       }
       if (!/^[A-Z]{3}$/.test(balance.currency)) return [];
