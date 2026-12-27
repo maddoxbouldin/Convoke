@@ -14,12 +14,12 @@ Clone this repository. With GitHub CLI, run:
     cd Convoke-iOS
     open Convoke.xcodeproj
 
-This is an Xcode source release, not an App Store download. If the bundle identifier is unavailable, choose a unique one under Signing & Capabilities and use the same identifier on subsequent upgrades.
+For an existing installation, keep the same app identifier and signing team. Set `CONVOKE_BUNDLE_ID` in the project build settings if you need a different identifier. The Live Activity extension uses that value with the suffix `.activity`.
 
-This beta uses direct Xcode installation on iOS 17 or newer. Version 0.3.0 has a separate bundle ID and automatic signing enabled. Keep your account credentials and certificates in Xcode.
+This beta uses direct Xcode installation on iOS 17 or newer. Keep your account credentials and certificates in Xcode.
 
 1. Open `Convoke.xcodeproj` in Xcode. In **Xcode → Settings → Apple Accounts**, sign in if needed.
-2. In the project navigator select **Convoke → Targets → Convoke → Signing & Capabilities**. Choose your Apple development team or Personal Team. Leave automatic signing enabled.
+2. Under **Signing & Capabilities**, select the same Apple development team or Personal Team for **Convoke** and **ConvokeActivity**. Leave automatic signing enabled.
 3. Connect and unlock the iPhone. Trust the Mac and enable **Settings → Privacy & Security → Developer Mode** on the iPhone if prompted. Select the physical iPhone as the run destination.
 4. Choose **Product → Run**. Xcode signs and installs the app. On launch, the first screen offers **Scan QR Code** and **Paste a link**. No chat or workspace is available until you connect.
 
@@ -46,13 +46,21 @@ Internet mode uses a temporary Cloudflare address and requires a new scan when t
 
 ### Choose a view
 
+**Inbox** groups chats by what needs attention, active work, unsent drafts, snoozed chats and settled work. Search or filter by computer and status. Swipe left on a chat to snooze it for an hour, or hold for more options. Snoozing only changes this phone’s Inbox. In **Devices**, use **Include in Inbox** to choose which other computers to show. The current computer stays visible. Switching computers closes the current session.
+
+**Lock Screen** and **Dynamic Island** show how many shared chats are active and how many need a response. A chat includes its workers and counts once. Tap the activity to return to Inbox in a connected session. Use **… → Settings** to disable Live Activities or show names. Names are hidden by default. Convoke refreshes in the foreground. After a minute without fresh data the activity asks you to reopen the app.
+
+**Command activity** and **Files & changes** are in the chat menu. View command receipts, exit codes, shared files and diffs there. Type `/` into an empty follow-up field for shortcuts to available tools. Select a shortcut to open it. Sending the draft as typed still sends ordinary text.
+
+**Drafts** in the new chat composer stores up to seven other drafts for this connection. Switching drafts keeps the selected model, project and attachment with the text. Drafts stay in memory and expire when you leave the session or quit. Nothing is sent automatically.
+
 **Chats** opens directly after connecting. Swipe right or tap the menu to see every shared conversation, search by title or project, pin chats on this iPhone, or start a chat. Use **… → Find in chat** to jump to a loaded message. Long-press a message to copy or share it. On a saved computer, Convoke can reopen your last chat if the desktop still shares it. Tap the message field to reveal model and computer access controls. Model settings offer reasoning and speed when the paired desktop and provider support them. Use **… → Settings** to change the appearance or choose Queue or Steer for follow-ups. Access changes apply only to a live run that grants this control.
 
 Use **+ → Camera**, **Photos** or **Files** for one attachment. Large still photos from the library are resized on this device to fit the 1 MiB inline limit. Use **Devices → Open browser tools** on a secure, interactive connection for larger videos, originals or multiple files. The microphone uses on-device speech recognition where available.
 
 **Workspace** lets you open a chat, filter to active chats or start a conversation in a project. Tap a chat’s info button for details, workers and queue management. You can also open these from the conversation menu. **Devices** lets you switch computers, pair another desktop or disconnect. The computer controls what the phone can access.
 
-LAN remains read-only and ends on backgrounding or a change of network. The app checks connections in the foreground. It does not keep the phone awake, stream an OS desktop, or wake a sleeping computer.
+**Screens** shows displays when the desktop grants screen streaming. LAN remains read-only and ends on backgrounding or a change of network. The app checks connections in the foreground. Keep the computer awake.
 
 See [remote capability boundaries](Docs/ARCHITECTURE.md#desktop-control-boundaries) for scope and permission differences. If the tunnel changes, disconnect and review its new invitation.
 

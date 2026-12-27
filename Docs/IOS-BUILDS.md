@@ -4,6 +4,8 @@ Push to `ios-release` from Windows or another computer. GitHub runs Xcode, tests
 
 The IPA is unsigned. It must be signed and provisioned before use on an iPhone. For local development follow the README. To use the simulator ZIP on an Apple Silicon Mac, unzip it, boot an iOS 17+ simulator and run `xcrun simctl install booted Convoke.app`.
 
+Keep and sign the embedded `PlugIns/ConvokeActivity.appex` with the same team as the main app. Its identifier must be `IOS_BUNDLE_ID` followed by `.activity`. Signers that remove extensions leave Inbox available inside Convoke but disable Lock Screen status.
+
 ## Optional TestFlight setup
 
 1. Enroll in the Apple Developer Program. Register an explicit App ID and create a matching iOS app in App Store Connect. Enable automatic signing and grant the team API key access to provisioning and cloud-managed distribution signing.
