@@ -13,3 +13,7 @@ The desktop service accepts structured actions through the authenticated workben
 ## Checks
 
 All five Node tests in src/phone-git.test.js passed on Windows using isolated temporary repositories, mocked GitHub responses and a revocation during the PR read. Swift 6 parsed all four iOS files. A separate Windows Swift check type-checked the request, reply and observable model with a stand-in bridge matching the actual method signature. Xcode, simulator layout checks, real remote pushes and GitHub writes were not run. No user repository or credentials were used for the tests.
+
+## Incoming changes
+
+Fetch branch updates the remote-tracking reference for just the current branch. Compare with origin reviews the fetched changes before a separately confirmed fast-forward to the exact reviewed commit. The sixth isolated desktop test passed for local tracking updates, stale approvals and fast-forwarding. No live fetch was run.

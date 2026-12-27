@@ -42,7 +42,7 @@ struct GitReply: Decodable, Sendable {
         let draft: Bool
         var id: Int { number }
     }
-    let error, text, version, head, branch, upstream, repository, defaultBranch, proof, body: String?
+    let error, text, version, head, remoteHead, branch, upstream, repository, defaultBranch, proof, body: String?
     let writable, truncated, success, more: Bool?
     let ahead, behind, count: Int?
     let files: [Change]?

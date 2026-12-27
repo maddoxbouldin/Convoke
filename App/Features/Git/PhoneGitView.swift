@@ -129,6 +129,17 @@ struct PhoneGitView: View {
         if state.writable == true, let branch = state.branch, let head = state.head, let repo = state.repository {
             Section("GitHub") {
                 Button {
+                    pending = GitChange(title: "Fetch", details: "Refresh origin/\(branch) from \(repo)? Your working files stay unchanged.",
+                                        action: "fetch", input: GitInput(version: state.version, branch: branch))
+                } label: { Label("Fetch branch", systemImage: "arrow.down.circle") }
+                if let remote = state.remoteHead, remote != head {
+                    NavigationLink {
+                        GitIncomingReview(model: model, state: state, head: head, remote: remote, branch: branch)
+                    } label: {
+                        Label("Compare with origin/\(branch)", systemImage: "arrow.left.arrow.right")
+                    }
+                }
+                Button {
                     pending = GitChange(title: "Push", details: "Publish \(branch) at \(head.prefix(7)) to \(repo) on GitHub?",
                                         action: "push", input: GitInput(version: state.version, branch: branch))
                 } label: { Label("Push branch", systemImage: "arrow.up.circle") }

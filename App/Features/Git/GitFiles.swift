@@ -143,3 +143,40 @@ struct WorktreePatch: View {
         }
     }
 }
+
+struct GitIncomingReview: View {
+    let model: PhoneRepository
+    let state: GitReply
+    let head, remote, branch: String
+    @State private var pending: GitChange?
+    @State private var result: GitReply?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List {
+            GitLoadState(model: model)
+            Section("Fetched revision") {
+                Text("\(head.prefix(7)) → \(remote.prefix(7))").font(.caption.monospaced())
+                Text("Only a fast-forward is allowed. Fetch again to check for a newer revision.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if let result {
+                if let text = result.text, !text.isEmpty { WorktreePatch(text: text) }
+                if let proof = result.proof, state.files?.isEmpty == true {
+                    Button("Fast-forward to fetched commit") {
+                        pending = GitChange(title: "Fast-forward", details: "Advance \(branch) on the computer to \(remote.prefix(7))?",
+                                            action: "update", input: GitInput(version: state.version, proof: proof))
+                    }
+                } else {
+                    Text("Commit local changes before updating this branch.").font(.footnote)
+                }
+            }
+        }
+        .disabled(model.busy)
+        .navigationTitle("Incoming changes")
+        .task { result = await model.call("incoming", GitInput(version: state.version)) }
+        .confirmGitChange($pending) { change in
+            Task { if await model.apply(change) { dismiss() } }
+        }
+    }
+}
