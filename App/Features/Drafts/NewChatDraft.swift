@@ -1,0 +1,106 @@
+import ConvokeDomain
+import Foundation
+import Observation
+
+/// Owned by a single connected NativeChatShell. Only editable messages can
+/// move to the shelf, so an ambiguous receipt stays with the active draft.
+@MainActor @Observable
+final class NewChatDraft {
+    enum Delivery: Equatable { case ready, sending(UUID), uncertain(UUID) }
+
+    struct Entry: Identifiable, Equatable {
+        let id = UUID()
+        var name: String?
+        var text = ""
+        var projectID: String?
+        var model: ModelSelection?
+        var selectedLabel: String?
+        var attachment: ChatSession.Attachment?
+
+        var isEmpty: Bool {
+            text.isEmpty && projectID == nil && model == nil && attachment == nil && name == nil
+        }
+
+        var title: String {
+            if let name { return name }
+            let preview = String(text.prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preview.isEmpty { return preview }
+            return attachment?.name ?? "Untitled draft"
+        }
+    }
+
+    private(set) var active = Entry()
+    var delivery = Delivery.ready
+    private(set) var saved: [Entry] = []
+
+    // Ignore late editor updates while a send is in flight or awaiting review.
+    var text: String {
+        get { active.text }
+        set { if delivery == .ready { active.text = newValue } }
+    }
+    var projectID: String? {
+        get { active.projectID }
+        set { if delivery == .ready { active.projectID = newValue } }
+    }
+    var model: ModelSelection? {
+        get { active.model }
+        set { if delivery == .ready { active.model = newValue } }
+    }
+    var selectedLabel: String? {
+        get { active.selectedLabel }
+        set { if delivery == .ready { active.selectedLabel = newValue } }
+    }
+    var attachment: ChatSession.Attachment? {
+        get { active.attachment }
+        set { if delivery == .ready { active.attachment = newValue } }
+    }
+
+    var draftCount: Int { saved.count + (active.isEmpty ? 0 : 1) }
+    var hasDrafts: Bool { draftCount > 0 }
+    var isFull: Bool { saved.count >= 7 }
+    var canSwitch: Bool {
+        guard delivery == .ready, active.text.utf16.count <= 20_000 else { return false }
+        guard let attachment = active.attachment else { return true }
+        return (1...AttachmentLimits.maxBytes).contains(attachment.data.count)
+    }
+
+    @discardableResult
+    func start(projectID: String? = nil) -> Bool {
+        guard canSwitch else { return false }
+        if !active.isEmpty {
+            guard !isFull else { return false }
+            saved.insert(active, at: 0)
+        }
+        active = Entry(projectID: projectID)
+        return true
+    }
+
+    func resume(_ id: UUID) -> Bool {
+        guard canSwitch, let index = saved.firstIndex(where: { $0.id == id }) else { return false }
+        // Switching at capacity reuses the resumed draft's slot.
+        let next = saved.remove(at: index)
+        if !active.isEmpty { saved.insert(active, at: 0) }
+        active = next
+        return true
+    }
+
+    func rename(_ id: UUID, to proposed: String) {
+        guard delivery == .ready, let name = ManagementInput.title(proposed) else { return }
+        if id == active.id {
+            active.name = name
+        } else if let index = saved.firstIndex(where: { $0.id == id }) {
+            saved[index].name = name
+        }
+    }
+
+    func discard(_ id: UUID) {
+        guard delivery == .ready else { return }
+        if id == active.id { active = Entry() }
+        else { saved.removeAll { $0.id == id } }
+    }
+
+    func reset() {
+        active = Entry()
+        delivery = .ready
+    }
+}

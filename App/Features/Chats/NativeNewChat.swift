@@ -1,35 +1,7 @@
 import ConvokeDomain
-import Observation
 import SwiftUI
 
-@MainActor @Observable
-final class NewChatDraft {
-    enum Delivery: Equatable { case ready, sending(UUID), uncertain(UUID) }
-    var delivery = Delivery.ready
-    var text = ""
-    var projectID: String?
-    var model: ModelSelection?
-    var selectedLabel: String?
-    var attachment: ChatSession.Attachment?
-
-    func reset() {
-        delivery = .ready
-        text = ""
-        projectID = nil
-        model = nil
-        selectedLabel = nil
-        attachment = nil
-    }
-}
-
 struct NativeNewChat: View {
-    private struct FirstMessage: Equatable {
-        let text: String
-        let projectID: String?
-        let model: ModelSelection?
-        let attachment: ChatSession.Attachment?
-    }
-
     let client: any DesktopManagement
     let focused: FocusState<Bool>.Binding
     let onExpired: @MainActor () -> Void
@@ -39,16 +11,13 @@ struct NativeNewChat: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var importingAttachment = false
     @State private var reviewing = false
-    @State private var reviewedMessage: FirstMessage?
+    @State private var reviewedMessage: NewChatDraft.Entry?
+    @State private var showingDrafts = false
     @State private var showingModel = false
     @Environment(\.chatCovered) private var chatCovered
     @State private var dictation = ComposerDictation()
 
     private let yellow = Color(red: 1, green: 0.79, blue: 0.08)
-    private var firstMessage: FirstMessage {
-        FirstMessage(text: draftState.text, projectID: draftState.projectID, model: draftState.model,
-                     attachment: draftState.attachment)
-    }
 
     private var greeting: LocalizedStringKey {
         switch Calendar.current.component(.hour, from: Date()) {
@@ -142,9 +111,30 @@ struct NativeNewChat: View {
 
     private func composer(_ state: WorkspaceState, monitor: ManagementMonitor<WorkspaceState>) -> some View {
         let shape = RoundedRectangle(cornerRadius: 24)
+        let draftID = draftState.active.id
         let canSend = canCreate(in: state, monitor: monitor)
 
         return VStack(alignment: .leading, spacing: 6) {
+            if draftState.hasDrafts && draftState.delivery == .ready {
+                Button {
+                    focused.wrappedValue = false
+                    showingDrafts = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Label("Drafts (\(draftState.draftCount))", systemImage: "doc.on.doc")
+                        if let name = draftState.active.name {
+                            Text(verbatim: name).foregroundStyle(ConvokeStyle.muted).lineLimit(1).privacySensitive()
+                        }
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("new-chat-drafts")
+                .disabled(!dictation.isIdle || importingAttachment || reviewing || monitor.sending)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 if let attachment = draftState.attachment {
                     ComposerAttachmentPreview(attachment: attachment) { draftState.attachment = nil }
@@ -169,6 +159,7 @@ struct NativeNewChat: View {
                 HStack(spacing: 2) {
                     if client is any NewChatAttachmentService && draftState.attachment == nil {
                         SendFileButton(onImportingChange: { importingAttachment = $0 }) { attachment in
+                            guard draftState.active.id == draftID, draftState.delivery == .ready else { return }
                             draftState.attachment = attachment
                         }
                         .disabled(!dictation.isIdle)
@@ -180,7 +171,7 @@ struct NativeNewChat: View {
                     if !draftState.text.isEmpty || draftState.attachment != nil {
                         Button {
                             focused.wrappedValue = false
-                            reviewedMessage = firstMessage
+                            reviewedMessage = draftState.active
                             reviewing = true
                         } label: {
                             Image(systemName: "arrow.up")
@@ -197,6 +188,7 @@ struct NativeNewChat: View {
                     }
                 }
             }
+            .id(draftID)
             .padding(5)
             .background(.regularMaterial, in: shape)
             .overlay {
@@ -214,10 +206,13 @@ struct NativeNewChat: View {
             }
         }
         .onDisappear { dictation.leaveComposer() }
+        .sheet(isPresented: $showingDrafts) {
+            DraftShelf(drafts: draftState, workspace: state)
+        }
         .confirmationDialog("Create chat and send?", isPresented: $reviewing,
                             titleVisibility: .visible, presenting: reviewedMessage) { message in
             Button("Create Chat and Send") {
-                guard message == firstMessage, canCreate(in: state, monitor: monitor) else { return }
+                guard message == draftState.active, canCreate(in: state, monitor: monitor) else { return }
                 create(message, monitor: monitor)
             }
             Button("Cancel", role: .cancel) {}
@@ -313,7 +308,9 @@ struct NativeNewChat: View {
             if dictation.isListening {
                 dictation.stop()
             } else {
+                let draftID = draftState.active.id
                 dictation.start { phrase in
+                    guard draftState.active.id == draftID, draftState.delivery == .ready else { return }
                     if let last = draftState.text.last, !last.isWhitespace { draftState.text += " " }
                     draftState.text += phrase
                 }
@@ -330,9 +327,11 @@ struct NativeNewChat: View {
         .disabled(!dictation.isIdle && !dictation.isListening)
     }
 
-    private func create(_ message: FirstMessage, monitor: ManagementMonitor<WorkspaceState>) {
+    private func create(_ message: NewChatDraft.Entry, monitor: ManagementMonitor<WorkspaceState>) {
         monitor.submit {
-            guard draftState.delivery == .ready else { throw DesktopActionError.rejected }
+            guard draftState.delivery == .ready, message == draftState.active else {
+                throw DesktopActionError.rejected
+            }
             let operationID = UUID()
             draftState.delivery = .sending(operationID)
             let created: ChatSummary
