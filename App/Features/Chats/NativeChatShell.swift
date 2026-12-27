@@ -28,6 +28,8 @@ struct NativeChatShell: View {
     @State private var showingSettings = false
     @State private var showingReview = false
     @State private var showingCommands = false
+    @State private var showingOutbox = false
+    @State private var developerTool: DeveloperTool?
     @State private var cannotStart = false
     @AppStorage("convoke.liveActivity") private var liveActivity = true
     @State private var panel: Panel?
@@ -44,11 +46,17 @@ struct NativeChatShell: View {
         var id: Self { self }
     }
 
+    private enum DeveloperTool: String, Identifiable {
+        case terminal, git, setup
+        var id: Self { self }
+    }
+
     init(desktop: ActiveDesktop, hub: DeviceHub) {
         self.desktop = desktop
         self.hub = hub
         let directory = desktop.bridge.initialWorkspace
-        _session = State(initialValue: ChatSession(client: desktop.bridge, directory: directory) {
+        _session = State(initialValue: ChatSession(client: desktop.bridge, directory: directory,
+            outboxDevice: desktop.controls ? desktop.savedID : nil, allowOffline: desktop.controls) {
             hub.disconnect(desktop, expired: true)
         })
         let restored = LastConversation.restore(for: desktop.savedID, from: directory)
@@ -83,7 +91,7 @@ struct NativeChatShell: View {
                     VStack(spacing: 0) {
                         header
                         thread
-                            .environment(\.chatCovered, drawerOpen || showingSettings || panel != nil || renaming || showingReview || showingCommands)
+                            .environment(\.chatCovered, drawerOpen || showingSettings || panel != nil || renaming || showingReview || showingCommands || showingOutbox || developerTool != nil)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         tabs
                     }
@@ -132,10 +140,12 @@ struct NativeChatShell: View {
             }
         }
         .background(ConvokeStyle.canvas.ignoresSafeArea())
+        .modifier(OutboxMonitor(session: session, newDraft: newDraft, desktop: desktop, hub: hub))
         .onOpenURL { url in
             guard url.absoluteString == "convoke-status://inbox",
                   hub.session?.id == desktop.id, !hub.isBusy, !session.busy, !opening,
-                  panel == nil, !showingDrafts, !showingSettings, !showingCommands, !showingReview else { return }
+                  panel == nil, !showingDrafts, !showingSettings, !showingCommands, !showingReview,
+                  !showingOutbox, developerTool == nil else { return }
             if case .sending = newDraft.delivery { return }
             focused = false
             drawerOpen = false
@@ -182,6 +192,36 @@ struct NativeChatShell: View {
                 do { try await Task.sleep(for: .seconds(8)) } catch { break }
             }
         }
+        .sheet(isPresented: $showingOutbox) { OutboxView(session: session) }
+        .sheet(item: $developerTool) { selected in
+            NavigationStack {
+                if let chat {
+                    switch selected {
+                    case .terminal:
+                        PhoneTerminalView(bridge: desktop.bridge, chatID: chat.id)
+                    case .git:
+                        PhoneGitView(bridge: desktop.bridge, chatID: chat.id)
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { developerTool = nil }
+                                }
+                            }
+                    case .setup:
+                        List {
+                            Section("On your computer") {
+                                Text("In Settings → Remote Control, turn off phone access. Choose Tailscale or Internet and enable Use desktop permissions and Terminal and Git on iPhone. Start phone access with a new link.")
+                                Text("Use Full access for this chat. Anyone with the link can run commands as you. Keep it private.")
+                            }
+                            Section("On iPhone") {
+                                Text("Pair using the new workspace link and allow remote controls. Open this menu again for Terminal and Git.")
+                            }
+                        }
+                        .navigationTitle("Developer tools")
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { developerTool = nil } } }
+                    }
+                }
+            }
+        }
         .sheet(isPresented: $showingReview) {
             if let chat { ChatReviewView(session: session, chatID: chat.id) }
         }
@@ -189,7 +229,7 @@ struct NativeChatShell: View {
             if let chat { ChatCommandsView(session: session, chatID: chat.id) }
         }
         .sheet(isPresented: $showingSettings) {
-            ChatPreferences(device: deviceName) {
+            ChatPreferences(device: deviceName, supportsLiveUpdates: desktop.bridge.allowsLiveUpdates) {
                 showingSettings = false
                 hub.tab = .devices
             }
@@ -326,10 +366,25 @@ struct NativeChatShell: View {
                                 focused = false
                                 showingReview = true
                             }
+                            if desktop.bridge.allowsWorkbench {
+                                Button("Terminal", systemImage: "terminal.fill") { focused = false; developerTool = .terminal }
+                                Button("Git", systemImage: "arrow.triangle.branch") { focused = false; developerTool = .git }
+                            } else {
+                                Button("Set up developer tools", systemImage: "wrench.and.screwdriver") {
+                                    focused = false
+                                    developerTool = .setup
+                                }
+                            }
                             Button("Subagents", systemImage: "person.2") { show(.agents) }
                             Button("Chat details and queue", systemImage: "list.bullet") { show(.management) }
                         }
                         .disabled(current == nil)
+                    }
+                    if desktop.controls {
+                        Button("Outbox (\(session.outboxCount))", systemImage: "tray.and.arrow.up") {
+                            focused = false
+                            showingOutbox = true
+                        }
                     }
                     Button("Settings", systemImage: "gearshape", action: settings)
                 } label: {

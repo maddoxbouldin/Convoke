@@ -1,6 +1,6 @@
 import Foundation
 
-/// Unsent, authorized text intents only. There is no receipt lookup in v1.
+/// Unsent, authorized text intents only. Older desktops may lack receipt lookup.
 /// A persisted dispatch fence is never converted back into a pending send.
 struct PhoneOutbox: Codable, Equatable {
     enum Status: String, Codable {

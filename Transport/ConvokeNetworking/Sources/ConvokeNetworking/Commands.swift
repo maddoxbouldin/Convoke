@@ -32,8 +32,15 @@ struct InlineAttachment: Encodable {
 
 private struct Prompt: Encodable {
   let text: String
+  let deliveryId: String?
   let questionRunId, questionId, followUpMode: String?
   let attachments: [InlineAttachment]?
+}
+private struct PromptLookup: Decodable {
+  let pending: Bool?
+  let status: Int?
+  struct Result: Decodable { let accepted: Bool? }
+  let data: Result?
 }
 private struct Action: Encodable {
   let id: String
@@ -107,13 +114,48 @@ extension DesktopClient {
       guard agentID == nil, question == nil, chat.canSteer == true, chat.queuePaused != true
       else { throw ConnectionError.forbidden }
     }
+    let deliveryID = snapshot?.directory.deliveryReceipts == true
+      ? operationID.uuidString.replacingOccurrences(of: "-", with: "").lowercased() : nil
     let body = Prompt(
-      text: text, questionRunId: question?.runId, questionId: question?.questionId,
+      text: text, deliveryId: deliveryID, questionRunId: question?.runId, questionId: question?.questionId,
       followUpMode: steer ? "steer" : nil, attachments: attachment.map { [$0] })
     let encoder = JSONEncoder()
     if attachment != nil { encoder.outputFormatting = .withoutEscapingSlashes }
-    try await submit(
-      key, path: path + "/messages", data: encoder.encode(body), inlineAttachment: attachment != nil)
+    let owner = generation
+    do {
+      try await submit(
+        key, path: path + "/messages", data: encoder.encode(body), inlineAttachment: attachment != nil)
+    } catch ConnectionError.outcomeUnknown {
+      guard let deliveryID, owner == generation, delivery(key) == .uncertain else {
+        throw ConnectionError.outcomeUnknown
+      }
+      try await confirmPrompt(key, deliveryID: deliveryID, owner: owner)
+    }
+  }
+
+  // Ask the same authenticated session for a positive receipt. A missing or
+  // evicted receipt is never evidence that a second submission would be safe.
+  private func confirmPrompt(_ key: String, deliveryID: String, owner: UUID) async throws {
+    let token = try begin()
+    defer { if active == token { active = nil } }
+    for delay in [0, 350, 900, 1750] {
+      if delay > 0 { try await pause(.milliseconds(delay)) }
+      guard generation == owner, active == token else { throw CancellationError() }
+      let lookup: PromptLookup
+      do {
+        lookup = try await json(token, path: "/receipts/" + deliveryID, body: Data())
+      } catch ConnectionError.expired { throw ConnectionError.expired }
+      catch { throw ConnectionError.outcomeUnknown }
+      if lookup.pending == true { continue }
+      guard lookup.status == 202, lookup.data?.accepted == true,
+            generation == owner, active == token, var record = trust else {
+        throw ConnectionError.outcomeUnknown
+      }
+      record.uncertain.remove(record.fingerprint(key))
+      try persist(record)
+      return
+    }
+    throw ConnectionError.outcomeUnknown
   }
 
   public func decide(_ decision: Decision, approval: Approval, chatID: String) async throws {

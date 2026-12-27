@@ -45,6 +45,7 @@ jobs:
           xcrun swift test --package-path Transport/ConvokeNetworking
           sh Tests/Pairing/check.sh
           sh Tests/LiveActivity/check.sh
+          sh Tests/Outbox/check.sh
       - name: Compile and verify iPhone and simulator builds
         id: package
         run: bash Scripts/package-ios.sh
