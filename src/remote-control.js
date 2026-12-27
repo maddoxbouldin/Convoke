@@ -12,6 +12,8 @@ const { startQuickTunnel, QuickTunnelError } = require('./quick-tunnel');
 const { label: responseStatus } = require('./renderer/response-status');
 const { questionForLane } = require('./renderer/agent-question');
 const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
+const { createPhoneTerminal } = require('./phone-terminal');
+const { createLiveUpdates } = require('./phone-live-updates');
 const { subscriptionModels } = require('./providers/capabilities');
 const { providerIdPattern } = require('./providers/session-paths');
 const { createPhoneArtifacts } = require('./phone-artifacts');
@@ -470,6 +472,8 @@ function stopServer(server) {
 const { servePrivate, TailscaleError } = require('./tailscale');
 
 function createPhoneSession({
+  terminalFactory = createPhoneTerminal, gitFactory = () => require('./phone-git').createPhoneGit(),
+  liveUpdatesFactory = createLiveUpdates,
   startPrivate = servePrivate, privateStore, screens,
   scope, workspace, attachmentStore, tunnelCacheDir, onChange, openConversation, openPhoneFile, openPhoneImage, transcribePhoneAudio, networkAddresses = phoneAddresses,
   startTunnel = startQuickTunnel, verifyTunnel = waitForRoute, probeTunnel = checkRoute,
@@ -479,6 +483,8 @@ function createPhoneSession({
   let workspaceEnabled = false;
   let sharedDisplay;
   let workspaceDesktopDefault = false;
+  let workbench = false;
+  let previewPort;
   let resumePrivate = false;
   const restrictedChats = new Set();
 
@@ -523,7 +529,7 @@ function createPhoneSession({
       url = session.origin.origin + REMOTE_PATH + '#' + fragment;
     }
     return { scope, id, enabled: permitted, phoneApprovals: permitted && hasActions(id), enabledCount,
-      ...(scope === 'workspace' && { workspaceDesktopDefault, resumePrivate, ...(sharedDisplay && { sharedDisplay }) }),
+      ...(scope === 'workspace' && { workspaceDesktopDefault, resumePrivate, workbench, previewPort, ...(sharedDisplay && { sharedDisplay }) }),
       mode, status, stage: stage(), url, error, ...(status === 'error' && setupUrl ? {setupUrl} : {}), address, addresses, lanHelp, revision,
       ...(session?.pairedAt && { pairedAt: session.pairedAt }),
       ...(session?.linkRenewed && { linkRenewed: true }) };
@@ -547,11 +553,13 @@ function createPhoneSession({
     if (!previous) return cleanup;
     session = undefined;
     previous.controller.abort();
+    previous.updates?.close();
     for (const turn of turns.values()) {
       if (turn.session === previous) turn.controller.abort();
     }
     turns.clear();
     const shutdown = Promise.allSettled([
+      previous.terminal?.close(),
       ...Array.from(previous.uploads.keys(), key => dropUpload(previous, key)),
       stopServer(previous.server),
       closeRelay(previous.relay),
@@ -572,6 +580,7 @@ function createPhoneSession({
   }
 
   function revokePhoneApproval(id) {
+    if (session?.terminal) void session.terminal.close(id);
     const grant = phoneApprovalChats.get(id);
     if (!grant) return;
     phoneApprovalChats.delete(id);
@@ -1165,6 +1174,47 @@ function createPhoneSession({
     }
   }
 
+  function fullAccess(current, id) {
+    if (current !== session || !workbench || !workspaceEnabled || scope !== 'workspace' ||
+        current.mode === 'lan' || !hasActions(id) || !allowed(id)) return false;
+    const access = workspace.remoteTurnAccess?.(id);
+    return access?.accessMode === 'full' && !access.chatOnlyTurn;
+  }
+
+  async function handleWorkbench(req, res, current, id, feature) {
+    if (!fullAccess(current, id)) {
+      if (current.terminal) void current.terminal.close(id);
+      return reject(res, 403, 'Enable workspace developer tools and Full access first.');
+    }
+    let body;
+    try { body = JSON.parse(await readRequestBytes(req, 32768)); }
+    catch { return reject(res, 400, 'Invalid workbench request.'); }
+    if (!body || typeof body.clientID !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.clientID) || typeof body.action !== 'string' ||
+        !body.input || typeof body.input !== 'object' || Array.isArray(body.input)) {
+      return reject(res, 400, 'Invalid workbench request.');
+    }
+    if (!fullAccess(current, id)) return reject(res, 403, 'Access changed.');
+    try {
+      // Network Git operations can outlast the ordinary chat socket timeout.
+      if (feature === 'git') res.setTimeout(45000);
+      const cwd = workspace.workbenchDirectory({ id });
+      const tool = feature === 'terminal' ? (current.terminal ??= terminalFactory()) : (current.git ??= gitFactory());
+      const access = phoneAccess(current, id);
+      // The chat owns the revocable grant. A random per-connection identifier
+      // keeps two paired phones from sharing a PTY within that grant.
+      const data = await tool.run({ clientID: id, chatID: body.clientID, cwd,
+        action: body.action, input: body.input, previewPort, signal: access.desktopSignal });
+      if (!access.allowDesktopActions() || !fullAccess(current, id) || workspace.workbenchDirectory({ id }) !== cwd) {
+        if (current.terminal) void current.terminal.close(id);
+        return reject(res, 403, 'The workspace changed.');
+      }
+      if (Buffer.byteLength(JSON.stringify(data)) > 3 * 1024 * 1024) return reject(res, 413, 'Result too large.');
+      return respond(res, 200, data);
+    } catch {
+      return reject(res, 409, 'Unable to complete that workbench request.');
+    }
+  }
+
   async function handle(req, res, current) {
     const route = req.url.split('?', 1)[0];
     if (session !== current || !current.origin || req.headers.host !== current.origin.host ||
@@ -1201,6 +1251,19 @@ function createPhoneSession({
     }
     if (!accepts(req, current.secret)) {
       return reject(res, 401, 'This link is no longer active.', { 'WWW-Authenticate': 'Bearer', Connection: 'close' });
+    }
+    if (req.method === 'POST' && route === API_PATH + '/live-activity' && current.updates) {
+      if (!allowRequest(current.activityRate, 30)) return reject(res, 429, 'Slow down.');
+      try {
+        const body = JSON.parse(await readRequestBytes(req, 4096));
+        if (session === current && current.updates.register(body)) return respond(res, 200, { accepted: true });
+      } catch {}
+      return reject(res, 400, 'Invalid Live Activity registration.');
+    }
+    const tool = /^\/remote\/api\/chats\/([a-zA-Z0-9_-]{1,160})\/workbench\/(git|terminal)$/.exec(route);
+    if (tool && req.method === 'POST') {
+      if (!allowRequest(current.toolsRate, 480)) return reject(res, 429, 'Slow down.');
+      return handleWorkbench(req, res, current, tool[1], tool[2]);
     }
     // Keep sequential file writes independent of the chat polling quota.
     const chunk = /^\/remote\/api\/chats\/uploads\/([a-f0-9]{48})\/([0-3])\/(\d+)$/.exec(route);
@@ -1247,7 +1310,9 @@ function createPhoneSession({
         .sort((a, b) => time(b.sidebarUpdatedAt ?? b.updatedAt).localeCompare(time(a.sidebarUpdatedAt ?? a.updatedAt)))
         .map(chat => summary(chat, snapshot.pendingApprovals));
       return respond(res, 200, { chats, mode: current.mode === 'tailscale' ? 'internet' : current.mode,
-        ...(workspaceEnabled && { scope, projects: publicProjects(snapshot) }), appearance: getAppearance() });
+        ...(current.mode !== 'lan' && { deliveryReceipts: true }),
+        ...(workspaceEnabled && { scope, projects: publicProjects(snapshot) }),
+        ...(workbench && { workbench: true }), ...(current.updates && { liveUpdates: true }), appearance: getAppearance() });
     }
     if (route === API_PATH && req.method === 'POST' && workspaceEnabled && workspace.createRemoteChat && openConversation) {
       return createChat(req, res, current);
@@ -1517,10 +1582,21 @@ function createPhoneSession({
     const current = {
       mode, background: Promise.withResolvers(), controller: new AbortController(), secret: Buffer.from(randomBytes(32).toString('base64url')),
       readiness: randomBytes(16).toString('hex'), stage: 'listening', reads: [], writes: [], opens: [], createdChats: new Map(), receipts: new Map(), uploads: new Map(),
+      toolsRate: [], activityRate: [],
       artifacts: createPhoneArtifacts({ openPhoneFile, openPhoneImage }), assetReads: [], transcriptVersions: new WeakMap()
     };
     const { signal } = current.controller;
     session = current;
+    if (scope === 'workspace' && mode !== 'lan') {
+      current.updates = liveUpdatesFactory({ snapshot() {
+        const snapshot = workspace.getState();
+        const approvals = snapshot.pendingApprovals ?? [];
+        return visibleConversations(snapshot).map(chat => ({
+          status: summary(chat, approvals).sidebarStatus,
+          approval: approvals.some(item => item.conversationId === chat.id)
+        }));
+      } });
+    }
     current.ready = (async () => {
       try {
         await barrier;
@@ -1586,7 +1662,8 @@ function createPhoneSession({
     return Promise.race([current.ready, current.background.promise]);
   }
 
-  async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals, useDesktopPermissions, remember = false, replaceLink = false } = {}) {
+  async function setEnabled({ id, enabled: requested, mode: nextMode = mode, address: nextAddress, phoneApprovals, useDesktopPermissions, remember = false, replaceLink = false,
+    workbench: tools = false, previewPort: port } = {}) {
     if (closing) throw new Error('Convoke is closing.');
     if (typeof requested !== 'boolean') throw new Error('Choose whether to enable phone access.');
     if (scope === 'chat' && (typeof id !== 'string' || !CHAT_ID.test(id))) throw new Error('Choose a saved conversation.');
@@ -1596,6 +1673,8 @@ function createPhoneSession({
       throw new Error('Choose workspace desktop permissions.');
     }
     if (scope === 'workspace' && !requested) {
+      workbench = false;
+      previewPort = undefined;
       privateStore?.clear();
       resumePrivate = false;
     }
@@ -1629,7 +1708,17 @@ function createPhoneSession({
       throw new Error('Enable workspace phone access before replacing the link.');
     }
     if (scope === 'workspace') {
-      if (replaceLink || nextMode !== 'tailscale') privateStore?.clear();
+      if (tools && requested && (tools !== true || !useDesktopPermissions || nextMode === 'lan' ||
+        (port != null && (!Number.isInteger(port) || port < 1024 || port > 65535)))) {
+        throw new Error('Use an HTTPS link with desktop permissions. Choose a port from 1024 to 65535 or leave it blank.');
+      }
+      // Never upgrade an existing bearer to shell access. Restart phone
+      // access or rotate the link on the computer to change this grant.
+      if (!workspaceEnabled || replaceLink || mode !== nextMode) {
+        workbench = tools === true && (!workspaceEnabled || workspaceDesktopDefault);
+        previewPort = workbench ? port : undefined;
+      }
+      if (replaceLink || nextMode !== 'tailscale' || workbench && (!workspaceEnabled || mode !== nextMode)) privateStore?.clear();
       if (!workspaceEnabled || nextMode !== mode) resumePrivate = Boolean(privateStore && nextMode === 'tailscale' && remember === true);
     }
     const added = !shares(id);

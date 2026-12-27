@@ -70,6 +70,42 @@ function openRemoteControl(convoke) {
   };
 }
 
+test('developer access is opt-in, validates the chosen port and resets after closing the link', async () => {
+  const writes = [];
+  const page = openRemoteControl({
+    getPreferences: async () => ({}),
+    remoteControlWorkspaceState: async () => ({ enabled: false, revision: 1 }),
+    remoteControlSetWorkspaceEnabled: async operation => {
+      writes.push({ ...operation });
+      return { ...operation, workspaceDesktopDefault: operation.useDesktopPermissions, revision: writes.length + 1 };
+    }
+  });
+  await setImmediate();
+  const tools = page.control('Terminal and Git on iPhone');
+  const link = page.control('Allow workspace phone access');
+  const port = page.control('Development server port');
+  assert.equal(tools.checked, false);
+  tools.checked = true;
+  tools.dispatch('change');
+  port.value = '22';
+  link.checked = true;
+  link.dispatch('change');
+  await setImmediate();
+  assert.equal(writes.length, 0);
+  port.value = '5173';
+  link.checked = true;
+  link.dispatch('change');
+  await setImmediate();
+  assert.equal(writes[0].workbench, true);
+  assert.equal(writes[0].previewPort, 5173);
+  assert.equal(tools.disabled, true);
+  link.checked = false;
+  link.dispatch('change');
+  await setImmediate();
+  assert.equal(tools.checked, false);
+  assert.equal(port.value, '');
+});
+
 test('Remote Control loads saved streaming preferences and retries without blocking phone access', async () => {
   let reads = 0;
   let screenStreaming = { enabled: true, fps: 10, bandwidthKbps: 4000, maxWidth: 1600, quality: 75 };

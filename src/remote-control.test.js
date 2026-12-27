@@ -242,6 +242,53 @@ function useHost(url, headers, method = 'GET', body) {
   });
 }
 
+test('developer routes require explicit HTTPS workspace consent, Full access and the current chat grant', async t => {
+  const host = 'fixture.trycloudflare.com';
+  const calls = [], closed = [];
+  let local, accessMode = 'full';
+  const tools = () => ({ run(args) { calls.push(args); return { status: 'ok' }; }, close(id) { closed.push(id); } });
+  const { remote } = createFixture(t, {
+    workspace: { workbenchDirectory: () => process.cwd(), remoteTurnAccess: () => ({ accessMode }) },
+    remote: { terminalFactory: tools, gitFactory: tools,
+      startTunnel: async origin => { local = origin; return { url: 'https://' + host, close() {} }; },
+      verifyTunnel: async () => {}, liveUpdatesFactory: () => ({ register: () => true, close() {} }) }
+  });
+  const base = { enabled: true, mode: 'internet', useDesktopPermissions: true };
+  await assert.rejects(remote.setWorkspaceEnabled({ ...base, mode: 'lan', workbench: true }));
+  await assert.rejects(remote.setWorkspaceEnabled({ ...base, workbench: true, previewPort: 22 }));
+  let { key } = credentials(await remote.setWorkspaceEnabled(base));
+  const post = async (resource, token = key) => (await useHost(local + API + resource,
+    { Host: host, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, 'POST',
+    JSON.stringify({ clientID: 'a'.repeat(36), action: 'status', input: {}, cwd: 'never' }))).statusCode;
+  const terminal = '/first/workbench/terminal', git = '/first/workbench/git';
+  assert.equal(await post(terminal), 403);
+  const options = { ...base, workbench: true, previewPort: 5173 };
+  await remote.setWorkspaceEnabled(options);
+  assert.equal(await post(git), 403);
+  const old = key;
+  key = credentials(await remote.setWorkspaceEnabled({ ...options, replaceLink: true })).key;
+  assert.notEqual(old, key);
+  assert.equal(await post(terminal, old), 401);
+  assert.equal(await post('/live-activity', old), 401);
+  assert.equal(await post('/live-activity'), 200);
+  assert.equal(await post('/archived/workbench/terminal'), 403);
+  accessMode = 'ask';
+  assert.equal(await post(git), 403);
+  accessMode = 'full';
+  assert.equal(await post(terminal), 200);
+  assert.equal(await post(git), 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].cwd, process.cwd());
+  assert.equal(calls[0].previewPort, 5173);
+  remote.setWorkspaceChatActions({ id: 'first', enabled: false });
+  assert.ok(calls[1].signal.aborted);
+  assert.ok(closed.includes('first'));
+  assert.equal(await post(terminal), 403);
+  assert.equal(await post(git), 403);
+  await remote.setWorkspaceEnabled({ enabled: false });
+  assert.equal(closed.at(-1), undefined);
+});
+
 test('phone access prefers system Wi-Fi order, filters loopback, and keeps adapter selection available', async t => {
   t.mock.method(os, 'networkInterfaces', () => ({
     'vEthernet (WSL)': [{ address: '172.19.96.1' }],

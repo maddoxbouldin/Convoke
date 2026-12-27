@@ -243,6 +243,11 @@
     const toggleRow = row('Allow phone access', 'Anyone with the link can open active chats, send files and start conversations. Turn this off to disconnect the link.', toggle);
     const desktop = switchControl(true, 'Use desktop permissions');
     const desktopRow = row('Use desktop permissions', 'Anyone with the link can use project tools, approve actions and change turn permissions in existing and new chats. Restrict individual chats in Remote Control. Turn off the link to change this default.', desktop);
+    const developer = switchControl(false, 'Terminal and Git on iPhone');
+    const developerRow = row('Terminal and Git on iPhone', 'Anyone with this link can run shell commands as you, access files and change repositories in Full access chats. Only enable this on a private link you control. Turn off phone access to revoke it.', developer);
+    const previewPort = input('', { type: 'number', min: 1024, max: 65535, placeholder: 'Off' });
+    previewPort.setAttribute('aria-label', 'Development server port');
+    const portRow = row('Development server port', 'Optional. Allow read-only HTTP previews from one port on 127.0.0.1. Leave blank to keep previews off.', previewPort);
     const remember = switchControl(false, 'Resume private access');
     const rememberRow = row('Resume private access', 'Reconnect automatically after network changes and when Convoke reopens. Desktop permissions reset on restart. Turn off phone access to forget the link.', remember);
     const connectionRow = row('Connection', '', mode);
@@ -282,7 +287,7 @@
     linkRow.classList.add('settings-remote-link');
     details.append(element('h4', '', 'Pair your phone'), pairNote, linkRow, copied, paired, actions(replace));
     pairing.append(qr, details);
-    panel.append(toggleRow, desktopRow, connectionRow, rememberRow, addressRow, progress, errorLine, setup, retry, pairing);
+    panel.append(toggleRow, desktopRow, connectionRow, rememberRow, addressRow, developerRow, portRow, progress, errorLine, setup, retry, pairing);
 
     const startupStages = {
       listening: 'Opening the phone connection…',
@@ -321,6 +326,13 @@
       }
       lanOption.disabled = !addresses.length;
       mode.value = pending?.mode ?? (snapshot?.enabled ? snapshot.mode : draftMode === 'lan' && !addresses.length ? 'internet' : draftMode);
+      if (snapshot?.enabled && !pending) {
+        developer.checked = snapshot.workbench === true;
+        previewPort.value = snapshot.previewPort ?? '';
+      }
+      developerRow.hidden = !desktop.checked || mode.value === 'lan';
+      developer.disabled = previewPort.disabled = !editable || enabled;
+      portRow.hidden = developerRow.hidden || !developer.checked;
       const selected = pending?.address ?? (snapshot?.enabled ? snapshot.address : draftAddress);
       address.value = addresses.some(({ address: ip }) => ip === selected) ? selected : addresses[0]?.address ?? '';
       addressRow.hidden = mode.value !== 'lan' || addresses.length < 2;
@@ -384,6 +396,19 @@
       draftMode = previousOperation?.mode ?? mode.value;
       draftAddress = previousOperation?.address ?? address.value;
       const operation = { enabled, remember: remember.checked, replaceLink: previousOperation?.replaceLink === true, useDesktopPermissions: desktop.checked, mode: draftMode, ...(draftMode === 'lan' && draftAddress && { address: draftAddress }) };
+      if (enabled && desktop.checked && developer.checked && draftMode !== 'lan') {
+        operation.workbench = true;
+        if (previewPort.value || previewPort.validity?.badInput) {
+          const port = previewPort.valueAsNumber;
+          if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+            toggle.checked = snapshot.enabled;
+            message(errorLine, 'Choose a development server port from 1024 to 65535 or leave it blank.', true);
+            previewPort.focus();
+            return;
+          }
+          operation.previewPort = port;
+        }
+      }
       pending = operation;
       actionFailure = null;
       ++readSequence;
@@ -391,6 +416,7 @@
       try {
         const current = await request('remoteControlSetWorkspaceEnabled', operation);
         if (pending !== operation) return;
+        if (!current.enabled) { developer.checked = false; previewPort.value = ''; }
         snapshot = current;
         readError = null;
       } catch (error) {
@@ -424,6 +450,8 @@
     }
 
     toggle.addEventListener('change', () => void update(toggle.checked));
+    desktop.addEventListener('change', () => { developer.checked = false; draw(); });
+    developer.addEventListener('change', draw);
     mode.addEventListener('change', changeConnection);
     address.addEventListener('change', changeConnection);
     window.convoke?.onRemoteControlState?.(next => {
