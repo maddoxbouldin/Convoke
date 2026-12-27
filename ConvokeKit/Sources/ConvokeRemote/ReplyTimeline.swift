@@ -108,6 +108,7 @@ private extension Activity {
         let failed = ["failed", "denied"].contains(status ?? "") || (exitCode ?? 0) != 0
         let stopped = ["cancelled", "canceled", "interrupted"].contains(status ?? "")
         let running = live && ["started", "running", "pending", "reviewing", "steering"].contains(status ?? "")
+        var reports: [ReportedFile] = []
         var details: [String] = []
         let label: String
         let symbol: String
@@ -115,12 +116,19 @@ private extension Activity {
         case "command_activity":
             label = running ? "Running command" : failed ? "Command failed" : stopped ? "Command stopped" : "Ran command"
             symbol = "terminal"
+            let completed = !failed && (status == "succeeded" || status == "completed")
+            reports = (files ?? []).map {
+                ReportedFile(name: $0.path, action: $0.action, added: $0.added, removed: $0.removed,
+                             completed: completed)
+            }
             details = (files ?? []).map { file in
                 let counts = [file.added.map { "+\($0)" }, file.removed.map { "−\($0)" }].compactMap { $0 }
                 return ([file.action.capitalized, file.path] + counts).joined(separator: " ")
             }
             if let exitCode { details.append("Exit code \(exitCode)") }
-        case "workspace_file": label = "File · " + (path ?? "Workspace"); symbol = "doc"
+        case "workspace_file":
+            if let path { reports = [ReportedFile(name: path, action: "referenced")] }
+            label = "File · " + (path ?? "Workspace"); symbol = "doc"
         case "web_search_activity": label = running ? "Searching the web" : "Searched the web"; symbol = "globe"
         case "browser_opened": label = "Opened browser"; symbol = "safari"
         case "mcp_tool_activity":
@@ -143,6 +151,6 @@ private extension Activity {
         if type != "command_activity", let status, !running {
             details.append(status.replacingOccurrences(of: "_", with: " ").capitalized)
         }
-        return .init(label, symbol: symbol, details: details, running: running, failed: failed)
+        return .init(label, symbol: symbol, details: details, running: running, failed: failed, files: reports)
     }
 }

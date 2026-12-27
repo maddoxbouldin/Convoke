@@ -34,7 +34,7 @@ private func timelineDecoder() throws -> DesktopV1 {
     #expect(parts == [
         .text("Starting."),
         .activity([.init("Ran command", symbol: "terminal", details: ["Read test.swift", "Exit code 0"],
-                         running: false, failed: false)]),
+                         running: false, failed: false, files: [.init(name: "test.swift", action: "read")])]),
         .text("I checked."), .text("Finished.")
     ])
 }

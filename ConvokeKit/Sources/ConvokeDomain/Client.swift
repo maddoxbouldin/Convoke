@@ -49,7 +49,11 @@ public enum ReplyBlock: Sendable, Equatable {
         public let details: [String]
         public let running, failed: Bool
 
-        public init(_ title: String, symbol: String, details: [String], running: Bool, failed: Bool) {
+        public let files: [ReportedFile]
+
+        public init(_ title: String, symbol: String, details: [String], running: Bool, failed: Bool,
+                    files: [ReportedFile] = []) {
+            self.files = files
             self.title = title
             self.symbol = symbol
             self.details = details
