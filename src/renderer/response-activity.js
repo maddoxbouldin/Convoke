@@ -836,12 +836,19 @@ window.convokeResponseActivity = (() => {
       /^(?:please\s+|(?:can|could|would) you\s+|you (?:can|need to)\s+|(?:create|open|select|choose|set|save|add|enable|copy|share|upload)\b.*\byour\b)/i.test(line);
   }
 
-  function progressRows(rows, answer) {
+  function progressRows(rows, answer, afterSteersOnly = false) {
     const result = [];
-    let opening = true;
+    let opening = !afterSteersOnly;
     for (const [index, row] of rows.entries()) {
       if (row.type !== 'reasoning') {
+        // A delivered steer starts a new exchange inside the same provider
+        // call. A pending bubble can still be followed by the previous reply.
+        if (row.type === 'steer') opening = !row.message.deliveryStatus;
         if (row.type === 'reply' || row.type === 'commentary') opening = false;
+        result.push(row);
+        continue;
+      }
+      if (afterSteersOnly && !opening) {
         result.push(row);
         continue;
       }
@@ -873,7 +880,7 @@ window.convokeResponseActivity = (() => {
         // Wait for subsequent paragraphs to finish before classifying them.
         // A speculative sentence shouldn't flash inline while streaming.
         const complete = row.section.finished || i < paragraphs.length - 1;
-        const show = opening || (complete && isProgressUpdate(content));
+        const show = opening || (!afterSteersOnly && complete && isProgressUpdate(content));
         opening = false;
         if (!show || content === answer || content === following) {
           hidden.push(paragraph);
@@ -972,12 +979,13 @@ window.convokeResponseActivity = (() => {
         answer = last.text.replace(/^\n+/, '');
         rows.pop();
       }
-      work = rows.map(row => row.type === 'reply' ? { ...row, type: 'commentary' } : row);
+      work = progressRows(rows, answer.trim(), true)
+        .map(row => row.type === 'reply' ? { ...row, type: 'commentary' } : row);
     } else work = archiveRows(rows, answer);
     const visible = [], history = [];
     let answerMarkup;
     for (const row of work) {
-      let show = row.type === 'steer';
+      let show = row.type === 'steer' || row.type === 'progress';
       if (row.type === 'commentary' && !answer.includes(row.text.trim())) {
         let hasImage = false;
         const newImage = markdown.visitReferences(markdown.imagePathMarkup(row.text), reference => {

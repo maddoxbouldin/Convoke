@@ -279,6 +279,44 @@ test('Cancel reaches only the pending steer, including inside a running timeline
   assert.ok(labels(waiting).includes('Awaiting confirmation…'));
 });
 
+test('each delivered steer reopens one Claude display summary even across tools and in completed chats', () => {
+  const next = { ...steer, id: 'next', text: 'Check again.' };
+  const part = { type: 'reasoning_delta', provider: 'claude', displaySummary: true, agentId: 'lead' };
+  const events = [
+    { type: 'assistant_commentary', text: 'Starting.', sectionId: 'initial' },
+    { type: 'user_steer_pending', messageId: steer.id },
+    command,
+    { ...part, sectionId: 'a', text: 'The other ' },
+    { ...part, sectionId: 'a', text: 'folder is empty.\n\nI’m weighing alternatives.' },
+    { ...part, sectionId: 'b', text: 'Another aside.' },
+    { type: 'user_steer_pending', messageId: next.id },
+    { ...part, sectionId: 'c', displaySummary: false, text: 'Not a display summary.' },
+    { ...part, sectionId: 'd', text: 'Still empty.' },
+  ];
+  const options = { run: { ...run, events }, key: 'after-steer', agentId: 'lead', steers: [steer, next], formatMarkup };
+  const view = window.convokeResponseActivity;
+  const visible = labels(view.render({ ...options, live: true }).activity);
+  assert.deepEqual(visible.filter(label => !['Activity', 'Thought', 'Thinking'].includes(label)),
+    ['Starting.', steer.text, 'The other folder is empty.', next.text, 'Still empty.']);
+  const finished = { ...options, run: { ...options.run, status: 'completed', finishedAt }, text: 'Done.' };
+  assert.deepEqual(labels(view.render(finished).activity),
+    ['Starting.', steer.text, 'The other folder is empty.', next.text, 'Still empty.', 'Done.']);
+  const history = labels(view.history({ ...finished, omitTranscript: true }).body);
+  assert.ok(!history.includes('Still empty.') && !history.includes('The other folder is empty.'));
+});
+
+test('pending steers, ordinary answers and repeated answer text do not expose an extra summary', () => {
+  const events = [{ type: 'assistant_commentary', text: 'Starting.', sectionId: 'intro' },
+    { type: 'user_steer_pending', messageId: steer.id },
+    { type: 'reasoning_delta', provider: 'claude', displaySummary: true, sectionId: 'a', text: 'A separate thought.' }];
+  const options = { run: { ...run, events }, key: 'pending-steer', agentId: 'lead', live: true, formatMarkup };
+  const render = (message, text = '') => labels(window.convokeResponseActivity.render({ ...options, steers: [message], text }).activity);
+  assert.ok(!render({ ...steer, deliveryStatus: 'Steering…' }).includes('A separate thought.'));
+  assert.equal(render(steer, 'A separate thought.').filter(t => t === 'A separate thought.').length, 1);
+  events.splice(2, 0, { type: 'assistant_commentary', text: 'Got it.', sectionId: 'answer' });
+  assert.ok(!render(steer).includes('A separate thought.'));
+});
+
 test('renders a steer while a live command is still running', () => {
   const result = window.convokeResponseActivity.render({ run, agentId: 'lead', key: 'live', live: true, text: '',
     steers: [steer], formatMarkup });
