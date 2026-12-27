@@ -191,6 +191,13 @@ struct DesktopSettings: View {
                         VStack(alignment: .leading, spacing: 8) {
                             identity(name: device.name, host: device.origin.host, saved: device)
                             connection(device, state: hub.status[device.id] ?? .checking)
+                            Toggle("Include in Inbox", isOn: Binding(
+                                get: { !hub.hiddenFromInbox.contains(device.id) },
+                                set: { hub.includeInInbox(device.id, $0) }
+                            ))
+                            .font(.subheadline)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("Include \(device.name) in Inbox")
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)

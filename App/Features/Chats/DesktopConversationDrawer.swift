@@ -304,9 +304,10 @@ struct DesktopConversationDrawer: View {
                          showsProject: Bool = false) -> some View {
         let selected = chat.id == selectedChatID
         let unconfirmed = session.uncertain[chat.id] != nil
-        let running = chat.status == "running"
-        let needsInput = chat.status == "waiting_for_input"
-        let failed = chat.status == "failed" || chat.status == "error"
+        let displayStatus = chat.sidebarStatus ?? chat.status
+        let running = displayStatus == "running"
+        let needsInput = displayStatus == "waiting_for_input"
+        let failed = displayStatus == "failed" || displayStatus == "error"
 
         return Button {
             endSearch()
@@ -333,7 +334,7 @@ struct DesktopConversationDrawer: View {
                 }
                 Spacer(minLength: 0)
                 if unconfirmed || running || needsInput || failed {
-                    let activity = ChatActivity(chat.status)
+                    let activity = ChatActivity(displayStatus)
                     Image(systemName: unconfirmed ? "exclamationmark.circle" : activity.symbol)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(unconfirmed ? ConvokeStyle.attention : activity.color)

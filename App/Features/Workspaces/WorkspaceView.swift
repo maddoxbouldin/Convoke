@@ -32,7 +32,7 @@ struct WorkspaceView: View {
     private func directory(_ state: WorkspaceState) -> some View {
         let terms = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         let chats = state.chats.filter { chat in
-            (!activeOnly || chat.status == "running" || chat.status == "waiting_for_input")
+            (!activeOnly || ["running", "waiting_for_input"].contains(chat.sidebarStatus ?? chat.status))
                 && terms.allSatisfy { term in
                     chat.title.localizedStandardContains(term) ||
                     chat.project?.name.localizedStandardContains(term) == true
@@ -105,8 +105,9 @@ struct WorkspaceView: View {
                         Text(verbatim: project.name)
                             .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    if chat.status != "idle" && chat.status != "completed" {
-                        Text(verbatim: managementStatusText(chat.status))
+                    let displayStatus = chat.sidebarStatus ?? chat.status
+                    if displayStatus != "idle" && displayStatus != "completed" {
+                        Text(verbatim: managementStatusText(displayStatus))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }

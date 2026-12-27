@@ -89,6 +89,18 @@ final class ChatSession {
     private(set) var notice: String?
     private(set) var uncertain: [String: SendIntent] = [:]
     private var drafts: [String: Drafts] = [:]
+    private var approvalsByChat: [String: String] = [:]
+    var hasUnsent: Bool { !uncertain.isEmpty || drafts.keys.contains { hasDraft($0) } }
+
+    func hasDraft(_ id: String) -> Bool {
+        guard let draft = drafts[id] else { return false }
+        return draft.attachment != nil || !draft.message.isEmpty || draft.answer?.text.isEmpty == false
+    }
+
+    func awaitingApproval(_ chat: ChatSummary) -> Bool {
+        approvalsByChat[chat.id] == chat.updatedAt &&
+            (chat.status == "waiting_for_input" || chat.sidebarStatus == "waiting_for_input")
+    }
     var confirmation: Action?
 
     private var screen: Screen?
@@ -275,6 +287,8 @@ final class ChatSession {
                             notice = "This action changed. Review the latest chat."
                         }
                         if transcript != fresh { transcript = fresh }
+                        let stamp = fresh.approvals.isEmpty ? nil : fresh.detail.summary.updatedAt
+                        if approvalsByChat[id] != stamp { approvalsByChat[id] = stamp }
                         if fresh.detail.summary.status == "running" { interval = 2 }
                     }
                     busy = false

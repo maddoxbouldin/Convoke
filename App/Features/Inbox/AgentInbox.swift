@@ -237,7 +237,7 @@ struct AgentInbox: View {
 extension InboxSnoozes {
     static let key = "desktop.inboxSnoozes.v1"
 
-    fileprivate static func decode(_ data: Data) -> Self {
+    static func decode(_ data: Data) -> Self {
         (try? JSONDecoder().decode(Self.self, from: data)) ?? Self()
     }
 
