@@ -1,7 +1,8 @@
 'use strict';
 
 const { chatImageContent } = require('../attachments');
-const { imageInputCapability } = require('./capabilities');
+const { imageInputCapability, reasoningModes } = require('./capabilities');
+const { modelRow, supportsChat } = require('./hosted-catalog');
 const { screenshotResult } = require('./screenshot-result');
 const { workerLaunchToolName } = require('./worker-launch-tool');
 
@@ -21,7 +22,7 @@ const runtimes = [
 function isLocalChat(model) {
   const id = model.id || model.model || model.key || model.name;
   return typeof id === 'string' && id.length > 0 && !remoteTag.test(id) && !model.remote_host && !model.remote_model &&
-    !model.remoteHost && !model.remoteModel && !/embed|rerank/i.test(id) &&
+    !model.remoteHost && !model.remoteModel && supportsChat('compatible', model, id) &&
     (!model.type || ['model', 'llm'].includes(model.type)) &&
     (!Array.isArray(model.capabilities) || model.capabilities.includes('completion'));
 }
@@ -45,6 +46,8 @@ function createLocalModels({ onProgress = () => {}, localFetch = fetch, catalogF
   const catalog = createCatalog(catalogFetch);
   const hubCatalog = createHubCatalog(catalogFetch);
   const jobs = new Map();
+  const thinking = new Map();
+  const nonChat = new Set();
   async function request(runtime, path, { body, signal } = {}) {
     const res = await localFetch('http://127.0.0.1:' + runtime.port + path, {
       method: body ? 'POST' : 'GET', redirect: 'error', signal,
@@ -81,7 +84,9 @@ function createLocalModels({ onProgress = () => {}, localFetch = fetch, catalogF
       const models = rows.filter(isLocalChat).map(m => {
         const id = m.id || m.model || m.key || m.name;
         const contextWindow = m.loaded_instances?.[0]?.config?.context_length || m.max_model_len;
+        const modes = runtime.id === 'ollama' ? undefined : modelRow('compatible', { ...m, id })?.reasoningModes;
         return { id, name: m.display_name || id, supportsImageInput: imageInputCapability(m),
+          ...(modes?.length && { reasoningModes: modes }),
           ...(Number.isSafeInteger(contextWindow) && contextWindow > 0 && { contextWindow }) };
       });
       return { ...base, available: true, models };
@@ -91,16 +96,30 @@ function createLocalModels({ onProgress = () => {}, localFetch = fetch, catalogF
   }
   const discover = () => Promise.all(runtimes.map(inspect));
   function publicRow(r) {
+    if (r.id === 'ollama') r = { ...r, models: r.models.filter(m => !nonChat.has(m.id)) };
     return {
       id: r.id, label: r.name, local: true, installed: r.available, authenticated: r.available,
       status: r.available && r.models.length ? 'ready' : 'unavailable',
       message: r.available ? (r.message || (r.models.length ? 'Listening locally.' : 'No local chat models found.')) : 'Start ' + r.name + ' on ' + r.baseUrl + '.',
       models: r.models.map((m, index) => ({ id: m.id, label: m.name, supportsImageInput: m.supportsImageInput,
-        ...(m.contextWindow && { contextWindow: m.contextWindow }), reasoningModes: [], isDefault: index === 0 }))
+        ...(m.contextWindow && { contextWindow: m.contextWindow }),
+        reasoningModes: r.id === 'ollama' ? thinking.get(m.id) || [] : m.reasoningModes || [], isDefault: index === 0 }))
     };
   }
-  async function list() {
-    return (await discover()).map(publicRow);
+  async function list({ refresh = false } = {}) {
+    const rows = await discover();
+    const models = rows.find(r => r.id === 'ollama')?.models || [];
+    // /api/tags does not include thinking controls. Bound discovery cost
+    // and reuse the results on sends instead of probing the entire library.
+    const pending = models.filter(m => refresh || !thinking.has(m.id));
+    const deadline = AbortSignal.timeout(2200);
+    await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
+      while (pending.length && !deadline.aborted) {
+        const { id } = pending.shift();
+        await modelCapabilities('ollama', id, deadline).catch(() => {});
+      }
+    }));
+    return rows.map(publicRow);
   }
   async function get(provider) {
     const runtime = runtimes.find(r => r.id === provider);
@@ -114,6 +133,15 @@ function createLocalModels({ onProgress = () => {}, localFetch = fetch, catalogF
       const timeout = AbortSignal.timeout(3000);
       const res = await request(runtime, '/api/show', { body: { model }, signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
       const metadata = await res.json();
+      const capabilities = metadata.capabilities;
+      if (Array.isArray(capabilities) && capabilities.length && !capabilities.includes('completion') &&
+          capabilities.some(v => ['embedding','rerank','image','audio'].includes(v))) nonChat.add(model);
+      else nonChat.delete(model);
+      const values = metadata.thinking?.values;
+      const levels = Array.isArray(values) ? values.map(v => typeof v === 'boolean' ? (v ? 'on' : 'off') : v)
+        : /^gpt-oss(?::|$)/.test(model) ? ['low', 'medium', 'high'] : [];
+      const modes = reasoningModes(levels);
+      thinking.set(model, modes.length > 1 ? modes : []);
       const tools = Array.isArray(metadata.capabilities) && metadata.capabilities.includes('tools');
       return { tools, images: imageInputCapability(metadata) === true };
     } catch {
@@ -187,17 +215,24 @@ function createLocalModels({ onProgress = () => {}, localFetch = fetch, catalogF
     if (job) job.controller.abort();
     return !!job;
   }
-  async function run({ provider, model, prompt, media = [], signal, onEvent = () => {}, mcp, takePendingSteers, preventSteerRestart }) {
+  async function run({ provider, model, reasoningMode, prompt, media = [], signal, onEvent = () => {}, mcp, takePendingSteers, preventSteerRestart }) {
     if (signal?.aborted) throw canceled();
     const runtime = runtimes.find(r => r.id === provider);
     if (!runtime || typeof prompt !== 'string' || !prompt.trim()) throw new Error('Choose a local runtime and enter a message.');
-    const available = await inspect(runtime);
+    const available = publicRow(await inspect(runtime));
     const selected = !model || model === 'default' ? available.models[0] : available.models.find(m => m.id === model);
     if (!selected) throw new Error('This local model is unavailable. Refresh the model picker.');
     const native = runtime.id === 'ollama';
     const message = native ? { role: 'user', content: prompt, ...(media.length && { images: media.map(item => item.base64) }) }
       : { role: 'user', content: chatImageContent(prompt, media) };
     const body = { model: selected.id, messages: [message], stream: true };
+    if (reasoningMode && reasoningMode !== 'default') {
+      if (native && !thinking.has(selected.id)) await modelCapabilities(provider, selected.id, signal);
+      const modes = native ? thinking.get(selected.id) : selected.reasoningModes;
+      if (!modes?.some(mode => mode.id === reasoningMode)) throw new Error('This local model does not offer that reasoning mode.');
+      if (native) body.think = reasoningMode === 'on' ? true : reasoningMode === 'off' ? false : reasoningMode;
+      else body.reasoning_effort = reasoningMode;
+    }
     if (native && mcp?.tools.length) return runOllamaTools(runtime, body, mcp, signal, onEvent, takePendingSteers, preventSteerRestart);
     const { text, usage } = await streamChat(runtime, body, signal, onEvent);
     if (!text.trim()) throw new Error('The local runtime ended without a completed response.');

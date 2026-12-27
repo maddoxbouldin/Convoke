@@ -2,6 +2,12 @@
 
 (() => {
   const names = { claude: 'Claude', codex: 'Codex' };
+  const billingPages = new Map([
+    ['openai', 'https://platform.openai.com/settings/organization/billing/overview'],
+    ['anthropic', 'https://platform.claude.com/spending/billing'],
+    ['gemini', 'https://aistudio.google.com/billing'],
+    ['openrouter', 'https://openrouter.ai/settings/credits'],
+  ]);
   const windows = [
     { minutes: 300, label: '5h', detail: 'Five-hour', radius: 20 },
     { minutes: 10080, label: 'Weekly', detail: 'Weekly', radius: 16 },
@@ -91,8 +97,8 @@
       }
       if (!/^[A-Z]{3}$/.test(balance.currency)) return [];
       const text = new Intl.NumberFormat(undefined, { style: 'currency', currency: balance.currency, maximumFractionDigits: 4 }).format(balance.remaining);
-      const label = balance.kind === 'key-limit' ? 'Key spend limit' : 'Credit balance';
-      return [{ label, text }];
+      const key = balance.kind === 'key-limit';
+      return [{ label: key ? 'Key allowance remaining' : 'Account balance', text, key }];
     });
   }
 
@@ -160,9 +166,15 @@
       }));
     }
     mark.append(svg('use', { href: '#i-' + window.convokePickers.providerIcon(provider), x: 13, y: 13, width: 20, height: 20, class: 'cvu-logo' }));
-    if (!values.children.length && balances.length) {
-      values.append(create('span', 'cvu-number cvu-balance-preview', balances[0].text));
+    if (balances.length) {
+      const primary = balances[0];
+      const prefix = usage?.status === 'stale' ? 'Last ' : '';
+      values.append(create('span', 'cvu-number cvu-balance-preview', prefix + (primary.key ? 'Key ' : '') + primary.text));
       descriptions.push(...balances.map(balance => balance.label + ' ' + balance.text));
+    }
+    if (!values.children.length && billingPages.has(provider.kind) && window.convoke?.openExternal) {
+      values.append(create('span', 'cvu-balance-preview', 'Billing'));
+      descriptions.push('Open usage details for a link to billing');
     }
     if (!values.children.length) values.append(create('span', 'cvu-number', '—'));
     const availability = usage?.status === 'stale' ? usage.message : '';
@@ -455,8 +467,27 @@
       for (const quota of reported.filter(quota => windows.every(config => !matchesWindow(quota, config)))) {
         items.append(limitItem(quota, quota.label || 'Usage window', provider.message));
       }
-      for (const balance of balancesFor(provider)) {
-        items.append(create('span', 'cvu-credit-balance', balance.label + ' · ' + balance.text));
+      const balances = balancesFor(provider);
+      for (const balance of balances) {
+        const value = create('strong', '', balance.text);
+        const line = create('span', 'cvu-credit-balance', balance.label + ' ');
+        line.append(value);
+        items.append(line);
+      }
+      if (balances.length && provider.status === 'stale') items.append(create('span', '', provider.message));
+      const url = billingPages.get(entry.kind);
+      if (url && window.convoke?.openExternal) {
+        if (!balances.length && provider?.status === 'unavailable') {
+          items.append(create('span', '', entry.kind === 'openrouter' ? provider.message :
+            'Check your balance on the provider’s billing page.'));
+        }
+        const link = button('outline-button', 'Open billing ↗');
+        link.style.justifySelf = 'start';
+        link.addEventListener('click', async () => {
+          try { await window.convoke.openExternal({ url }); }
+          catch { link.textContent = 'Could not open billing · Retry'; }
+        });
+        items.append(link);
       }
       if (!items.childElementCount) items.append(create('span', '', provider?.message || 'Usage unavailable.'));
       group.append(items);

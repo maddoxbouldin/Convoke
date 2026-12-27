@@ -31,6 +31,42 @@ async function fixture(t, handle, options = {}) {
 }
 const json = (res, value) => { res.setHeader('Content-Type','application/json'); res.end(JSON.stringify(value)); };
 
+test('local catalogs hide non-chat models by metadata and restore them on refresh', async t => {
+  let supported = false;
+  const service = await fixture(t, (req,res,body) => {
+    if (req.url === '/11434/api/tags') return json(res,{models:[{name:'opaque'},{name:'chat'}]});
+    if (req.url === '/11434/api/show') return json(res,{capabilities:[supported || body.model === 'chat' ? 'completion' : 'embedding']});
+    if (req.url === '/8000/v1/models') return json(res,{data:[{id:'hidden',supports_streaming:false},{id:'chat'}]});
+    res.writeHead(404).end();
+  });
+  const rows = await service.list();
+  for (const row of [rows[0],rows[3]]) assert.deepEqual(row.models.map(m => [m.id,m.isDefault]), [['chat',true]]);
+  await assert.rejects(service.run({provider:'ollama',model:'opaque',prompt:'test'}), /unavailable/);
+  supported = true;
+  assert.equal((await service.list({refresh:true}))[0].models.length, 2);
+});
+
+test('local reasoning controls use Ollama thinking values and compatible server efforts', async t => {
+  const sent = [];
+  const service = await fixture(t, (req, res, body) => {
+    if (req.url === '/11434/api/tags') return json(res, { models: [{ name:'named' }, { name:'toggle' }] });
+    if (req.url === '/11434/api/show') return json(res, { thinking: { values: body.model === 'named' ? ['low','high'] : [false,true] } });
+    if (req.url === '/8000/v1/models') return json(res, { data:[{ id:'local', supported_reasoning_efforts:['medium','high'] }] });
+    if (req.url === '/11434/api/chat') { sent.push(body.think); return res.end('{"message":{"content":"OK"},"done":true}\n'); }
+    if (req.url === '/8000/v1/chat/completions') {
+      sent.push(body.reasoning_effort);
+      return res.end('data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    }
+    res.writeHead(503).end();
+  });
+  const rows = await service.list();
+  assert.deepEqual(rows[0].models.map(m => m.reasoningModes.map(mode => mode.id)), [['low','high'],['off','on']]);
+  for (const [provider,model,reasoningMode] of [['ollama','named','high'],['ollama','toggle','off'],['vllm','local','medium']]) {
+    await service.run({ provider, model, reasoningMode, prompt:'test' });
+  }
+  assert.deepEqual(sent, ['high',false,'medium']);
+});
+
 test('Ollama can dispatch more tracked workers than its general tool-call budget', async () => {
   const assignments = Array.from({ length: 14 }, (_, index) => ({ label: `Reviewer ${index}`, provider: 'claude',
     model: 'opus', instructions: `Review fixture ${index}.` }));

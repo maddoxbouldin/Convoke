@@ -52,21 +52,31 @@ function validId(id) {
   return typeof id === 'string' && id.length > 0 && id.length <= 300 && !/[\x00-\x1f\x7f]/.test(id);
 }
 
-// Only expose settings documented for this exact model or its dated snapshot.
-// These two catalogs do not return the supported levels in their model lists.
+// Fall back to known model families only when discovery omits effort metadata.
 function documentedLevels(kind, model) {
   const standard = ['low', 'medium', 'high'];
   if (kind === 'openai') {
-    const id = model.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+    const id = model.replace(/-\d{4}-\d{2}-\d{2}$/, '').replace(/-healthcare$/, '');
     if (['gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol','gpt-6.1-sol','gpt-6-astra'].includes(id)) {
       return [...standard, 'xhigh', 'max'];
     }
-    if (['gpt-6.1-terra','gpt-6-luna','gpt-6-sol'].includes(id)) return ['none', ...standard, 'xhigh', 'max'];
+    if (['gpt-6.1-terra','gpt-6-luna','gpt-6-sol','gpt-5.6-sol'].includes(id)) return ['none', ...standard, 'xhigh', 'max'];
+    if (['o1','o3','o3-mini','o4-mini'].includes(id)) return standard;
+    if (['gpt-5.1-codex-max','gpt-5.2-codex','gpt-5.3-codex'].includes(id)) return [...standard, 'xhigh'];
     if (['gpt-5.2','gpt-5.4','gpt-5.4-mini','gpt-5.4-nano','gpt-5.5'].includes(id)) return ['none', ...standard, 'xhigh'];
+    if (id === 'gpt-5.2-pro') return ['medium', 'high', 'xhigh'];
     if (id === 'gpt-5.1') return ['none', ...standard];
-    if (id === 'gpt-5') return ['minimal', ...standard];
+    if (['gpt-5','gpt-5-mini','gpt-5-nano'].includes(id)) return ['minimal', ...standard];
   }
-  if (kind === 'gemini') {
+  if (kind === 'anthropic') {
+    const id = model.replace(/-\d{8}$/, '');
+    if (/^claude-(?:(?:opus|sonnet|haiku|fable|mythos)-5(?:-\d+)?|opus-4-[78])$/.test(id)) return [...standard, 'xhigh', 'max'];
+    if (/^claude-(?:(?:opus|sonnet)-4-6|mythos-preview)$/.test(id)) return [...standard, 'max'];
+    if (id === 'claude-opus-4-5') return standard;
+  }
+  if (kind === 'gemini' || kind === 'vertex') {
+    if (model === 'gemini-helium') return ['minimal', ...standard, 'xhigh'];
+    if (model === 'gemini-3.1-flash-lite') return ['minimal', ...standard];
     if (['gemini-3.1-pro-preview','gemini-3.8-flash','gemini-4-carbon','gemini-4-argon'].includes(model)) return standard;
     if (['gemini-3-flash-preview','gemini-3.1-flash-lite','gemini-3.5-flash-lite','gemini-3.6-flash'].includes(model)) return ['minimal', ...standard];
     if (['gemini-4-neon','gemini-4-hydrogen'].includes(model)) return [...standard, 'xhigh'];
@@ -75,27 +85,69 @@ function documentedLevels(kind, model) {
   return [];
 }
 
+// Catalog checks only. A missing capability is unknown, not a negative answer.
+const textRoutes = {
+  responses: ['responses'], anthropic: ['messages'], gemini: ['generatecontent', 'streamgeneratecontent'],
+  cohere: ['chat'], compatible: ['chat/completions', 'chat.completions', 'chat_completions', 'chat'],
+};
+function supportsChat(kind, m, id) {
+  if (!validId(id) || m.is_deprecated || m.available === false || m.enabled === false ||
+      m.policy?.state === 'disabled' || [m.lifecycle, m.status].some(s => /^(retired|disabled|removed|unavailable|decommissioned)$/i.test(s))) return false;
+  const caps = m.capabilities;
+  if ([caps?.completion_chat, caps?.chat, caps?.streaming, m.supports_streaming, m.supportsStreaming]
+    .some(flag => flag === false || flag?.supported === false)) return false;
+  const inputs = m.architecture?.input_modalities ?? m.input_modalities ?? m.inputModalities ?? m.modalities?.input ?? caps?.input;
+  const outputs = m.architecture?.output_modalities ?? m.output_modalities ?? m.outputModalities ?? m.modalities?.output ?? caps?.output;
+  for (const modes of [inputs, outputs]) {
+    if (modes?.text === false || (Array.isArray(modes) && modes.length && modes.every(v => typeof v === 'string') &&
+        !modes.some(v => /^(?:input_|output_)?text$/i.test(v)))) return false;
+  }
+  if ([m.type, m.task, m.pipeline_tag, m.model_type].some(v =>
+    /^(?:embeddings?|feature-extraction|rerank(?:er|ing)?|moderation|text-classification|text-to-(?:image|speech|video)|image-generation|automatic-speech-recognition|transcription|reward)$/i.test(v))) return false;
+
+  const routes = textRoutes[kinds[kind]?.protocol || 'compatible'];
+  const endpoints = m.supported_endpoints ?? m.supportedEndpoints ?? m.endpoints;
+  if (kinds[kind] && Array.isArray(endpoints) && endpoints.length && endpoints.every(v => typeof v === 'string')) {
+    const names = endpoints.map(v => v.toLowerCase().replace(/^\/?(?:v\d+\/)?/, '').replace(/\/$/, ''));
+    if (!names.some(name => routes.includes(name))) return false;
+  }
+  // Avoid matching provider namespaces, custom fine-tune suffixes or arbitrary deployment names.
+  if (kind === 'azure') return true;
+  const name = id.replace(/^ft:([^:]+):.*$/, '$1').split('/').pop();
+  if (kind === 'openai' && /^(?:gpt-3\.5-turbo-instruct|gpt-5-search-api|gpt-4-vision-preview)(?:-|$)/i.test(name)) return false;
+  if (caps?.completion_chat === true || caps?.chat === true || m.type === 'chat' || m.type === 'llm' ||
+      (Array.isArray(outputs) && outputs.some(v => /^text$/i.test(v)))) return true;
+  return !/(?:^|[-_.:])(?:embed(?:ding)?s?|rerank(?:ing|er)?|moderation|whisper|tts|asr|transcrib(?:e|er)|transcription|text-to-(?:speech|image|video)|image-generation|dall-e|sora|realtime)(?:[-_.:]|$)/i.test(name);
+}
+
 function modelRow(kind, m) {
   let id = m?.id;
   if (kind === 'cohere') id = m?.name;
   if (kind === 'gemini') id = m?.name?.replace(/^models\//, '');
-  if (!validId(id) || m?.is_deprecated || m?.lifecycle === 'retired' || m?.capabilities?.completion_chat === false) return;
-  if (kind === 'openai' && (!/^(?:gpt-|chatgpt-|o[1-9](?:-|$)|ft:(?:gpt-|o[1-9]))/i.test(id) ||
-      /(?:realtime|audio|tts|transcrib|image|search-preview|deep-research)/i.test(id))) return;
-  if (kind === 'gemini' && (!m.supportedGenerationMethods?.includes('generateContent') ||
+  if (!supportsChat(kind, m, id)) return;
+  if (kind === 'openai' && (!/^(?:gpt-|chatgpt-|o[1-9]\d*(?:-|$)|ft:(?:gpt-|o[1-9]))/i.test(id) ||
+      /(?:realtime|audio|tts|transcrib|image|search-preview|deep-research)/i.test(id.replace(/^ft:([^:]+):.*$/, '$1')))) return;
+  if (kind === 'gemini' && (!m.supportedGenerationMethods?.some?.(method => textRoutes.gemini.includes(String(method).toLowerCase())) ||
       /(?:image|embedding|tts|robotics|computer-use|native-audio)/i.test(id))) return;
-  const outputs = m.architecture?.output_modalities || m.output_modalities;
-  if (Array.isArray(outputs) && !outputs.includes('text')) return;
   if (kind === 'qwen' && /(?:embed|rerank|image|tts|asr|omni|wanx|^wan\d|vl-ocr)/i.test(id)) return;
   const effort = m.capabilities?.effort;
   let levels = documentedLevels(kind, id);
-  if (kind === 'openai' && Array.isArray(m.supported_reasoning_efforts)) {
-    levels = m.supported_reasoning_efforts.filter(level => ['none','minimal','low','medium','high','xhigh','max'].includes(level));
+  const all = ['none','minimal','low','medium','high','xhigh','max'];
+  if (kind === 'anthropic') {
+    const flags = all.filter(key => typeof effort?.[key]?.supported === 'boolean');
+    if (flags.length) levels = flags.filter(key => effort[key].supported);
+  } else if (kinds[kind]?.protocol === 'gemini') {
+    if (Array.isArray(m.supportedThinkingLevels)) levels = m.supportedThinkingLevels
+      .filter(value => typeof value === 'string').map(value => value.toLowerCase()).filter(value => all.includes(value));
+    if (m.thinking === false) levels = [];
+  } else if (kind !== 'cohere') {
+    const advertised = [m.supported_reasoning_efforts, m.supportedReasoningEfforts, m.reasoning?.supported_efforts,
+      m.effort?.supported_levels, effort?.supported_levels].find(Array.isArray);
+    if (advertised) levels = advertised.filter(key => all.includes(key));
+    else if (kind === 'openrouter' && m.reasoning?.supported_efforts === null) levels = all;
+    if (m.reasoning?.mandatory === true) levels = levels.filter(key => key !== 'none');
   }
-  if (kind === 'deepseek' && Array.isArray(m.effort?.supported_levels)) levels = m.effort.supported_levels;
-  if (kind === 'anthropic' && effort?.supported) {
-    levels = ['low','medium','high','xhigh','max'].filter(k => effort[k]?.supported === true);
-  }
+  if (effort?.supported === false || m.effort?.supported === false || m.reasoning?.supported === false) levels = [];
   let label = [m.display_name,m.displayName,m.name].find(v => typeof v === 'string' && v.length && !v.startsWith('models/')) || id;
   const isFree = kind === 'kilo' && (m.isFree === true || (m.isFree == null && id.endsWith(':free')));
   if (isFree && !/\bfree\b/i.test(label)) label += ' (free)';
@@ -104,4 +156,4 @@ function modelRow(kind, m) {
     defaultReasoningMode: '', isDefault: false };
 }
 
-module.exports = { kinds, apiCatalog, endpoint, validId, modelRow };
+module.exports = { kinds, apiCatalog, endpoint, validId, modelRow, supportsChat };

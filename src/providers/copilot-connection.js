@@ -1,6 +1,7 @@
 'use strict';
 
 const os = require('node:os');
+const { supportsChat } = require('./hosted-catalog');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { setTimeout: wait } = require('node:timers/promises');
@@ -138,7 +139,7 @@ async function discoverCopilot({ cwd }) {
       if (!auth.isAuthenticated) return { installed: true, authenticated: false, models: [], status: 'sign-in-required',
         message: 'Select Log in to authorize GitHub Copilot in your browser.' };
       signedIn = true;
-      const models = (await client.listModels()).filter(model => model.policy?.state !== 'disabled').map(model => ({
+      const models = (await client.listModels()).filter(model => supportsChat('copilot', model, model.id)).map(model => ({
         id: model.id, label: model.name || model.id,
         reasoningModes: (model.supportedReasoningEfforts ?? []).map(id => ({ id, label: id[0].toUpperCase() + id.slice(1) })),
         ...(model.defaultReasoningEffort && { defaultReasoningMode: model.defaultReasoningEffort }),

@@ -8,7 +8,7 @@ const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { endProcess, environment } = require('./process');
-const { validId } = require('./hosted-catalog');
+const { validId, supportsChat } = require('./hosted-catalog');
 const { managedExecutable } = require('./managed-cli');
 const { reasoningModes } = require('./capabilities');
 
@@ -132,7 +132,7 @@ async function discoverOpenCode({cwd}) {
       ]);
       const authenticated = new Set((integrations.data || []).filter(i=>i.connections?.some(c=>c.type==='credential')).map(i=>i.id));
       const models = (catalog.data || []).filter(m=>authenticated.has(m.providerID) && (!m.type || m.type==='chat') &&
-          validId(m.id) && validId(m.providerID) && !m.providerID.includes('/')).map(m=>({
+          supportsChat('opencode', m, m.id) && validId(m.providerID) && !m.providerID.includes('/')).map(m=>({
         id:m.providerID+'/'+m.id,label:m.providerID+' · '+(m.name || m.id),source:'OpenCode connected model catalog',
         reasoningModes:reasoningModes((m.variants || []).map(v=>v.id)),defaultReasoningMode:'',
       }));

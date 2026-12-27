@@ -21,14 +21,121 @@ function sse(records) {
   }}));
 }
 
+test('catalog compatibility filters unfamiliar models without inference or generation probes', async t => {
+  const calls = [];
+  t.mock.method(global, 'fetch', async (url, options) => {
+    calls.push([String(url), options?.method || 'GET']);
+    return Response.json({data:[
+      {id:'gpt-future', supported_endpoints:['/v1/chat/completions']},
+      {id:'gpt-next', supported_endpoints:['/v1/responses'], output_modalities:['TEXT','audio']},
+      {id:'gpt-future-2', capabilities:{streaming:{supported:false}}},
+      {id:'gpt-future-3', input_modalities:['video']},
+      {id:'gpt-future-4', architecture:{output_modalities:['image']}},
+      {id:'gpt-3.5-turbo-instruct'}, {id:'gpt-5-search-api'}, {id:'gpt-unknown-embedding'},
+      {id:'gpt-future-5', task:'rerank'}, {id:'gpt-future-6', available:false},
+      {id:'gpt-next-mini'},
+    ]});
+  });
+  const rows = await discover({kind:'openai',baseUrl:'https://example.com', apiKey:'test'});
+  assert.deepEqual(calls, [['https://example.com/models','GET']]);
+  assert.deepEqual(rows.map(m => [m.id,m.isDefault]), [['gpt-next',true],['gpt-next-mini',false]]);
+  assert.ok(modelRow('compatible',{ id:'vision-chat', input_modalities:['text','image'], supported_endpoints:['/v1/chat/completions'] }));
+  assert.ok(modelRow('compatible',{ id:'team/embedding-specialist', type:'chat' }));
+  assert.equal(modelRow('compatible',{ id:'other', endpoints:['responses'] }), undefined);
+  assert.equal(modelRow('cohere',{name:'other', endpoints:['embed']}), undefined);
+  assert.equal(modelRow('openrouter',{id:'team/other', modalities:{output:['audio']}}), undefined);
+  assert.ok(modelRow('openai',{id:'ft:gpt-4o:org:image-labeler:123'}));
+});
+
+test('GPT-5.2 variants expose their own picker levels and send the selected effort', async t => {
+  const window = {};
+  require('node:vm').runInNewContext(await fs.readFile(path.join(__dirname, '../renderer/pickers.js'), 'utf8'), { window });
+  const bodies = [];
+  t.mock.method(global, 'fetch', async (_url, opts) => {
+    bodies.push(JSON.parse(opts.body));
+    return sse([{type:'response.output_text.delta',delta:'OK'}, {type:'response.completed',response:{}}]);
+  });
+  for (const [id, expected] of [
+    ['gpt-5.2', ['none', 'low', 'medium', 'high', 'xhigh']],
+    ['gpt-5.2-pro-2025-12-11', ['medium', 'high', 'xhigh']],
+    ['gpt-5.2-codex', ['low', 'medium', 'high', 'xhigh']],
+  ]) {
+    const model = modelRow('openai', { id });
+    assert.ok(window.convokePickers.isSelectableModel(model));
+    const modes = Array.from(window.convokePickers.reasoningModes(model), mode => mode.id);
+    assert.deepEqual(modes, expected);
+    for (const reasoningMode of modes) {
+      await streamTurn({kind:'openai', baseUrl:'https://example.com'}, {model:id, reasoningMode, prompt:'test'});
+      assert.deepEqual(bodies.at(-1).reasoning, { effort:reasoningMode });
+    }
+  }
+});
+
+test('account balances preserve currencies, zero, and distinct key allowances without guessing missing values', async t => {
+  const read = kind => accountUsage({ kind, baseUrl: 'https://example.com', apiKey: 'test' });
+  const responses = {
+    'user/balance': { balance_infos: [{currency:'USD',total_balance:0}, {currency:'CNY',total_balance:'-2.34'},
+      {currency:'USD',total_balance:null}, {currency:'USD',total_balance:''}] },
+    'users/me/balance': { data:{ available_balance:'0.0100' } },
+    credits:{data:{ total_credits:'12.50',total_usage:2 }},
+    key:{data:{limit_remaining:0}},
+  };
+  const mock = t.mock.method(global, 'fetch', async url => {
+    const row = responses[new URL(url).pathname.slice(1)];
+    return row ? Response.json(row) : new Response(null, { status:403 });
+  });
+  for (const kind of ['openai','anthropic','gemini']) assert.equal((await read(kind)).balance, undefined);
+  assert.equal(mock.mock.callCount(), 0);
+  assert.deepEqual((await read('deepseek')).balances, [{currency:'USD',remaining:0},{currency:'CNY',remaining:-2.34}]);
+  assert.equal((await read('moonshot')).balance.remaining, 0.01);
+  assert.deepEqual((await read('openrouter')).balances.map(b => [b.kind,b.remaining]), [['account',10.5],['key-limit',0]]);
+  delete responses.credits;
+  assert.equal((await read('openrouter')).balance.kind, 'key-limit');
+  responses.key.data.limit_remaining = null;
+  assert.equal((await read('openrouter')).status, 'unavailable');
+});
+
 test('OpenAI effort options cover GPT-6 snapshots and respect narrower catalog metadata', () => {
   const modes = (id, extra) => modelRow('openai', { id, ...extra }).reasoningModes.map(m => m.id);
   const standard = ['low', 'medium', 'high', 'xhigh', 'max'];
   assert.deepEqual(modes('gpt-6.3-astra-2026-12-01'), standard);
+  for (const id of ['gpt-6.3-astra','gpt-6.2-astra','gpt-6.1-terra','gpt-6-luna','gpt-5.6-sol']) {
+    assert.deepEqual(modes(id + '-healthcare'), modes(id));
+    assert.deepEqual(modes(id + '-healthcare-2026-12-01'), modes(id));
+    assert.deepEqual(modes(id + '-healthcare', { supported_reasoning_efforts: [] }), []);
+  }
   assert.deepEqual(modes('gpt-6.2-sol'), standard);
   assert.deepEqual(modes('gpt-6-luna'), ['none', ...standard]);
   assert.deepEqual(modes('gpt-6.3-astra', { supported_reasoning_efforts: ['low', 'high'] }), ['low', 'high']);
   assert.deepEqual(modes('gpt-4o'), []);
+});
+
+test('reasoning selectors respect native effort metadata and provider-specific wire formats', async t => {
+  const modes = (kind, data) => modelRow(kind, data).reasoningModes.map(m => m.id);
+  assert.deepEqual(modes('anthropic', { id:'claude-opus-5-6' }), ['low','medium','high','xhigh','max']);
+  assert.deepEqual(modes('anthropic', { id:'claude-opus-5-6', capabilities:{ effort:{supported:false} } }), []);
+  assert.deepEqual(modes('anthropic', { id:'claude-sonnet-5-6', capabilities:{ effort:{ supported:true, medium:{supported:true} } } }), ['medium']);
+  assert.deepEqual(modes('vertex', { id:'gemini-4-neon' }), ['low','medium','high','xhigh']);
+  assert.deepEqual(modes('gemini', { name:'models/gemini-helium', supportedGenerationMethods:['generateContent'] }), ['minimal','low','medium','high','xhigh']);
+  assert.deepEqual(modes('openrouter', { id:'test', reasoning:{ supported_efforts:null, mandatory:true } }),
+    ['minimal','low','medium','high','xhigh','max']);
+  assert.deepEqual(modes('openrouter', { id:'test', reasoning:{ supported_efforts:['high','low'] } }), ['high','low']);
+  assert.deepEqual(modes('deepseek', { id:'test', effort:{ supported_levels:['low','high','max'] } }), ['low','high','max']);
+  for (const kind of ['compatible','kilo','qwen','moonshot','xai','mistral','bedrock','zhipu']) {
+    assert.deepEqual(modes(kind, { id:'test', supported_reasoning_efforts:['low','high'] }), ['low','high']);
+    assert.deepEqual(modes(kind, { id:'test' }), []);
+  }
+  const bodies = [];
+  t.mock.method(global, 'fetch', async (_url, opts) => {
+    bodies.push(JSON.parse(opts.body));
+    return sse([{choices:[{delta:{content:'OK'},finish_reason:'stop'}]}, '[DONE]']);
+  });
+  for (const kind of ['openrouter','compatible']) {
+    await streamTurn({kind,baseUrl:'https://example.com'}, {model:'test',reasoningMode:'high',prompt:'test'});
+  }
+  assert.deepEqual(bodies[0].reasoning, {effort:'high'});
+  assert.equal(bodies[0].reasoning_effort, undefined);
+  assert.equal(bodies[1].reasoning_effort, 'high');
 });
 
 test('OpenAI API uses one native tool call, preserving effort, phases, steering and usage', async t => {

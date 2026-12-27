@@ -36,7 +36,8 @@ function knownImageModel(kind, id) {
   if (kind === 'anthropic' || kind === 'claude') return /^claude-(?:(?:opus|sonnet|haiku|fable)-[45]|3-)/i.test(id);
   if (kind === 'gemini' || kind === 'vertex') return /^gemini-\d+(?:\.\d+)?-(?:pro|flash(?:-lite)?|carbon|argon|neon|hydrogen)(?:-preview(?:-\d{2}-\d{2})?|-\d{3})?$/i.test(id);
   if (kind !== 'codex' && kind !== 'openai') return false;
-  const model = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  const snapshot = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  const model = kind === 'openai' ? snapshot.replace(/-healthcare$/, '') : snapshot;
   if (model === 'gpt-6.3-astra') return true;
   return /^(?:gpt-4o(?:-mini)?|gpt-4\.1(?:-nano|-mini)?|gpt-5(?:-mini|-nano)?|gpt-5\.[1245](?:-pro|-mini|-nano)?|gpt-(?:5\.6|6(?:\.[12])?)-(?:sol|terra|astra|luna)|o3(?:-pro)?|o4-mini)$/.test(model);
 }

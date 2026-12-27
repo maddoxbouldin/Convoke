@@ -64,10 +64,12 @@ async function request(conn, path, { body, signal, stream } = {}) {
 async function discover(conn, signal) {
   const {kind, model} = conn;
   if (kind === 'vertex') {
+    const row = modelRow(kind, { id: model });
+    if (!row) throw new Error('Choose a Vertex model that supports streaming text chat.');
     const result = await request(conn, 'models/' + encodeURIComponent(model) + ':countTokens', {signal,
       body: { contents: [{ role: 'user', parts: [{text:'Hello'}] }] } });
     if (!Number.isFinite(result.totalTokens)) throw new Error('Vertex could not verify this model.');
-    return [{ ...modelRow('vertex', { id: model }), isDefault: true, source: 'Verified with Vertex countTokens' }];
+    return [{ ...row, isDefault: true, source: 'Verified with Vertex countTokens' }];
   }
   // The OpenRouter catalog is public. Verify the supplied key independently.
   if (kind === 'openrouter') {
@@ -172,7 +174,8 @@ function turnRequest(conn, model, prompt, effort, media = []) {
     case 'cohere':
       return ['v2/chat', { model, messages, stream: true }];
     default:
-      return ['chat/completions', { model, messages: [{ role: 'user', content: chatImageContent(prompt, media) }], stream: true, ...(effort && { reasoning_effort: effort }),
+      return ['chat/completions', { model, messages: [{ role: 'user', content: chatImageContent(prompt, media) }], stream: true,
+        ...(effort && (conn.kind === 'openrouter' ? { reasoning: { effort } } : { reasoning_effort: effort })),
         ...(kinds[conn.kind].includeUsage && { stream_options: { include_usage: true } }) }];
   }
 }
@@ -283,33 +286,34 @@ async function streamRequest(conn, route, body, signal, onEvent) {
   }
 }
 
+function money(value) {
+  if (typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value.trim())) value = Number(value);
+  return Number.isFinite(value) ? value : undefined;
+}
+
 async function accountUsage(conn) {
   const result = { id: conn.id, windows: [], status: 'unavailable', message: 'Account balance is unavailable with this connection.' };
   let values = [];
   if (conn.kind === 'deepseek') {
     const data = await request(conn, 'user/balance');
-    values = (data.balance_infos || []).filter(n => typeof n.total_balance === 'string' && /^-?\d+(?:\.\d+)?$/.test(n.total_balance))
-      .map(n => ({currency:n.currency, remaining:Number(n.total_balance)}));
+    values = (data.balance_infos || []).map(n => ({currency:n.currency, remaining:money(n.total_balance)}));
   } else if (conn.kind === 'moonshot') {
     const data = await request(conn, 'users/me/balance');
-    values = [{currency:'USD', remaining:data.data?.available_balance}];
+    values = [{currency:data.data?.currency ?? 'USD', remaining:money(data.data?.available_balance)}];
   } else if (conn.kind === 'kilo' && conn.apiKey) {
     const profile = await request(conn, 'profile');
-    values = [{ currency:'USD', remaining:profile.balance?.credits, kind:'account', label:'Kilo credits' }];
+    values = [{ currency:'USD', remaining:money(profile.balance?.credits), kind:'account', label:'Kilo credits' }];
   } else if (conn.kind === 'openrouter') {
     // Account credits and a key's assigned spend allowance are distinct.
-    try {
-      const credits = (await request(conn, 'credits')).data;
-      if (Number.isFinite(credits?.total_credits) && Number.isFinite(credits?.total_usage)) {
-        values = [{currency:'USD', remaining:credits.total_credits - credits.total_usage, kind:'account', label:'Account credits'}];
-      }
-    } catch { /* Regular inference keys may lack access to account credits. */ }
-    if (!values.length) {
-      const { data } = await request(conn, 'key');
-      if (Number.isFinite(data?.limit_remaining)) {
-        values = [{ currency: 'USD', remaining: data.limit_remaining, kind:'key-limit', label:'API key spend allowance' }];
-      }
+    const [account, key] = await Promise.allSettled([request(conn, 'credits'), request(conn, 'key')]);
+    if (account.status === 'rejected' && key.status === 'rejected') throw key.reason;
+    const credits = account.value?.data;
+    const total = money(credits?.total_credits), used = money(credits?.total_usage);
+    if (total !== undefined && used !== undefined) {
+      values.push({ currency:'USD', remaining:total - used, kind:'account', label:'Account credits' });
     }
+    const allowance = money(key.value?.data?.limit_remaining);
+    if (allowance !== undefined) values.push({ currency:'USD', remaining:allowance, kind:'key-limit', label:'API key spend allowance' });
   }
   const balances = values.filter(b => Number.isFinite(b.remaining) && /^[A-Z]{3}$/.test(b.currency));
   if (!balances.length) return result;
