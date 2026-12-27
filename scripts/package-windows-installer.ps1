@@ -27,6 +27,15 @@ if (!(Test-Path -LiteralPath $executable -PathType Leaf) -or (Test-Path -Literal
     throw 'Expected a packaged app without a portable workspace marker.'
 }
 
-& $compiler "/DConvokeSource=$staged" "/DConvokeVersion=$version" "/DConvokeArchitecture=$target" "/DConvokeArchName=$arch" "/O$output" (Join-Path $PSScriptRoot 'convoke-installer.iss')
+# Keep the manifest outside the packaged app. Include native helpers as well as
+# Electron so upgrades do not replace identical DLLs held by other processes.
+$manifest = Join-Path (Split-Path -Parent $staged) 'binaries.iss'
+Get-ChildItem -LiteralPath $staged -Recurse -File |
+    Where-Object Extension -In '.exe','.dll','.node','.asar' |
+    ForEach-Object {
+        $relative = $_.FullName.Substring($staged.Length + 1).Replace("'", "''")
+        "  PlanBinary('$relative', '$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)');"
+    } | Set-Content -LiteralPath $manifest -Encoding UTF8
+& $compiler "/DConvokeSource=$staged" "/DConvokeManifest=$manifest" "/DConvokeVersion=$version" "/DConvokeArchitecture=$target" "/DConvokeArchName=$arch" "/O$output" (Join-Path $PSScriptRoot 'convoke-installer.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Convoke installer compilation failed.' }
 Get-Item -LiteralPath (Join-Path $output "Convoke-$version-Windows-$arch-Setup.exe") | Select-Object -ExpandProperty FullName

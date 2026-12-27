@@ -7,7 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { isIP } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
-const { watchWindowPaint } = require('./window-paint');
+const { watchWindowPaint, watchRendererRecovery } = require('./window-paint');
 const { installEditMenu } = require('./edit-menu');
 const { createConversationStorage } = require('./conversation-storage');
 const { createProviderImport } = require('./provider-import');
@@ -937,9 +937,11 @@ function createWindow() {
   const owner = window;
   installEditMenu(owner, Menu);
   webPanel = require('./web-panel').createWebPanel(owner, emit);
-  if (process.platform === 'win32') watchWindowPaint(owner, { app, screen, powerMonitor });
-  let rendererLoaded = false;
-  let rendererRecoveryAttempted = false;
+  const report = (event, details = {}) => {
+    const diagnostic = JSON.stringify({ at: new Date().toISOString(), version: app.getVersion(), event, ...details }) + '\n';
+    void fs.promises.appendFile(path.join(dataDir, 'renderer-recovery.log'), diagnostic, { mode: 0o600 }).catch(() => {});
+  };
+  if (process.platform === 'win32') watchWindowPaint(owner, { app, screen, powerMonitor, report });
   const publishWindowState = () => {
     if (window === owner && !owner.isDestroyed()) emit('window-state', { maximized: owner.isMaximized(), fullscreen: owner.isFullScreen() });
   };
@@ -972,28 +974,19 @@ function createWindow() {
   window.webContents.on('did-start-navigation', event => {
     if (event.isMainFrame && !event.isSameDocument) workbench?.browserViewport({ bounds: null });
   });
-  owner.webContents.on('render-process-gone', (_event, { reason, exitCode }) => {
-    if (shutdown || owner.isDestroyed() || reason === 'clean-exit') return;
-    dictation.cancelAll();
-    workbench?.browserViewport({ bounds: null });
-    const recover = rendererLoaded && !rendererRecoveryAttempted &&
-      ['abnormal-exit', 'killed', 'crashed', 'oom', 'memory-eviction'].includes(reason);
-    const diagnostic = JSON.stringify({ at: new Date().toISOString(), reason, exitCode, recover }) + '\n';
-    void fs.promises.appendFile(path.join(dataDir, 'renderer-recovery.log'), diagnostic, { mode: 0o600 }).catch(() => {});
-    if (!recover) return;
-    // Keep the main process and active conversations alive while restoring the interface once.
-    rendererRecoveryAttempted = true;
-    setImmediate(() => {
-      if (shutdown || window !== owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return;
-      void owner.loadURL(rendererUrl).catch(error => console.error('Convoke renderer recovery failed:', error.code ?? error.name));
-    });
+  watchRendererRecovery(owner, {
+    report, dialog, rendererUrl, stopping: () => shutdown || window !== owner,
+    onGone() {
+      dictation.cancelAll();
+      workbench?.browserViewport({ bounds: null });
+    },
   });
   window.once('ready-to-show', () => window?.show());
   window.once('closed', () => {
     window = undefined;
     app.quit();
   });
-  return owner.loadURL(rendererUrl).then(() => { rendererLoaded = true; });
+  return owner.loadURL(rendererUrl);
 }
 
 async function initializeWorkspace() {

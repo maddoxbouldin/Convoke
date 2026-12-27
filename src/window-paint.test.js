@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { watchWindowPaint } = require('./window-paint');
+const { watchWindowPaint, watchRendererRecovery } = require('./window-paint');
 
 function watch(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -19,7 +19,8 @@ function watch(t) {
   const owner = Object.assign(new EventEmitter(), {
     webContents: contents, isDestroyed: () => false, isVisible: () => true, isFocused: () => true, isMinimized: () => false,
   });
-  watchWindowPaint(owner, signals);
+  log.events = [];
+  watchWindowPaint(owner, { ...signals, report: event => log.events.push(event) });
   const reply = (id, senderFrame = contents.mainFrame) => contents.ipc.emit('convoke:painted', { senderFrame }, id);
   contents.emit('did-finish-load');
   return { owner, contents, log, signals, reply, tick: ms => t.mock.timers.tick(ms) };
@@ -70,4 +71,100 @@ test('paint checks stop on blur, reject stale receipts and recover on resume wit
   tick(5000);
   assert.equal(log.probes.length, 2);
   assert.equal(log.paints, beforeClose);
+});
+
+test('only a sustained missed frame is logged, with recovery and GPU exit separately', t => {
+  const { owner, signals, log, reply, tick } = watch(t);
+  for (const ms of [100,1250,4000,4000,4000]) tick(ms);
+  reply(log.probes[0]);
+  signals.app.emit('child-process-gone', {}, {type:'GPU', reason:'crashed'});
+  assert.deepEqual(log.events, ['paint-stalled', 'paint-resumed', 'gpu-exit']);
+  owner.emit('closed');
+});
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function recovery(t) {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const state = { events:[], prompts:[], loads:0, forced:0 };
+  const contents = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false, isCrashed: () => false,
+    forcefullyCrashRenderer() { state.forced++; state.exit('killed'); },
+  });
+  const owner = Object.assign(new EventEmitter(), {
+    webContents: contents, isDestroyed: () => false,
+    async loadURL(url) {
+      assert.equal(url, 'file:///workspace');
+      state.loads++;
+      if (state.fail) throw Error('load failed');
+      contents.emit('did-finish-load');
+    },
+  });
+  watchRendererRecovery(owner, {
+    rendererUrl: 'file:///workspace', stopping: () => state.stopping, onGone() {},
+    report: name => state.events.push(name),
+    dialog: { showMessageBox: (_, options) => new Promise(resolve => {
+      state.prompts.push({ options, reload: () => resolve({response:0}) });
+    }) },
+  });
+  contents.emit('did-finish-load');
+  t.after(() => owner.emit('closed'));
+  state.owner = owner;
+  state.exit = reason => contents.emit('render-process-gone', {}, { reason, exitCode:2 });
+  return state;
+}
+
+test('renderer recovery rearms after stability and avoids crash loops', async t => {
+  const state = recovery(t);
+  state.exit('oom');
+  await settle();
+  t.mock.timers.tick(60_000);
+  state.exit('crashed');
+  await settle();
+  assert.equal(state.loads, 2);
+  state.exit('killed');
+  await settle();
+  assert.equal(state.loads, 2);
+  assert.equal(state.prompts.length, 1);
+  state.prompts[0].reload();
+  await settle();
+  await settle();
+  assert.equal(state.loads, 3);
+});
+
+test('failed recovery offers retry and cannot resurrect a closing window', async t => {
+  const state = recovery(t);
+  state.fail = true;
+  state.exit('crashed');
+  await settle();
+  assert.ok(state.events.includes('reload-failed'));
+  state.stopping = true;
+  state.prompts[0].reload();
+  state.exit('killed');
+  await settle();
+  assert.equal(state.loads, 1);
+});
+
+test('short hangs clear quietly and a stale prompt cannot kill a healthy renderer', async t => {
+  const state = recovery(t);
+  state.owner.emit('unresponsive');
+  t.mock.timers.tick(29000);
+  state.owner.emit('responsive');
+  t.mock.timers.tick(5000);
+  assert.equal(state.prompts.length, 0);
+  state.owner.emit('unresponsive');
+  t.mock.timers.tick(30000);
+  assert.equal(state.forced, 0);
+  state.owner.emit('responsive');
+  assert.ok(state.prompts[0].options.signal.aborted);
+  state.prompts[0].reload();
+  await settle();
+  assert.equal(state.forced, 0);
+  state.owner.emit('unresponsive');
+  t.mock.timers.tick(30000);
+  state.prompts[1].reload();
+  await settle();
+  await settle();
+  assert.equal(state.forced, 1);
+  assert.equal(state.loads, 1);
 });

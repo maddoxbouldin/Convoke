@@ -39,11 +39,42 @@ jobs:
           ./scripts/package-windows-installer.ps1
           $setup = Get-ChildItem release/installers -Filter '*-Windows-x64-Setup.exe'
           $staged = Join-Path $env:RUNNER_TEMP 'Convoke install check'
-          $run = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$staged`"" -WindowStyle Hidden -PassThru -Wait
+          $options = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS',"/DIR=`"$staged`"")
+          $run = Start-Process $setup.FullName -ArgumentList $options -WindowStyle Hidden -PassThru -Wait
           if ($run.ExitCode -ne 0) { throw "Convoke Setup exited with $($run.ExitCode)." }
           $program = Join-Path $staged 'Convoke.exe'
           if (!(Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath (Join-Path $staged '.convoke-portable'))) {
             throw 'The Windows install does not contain the expected app.'
+          }
+          # Reproduce a file lock without running Convoke. Another process holds
+          # an unchanged DLL throughout the upgrade and an old EXE temporarily.
+          $dll = Join-Path $staged 'ffmpeg.dll'
+          $old = Join-Path $staged 'dxcompiler.dll'
+          $expected = (Get-FileHash $program).Hash
+          $expectedDll = (Get-FileHash $old).Hash
+          Set-Content -LiteralPath $program -Value 'previous executable'
+          Set-Content -LiteralPath $old -Value 'previous library'
+          (Get-Item $old).IsReadOnly = $true
+          $log = Join-Path $env:RUNNER_TEMP 'upgrade.log'
+          $library = [IO.File]::OpenRead($dll)
+          $lock = [IO.File]::OpenRead($program)
+          try {
+            $upgrade = Start-Process $setup.FullName -ArgumentList ($options + "/LOG=`"$log`"") -WindowStyle Hidden -PassThru
+            $deadline = (Get-Date).AddSeconds(90)
+            while (!$upgrade.HasExited -and (Get-Date) -lt $deadline) {
+              if ((Test-Path $log) -and (Select-String -LiteralPath $log -SimpleMatch 'Waiting for replacement access:' -Quiet)) { break }
+              Start-Sleep -Milliseconds 300
+            }
+            $lock.Dispose()
+            if (!$upgrade.WaitForExit(120000) -or $upgrade.ExitCode -ne 0) { throw 'Upgrade failed' }
+            if (!(Select-String -LiteralPath $log -SimpleMatch 'Waiting for replacement access:' -Quiet)) { throw 'Lock was never detected' }
+            if ((Get-FileHash $program).Hash -ne $expected -or (Get-FileHash $old).Hash -ne $expectedDll) { throw 'Incomplete upgrade' }
+          } catch {
+            if (Test-Path $log) { Get-Content $log -Tail 45 }
+            throw
+          } finally {
+            $lock.Dispose()
+            $library.Dispose()
           }
           node scripts/verify-installed-app.cjs $program
       - uses: actions/upload-artifact@v7
