@@ -10,6 +10,11 @@ build() {
   app="$RUNNER_TEMP/$2/Build/Products/Release-$2/Convoke.app"
   test -s "$app/Assets.car"
   plutil -lint "$app/Info.plist"
+  widget="$app/PlugIns/ConvokeActivity.appex"
+  plutil -lint "$widget/Info.plist"
+  test "$(plutil -extract NSSupportsLiveActivities raw "$app/Info.plist")" = true
+  test "$(plutil -extract CFBundleIdentifier raw "$widget/Info.plist")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist").activity"
+  xcrun lipo "$widget/ConvokeActivity" -verify_arch arm64
   xcrun lipo "$app/Convoke" -verify_arch arm64
   xcrun vtool -show-build "$app/Convoke" | grep -E "platform +$3$"
 }
