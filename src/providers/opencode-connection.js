@@ -4,13 +4,14 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const readline = require('node:readline');
-const { spawn } = require('node:child_process');
+const childProcess = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { endProcess, environment } = require('./process');
 const { validId, supportsChat } = require('./hosted-catalog');
 const { managedExecutable } = require('./managed-cli');
 const { reasoningModes } = require('./capabilities');
+const freeAI = require('./freeai');
 
 const opencodeOption = { kind:'opencode-cli', label:'OpenCode CLI', group:'Agent CLIs', authMode:'cli',
   description:'Uses saved OpenCode 2.x logins and its configured provider plugins. Free models use Convoke tools through temporary OpenCode sessions.' };
@@ -56,14 +57,20 @@ function openCodeError(status, detail, now = Date.now()) {
   return new Error('OpenCode returned HTTP ' + code + (code >= 500 ? '. The service could not complete the request. Try again later.' : '. Check the selected model and provider settings.'));
 }
 
-async function withServer({cwd,signal}, work) {
+async function withServer({cwd,signal,env}, work) {
   const file = await findOpenCode();
   const timeout = AbortSignal.timeout(600000);
   const lifetime = signal ? AbortSignal.any([signal,timeout]) : timeout;
   lifetime.throwIfAborted();
   const password = randomBytes(32).toString('base64url');
-  const child = spawn(file,['serve','--stdio','--hostname','127.0.0.1','--port','0'],{
-    cwd, env:{...environment({}),OPENCODE_PASSWORD:password}, stdio:['pipe','pipe','ignore'],
+  const serverEnv = env || environment({});
+  // An imported environment token belongs only in the isolated FreeAI
+  // process. Never pass it along to ordinary catalog plugins or models.
+  if (!env) {
+    for (const name of Object.keys(serverEnv)) if (name.toUpperCase() === 'FREEAI_API_KEY') delete serverEnv[name];
+  }
+  const child = childProcess.spawn(file,['serve','--stdio','--hostname','127.0.0.1','--port','0'],{
+    cwd, env:{...serverEnv,OPENCODE_PASSWORD:password}, stdio:['pipe','pipe','ignore'],
     windowsHide:true, detached:process.platform !== 'win32',
   });
   const closed = new Promise(resolve=>child.once('close',resolve));
@@ -108,11 +115,13 @@ async function withServer({cwd,signal}, work) {
     }
     const generate = route('experimental.generate.text','post');
     // Read the global model catalog.
-    const directory = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(),'.config'),'opencode');
+    const directory = path.join(env?.XDG_CONFIG_HOME || process.env.XDG_CONFIG_HOME || path.join(os.homedir(),'.config'),'opencode');
     const query='?'+new URLSearchParams({'location[directory]':directory});
-    const plugins=route('plugin.list','get')+query;
-    const deadline=Date.now()+5000;
-    while (!(await json(plugins,null,true)).data?.length && Date.now()<deadline) await delay(100);
+    if (!env) {
+      const plugins=route('plugin.list','get')+query;
+      const deadline=Date.now()+5000;
+      while (!(await json(plugins,null,true)).data?.length && Date.now()<deadline) await delay(100);
+    }
     return await work({json,route,generate,query});
   } finally {
     clearTimeout(timer);
@@ -124,7 +133,7 @@ async function withServer({cwd,signal}, work) {
   }
 }
 
-async function discoverOpenCode({cwd}) {
+async function nativeCatalog(cwd) {
   try {
     return await withServer({cwd,signal:AbortSignal.timeout(30000)},async ({json,route,query})=>{
       const [integrations,catalog] = await Promise.all([
@@ -141,6 +150,20 @@ async function discoverOpenCode({cwd}) {
       return {installed:true,authenticated:true,status:'ready',models};
     });
   } catch(err) { return {installed:!err.message.startsWith('Install'),authenticated:false,status:'unavailable',models:[],message:err.message}; }
+}
+
+async function discoverOpenCode({cwd,apiKey}) {
+  if (!apiKey) return nativeCatalog(cwd);
+  const [native, remote] = await Promise.all([nativeCatalog(cwd), freeAI.models(apiKey).catch(error => error)]);
+  // Keep unrelated native providers usable if the extra service is down.
+  const models = native.models.filter(m => !m.id.startsWith('freeai/'));
+  const freeai = { connected:true };
+  if (!native.installed) freeai.message = native.message;
+  else if (remote instanceof Error) freeai.message = 'FreeAI · ' + remote.message;
+  else models.push(...remote);
+  if (!models.length) return { ...native, freeai, models, authenticated:false, status:'unavailable', message:freeai.message };
+  models[0].isDefault = true;
+  return { installed:true, authenticated:true, status:'ready', models, freeai };
 }
 
 // OpenCode session counts split uncached input, cached input, visible
@@ -205,10 +228,11 @@ async function waitForReply(json, session, id, progress) {
   }
 }
 
-async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}}) {
-  return withServer({cwd,signal},async ({json,generate,route})=>{
-    const separator=model.indexOf('/');
-    const ref={providerID:model.slice(0,separator),id:model.slice(separator+1),...(reasoningMode && {variant:reasoningMode})};
+async function runOpenCode({cwd,model,reasoningMode,prompt,signal,apiKey,onEvent=()=>{}}) {
+  const separator=model.indexOf('/');
+  const ref={providerID:model.slice(0,separator),id:model.slice(separator+1),...(reasoningMode && {variant:reasoningMode})};
+  const managed = ref.providerID === 'freeai' && !!apiKey;
+  const run = options => withServer(options,async ({json,generate,route,query})=>{
     let result, usage;
     let last;
     const report = numbers => {
@@ -218,10 +242,29 @@ async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}
       onEvent({type:'usage',usage:numbers});
     };
     report(sessionUsage([],prompt.length));
-    if (ref.providerID === 'opencode' && (ref.id.endsWith('-free') || ref.id === 'big-pickle')) {
+    if (managed) {
+      // On a cold start plugins can appear before their configured models.
+      // Poll only the catalog, never retry a generation.
+      const list = route('model.list','get')+query;
+      const deadline = Date.now() + 12000;
+      let selected;
+      do {
+        const catalog = await json(list,null,true);
+        selected = catalog.data?.find(m => m.providerID === 'freeai' && m.id === ref.id);
+        if (selected || Date.now() >= deadline) break;
+        await delay(200, undefined, { signal });
+      } while (!selected);
+      if (!selected || selected.modelID !== ref.id || selected.package !== freeAI.providerPackage ||
+          selected.settings?.baseURL !== freeAI.baseUrl || selected.enabled === false) {
+        throw new Error('OpenCode could not load the selected FreeAI route. Update OpenCode and refresh the models.');
+      }
+    }
+    // OpenCode 2.x exposes custom providers to sessions but its stateless
+    // generation API can reject a valid custom model with ModelNotFoundError.
+    if (ref.providerID === 'freeai' || (ref.providerID === 'opencode' && (ref.id.endsWith('-free') || ref.id === 'big-pickle'))) {
       const sessions = route('session.create','post');
       const created = await json(sessions, {title:'Convoke', model:ref,
-        permissions:[{action:'*',resource:'*',effect:'ask'}]});
+        permissions:[{action:'*',resource:'*',effect:ref.providerID === 'freeai' ? 'deny' : 'ask'}]});
       const id = created.data?.id;
       if (!/^ses_[a-zA-Z0-9_-]+$/.test(id)) throw Error('Invalid OpenCode session ID.');
       const session = sessions+'/'+id;
@@ -249,6 +292,7 @@ async function runOpenCode({cwd,model,reasoningMode,prompt,signal,onEvent=()=>{}
     onEvent({type:'text_delta',text});
     return {text,usage};
   });
+  return managed ? freeAI.withWorkspace({ apiKey, id:ref.id, signal }, run) : run({cwd,signal});
 }
 
 module.exports={sessionUsage,waitForReply,openCodeError,findOpenCode,opencodeOption,discoverOpenCode,runOpenCode};

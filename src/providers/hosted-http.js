@@ -321,4 +321,4 @@ async function accountUsage(conn) {
     message: balances.map(b => (b.label || 'Account balance') + ' · ' + b.remaining + ' ' + b.currency + ' remaining').join(' · ') };
 }
 
-module.exports = { discover, streamTurn, accountUsage };
+module.exports = { request, discover, streamTurn, accountUsage };

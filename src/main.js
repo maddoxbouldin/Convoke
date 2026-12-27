@@ -35,6 +35,7 @@ const { supportsManagedCli, installManagedCli, isCliInstalled } = require('./pro
 const { providerSetup, setupLabel, closeSetup } = require('./providers/setup');
 const { openOriginal } = require('./providers/open-original');
 const { createConnections } = require('./providers/connections');
+const { createFreeAiLogin } = require('./freeai-login');
 const { createLocalModels } = require('./providers/local-models');
 const { archiveProviders } = require('./provider-archive');
 const { createOrchestrator } = require('./orchestration');
@@ -542,10 +543,20 @@ function registerIpc() {
     let state = await workspace.refreshProviders({afterCurrent:true});
     if (connected && !state.providers.some(provider => provider.id === id)) state = await workspace.refreshProviders();
     const provider = state.providers.find(item => item.id === id) ?? connected;
-    if (!provider?.authenticated) throw new Error(provider?.message || detected?.description || 'The provider could not be connected.');
+    const detaching = payload.kind === 'opencode-cli' && payload.freeai === false;
+    if (!provider?.authenticated && !detaching) throw new Error(provider?.message || detected?.description || 'The provider could not be connected.');
     void workspace.refreshUsage({ returnState: false });
     return { provider, state };
   };
+  const freeAiLogin = createFreeAiLogin({
+    openExternal: url => shell.openExternal(url),
+    connect: actions.connectProvider,
+    request: (url, options) => net.fetch(url, options),
+  });
+  actions.startFreeAiLogin = freeAiLogin.start;
+  actions.finishFreeAiLogin = freeAiLogin.finish;
+  actions.cancelFreeAiLogin = freeAiLogin.cancel;
+  app.once('before-quit', () => freeAiLogin.cancel());
   actions.disconnectProvider = async ({ id } = {}) => {
     await connections.remove(id);
     let state = await workspace.refreshProviders();

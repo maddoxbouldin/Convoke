@@ -491,6 +491,13 @@
         items.append(link);
       }
       if (!items.childElementCount) items.append(create('span', '', provider?.message || 'Usage unavailable.'));
+      if (entry.kind === 'opencode-cli' && window.convokeProviderConnections) {
+        const freeAi = button('outline-button', 'FreeAI settings');
+        freeAi.style.justifySelf = 'start';
+        freeAi.setAttribute('aria-haspopup', 'dialog');
+        freeAi.addEventListener('click', () => void window.convokeProviderConnections.open('freeai'));
+        items.append(freeAi);
+      }
       group.append(items);
       if (Object.hasOwn(names, id) && provider?.status !== 'ready' && provider?.message) {
         const status = create('div', 'cvu-limit-status');

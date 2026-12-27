@@ -9,6 +9,7 @@ const { copilotOption, discoverCopilot, runCopilot } = require('./copilot-connec
 const { geminiOption, discoverGemini, runGemini } = require('./gemini-connection');
 const { antigravityOption, discoverAntigravity, runAntigravity } = require('./antigravity-connection');
 const { opencodeOption, discoverOpenCode, runOpenCode } = require('./opencode-connection');
+const freeAI = require('./freeai');
 const { aiderOption, discoverAider, runAider } = require('./aider-connection');
 
 const cli = {
@@ -65,8 +66,9 @@ function createConnections({ dataDir, encrypt, decrypt }) {
     if (!Object.hasOwn(kinds, record.kind)) throw new Error('Unknown connection type.');
     return { ...record, baseUrl: endpoint(record.kind, record.baseUrl), apiKey };
   }
-  function publicRow({id,kind,label}, models, message) {
+  function publicRow({id,kind,label,sealed}, models, message) {
     return {id, kind, label, models, installed:true, authenticated:!!models.length, status:models.length ? 'ready' : 'unavailable',
+      ...(kind === 'opencode-cli' && sealed && {freeai:{connected:true, ...(message && {message})}}),
       removable:true, message:message || 'Connected · ' + models.length + ' model' + (models.length === 1 ? '' : 's')};
   }
   async function inspect(record) {
@@ -85,9 +87,11 @@ function createConnections({ dataDir, encrypt, decrypt }) {
       let row;
       try { row = await inspect(record); }
       catch (err) { row = publicRow(record, [], err.message); }
-      views.set(record.id, { row, at:Date.now() });
+      // An in-flight refresh of the old model list may finish after the key
+      // has been replaced or removed.
+      if (checking.get(record.id) === task) views.set(record.id, { row, at:Date.now() });
       return row;
-    })().finally(() => checking.delete(record.id));
+    })().finally(() => { if (checking.get(record.id) === task) checking.delete(record.id); });
     checking.set(record.id, task);
     return task;
   }
@@ -105,9 +109,13 @@ function createConnections({ dataDir, encrypt, decrypt }) {
     const { kind } = input;
     const cliKind = Object.hasOwn(cli, kind);
     const spec = cliKind ? cli[kind].option : kinds[kind];
-    const baseUrl = cliKind ? '' : endpoint(kind, input.baseUrl);
-    const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
-    if (cliKind && apiKey) throw new Error('This connection uses the CLI login.');
+    const openCode = kind === 'opencode-cli';
+    if (Object.hasOwn(input, 'freeai') && (!openCode || typeof input.freeai !== 'boolean')) throw new Error('Choose FreeAI under OpenCode.');
+    const connecting = openCode && input.freeai === true;
+    const baseUrl = connecting ? freeAI.baseUrl : cliKind ? '' : endpoint(kind, input.baseUrl);
+    let apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+    if (connecting) apiKey = await freeAI.resolveToken(apiKey);
+    else if (cliKind && apiKey) throw new Error('This connection uses the CLI login.');
     if ((!cliKind && !spec.optionalKey && !apiKey) || /[^\x21-\x7e]/.test(apiKey) || apiKey.length > 16384) throw new Error('Enter a valid API key.');
     const model = typeof input.model === 'string' ? input.model.trim() : '';
     if (spec.needsModel && (!validId(model) || !(cliKind ? /^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/ : /^[A-Za-z0-9_.-]+$/).test(model))) {
@@ -115,7 +123,11 @@ function createConnections({ dataDir, encrypt, decrypt }) {
     }
     const label = typeof input.label === 'string' && input.label.trim() ? input.label.trim() : spec.label;
     if (label.length > 100 || /[\x00-\x1f]/.test(label)) throw new Error('Use a short, single-line provider name.');
-    const record = { id:'connection-' + randomUUID(), kind, label, baseUrl, ...(spec.needsModel && {model}) };
+    if (openCode) await mutations;
+    const prior = openCode && (await read()).find(r => r.kind === kind);
+    if (openCode && input.freeai === false && !prior) throw new Error('OpenCode is already disconnected.');
+    const record = prior && input.freeai === undefined ? prior : {
+      id:prior?.id || 'connection-' + randomUUID(), kind, label:prior?.label || label, baseUrl, ...(spec.needsModel && {model}) };
     if (apiKey || kind === 'aider-cli') {
       if (typeof encrypt !== 'function' || typeof decrypt !== 'function') throw new Error('Secure credential storage is unavailable.');
       const secret = JSON.stringify({ id:record.id, kind, baseUrl, apiKey, ...(record.model && {model:record.model}) });
@@ -124,13 +136,21 @@ function createConnections({ dataDir, encrypt, decrypt }) {
       record.sealed = bytes.toString('base64');
     }
     const row = cliKind ? await inspect(record) : publicRow(record, await hosted.discover({ ...record, apiKey }, AbortSignal.timeout(25000)));
-    if (!row.authenticated || !row.models.length) throw new Error(row.message || 'No usable models were returned.');
+    if (connecting && (!row.freeai?.connected || row.freeai.message)) throw new Error(row.freeai?.message || row.message || 'Reconnect FreeAI.');
+    if (input.freeai !== false && (!row.authenticated || !row.models.length)) throw new Error(row.message || 'No usable models were returned.');
     return mutate(async () => {
       const records = await read();
       // Native CLI credentials are shared per tool. Checking the same account
       // again must preserve references to its existing connection.
       const existing = cliKind && kind !== 'aider-cli' && records.find(saved => saved.kind === kind && saved.model === record.model);
+      if (openCode && (existing?.id !== prior?.id || existing?.sealed !== prior?.sealed)) {
+        throw new Error('OpenCode was changed in another window. Refresh the provider list.');
+      }
       if (existing) {
+        if (openCode && input.freeai !== undefined) {
+          await write(records.map(r => r.id === existing.id ? record : r));
+          checking.delete(existing.id);
+        }
         const updated = { ...row, id: existing.id, label: existing.label };
         views.set(existing.id, { row: updated, at: Date.now() });
         return updated;
@@ -145,6 +165,7 @@ function createConnections({ dataDir, encrypt, decrypt }) {
       const records = await read();
       if (!records.some(r => r.id === id)) return false;
       await write(records.filter(r => r.id !== id));
+      checking.delete(id);
       views.delete(id);
       return true;
     });
@@ -188,7 +209,8 @@ function createConnections({ dataDir, encrypt, decrypt }) {
       return row;
     }));
   }
-  const catalog = () => [...apiCatalog(), ...Object.values(cli).map(c => c.option), ...unavailable];
+  const catalog = () => [...apiCatalog(), ...Object.values(cli).map(c => c.option === opencodeOption
+    ? { ...c.option, freeaiTokenAvailable:freeAI.tokenAvailable() } : c.option), ...unavailable];
   return { catalog, list, get, add, remove, run, usage };
 }
 

@@ -212,6 +212,41 @@
     return list;
   }
 
+  function freeAIList(items, build) {
+    const section = node('div', 'cvp-subcatalog');
+    if (items.length <= 8) {
+      section.append(modelList(items, build));
+      return section;
+    }
+    const search = node('input', 'cvp-model-search');
+    search.type = 'search';
+    search.placeholder = 'Search FreeAI models';
+    search.setAttribute('aria-label', search.placeholder);
+    search.autocomplete = 'off';
+    search.spellcheck = false;
+    const results = node('div', 'cvp-matches');
+    const empty = node('p', 'cvp-empty', 'No matching models');
+    empty.setAttribute('role', 'status');
+    const catalog = items.map(model => ({ model, key: [model.label, model.id].join(' ').toLowerCase() }));
+    function filter() {
+      const terms = search.value.toLowerCase().trim().split(/\s+/);
+      const matches = terms[0] ? catalog.filter(({ key }) => terms.every(term => key.includes(term))).map(item => item.model) : items;
+      results.replaceChildren(matches.length ? modelList(matches, build) : empty);
+    }
+    search.addEventListener('input', filter);
+    search.addEventListener('keydown', event => {
+      if (event.isComposing || !['Enter', 'ArrowDown'].includes(event.key)) return;
+      // The worker picker can sit inside the Add agent form.
+      event.preventDefault();
+      const first = results.querySelector('.cvp-model-line');
+      first?.focus();
+      if (event.key === 'Enter') first?.click();
+    });
+    section.append(search, results);
+    filter();
+    return section;
+  }
+
   function modelKey(providerId, modelId) {
     return JSON.stringify([providerId, modelId]);
   }
@@ -303,27 +338,44 @@
         const message = provider?.status === 'checking' ? 'Checking models…' : provider?.message || 'No models available.';
         contents.append(node('p', 'cvp-empty', message));
       } else {
-        const featured = featuredModels(id, models);
+        // FreeAI uses the same OpenCode connection. Only group the rows in
+        // the picker, keeping the full provider and model IDs for dispatch.
+        const freeAI = new Map();
+        const regular = provider.kind === 'opencode-cli' ? models.filter(model => {
+          if (!model.id.startsWith('freeai/')) return true;
+          freeAI.set(model.id, model);
+          return false;
+        }) : models;
+        const featured = featuredModels(id, regular);
         const featuredSet = new Set(featured);
         const make = model => modelRow(id, model, options, local);
-        contents.append(modelList(featured, make, draft));
-        if (models.some(model => !featuredSet.has(model))) {
-          const key = id + '/older';
-          const currentOlder = current && models.find(model => model.id === options.selection?.model && !featuredSet.has(model));
-          const toggle = button('cvp-more', 'More Models');
-          toggle.toggleAttribute('data-current-section', Boolean(currentOlder));
+        if (featured.length) contents.append(modelList(featured, make, draft));
+        function addSection(sectionId, label, items, renderList) {
+          if (!items.length) return;
+          const key = id + '/' + sectionId;
+          const selected = current && items.find(model => model.id === options.selection?.model);
+          const toggle = button('cvp-more', label);
+          toggle.toggleAttribute('data-current-section', Boolean(selected));
+          if (sectionId === 'freeai') toggle.append(node('span', 'cvp-catalog-count', String(items.length)));
           toggle.append(node('span', 'cvp-chevron'));
           contents.append(toggle, expandable(toggle, () => {
-            const older = models.filter(model => !featuredSet.has(model) && model !== currentOlder);
-            if (currentOlder) older.unshift(currentOlder);
-            const more = modelList(older, make);
-            more.classList.add('cvp-older');
-            return more;
-          }, Boolean(currentOlder) || local.expanded.has(key), open => {
+            if (selected) items.unshift(items.splice(items.indexOf(selected), 1)[0]);
+            return renderList(items);
+          }, Boolean(selected) || local.expanded.has(key), open => {
             if (open) local.expanded.add(key);
             else local.expanded.delete(key);
           }, draft?.preparing ? draft.afterMount : null));
         }
+        addSection('older', 'More Models', regular.filter(model => !featuredSet.has(model)), items => {
+          const more = modelList(items, make);
+          more.classList.add('cvp-older');
+          return more;
+        });
+        addSection('freeai', 'FreeAI', [...freeAI.values()], items => freeAIList(items, model => {
+          const row = make(model);
+          row.title = model.id;
+          return row;
+        }));
       }
       return contents;
     };
@@ -464,6 +516,15 @@
           root.append(providerSection(group, options, local));
         }
         host.replaceChildren(root);
+      }
+    }
+    // Menu nodes are cached between openings. A previous filter must not
+    // hide the current selection or interfere with scrollToSelection.
+    if (opening) {
+      for (const input of host.querySelectorAll('.cvp-model-search')) {
+        if (!input.value) continue;
+        input.value = '';
+        input.dispatchEvent(new Event('input'));
       }
     }
     revealCurrent(host, local, opening, options.selection);

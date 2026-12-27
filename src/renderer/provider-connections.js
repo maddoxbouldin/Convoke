@@ -18,6 +18,7 @@
   let acceptState;
   let catalogRequest;
   let providersSignature;
+  let freeAiAttempt;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -60,6 +61,15 @@
     return providers.filter(provider => provider.id === option.kind || provider.kind === option.kind);
   }
 
+  function freeAiProvider() {
+    return providers.find(provider => provider.kind === 'opencode-cli' && provider.freeai?.connected);
+  }
+
+  function freeAiReady(provider) {
+    return provider?.freeai?.connected && !provider.freeai.message &&
+      window.convokePickers.modelOptions(provider).some(model => model.id.startsWith('freeai/'));
+  }
+
   function setStatus(text, error = false) {
     status.textContent = text;
     status.classList.toggle('failed', error);
@@ -86,11 +96,12 @@
       const group = element('section', 'cvpc-option-group');
       group.append(element('h3', '', name));
       for (const option of choices) {
-        const choice = button('cvpc-option');
+        const freeAi = option.kind === 'freeai';
+        const choice = button('cvpc-option' + (freeAi ? ' cvpc-child' : ''));
         const label = element('span', 'cvpc-option-text');
         label.append(element('strong', '', option.label), element('small', '', authLabel(option)));
-        choice.append(icon(window.convokePickers.providerIcon({ kind: option.kind, local: authMode(option) === 'local' })), label);
-        if (connections(option).some(window.convokePickers.providerReady)) {
+        choice.append(icon(freeAi ? 'globe' : window.convokePickers.providerIcon({ kind: option.kind, local: authMode(option) === 'local' })), label);
+        if (freeAi ? freeAiReady(freeAiProvider()) : connections(option).some(window.convokePickers.providerReady)) {
           const ready = icon('check');
           ready.classList.add('cvpc-ready');
           label.append(element('span', 'sr-only', 'Connected'));
@@ -151,6 +162,7 @@
     const caption = element('label', '', label);
     caption.htmlFor = input.id;
     fields.append(caption, input);
+    return input;
   }
 
   function setBusy(value) {
@@ -166,6 +178,153 @@
       providers = result.state.providers ?? providers;
       acceptState?.(result.state);
     }
+  }
+
+  function probeCli(option, view, form) {
+    form.append(element('p', 'cvpc-note', 'Checking this computer for ' + option.label + '…'));
+    details.append(form);
+    option.probe ??= window.convoke.providerCliInstalled({ kind:option.kind }).catch(() => undefined);
+    void option.probe.then(installed => {
+      option.installed = installed;
+      option.checked = true;
+      delete option.probe;
+      if (!dialog.open || !catalog.includes(option)) return;
+      drawList();
+      if (selected === view) drawDetails();
+    });
+  }
+
+  function cancelFreeAi() {
+    const attempt = freeAiAttempt;
+    if (!attempt) return;
+    freeAiAttempt = null;
+    if (attempt.browser) void window.convoke.cancelFreeAiLogin({ code:attempt.code }).catch(() => {});
+    setBusy(false);
+    if (dialog.open) { drawList(); drawDetails(); }
+  }
+
+  async function connectFreeAi(option, method, apiKey) {
+    if (busy || signingIn.has(option.kind)) return;
+    const attempt = {};
+    freeAiAttempt = attempt;
+    const current = () => freeAiAttempt === attempt && dialog.open;
+    setBusy(true);
+    setStatus('');
+    const progress = element('p', 'cvpc-note');
+    progress.setAttribute('role', 'status');
+    details.replaceChildren(progress);
+    details.parentElement.scrollTop = 0;
+    let message;
+    let failed = false;
+    try {
+      if (method !== 'disconnect' && option.managed && option.installed === false) {
+        progress.textContent = 'Installing OpenCode 2 for your account…';
+        await window.convoke.installProviderCli({ kind:option.kind });
+        option.installed = true;
+        if (!current()) return;
+      }
+      let result;
+      if (method === 'browser') {
+        attempt.browser = true;
+        progress.textContent = 'Opening FreeAI in your browser…';
+        const cancel = button('outline-button', 'Cancel');
+        cancel.addEventListener('click', cancelFreeAi);
+        const actions = element('div', 'cvpc-actions');
+        actions.append(cancel);
+        details.append(actions);
+        cancel.focus();
+        const { code } = await window.convoke.startFreeAiLogin();
+        if (!current()) return;
+        attempt.code = code;
+        progress.textContent = 'Approve the connection on FreeAI.com only if the code matches.';
+        progress.append(element('strong', 'cvpc-code', code));
+        result = await window.convoke.finishFreeAiLogin({ code });
+      } else {
+        progress.textContent = method === 'disconnect' ? 'Disconnecting FreeAI…' : 'Checking FreeAI and loading models…';
+        result = await window.convoke.connectProvider({ kind:option.kind, freeai:method !== 'disconnect',
+          ...(method === 'manual' && { apiKey }) });
+      }
+      if (!current() && method === 'browser') return;
+      applyResult(result);
+      const connection = result?.provider?.freeai;
+      if (method === 'disconnect') {
+        failed = Boolean(connection?.connected);
+        message = failed ? 'Could not disconnect FreeAI.' : 'FreeAI disconnected.';
+      } else {
+        failed = !freeAiReady(result?.provider);
+        message = connection?.message ? errorText(connection.message, apiKey)
+          : failed ? 'Could not verify FreeAI.' : 'Choose OpenCode → FreeAI in the model picker.';
+      }
+    } catch (error) {
+      failed = true;
+      message = errorText(error, apiKey);
+    } finally {
+      if (freeAiAttempt === attempt) {
+        freeAiAttempt = null;
+        setBusy(false);
+        if (dialog.open) {
+          drawList();
+          drawDetails();
+          setStatus(message, failed);
+          status.scrollIntoView({ block:'nearest' });
+        }
+      }
+    }
+  }
+
+  function drawFreeAi(option, form) {
+    const provider = freeAiProvider();
+    if (option.managed && !option.checked) return probeCli(option, selected, form);
+    if (provider) {
+      const count = window.convokePickers.modelOptions(provider).filter(model => model.id.startsWith('freeai/')).length;
+      const state = element('div', 'cvpc-connection');
+      const label = element('div');
+      label.append(element('strong', '', freeAiReady(provider) ? 'Connected' : 'Needs attention'), element('small', '', provider.freeai.message ||
+        count + (count === 1 ? ' model available' : ' models available')));
+      const disconnect = button('outline-button', 'Disconnect FreeAI');
+      disconnect.addEventListener('click', () => void connectFreeAi(option, 'disconnect'));
+      state.append(label, disconnect);
+      form.append(state);
+    }
+    if (signingIn.has(option.kind)) {
+      form.append(element('p', 'cvpc-note', 'Finish connecting OpenCode before adding FreeAI.'));
+      details.append(form);
+      return;
+    }
+    const install = option.managed && option.installed === false;
+    if (install) form.append(element('p', 'cvpc-note', 'Connecting will install a private copy of OpenCode 2 for your account.'));
+    form.append(element('p', 'cvpc-note', 'Choose FreeAI models under OpenCode. Some providers may train on your prompts. Keep private code and secrets out of requests.'));
+    const actions = element('div', 'cvpc-actions');
+    const browser = button('primary-button', provider ? 'Reconnect in browser' : 'Connect in browser');
+    browser.addEventListener('click', () => void connectFreeAi(option, 'browser'));
+    actions.append(browser);
+    if (option.freeaiTokenAvailable) {
+      const existing = button('outline-button', 'Use saved token');
+      existing.addEventListener('click', () => void connectFreeAi(option, 'existing'));
+      actions.append(existing);
+    }
+    const manual = element('details', 'cvpc-manual');
+    const fields = element('div', 'fields');
+    const input = appendField(fields, 'apiKey', 'FreeAI API token', { type:'password' });
+    const tokenPage = button('outline-button', 'Create token ↗');
+    tokenPage.addEventListener('click', async () => {
+      try { await window.convoke.openExternal({ url:'https://www.freeai.com/settings/api' }); }
+      catch { if (tokenPage.isConnected) setStatus('Open https://www.freeai.com/settings/api to create a token.', true); }
+    });
+    const save = button('primary-button', provider ? 'Replace token' : 'Connect with token');
+    save.type = 'submit';
+    const buttons = element('div', 'cvpc-actions');
+    buttons.append(tokenPage, save);
+    manual.append(element('summary', '', 'Use an API token'), fields, buttons);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const token = input.value.trim();
+      input.value = '';
+      if (!token) { input.focus(); return; }
+      void connectFreeAi(option, 'manual', token);
+    });
+    form.append(actions, manual);
+    details.append(form);
   }
 
   async function disconnect(id) {
@@ -250,6 +409,7 @@
     } finally {
       signingIn.delete(kind);
       if (dialog.open) drawList();
+      if (dialog.open && selected?.parent === option) drawDetails();
     }
     if (!dialog.open || selected?.kind !== kind) return;
     if (selected !== option) selected.checked = false;
@@ -289,6 +449,7 @@
       if (dialog.open && selected?.kind === option.kind && !busy) setStatus(errorText(error), true);
     } finally {
       signingIn.delete(option.kind);
+      if (dialog.open && selected?.parent === option) drawDetails();
       if (selected?.kind === option.kind && !busy) {
         const setup = details.querySelector('[data-setup-kind]');
         if (setup) setup.disabled = false;
@@ -311,11 +472,12 @@
     const form = element('form', 'cvpc-form');
     const header = element('div', 'cvpc-provider-header');
     const mark = element('span', 'cvpc-provider-icon');
-    mark.append(icon(window.convokePickers.providerIcon({ kind: option.kind, local: mode === 'local' })));
+    mark.append(icon(option.kind === 'freeai' ? 'globe' : window.convokePickers.providerIcon({ kind: option.kind, local: mode === 'local' })));
     const title = element('div');
     title.append(element('h3', '', option.label), element('p', 'cvpc-auth-label', authLabel(option)));
     header.append(mark, title);
     form.append(header);
+    if (option.kind === 'freeai') return drawFreeAi(option.parent, form);
     if (option.description) form.append(element('p', 'cvpc-note', option.description));
     if (mode === 'web') {
       const launch = button('primary-button', 'Open ' + option.label);
@@ -341,20 +503,7 @@
       if (fields.childElementCount) form.append(fields);
       const actions = element('div', 'cvpc-actions');
       const guided = option.managed && !connections(option).some(window.convokePickers.providerReady);
-      if (guided && !option.checked) {
-        form.append(element('p', 'cvpc-note', 'Checking this computer for ' + option.label + '…'));
-        details.append(form);
-        option.probe ??= window.convoke.providerCliInstalled({kind:option.kind}).catch(() => undefined);
-        void option.probe.then(installed => {
-          option.installed = installed;
-          option.checked = true;
-          delete option.probe;
-          if (!dialog.open || !catalog.includes(option)) return;
-          drawList();
-          if (selected === option) drawDetails();
-        });
-        return;
-      }
+      if (guided && !option.checked) return probeCli(option, option, form);
       const install = guided && option.installed === false;
       if (guided) {
         const note = install
@@ -433,6 +582,7 @@
     dialog.replaceChildren(shell);
     dialog.addEventListener('close', () => {
       if (dialog.open) return;
+      cancelFreeAi();
       details.replaceChildren();
       setStatus('');
     });
@@ -441,6 +591,7 @@
   async function open(preferredKind) {
     prepare();
     if (!dialog || dialog.open) return;
+    cancelFreeAi();
     viewId += 1;
     catalog = [];
     selected = null;
@@ -458,6 +609,12 @@
       if (catalogRequest !== request) return;
       if (!Array.isArray(options)) throw new Error('The provider catalog is unavailable.');
       catalog = [...options];
+      const index = catalog.findIndex(option => option.kind === 'opencode-cli' && option.available !== false && option.supported !== false);
+      if (index >= 0) {
+        const parent = catalog[index];
+        catalog.splice(index + 1, 0, { kind:'freeai', label:'FreeAI', authLabel:'Via OpenCode', group:parent.group, parent,
+          description:'FreeAI.com Free AI models' });
+      }
       if (window.convokeWeb?.open && window.convokeWebSidebar?.openProvider) {
         for (const [kind, label] of [['freebuff','Freebuff'],['freecode','Freecode']]) {
           catalog.push({ kind, label, group:'Web providers', authMode:'web', authLabel:'Interactive workspace',
@@ -487,13 +644,14 @@
     if (providers === next) return;
     providers = next;
     if (!dialog?.open || busy) return;
-    const signature = JSON.stringify(providers.map(({ id, kind, label, installed, authenticated, status, message, models }) =>
-      [id, kind, label, installed, authenticated, status, message, models?.length]));
+    const signature = JSON.stringify(providers.map(({ id, kind, label, installed, authenticated, status, message, models, freeai }) =>
+      [id, kind, label, installed, authenticated, status, message, models?.length, freeai?.connected, freeai?.message]));
     if (signature === providersSignature) return;
     providersSignature = signature;
     const activeOption = list.contains(document.activeElement) ? document.activeElement.dataset.kind : '';
     drawList();
     if (activeOption) [...list.querySelectorAll('button')].find(choice => choice.dataset.kind === activeOption)?.focus();
+    if (selected?.kind === 'freeai' && !details.querySelector('.cvpc-manual')?.open) drawDetails();
     if (selected) details.querySelector('.cvpc-connections')?.replaceWith(connectionRows(selected));
   }
 
