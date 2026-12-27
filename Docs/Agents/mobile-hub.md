@@ -1,5 +1,7 @@
 # Convoke iOS and T3 Code comparison
 
+This records the original comparison. See [the follow-up work](workbench.md) for terminal, Git, offline delivery and Live Activity updates in build 20.
+
 The comparison uses the six iPhone references, [T3 Code’s listing](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) and Apple’s additional iPad screenshots of the [inbox](https://is1-ssl.mzstatic.com/image/thumb/PurpleSource221/v4/c8/83/05/c88305ba-dc43-e1ae-3d50-7f5556e0b5b9/threads.png/700x700bb.jpg), [computers](https://is1-ssl.mzstatic.com/image/thumb/PurpleSource211/v4/8f/8e/a4/8f8ea400-79a4-81c3-8694-ba8658caf1ed/environments.png/700x700bb.jpg), [terminal](https://is1-ssl.mzstatic.com/image/thumb/PurpleSource221/v4/7c/bf/2c/7cbf2ced-67e0-7c37-b2c1-5fef4f50c969/terminal.png/700x700bb.jpg) and [review screen](https://is1-ssl.mzstatic.com/image/thumb/PurpleSource221/v4/ef/7f/e2/ef7fe209-9f1c-46bf-1228-c15844ce5bf7/review.png/700x700bb.jpg).
 
 | Area | Convoke before this pass | Added here | Remaining differences |

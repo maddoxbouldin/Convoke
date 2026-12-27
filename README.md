@@ -48,9 +48,11 @@ Internet mode uses a temporary Cloudflare address and requires a new scan when t
 
 **Inbox** groups chats by what needs attention, active work, unsent drafts, snoozed chats and settled work. Search or filter by computer and status. Swipe left on a chat to snooze it for an hour, or hold for more options. Snoozing only changes this phone’s Inbox. In **Devices**, use **Include in Inbox** to choose which other computers to show. The current computer stays visible. Switching computers closes the current session.
 
-**Lock Screen** and **Dynamic Island** show how many shared chats are active and how many need a response. A chat includes its workers and counts once. Tap the activity to return to Inbox in a connected session. Use **… → Settings** to disable Live Activities or show names. Names are hidden by default. Convoke refreshes in the foreground. After a minute without fresh data the activity asks you to reopen the app.
+**Lock Screen** and **Dynamic Island** show how many shared chats are active and how many need a response. A chat includes its workers and counts once. Tap the activity to return to Inbox in a connected session. Use **… → Settings** to disable Live Activities or show names. Names are hidden by default. Foreground updates work without Apple push setup. Optional Background updates require a signed push-enabled app and a configured desktop.
 
 **Command activity** and **Files & changes** are in the chat menu. View command receipts, exit codes, shared files and diffs there. Type `/` into an empty follow-up field for shortcuts to available tools. Select a shortcut to open it. Sending the draft as typed still sends ordinary text.
+
+**Terminal, Git and Outbox** are available from the chat menu. Terminal and Git require explicit permission on the desktop. Outbox can send waiting text when the same authorized connection recovers. See [phone setup and limitations](Docs/Agents/workbench.md) for pairing, offline delivery and background updates.
 
 **Drafts** in the new chat composer stores up to seven other drafts for this connection. Switching drafts keeps the selected model, project and attachment with the text. Drafts stay in memory and expire when you leave the session or quit. Nothing is sent automatically.
 
