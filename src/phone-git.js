@@ -11,8 +11,8 @@ const files = fs.promises;
 const windows = process.platform === 'win32';
 const maxFile = 192 * 1024;
 const maxRows = 320;
-const writes = new Set(['stage', 'unstage', 'commit', 'create', 'switch', 'push', 'integrate', 'approve', 'requestChanges', 'mergePull']);
-const supported = new Set(['status', 'tree', 'read', 'patch', 'pulls', 'pullFiles', ...writes]);
+const writes = new Set(['stage', 'unstage', 'commit', 'create', 'switch', 'push', 'fetch', 'update', 'integrate', 'approve', 'requestChanges', 'mergePull']);
+const supported = new Set(['status', 'tree', 'read', 'patch', 'incoming', 'pulls', 'pullFiles', ...writes]);
 class Issue extends Error {}
 function requireThat(ok, message = 'Refresh the repository and review the latest changes.') {
   if (!ok) throw new Issue(message);
@@ -125,17 +125,18 @@ async function repository(cwd) {
   requireThat(status.isRepo, 'Open a chat linked to a Git repository.');
   const local = status.branches.filter(b => !b.remote);
   const head = local.find(b => b.current)?.commit;
+  const remoteHead = status.branches.find(b => b.remote && b.name === 'origin/' + status.branch)?.commit;
   const changes = status.files.filter(f => allowed(f.path) && (!f.originalPath || allowed(f.originalPath)));
   const clipped = changes.length !== status.files.length || status.truncated || changes.length > maxRows;
   const root = path.relative(cwd, status.root) === '';
   const index = root && !clipped ? await git(cwd, ['diff', '--cached', '--raw', '--no-abbrev',
     '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '-z', '--', '.']) : '';
   return {
-    branch: status.branch, head, upstream: status.upstream, ahead: status.ahead, behind: status.behind,
+    branch: status.branch, head, remoteHead, upstream: status.upstream, ahead: status.ahead, behind: status.behind,
     defaultBranch: status.defaultBranch, repository: root ? status.remoteUrl?.slice('https://github.com/'.length) : undefined,
     files: changes.slice(0, maxRows), branches: local.slice(0, maxRows).map(b => b.name),
     writable: root && !clipped && status.branch !== '(detached)', truncated: clipped,
-    version: digest([cwd, status.branch, local, status.remoteUrl, index]),
+    version: digest([cwd, status.branch, local, status.remoteUrl, remoteHead, index]),
   };
 }
 
@@ -149,6 +150,20 @@ async function patch(cwd, state, input) {
     && (input.staged ? !['.', '?'].includes(file.index) : file.worktree !== '.');
   return { text: result.text.slice(0, maxFile), truncated,
     proof: mutable ? digest([state.version, file, input.staged, result.text]) : undefined };
+}
+
+async function incoming(cwd, state, input, signal) {
+  const { head, remoteHead } = state;
+  requireThat(state.writable && state.repository && state.version === input.version && head && remoteHead &&
+    head !== remoteHead && [head, remoteHead].every(id => /^[0-9a-f]{40,64}$/.test(id)));
+  try { await git(cwd, ['merge-base', '--is-ancestor', head, remoteHead], signal); }
+  catch { throw new Issue('No fast-forward is available. Check whether the branches diverged.'); }
+  const args = ['diff', '--no-textconv', '--no-ext-diff', '--no-renames', '--ignore-submodules=all'];
+  const paths = await git(cwd, [...args, '--name-only', '-z', head, remoteHead, '--', '.'], signal);
+  requireThat(paths.split('\0').filter(Boolean).every(allowed), 'Review this branch on the computer.');
+  const text = await git(cwd, [...args, head, remoteHead, '--', '.'], signal);
+  requireThat(text.length <= maxFile && !text.includes('Binary files '), 'Review this large or binary update on the computer.');
+  return { text, proof: digest([state.version, text]) };
 }
 
 async function mutate(cwd, state, action, input, signal) {
@@ -175,13 +190,21 @@ async function mutate(cwd, state, action, input, signal) {
         input.body.trim() && input.body.length <= 4000 && !input.body.includes('\0'));
       await call(['commit', '-m', input.body.trim()]);
       break;
+    case 'fetch':
     case 'push': {
       requireThat(state.repository && state.head && state.branch && state.branch === branch);
-      const target = (await git(cwd, ['remote', 'get-url', '--push', '--all', 'origin'])).trim();
+      const target = (await git(cwd, ['remote', 'get-url', ...(action === 'push' ? ['--push'] : []), '--all', 'origin'])).trim();
       const urls = ['https://github.com/', 'git@github.com:', 'ssh://git@github.com/'].flatMap(prefix =>
         [prefix + state.repository, prefix + state.repository + '.git']);
-      requireThat(urls.includes(target), 'The push destination must match the GitHub repository shown.');
-      await call(['push', '--porcelain', '--', target, state.head + ':refs/heads/' + branch]);
+      requireThat(urls.includes(target), 'The Git remote must match the GitHub repository shown.');
+      if (action === 'push') await call(['push', '--porcelain', '--', target, state.head + ':refs/heads/' + branch]);
+      else await call(['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--',
+        target, 'refs/heads/' + branch + ':refs/remotes/origin/' + branch]);
+      break;
+    }
+    case 'update': {
+      requireThat(!state.files.length && input.proof && input.proof === (await incoming(cwd, state, input, signal)).proof);
+      await call(['merge', '--ff-only', '--no-edit', '--no-overwrite-ignore', '--', state.remoteHead]);
       break;
     }
     case 'create':
@@ -304,6 +327,7 @@ function createPhoneGit({ request = github } = {}) {
           const state = await repository(cwd);
           if (action === 'status') result = state;
           else if (action === 'patch') result = await patch(cwd, state, input);
+          else if (action === 'incoming') result = await incoming(cwd, state, input, signal);
           else if (remote) result = await pullRequest(state, action, input, (route, method, body) => {
             signal?.throwIfAborted();
             return request(route, method, body, signal);

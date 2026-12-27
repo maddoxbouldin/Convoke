@@ -141,3 +141,25 @@ test('revocation between a GitHub read and review suppresses the write', async t
   assert.ok(result.error);
   assert.equal(calls, 1);
 });
+
+test('incoming updates use a reviewed tracking SHA and reject stale confirmations without network access', async t => {
+  const { run, git, write } = fixture(t);
+  git('remote', 'add', 'origin', 'https://github.com/example/test.git');
+  git('switch', '-qc', 'incoming');
+  write('src/changed', 'incoming content\n');
+  git('add', '.');
+  git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'incoming');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git('switch', '-q', 'main');
+  const state = await run('status');
+  assert.notEqual(state.head, state.remoteHead);
+  const review = await run('incoming', { version: state.version });
+  assert.match(review.text, /\+incoming content/);
+  const input = { version: state.version, confirm: true, proof: review.proof };
+  assert.ok((await run('update', { ...input, proof: 'wrong' })).error);
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  assert.ok((await run('update', input)).error);
+  git('update-ref', 'refs/remotes/origin/main', 'incoming');
+  assert.equal((await run('update', input)).success, true);
+  assert.equal(git('rev-parse', 'HEAD').trim(), state.remoteHead);
+});
