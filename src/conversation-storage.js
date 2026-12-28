@@ -277,7 +277,7 @@ function createConversationStorage(dataDir) {
         if (typeof chat?.id !== 'string' || !chat.id || currentIds.has(chat.id)) continue;
         const existing = rows.get(chat.id);
         if (!existing || timestamp(chat) > timestamp(existing.chat)) {
-          rows.set(chat.id, { chat, sourceId: source.id, project: projects.get(chat.projectId) });
+          rows.set(chat.id, { chat, sourceId: source.id, project: projects.get(chat.projectId), access: source.accessSettings });
         }
       }
     }
@@ -298,6 +298,15 @@ function createConversationStorage(dataDir) {
     return { conversations, unavailable };
   }
 
+  // Access permissions are saved once per folder, not on each chat. Carry them
+  // with the chats so a migrated one keeps what it was allowed to do.
+  function withAccess(chat, access) {
+    if (!['ask', 'auto', 'full'].includes(access?.accessMode)) return chat;
+    const { accessMode, reviewCommands, safetyReviewer } = access;
+    return { ...chat, settings: { ...chat.settings, accessMode,
+      reviewCommands: reviewCommands === true, safetyReviewer: safetyReviewer ?? null } };
+  }
+
   async function readSelected(entries, currentConversations = []) {
     if (!Array.isArray(entries) || entries.some(entry => typeof entry?.id !== 'string' || !entry.id || typeof entry.sourceId !== 'string')) {
       throw new Error('Choose conversations from a previous storage folder.');
@@ -311,7 +320,7 @@ function createConversationStorage(dataDir) {
       if (!row || row.sourceId !== entry.sourceId) {
         throw new Error('A selected conversation is no longer available. Refresh the list and try again.');
       }
-      conversations.set(entry.id, row.chat);
+      conversations.set(entry.id, withAccess(row.chat, row.access));
       if (row.project && !projects.has(row.project.id)) projects.set(row.project.id, row.project);
     }
     return { conversations: [...conversations.values()], projects: [...projects.values()] };

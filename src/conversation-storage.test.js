@@ -190,3 +190,20 @@ test('Windows ignores a legacy marker that predates the live process using its P
     await exited;
   }
 });
+
+test('migrated chats keep the access permissions saved for their old folder', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-access-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const profile = path.join(root, 'profile'), target = path.join(root, 'target');
+  await fs.mkdir(profile);
+  await fs.mkdir(target);
+  await fs.writeFile(path.join(profile, 'sessions.json'), JSON.stringify({ version: 1, projects: [],
+    accessSettings: { accessMode: 'full', reviewCommands: false, safetyReviewer: null },
+    conversations: [{ id: 'recent', settings: { lead: { provider: 'codex' } }, messages: [], runs: [] }] }));
+  await createConversationStorage(profile).changeDirectory(target);
+  const storage = createConversationStorage(profile);
+  const { conversations: [listed] } = await storage.migrationCandidates();
+  const { conversations: [chat] } = await storage.readSelected([{ id: listed.id, sourceId: listed.sourceId }]);
+  assert.equal(chat.settings.accessMode, 'full');
+  assert.deepEqual(chat.settings.lead, { provider: 'codex' });
+});
