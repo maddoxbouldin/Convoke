@@ -7,6 +7,19 @@ const user = text => ({ role: 'user', text });
 const assistant = text => ({ role: 'assistant', text });
 const lane = { messages: [user('add tabs'), assistant('I added tabs.')] };
 
+test('composer effects trigger on complete phrases at the caret and preserve casing', () => {
+  const match = require('./phrase-effects');
+  for (const phrase of ['Megacook', 'MEGA COOK', 'sWaRm It']) {
+    const prefix = 'please\n' + phrase;
+    assert.equal(match(prefix + '!', prefix.length), phrase);
+    assert.equal(match(prefix + 's', prefix.length), undefined);
+    assert.equal(match(prefix, prefix.length - 1), undefined);
+  }
+  for (const text of ['megacooking', 'overswarm it', 'mega_cook', 'zerg it', 'swarm\nit']) {
+    assert.equal(match(text, text.length), undefined);
+  }
+});
+
 test('uses phrasing from this chat and matches case and punctuation', () => {
   assert.equal(predict(lane.messages), 'show me the tabs with several chats open');
   assert.equal(predict([user('Can you add tabs?'), assistant('Added tabs.')]), 'Can you show me the tabs with several chats open?');

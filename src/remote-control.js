@@ -59,6 +59,7 @@ const STATIC = new Map([
   [REMOTE_PATH + 'dictation-worklet.js', ['../renderer/dictation-worklet.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'message-suggestions.css', ['../renderer/message-suggestions.css', 'text/css; charset=utf-8']],
   [REMOTE_PATH + 'message-suggestions.js', ['../renderer/message-suggestions.js', 'text/javascript; charset=utf-8']],
+  [REMOTE_PATH + 'phrase-effects.js', ['../renderer/phrase-effects.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'markdown.js', ['../renderer/markdown.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'token-totals.js', ['../renderer/token-totals.js', 'text/javascript; charset=utf-8']],
   [REMOTE_PATH + 'response-activity.js', ['../renderer/response-activity.js', 'text/javascript; charset=utf-8']],
