@@ -430,19 +430,19 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
   let nextResultTimer;
   let finished = false;
   const turnUsage = {};
-  function sendSteer(send, { id, text, images, fromConvokeAgent }, { onSubmitted } = {}) {
+  function sendSteer(send, { id, text, media, fromConvokeAgent }, { onSubmitted } = {}) {
     if (finished || signal?.aborted || !streamSession || steers.has(id)) return false;
     // The very first human steer needs the same priority as a question
     // answer. Never interrupt a running Convoke tool or elevate a peer.
     const immediate = !fromConvokeAgent && supportsImmediate && !pendingCommands.size;
     const receipt = Promise.withResolvers();
     steers.set(id, { ...receipt, immediate, fromConvokeAgent,
-      ...(!fromConvokeAgent && { direct: { id, text, ...(images?.length && { images: images.length }) } }) });
+      ...(!fromConvokeAgent && { direct: { id, text, ...(media?.length && { attachments: media.length }) } }) });
     try {
       send({ type: 'user', uuid: id, session_id: streamSession, parent_tool_use_id: null,
         priority: immediate ? 'now' : 'next', ...(fromConvokeAgent ? { isSynthetic: true } : { origin: { kind: 'human' } }),
         client_composed: true, message: { role: 'user',
-          content: images?.length ? anthropicContent(text || 'Review the attached images.', images) : text } });
+          content: media?.length ? anthropicContent(text || 'Review the attached files.', media) : text } });
       onSubmitted?.();
     } catch (error) {
       steers.delete(id);
@@ -459,9 +459,9 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
     let remaining = 16_000;
     for (const receipt of steers.values()) {
       if (!receipt.direct) continue;
-      const { id, text, images } = receipt.direct;
+      const { id, text, attachments } = receipt.direct;
       const fits = text && text.length <= remaining;
-      pending.push(fits ? { id, text, images } : { id, seeOriginal: true, images });
+      pending.push(fits ? { id, text, attachments } : { id, seeOriginal: true, attachments });
       if (fits) remaining -= text.length;
       delete receipt.direct;
     }

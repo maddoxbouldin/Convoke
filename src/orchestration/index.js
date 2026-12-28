@@ -969,7 +969,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             return steerCoordination(entry, deliverySignal, transport);
           }
           if (steering.deferred) return 'deferred';
-          // Only a live native handler can carry images. Never fold them into text-only continuations.
+          // Resolve attachments only in a live native handler, never in text-only continuations.
           if (entry.attachments?.length && (!native || interrupt.signal.aborted)) return false;
           if (!entry.attachments?.length && continuation && !attemptSignal.aborted) {
             if (id === 'lead') allowDelegation(steerDirection(entry));

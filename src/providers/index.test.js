@@ -1099,12 +1099,13 @@ test('native providers keep their verified models through failed checks and conf
   }
 });
 
-test('Claude steers a saved flowchart and subsequent text on the same stream before either receipt', { timeout: 15000 }, async t => {
+test('Claude steers a PDF alone, an image, mixed files and text on one live stream before receipts', { timeout: 15000 }, async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-claude-flowchart-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const cli = path.join(dataDir, 'fixture.cjs');
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/tS8AAAAASUVORK5CYII=';
-  function fixture(base64) {
+  const pdf = Buffer.from('%PDF-1.7\n% AI flowchart\n%%EOF');
+  function fixture(base64, document) {
     const assert = require('node:assert/strict');
     const send = frame => console.log(JSON.stringify(frame));
     if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
@@ -1119,24 +1120,46 @@ test('Claude steers a saved flowchart and subsequent text on the same stream bef
       assert.equal(frame.session_id, session_id);
       assert.equal(frame.origin.kind, 'human');
       if (ids.length === 2) {
+        assert.equal(frame.priority, 'now');
+        assert.deepEqual(frame.message.content, [
+          { type: 'text', text: 'Review the attached files.' },
+          { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: document } },
+        ]);
+        return;
+      }
+      if (ids.length === 3) {
         assert.deepEqual(frame.message.content, [
           { type: 'text', text: 'Use this flowchart' },
           { type: 'image', source: { type: 'base64', media_type: 'image/png', data: base64 } },
         ]);
         return;
       }
+      if (ids.length === 4) {
+        const [prompt, image, pdf] = frame.message.content;
+        assert.match(prompt.text, /^Mixed/);
+        assert.match(prompt.text, /attached notes/);
+        assert.match(prompt.text, /selected passage/);
+        assert.equal(image.source.data, base64);
+        assert.equal(pdf.type, 'document');
+        assert.equal(pdf.source.data, document);
+        return;
+      }
       assert.equal(frame.message.content, 'Keep the logic');
-      send({ type: 'result', subtype: 'success', session_id, user_message_uuids: ids, result: 'Received both' });
+      send({ type: 'result', subtype: 'success', session_id, user_message_uuids: ids, result: 'Received all' });
     });
   }
-  await fs.writeFile(cli, '(' + fixture.toString() + ')(' + JSON.stringify(png) + ');', { mode: 0o700 });
+  await fs.writeFile(cli, '(' + fixture.toString() + ')(' + JSON.stringify(png) + ',' + JSON.stringify(pdf.toString('base64')) + ');', { mode: 0o700 });
   setTestEnv(t, 'CONVOKE_CLAUDE_PATH', cli);
   t.mock.method(claude, 'discover', async () => ({ status: 'ready', authenticated: true,
     models: [{ id: 'opus', resolvedModel: 'claude-opus-5-6', supportsImageInput: true }] }));
   const attachmentStore = createAttachmentStore(dataDir);
   const draft = await attachmentStore.stage({ name: 'chart.png', bytes: Buffer.from(png, 'base64') });
-  const attachments = await attachmentStore.persist([draft.id]);
-  attachmentStore.sent([draft.id]);
+  const chart = await attachmentStore.stage({ name: 'AI Flowchart.pdf', bytes: pdf });
+  const notes = await attachmentStore.stage({ name: 'notes.txt', bytes: Buffer.from('attached notes') });
+  const selection = await attachmentStore.stageSelection({ text: 'selected passage' });
+  const ids = [draft.id, chart.id, notes.id, selection.id];
+  const attachments = await attachmentStore.persist(ids);
+  attachmentStore.sent(ids);
   const providers = createProviders({ dataDir, attachmentStore });
   const ready = Promise.withResolvers(), written = Promise.withResolvers();
   const controller = new AbortController();
@@ -1145,13 +1168,20 @@ test('Claude steers a saved flowchart and subsequent text on the same stream bef
   try {
     const send = await Promise.race([ready.promise, run]);
     const id = () => require('node:crypto').randomUUID();
-    assert.equal(await send({ id: id(), text: 'Mixed', attachments: [...attachments, { mime: 'text/plain' }] }), 'deferred');
-    const first = send({ id: id(), text: 'Use this flowchart', attachments }, controller.signal,
+    assert.equal(await send({ id: id(), text: 'Mixed', attachments: [...attachments, { mime: 'unsupported' }] }), 'deferred');
+    const first = send({ id: id(), text: '', attachments: [attachments[1]] }, controller.signal,
       { onSubmitted: () => written.resolve('written') });
     assert.equal(await Promise.race([written.promise, first, run]), 'written');
-    const second = send({ id: id(), text: 'Keep the logic' });
-    assert.deepEqual(await Promise.all([first, second]), [true, true]);
-    assert.equal((await run).text, 'Received both');
+    const pending = [first];
+    for (const entry of [{ text: 'Use this flowchart', attachments: [attachments[0]] }, { text: 'Mixed', attachments }]) {
+      const submitted = Promise.withResolvers();
+      const receipt = send({ id: id(), ...entry }, controller.signal, { onSubmitted: () => submitted.resolve('written') });
+      assert.equal(await Promise.race([submitted.promise, receipt, run]), 'written');
+      pending.push(receipt);
+    }
+    pending.push(send({ id: id(), text: 'Keep the logic' }));
+    assert.deepEqual(await Promise.all(pending), [true, true, true, true]);
+    assert.equal((await run).text, 'Received all');
   } finally {
     controller.abort();
     await run.catch(() => {});
@@ -1196,6 +1226,52 @@ test('Codex live steering resolves stored images and preserves text-only input',
     { id: 'second', text: 'Keep the lighting' },
     { id: 'third', text: '', images: [{ name: 'reference.png', mime: 'image/png', base64 }] },
   ]);
+});
+
+test('Codex steers a verified PDF path only with command access and aborts cancelled reads before writing', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-steer-pdf-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const cli = path.join(dataDir, 'fixture.cjs');
+  await fs.writeFile(cli, '', { mode: 0o700 });
+  setTestEnv(t, 'CONVOKE_CODEX_PATH', cli);
+  t.mock.method(codex, 'discover', async () => ({ status: 'ready', authenticated: true,
+    models: [{ id: 'fixture', isDefault: true, supportsImageInput: false }] }));
+  const attachmentStore = createAttachmentStore(dataDir);
+  t.after(() => attachmentStore.close());
+  const pdf = await attachmentStore.stage({ name: 'chart.pdf', bytes: Buffer.from('%PDF-1.7\n%%EOF') });
+  const note = await attachmentStore.stage({ name: 'message.txt', bytes: Buffer.from('check the arrows') });
+  const ids = [pdf.id, note.id];
+  const attachments = await attachmentStore.persist(ids);
+  attachmentStore.sent(ids);
+  const received = [];
+  let steer;
+  t.mock.method(codex, 'run', async (_cli, { registerNativeSteer, toolsDisabled }) => {
+    registerNativeSteer(entry => { received.push(entry); return true; });
+    const entry = { id: 'read', text: '', attachments };
+    if (toolsDisabled) {
+      assert.equal(await steer(entry), 'deferred');
+      assert.equal(received.length, 0);
+    } else {
+      const cancel = new AbortController();
+      const pending = steer(entry, cancel.signal);
+      cancel.abort();
+      await assert.rejects(pending, { name: 'AbortError' });
+      assert.equal(received.length, 0);
+      assert.equal(await steer(entry), true);
+    }
+    return { text: 'Done' };
+  });
+  const providers = createProviders({ dataDir, attachmentStore });
+  for (const toolsDisabled of [true, false]) {
+    await providers.run({ provider: 'codex', model: 'fixture', prompt: 'Start', accessMode: 'full', toolsDisabled,
+      registerNativeSteer: handler => { steer = handler; } });
+  }
+  assert.equal(received.length, 1);
+  assert.match(received[0].text, /check the arrows/);
+  const [ref] = JSON.parse(received[0].text.split('\n').at(-1));
+  assert.equal(ref.mime, 'application/pdf');
+  assert.equal(ref.path, path.join(dataDir, 'Attachments', pdf.id + '.blob'));
+  assert.equal(received[0].images, undefined);
 });
 
 test('selected excerpts and complete text attachments reach the model together', async t => {

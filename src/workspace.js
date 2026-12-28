@@ -2414,8 +2414,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     const provider = lane.nativeWorkerId ? 'codex' : run && (lane === conversation || lane.runs.includes(run)
       ? run.model?.provider : run.agents.find(agent => agent.id === lane.id)?.provider);
-    const deferAttachment = Boolean(run && entry.attachments?.length &&
-      (!['codex', 'claude'].includes(provider) || !entry.attachments.every(file => file.mime?.startsWith('image/'))));
+    // Native adapters validate the entire batch against the running model
+    // and its access settings before writing anything to the active turn.
+    const deferAttachment = Boolean(run && entry.attachments?.length && !['codex', 'claude'].includes(provider));
     if (deferAttachment) entry.steerDeferred = true;
     else {
       delete entry.steerDeferred;

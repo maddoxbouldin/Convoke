@@ -282,7 +282,7 @@ function createAttachmentStore(dataDir) {
     return null;
   }
 
-  async function forProvider(attachments = [], { binaryReferences = false } = {}) {
+  async function forProvider(attachments = [], { binaryReferences = false, pdfReferences = false } = {}) {
     const textFiles = [];
     const selections = [];
     const media = [];
@@ -308,7 +308,10 @@ function createAttachmentStore(dataDir) {
         } else {
           const mime = mediaType(await filePrefix(handle));
           if (mime !== item.mime) throw new Error('An attachment changed on disk.');
-          media.push({ name: item.name, mime, base64: (await handle.readFile()).toString('base64') });
+          if (mime === 'application/pdf' && binaryReferences && pdfReferences) {
+            if (!stored) throw new Error('The PDF is not saved yet.');
+            binaryFiles.push({ name: item.name, mime, size, path: stored });
+          } else media.push({ name: item.name, mime, base64: (await handle.readFile()).toString('base64') });
         }
       } finally {
         await handle.close();

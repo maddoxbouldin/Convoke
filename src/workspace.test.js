@@ -2542,8 +2542,8 @@ test('a steer blocked by an approval and a queued attachment survive stopping an
   assert.equal(state.conversations[0].queuedMessages[0].sending, true);
   const attachment = { id: 'saved-file', name: 'notes.txt', mime: 'text/plain', size: 6 };
   const attached = opened.workspace.sendMessage({ id, text: '', attachments: [attachment], followUpMode: 'steer' });
-  assert.deepEqual(attached.followUpResult, { mode: 'queue' });
-  assert.equal(attached.conversations[0].queuedMessages[1].steerDeferred, true);
+  assert.deepEqual(attached.followUpResult, { mode: 'steering' });
+  assert.equal(attached.conversations[0].queuedMessages[1].sending, true);
   let chat = opened.workspace.exportData({ id }).conversation;
   opened.workspace.cancelRun({ id, runId: chat.runs[0].id });
   await opened.finished(id);
@@ -2844,30 +2844,33 @@ for (const agentId of ['lead', worker.id]) {
       [toWorker ? 'sourceRunId' : 'runId']: chat.runs[0].id,
     });
     assert.deepEqual(chat.runs[0].events.filter(event => event.type === 'user_steered').map(event => [event.agentId, event.messageId]), [[agentId, original.id]]);
-    assert.deepEqual(workspace.steerQueuedMessage({ ...request, messageId: attached.id }).followUpResult, { mode: 'queue' });
-    assert.equal(lane.queuedMessages[0].steerDeferred, true);
-    assert.equal(lane.messages.some(message => message.id === attached.id), false);
+    assert.deepEqual(workspace.steerQueuedMessage({ ...request, messageId: attached.id }).followUpResult, { mode: 'steering' });
+    await until(() => lane.messages.some(message => message.id === attached.id));
+    assert.equal(lane.queuedMessages.length, 0);
+    const steeredFile = lane.messages.find(message => message.id === attached.id);
+    assert.deepEqual(steeredFile.attachments, attached.attachments);
+    assert.equal(steeredFile[toWorker ? 'sourceRunId' : 'runId'], chat.runs[0].id);
     finish.release();
-    await until(() => lane.runs[toWorker ? 0 : 1]?.finishedAt);
-    assert.deepEqual(calls.filter(call => call.attachments?.some(file => file.current)).map(call => call.attachments),
-      [[{ ...attached.attachments[0], current: true }]]);
+    await until(() => chat.runs[0]?.finishedAt);
+    assert.equal(calls.some(call => call.attachments?.some(file => file.current)), false);
     assert.equal(lane.messages.filter(message => message.id === original.id).length, 1);
-    const nextTurn = lane.messages.find(message => message.id === attached.id);
-    assert.equal(nextTurn.text, attached.text);
-    assert.deepEqual(nextTurn.attachments, attached.attachments);
-    assert.equal(nextTurn.runId, lane.runs[toWorker ? 0 : 1].id);
-    assert.deepEqual(nativeMessages, [{ id: original.id, text: original.text }]);
+    assert.deepEqual(nativeMessages, [{ id: original.id, text: original.text },
+      { id: attached.id, text: attached.text, attachments: attached.attachments }]);
     await workspace.close();
   });
 }
 
-for (const provider of ['codex', 'claude']) for (const mime of ['image/png', 'text/plain']) {
+for (const provider of ['codex', 'claude']) for (const mime of ['image/png', 'text/plain', 'application/pdf', 'application/octet-stream']) {
   test(`${provider} steering with ${mime} preserves the attachment and does not block later text`, { timeout: 5000 }, async t => {
     const ready = gate(), finish = gate();
     const received = [];
     const { workspace, until, finished, calls } = await open(tempDir(t), async (input, number) => {
       if (number === 1) {
-        input.registerNativeSteer(entry => { received.push(entry); return true; });
+        input.registerNativeSteer(entry => {
+          if (entry.attachments && mime === 'application/octet-stream') return 'deferred';
+          received.push(entry);
+          return true;
+        });
         ready.release();
         await finish.promise;
       }
@@ -2878,25 +2881,25 @@ for (const provider of ['codex', 'claude']) for (const mime of ['image/png', 'te
       workspace.sendMessage({ id, lead: { ...lead, provider }, text: 'Original', autoDelegate: false });
       await ready.promise;
       const attachment = { id: 'saved-file', name: 'reference', mime, size: 6 };
-      const sent = workspace.sendMessage({ id, text: 'Use this reference', attachments: [attachment], followUpMode: 'steer' });
+      const text = mime === 'application/pdf' ? '' : 'Use this reference';
+      const sent = workspace.sendMessage({ id, text, attachments: [attachment], followUpMode: 'steer' });
       const later = workspace.sendMessage({ id, text: 'Keep the lighting', followUpMode: 'steer' });
       const chat = workspace.exportData({ id }).conversation;
       await until(() => chat.messages.some(message => message.text === 'Keep the lighting'));
       assert.equal(later.followUpResult.mode, 'steering');
-      if (mime === 'image/png') {
-        assert.equal(sent.followUpResult.mode, 'steering');
-        assert.deepEqual(received.map(entry => entry.text), ['Use this reference', 'Keep the lighting']);
+      assert.equal(sent.followUpResult.mode, 'steering');
+      if (mime !== 'application/octet-stream') {
+        assert.deepEqual(received.map(entry => entry.text), [text, 'Keep the lighting']);
         assert.deepEqual(received[0].attachments, [attachment]);
         assert.deepEqual(chat.messages[1].attachments, [attachment]);
         assert.equal(chat.messages[1].runId, chat.runs[0].id);
         assert.equal(chat.queuedMessages.length, 0);
       } else {
-        assert.equal(sent.followUpResult.mode, 'queue');
         assert.deepEqual(received.map(entry => entry.text), ['Keep the lighting']);
         assert.equal(chat.queuedMessages[0].steerDeferred, true);
       }
       finish.release();
-      if (mime === 'text/plain') {
+      if (mime === 'application/octet-stream') {
         await until(() => chat.runs[1]?.finishedAt);
         assert.deepEqual(calls[1].attachments, [{ ...attachment, current: true }]);
       } else await finished(id);
