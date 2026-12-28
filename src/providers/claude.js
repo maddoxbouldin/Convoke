@@ -78,7 +78,7 @@ function modelCatalog(initialized, auth = {}) {
   const provider = initialized.account?.apiProvider || auth.apiProvider;
   const firstParty = provider ? provider === 'firstParty' : auth.authMethod === 'claude.ai';
   const pro = firstParty && /^(?:claude\s+)?pro$/i.test(plan);
-  const max = firstParty && /^(?:claude\s+)?max(?:\s+\d+x)?$/i.test(plan);
+  const maxOrUltra = firstParty && /^(?:claude\s+)?(?:max|ultra)(?:\s+\d+x)?$/i.test(plan);
   const matchingMaxProfile = pro && auth.profileSubscriptionType === 'max' && auth.orgId && auth.email &&
     initialized.stored_login_organization_uuid === auth.orgId && initialized.account?.email === auth.email;
   const raw = initialized.models || [];
@@ -112,7 +112,7 @@ function modelCatalog(initialized, auth = {}) {
   // Discovery, /usage and the next CLI process can each return a different
   // spelling, only "default", or a partial catalog. Save the versioned ID
   // and accept older selections only when the family is unambiguous.
-  if ((pro || max) && included.length) {
+  if ((pro || maxOrUltra) && included.length) {
     const excluded = raw.filter(m => m && !included.includes(m));
     for (const family of ['opus', 'sonnet']) {
       const id = 'claude-' + family + '-5-6';

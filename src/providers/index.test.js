@@ -763,9 +763,27 @@ test('Pro hides Fable through every alias and exposes the exact 5.6 choices even
   assert.deepEqual(restricted.map(m => m.id), ['sonnet', 'claude-opus-5-5']);
 });
 
+test('Claude Ultra adds both 5.6 choices alongside live 5.5 aliases even when auth still reports Pro', () => {
+  const account = { apiProvider: 'firstParty', subscriptionType: 'Claude Ultra' };
+  const auth = { authMethod: 'claude.ai', subscriptionType: 'pro' };
+  const models = [
+    { value: 'default', resolvedModel: 'claude-opus-5-5' },
+    { value: 'opus', resolvedModel: 'claude-opus-5-5' },
+    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5' },
+  ];
+  const choices = claude.modelCatalog({ account, models }, auth);
+  assert.deepEqual(choices.map(m => [m.id, m.resolvedModel]), [
+    ...models.map(m => [m.value, m.resolvedModel]),
+    ['claude-opus-5-6', 'claude-opus-5-6'], ['claude-sonnet-5-6', 'claude-sonnet-5-6'],
+  ]);
+  assert.deepEqual(choices.filter(m => m.isDefault).map(m => m.id), ['default']);
+  const thirdParty = { ...account, apiProvider: 'other' };
+  assert.deepEqual(claude.modelCatalog({ account: thirdParty, models }, auth), choices.slice(0, 3));
+});
+
 test('Claude 5.6 selections stay pinned across aliases, partial catalogs and changed labels', () => {
   const { validateModel } = require('../orchestration/model-selection');
-  for (const subscriptionType of ['Pro', 'Claude Max']) {
+  for (const subscriptionType of ['Pro', 'Claude Max', 'Claude Ultra', 'ultra']) {
     const account = { subscriptionType, apiProvider: 'firstParty' };
     for (const family of ['opus', 'sonnet']) {
       const id = 'claude-' + family + '-5-6';
