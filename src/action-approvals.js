@@ -6,7 +6,7 @@ const path = require('node:path');
 const { isHostInspection } = require('./providers/command');
 
 const accessModes = new Set(['ask', 'auto', 'full']);
-const routineObservation = new Set(['desktop_capture', 'desktop_view', 'browser_read', 'browser_scroll']);
+const routineObservation = new Set(['desktop_capture', 'desktop_view', 'browser_read', 'browser_scroll', 'browser_status']);
 
 function reviewPrompt(request, action) {
   return [

@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
-const { parseSessionState } = require('./session-store');
+const { readSession } = require('./session-store');
 
 const manifestVersion = 1;
 const { promises: fsp, constants } = fs;
@@ -65,7 +65,7 @@ async function readSessionFile(folder) {
     if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino) {
       throw new Error('The conversation session file changed while it was being opened.');
     }
-    const state = parseSessionState(await handle.readFile('utf8'), filename);
+    const state = await readSession(filename, false, handle.createReadStream({ encoding: 'utf8', autoClose: false }));
     const hasId = record => typeof record?.id === 'string' && record.id.length > 0;
     if (!state.conversations.every(hasId) || !state.projects.every(hasId)) {
       throw new Error('Convoke found an invalid project or conversation in ' + filename + '.');

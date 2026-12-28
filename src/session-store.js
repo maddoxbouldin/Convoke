@@ -4,6 +4,8 @@ const path = require('node:path');
 
 const FILE_VERSION = 1;
 const CHECKPOINT_CHUNK_LENGTH = 512 * 1024;
+// V8 cannot hold a string much beyond 512 MB, but a saved chat can be larger.
+const NATIVE_PARSE_LENGTH = 256 * 1024 * 1024;
 
 // Loaded, completed activity makes up most of a large workspace. Retain the
 // chunk boundaries with the immutable arrays, without caching their JSON.
@@ -158,15 +160,101 @@ function restoreHistory(chat, strings, reuseActivity) {
   }
 }
 
+// JSON.parse for text held in several pieces, for documents that do not fit in
+// one string. Only individual strings and numbers are ever joined. Repeated
+// long strings are shared, and consumed pieces are released as parsing advances.
+function parseLargeJson(pieces, strings = new Map()) {
+  let index = 0, chunk = pieces[0] ?? '', at = 0;
+  const fail = () => { throw new SyntaxError('Invalid JSON'); };
+  function peek() {
+    while (at >= chunk.length) {
+      pieces[index++] = '';
+      if (index >= pieces.length) return '';
+      chunk = pieces[index];
+      at = 0;
+    }
+    return chunk[at];
+  }
+  function next() {
+    let c = peek();
+    while (c === ' ' || c === '\n' || c === '\r' || c === '\t') { at++; c = peek(); }
+    return c;
+  }
+  function expect(c) {
+    if (next() !== c) fail();
+    at++;
+  }
+  function string() {
+    if (next() !== '"') fail();
+    let from = at++, backslashes = 0, raw = '';
+    for (;;) {
+      const quote = chunk.indexOf('"', at);
+      const end = quote < 0 ? chunk.length : quote;
+      let run = 0;
+      while (end - run > at && chunk[end - run - 1] === '\\') run++;
+      // A run covering the whole segment continues one from the previous piece.
+      backslashes = run === end - at ? backslashes + run : run;
+      if (quote >= 0) {
+        at = quote + 1;
+        if (backslashes % 2 === 0) break;
+        backslashes = 0;
+      } else {
+        raw += chunk.slice(from);
+        at = chunk.length;
+        if (!peek()) fail();
+        from = 0;
+      }
+    }
+    const value = JSON.parse(raw + chunk.slice(from, at));
+    if (value.length < 64) return value;
+    const match = strings.get(value);
+    if (match !== undefined) return match;
+    strings.set(value, value);
+    return value;
+  }
+  function value(depth) {
+    const c = next();
+    if (c === '"') return string();
+    if (c !== '{' && c !== '[') {
+      let raw = '';
+      for (let d = c; /[-+.0-9a-zA-Z]/.test(d); d = peek()) { raw += d; at++; }
+      return JSON.parse(raw);
+    }
+    if (depth > 1000) fail();
+    at++;
+    const array = c === '[', close = array ? ']' : '}';
+    const result = array ? [] : {};
+    if (next() === close) { at++; return result; }
+    for (;;) {
+      if (array) result.push(value(depth + 1));
+      else {
+        const key = string();
+        expect(':');
+        const entry = value(depth + 1);
+        // As in JSON.parse, this key is data and never a prototype.
+        if (key === '__proto__') Object.defineProperty(result, key, { value: entry, writable: true, enumerable: true, configurable: true });
+        else result[key] = entry;
+      }
+      if (next() !== ',') break;
+      at++;
+    }
+    expect(close);
+    return result;
+  }
+  const result = value(0);
+  if (next()) fail();
+  return result;
+}
+
 // Consume a workspace one conversation at a time. Leave a null for each
 // extracted object so JSON.parse still checks commas, brackets and metadata.
 // The decoder handles split UTF-8 sequences, including inside escaped strings.
-async function readSession(stateFile, reuseActivity) {
+async function readSession(stateFile, reuseActivity, input) {
   const strings = new Map();
   const chats = [];
-  let metadata = '', entry = '', depth = 0, quoted = false, escaped = false;
+  let metadata = '', entry = [], entryLength = 0, depth = 0, quoted = false, escaped = false;
   let inChats = false, inEntry = false, found = false;
-  const input = fs.createReadStream(stateFile, { encoding: 'utf8', highWaterMark: CHECKPOINT_CHUNK_LENGTH });
+  input ??= fs.createReadStream(stateFile, { encoding: 'utf8', highWaterMark: CHECKPOINT_CHUNK_LENGTH });
   try {
     for await (const chunk of input) {
       let start = 0;
@@ -191,18 +279,23 @@ async function readSession(stateFile, reuseActivity) {
         } else if (c === ']' || c === '}') {
           depth--;
           if (inEntry && depth === 2) {
-            const chat = JSON.parse(entry + chunk.slice(start, i + 1));
+            entry.push(chunk.slice(start, i + 1));
+            entryLength += i + 1 - start;
+            const chat = entryLength > NATIVE_PARSE_LENGTH ? parseLargeJson(entry, strings) : JSON.parse(entry.join(''));
             restoreHistory(chat, strings, reuseActivity);
             chats.push(chat);
             start = i + 1;
-            entry = '';
+            entry = [];
+            entryLength = 0;
             inEntry = false;
           }
           if (depth === 1) inChats = false;
         }
       }
-      if (inEntry) entry += chunk.slice(start);
-      else metadata += chunk.slice(start);
+      if (inEntry) {
+        entry.push(chunk.slice(start));
+        entryLength += chunk.length - start;
+      } else metadata += chunk.slice(start);
     }
     if (inEntry) throw new SyntaxError('Incomplete conversation');
     const state = parseSessionState(metadata, stateFile);
@@ -421,4 +514,4 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
   return { load, loadAsync, save, saveCheckpoint, ...(journalQueues && { appendQueue: journal.append, appendTurn: journal.appendTurn }) };
 }
 
-module.exports = { createSessionStore, parseSessionState };
+module.exports = { createSessionStore, parseSessionState, parseLargeJson, readSession };

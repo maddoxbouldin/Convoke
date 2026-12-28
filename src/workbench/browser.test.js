@@ -35,6 +35,18 @@ async function checkSignIn() {
       response.end('<title>Provider</title><script>window.linked = !!window.opener</script>');
     });
     const site = await serve((request, response) => {
+      if (request.url === '/redirect') {
+        response.writeHead(302, { Location: '/drive?code=private#token' });
+        return response.end();
+      }
+      if (request.url.startsWith('/drive?')) {
+        response.setHeader('Content-Type', 'text/html');
+        return response.end('<title>Drive</title><a href="/denied">Files</a><button aria-label="Upload" onclick="window.chosen=true">+</button><p>Folder</p>');
+      }
+      if (request.url === '/denied') {
+        response.writeHead(403, { 'Content-Type': 'text/html' });
+        return response.end('Denied');
+      }
       if (request.url === '/post' && request.method === 'POST') {
         let body = '';
         request.on('data', chunk => { body += chunk; });
@@ -67,6 +79,29 @@ async function checkSignIn() {
     await act({ field: '1' });
     assert.equal(await parent.executeJavaScript('window.selected'), 'test video.mp4');
     assert.equal(parent.debugger.isAttached(), false);
+    assert.doesNotMatch(parent.getUserAgent(), /Electron|Convoke/i);
+    assert.match(parent.getUserAgent(), /Chrome\//);
+    assert.equal(await parent.executeJavaScript("navigator.clipboard.writeText('copied').then(() => 'ok', e => e.name)", true), 'ok');
+    const status = () => browser.interact('fixture', { name: 'browser_status', signal: AbortSignal.timeout(5000) });
+    browser.navigate('fixture', first.id, { url: site + '/redirect' });
+    const landed = await status();
+    assert.equal(landed.httpStatus, 200);
+    assert.equal(landed.url, site);
+    assert.ok(landed.page);
+    assert.doesNotMatch(JSON.stringify(landed), /private|token/);
+    const target = { page: landed.page, url: landed.url };
+    const read = await act({ ...target, name: 'browser_read' });
+    assert.match(read.text, /Folder/);
+    assert.doesNotMatch(JSON.stringify(read), /private|token/);
+    await assert.rejects(act({ ...target, url: provider, name: 'browser_read' }), /approved URL/);
+    await act({ ...target, name: 'browser_click', label: 'Upload' });
+    assert.equal(await parent.executeJavaScript('window.chosen'), true);
+    await act({ ...target, name: 'browser_click', label: 'Files' });
+    await until(() => parent.getURL() === site + '/denied', 'Link did not navigate');
+    assert.equal((await status()).httpStatus, 403);
+    await assert.rejects(act({ ...target, name: 'browser_read' }), /approved URL/);
+    browser.navigate('fixture', first.id, { url: site });
+    await until(() => parent.getTitle() === 'Sign in', 'Return to login failed');
     delete owner.isVisible;
     await parent.executeJavaScript("window.child = window.open('/__/auth/handler?state=test', 'login'); true", true);
     await until(() => visible() !== parent && visible()?.getTitle() === 'Provider', 'Redirect did not finish');

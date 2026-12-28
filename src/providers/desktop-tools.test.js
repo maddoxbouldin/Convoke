@@ -138,7 +138,7 @@ test('Ask for approval allows observing an open browser tab and prompts before c
   const click = tools.execute('browser_click', args);
   const [entry] = approval.pending();
   assert.equal(entry.kind, 'browser_click');
-  assert.match(entry.details, /Click button: Continue/);
+  assert.match(entry.details, /Click control: Continue/);
   assert.equal(calls.length, 2);
   approval.decide({ id: entry.id, conversationId: 'chat', decision: 'allow' });
   await click;

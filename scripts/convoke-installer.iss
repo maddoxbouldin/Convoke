@@ -26,7 +26,9 @@ Source: "{#ConvokeSource}\*"; DestDir: "{app}"; Flags: ignoreversion overwritere
 Name: "{userprograms}\Convoke"; Filename: "{app}\Convoke.exe"; AppUserModelID: "Convoke.Desktop"
 
 [Run]
-Filename: "{app}\Convoke.exe"; Description: "Launch Convoke"; Flags: nowait postinstall skipifsilent
+; Setup's redirection protection is inherited by programs it starts, which stops
+; Convoke and its terminals from following junctions. Explorer starts it cleanly.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\Convoke.exe"""; Description: "Launch Convoke"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var

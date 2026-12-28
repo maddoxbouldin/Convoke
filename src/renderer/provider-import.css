@@ -9,6 +9,20 @@
 .provider-import-modes { display: flex; gap: 6px; margin-top: 14px; }
 .provider-import-modes button[aria-pressed='true'] { border-color: var(--ink); background: var(--hover); }
 
+.provider-import-search {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+.provider-import-search[hidden], .provider-import-row[hidden] { display: none; }
+
 .provider-import-list {
   max-height: min(380px, 48vh);
   margin-top: 14px;

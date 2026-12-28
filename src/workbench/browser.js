@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const browserPartition = 'persist:convoke-workbench-browser';
 const tabLimit = 24;
@@ -14,21 +15,64 @@ function webUrl(input) {
 }
 
 function createBrowsers(notify, getParentWindow) {
-  const { WebContentsView, session } = require('electron');
+  const { WebContentsView, session, dialog } = require('electron');
   const groups = new Map();
   let viewport;
   let attached;
   const partition = session.fromPartition(browserPartition);
-  partition.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-  partition.setPermissionCheckHandler(() => false);
+  // Use Chromium's browser identity and version only in the web pane.
+  const ua = partition.getUserAgent().replace(/ (\S+\/\S+ )?Chrome\/([\d.]+) Electron\/[\d.]+ /, ' Chrome/$2 ');
+  partition.setUserAgent(ua);
+  function visible(wc) {
+    const owner = attached?.owner;
+    return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() &&
+      attached.tab.view.webContents === wc && !wc.isDestroyed();
+  }
+  const storageGrants = new Set();
+  function storagePair(wc, permission, requester) {
+    if (permission !== 'storage-access' || !visible(wc)) return;
+    try {
+      const site = new URL(wc.getURL()), frame = new URL(requester);
+      if (site.protocol === 'https:' && frame.protocol === 'https:') return [site.origin, frame.origin];
+    } catch {}
+  }
+  // Chrome lets a visible page copy text without prompting. Reading the clipboard stays blocked.
+  const copies = (wc, permission) => permission === 'clipboard-sanitized-write' && !!wc && visible(wc);
+  partition.setPermissionRequestHandler((wc, permission, callback, details) => {
+    if (copies(wc, permission)) return callback(true);
+    const pair = storagePair(wc, permission, details.requestingUrl);
+    if (!pair) return callback(false);
+    const [site, frame] = pair;
+    const key = pair.join(' ');
+    if (site === frame || storageGrants.has(key)) return callback(true);
+    const page = attached.tab.page;
+    dialog.showMessageBox(attached.owner, {
+      type: 'question', buttons: ['Block', 'Allow for this session'], defaultId: 0, cancelId: 0,
+      message: 'Allow ' + frame + ' to use its cookies on ' + site + '?',
+      detail: 'This can keep you signed in across sites and can also let the embedded site track your activity.',
+    }).then(({ response }) => {
+      const granted = response === 1 && visible(wc) && attached.tab.page === page;
+      if (granted) storageGrants.add(key);
+      callback(granted);
+    }, () => callback(false));
+  });
+  partition.setPermissionCheckHandler((wc, permission, origin) => {
+    if (copies(wc, permission)) return true;
+    const pair = storagePair(wc, permission, origin);
+    return !!pair && (pair[0] === pair[1] || storageGrants.has(pair.join(' ')));
+  });
   partition.setDevicePermissionHandler(() => false);
-  partition.on('will-download', denyDownload);
-  function denyDownload(event) { event.preventDefault(); }
+  partition.on('will-download', download);
+  function download(event, item, wc) {
+    if (!visible(wc)) return event.preventDefault();
+    // Let Chromium show the native Save As dialog. Never choose a path or open the file automatically.
+    item.setSaveDialogOptions({ title: 'Save download from ' + new URL(wc.getURL()).host });
+  }
 
   function browserPreferences() {
     return { partition: browserPartition, sandbox: true, contextIsolation: true,
       nodeIntegration: false, nodeIntegrationInSubFrames: false, webviewTag: false, devTools: false, webSecurity: true,
-      allowRunningInsecureContent: false, navigateOnDragDrop: false, safeDialogs: true, disableDialogs: true };
+      allowRunningInsecureContent: false, navigateOnDragDrop: false, safeDialogs: true };
   }
 
   function entries(group) {
@@ -107,7 +151,7 @@ function createBrowsers(notify, getParentWindow) {
       const target = tab.url;
       tab.title = new URL(target).host;
       void wc.loadURL(target).catch(error => {
-        if (!wc.isDestroyed() && tab.url === target && error.code !== 'ERR_ABORTED' && error.errno !== -3) {
+        if (!wc.isDestroyed() && !tab.error && tab.url === target && error.code !== 'ERR_ABORTED' && error.errno !== -3) {
           tab.error = 'Could not load this page. ' + (error.code || error.message);
           updatePresentation();
           publish(group);
@@ -131,13 +175,17 @@ function createBrowsers(notify, getParentWindow) {
   }
   function addTab(group, url, view, openerId) {
     const wc = view.webContents;
-    const tab = { id: randomUUID(), url, title: new URL(url).host || 'New tab', view, openerId, error: '' };
+    const tab = { id: randomUUID(), page: randomUUID(), url, title: new URL(url).host || 'New tab', view, openerId, error: '' };
     group.tabs.set(tab.id, tab);
     wc.once('destroyed', () => removeTab(group, tab));
     const protect = (event, target) => {
       try { webUrl(target || event.url); } catch { event.preventDefault(); }
     };
-    wc.on('will-frame-navigate', event => protect(event));
+    wc.on('will-frame-navigate', event => {
+      // Embedded sign-in helpers and document viewers use blank or in-memory frames.
+      if (!event.isMainFrame && /^(?:about:(?:blank|srcdoc)(?:[?#].*)?|blob:https?:\/\/.+)$/.test(event.url)) return;
+      protect(event);
+    });
     wc.on('will-redirect', (event, target) => protect(event, target));
     wc.on('will-attach-webview', event => event.preventDefault());
     wc.setWindowOpenHandler(details => {
@@ -164,17 +212,30 @@ function createBrowsers(notify, getParentWindow) {
     });
     const navigated = (_event, target, mainFrame = true) => {
       if (!mainFrame) return;
-      try { tab.url = webUrl(target); tab.error = ''; } catch { return; }
+      try { tab.url = webUrl(target); tab.error = ''; tab.page = randomUUID(); } catch { return; }
       updatePresentation();
       publish(group);
     };
-    wc.on('did-navigate', (event, target) => navigated(event, target));
+    wc.on('did-navigate', (event, target, status) => {
+      tab.status = status;
+      navigated(event, target);
+    });
     wc.on('did-navigate-in-page', navigated);
     wc.on('page-title-updated', (_event, title) => { tab.title = title.slice(0, 180) || new URL(tab.url).host; publish(group); });
     wc.on('did-start-loading', () => publish(group));
     wc.on('did-stop-loading', () => publish(group));
-    wc.on('did-fail-load', (_event, code, description, _url, mainFrame) => {
-      if (mainFrame && code !== -3) fail('Could not load this page. ' + description);
+    wc.on('did-start-navigation', event => {
+      if (event.isMainFrame && !event.isSameDocument) {
+        tab.page = randomUUID();
+        tab.status = undefined;
+      }
+    });
+    wc.on('did-fail-load', (_event, code, description, target, mainFrame) => {
+      if (mainFrame && code !== -3) {
+        let host;
+        try { host = new URL(target).host; } catch {}
+        fail('Could not load ' + (host || 'this page') + '. ' + (description || 'Network error') + ' (' + code + ')');
+      }
     });
     wc.on('render-process-gone', () => fail('The page stopped responding. Reload to try again.'));
     function fail(message) {
@@ -184,16 +245,52 @@ function createBrowsers(notify, getParentWindow) {
     }
     return tab;
   }
-  async function interact(conversationId, { name, tab: id, url, direction, label, file, field, signal }) {
+  async function settle(tab, signal, timeout) {
+    const wc = tab.view.webContents;
+    const end = Date.now() + timeout;
+    // Ignore slow subresources. Give client-side redirects a chance to replace the document.
+    let stable;
+    do {
+      signal.throwIfAborted();
+      if (wc.isDestroyed()) throw new Error('Browser tab closed. Use browser_status to check the active tab.');
+      if (tab.error) return;
+      const ready = !wc.isLoadingMainFrame() && wc.getURL() && wc.getURL() !== 'about:blank' && visible(wc);
+      if (ready && stable === tab.page) return;
+      stable = ready ? tab.page : null;
+      await delay(100, undefined, { signal });
+    } while (Date.now() < end);
+  }
+  async function interact(conversationId, { name, tab: id, url, page, direction, label, file, field, signal }) {
+    if (name === 'browser_status') {
+      const current = groups.get(conversationId);
+      if (!current?.active) throw new Error('No browser tab is open in this conversation.');
+      const { tab } = lookup(conversationId, id || current.active);
+      await settle(tab, signal, id ? 10000 : 2500);
+      const wc = tab.view.webContents;
+      if (wc.isDestroyed()) throw new Error('Browser tab closed. Check browser_status again.');
+      const result = { id: tab.id, tab: tab.id, active: current.active === tab.id, visible: visible(wc),
+        loading: wc.isLoadingMainFrame(), httpStatus: tab.status };
+      if (tab.error) return { ...result, error: tab.error };
+      if (!result.active || !result.visible || result.loading || !/^https?:/.test(wc.getURL())) return result;
+      // Keep OAuth codes, signed download links and other URL secrets inside the browser.
+      // The reference expires on navigation, including history and fragment changes.
+      return { ...result, url: new URL(webUrl(wc.getURL())).origin, page: tab.page };
+    }
     const { group, tab } = lookup(conversationId, id);
     const wc = tab.view.webContents;
-    const expected = webUrl(url);
+    if (wc.isLoadingMainFrame() || !attached) await settle(tab, signal, 2500);
+    const address = webUrl(url);
+    const expected = page && !wc.isDestroyed() ? wc.getURL() : address;
     signal.throwIfAborted();
     const owner = attached?.owner;
     const checkTab = () => {
       signal.throwIfAborted();
-      if (attached?.owner !== owner || group.active !== id || attached?.tab !== tab || !owner || owner.isDestroyed() || !owner.isVisible() || owner.isMinimized() || wc.getURL() !== expected ||
-        wc.isLoadingMainFrame() || tab.error) throw new Error('The tab must be visible and fully loaded at the approved URL.');
+      if (tab.error) throw new Error(tab.error);
+      if (attached?.owner !== owner || group.active !== id || !visible(wc)) throw new Error('Tab is not visible. Use browser_status to check the active tab.');
+      if (wc.isLoadingMainFrame()) throw new Error('Page is still loading. Use browser_status before trying again.');
+      if (wc.getURL() !== expected || (page && (tab.page !== page || new URL(expected).origin !== new URL(address).origin))) {
+        throw new Error('The page changed from the approved URL. Use browser_status for the current tab, url and page.');
+      }
     };
     checkTab();
     if (name === 'browser_attach_file') {
@@ -239,9 +336,11 @@ function createBrowsers(notify, getParentWindow) {
         return element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && element.contains(document.elementFromPoint(x, y));
       };
       if (action === 'browser_click') {
-        const matches = Array.from(document.querySelectorAll('button:not(:disabled), [role="button"]')).filter(button =>
-          button.getAttribute('aria-disabled') !== 'true' && button.innerText?.trim() === buttonLabel && visible(button, button.getBoundingClientRect()));
-        if (matches.length !== 1) throw new Error('Choose a unique visible enabled button label.');
+        const matches = Array.from(document.querySelectorAll('button, [role="button"], a[href], [role="link"], [role="menuitem"], input[type=submit], input[type=button]')).filter(button =>
+          !button.matches(':disabled') && button.getAttribute('aria-disabled') !== 'true' &&
+          [button.innerText, button.getAttribute('aria-label'), button instanceof HTMLInputElement && button.value]
+            .some(text => text && text.trim() === buttonLabel) && visible(button, button.getBoundingClientRect()));
+        if (matches.length !== 1) throw new Error('Choose a unique visible enabled control label.');
         matches[0].click();
         return { clicked: buttonLabel };
       }
@@ -268,8 +367,9 @@ function createBrowsers(notify, getParentWindow) {
     const args = [name, expected, direction || '', label || ''].map(value => JSON.stringify(value)).join(',');
     const code = '(() => { try { return { result: (' + pageAction.toString() + ')(' + args +
       ') }; } catch (error) { return { error: String(error.message) }; } })()';
-    const outcome = await wc.executeJavaScriptInIsolatedWorld(1001, [{ code }]);
+    const outcome = await wc.executeJavaScriptInIsolatedWorld(1001, [{ code }], name === 'browser_click');
     if (outcome.error) throw new Error(outcome.error);
+    if (page && name === 'browser_read') outcome.result.url = new URL(address).origin;
     return outcome.result;
   }
   function removeTab(group, tab) {
@@ -300,7 +400,7 @@ function createBrowsers(notify, getParentWindow) {
     refreshViewport: updatePresentation,
     disposeConversation,
     dispose() {
-      partition.removeListener('will-download', denyDownload);
+      partition.removeListener('will-download', download);
       for (const conversationId of groups.keys()) disposeConversation(conversationId);
     },
   };

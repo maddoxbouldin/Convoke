@@ -1064,7 +1064,10 @@ async function initializeWorkspace() {
         return computerControl ? computerControl.withCapture(capture, signal) : capture();
       }
       if (name === 'desktop_open') return openDesktopApp(args.app, cwd, signal);
-      if (name === 'browser_visit') return openAgentBrowser({ url: args.url, conversationId, signal });
+      if (name === 'browser_visit') {
+        const tab = await openAgentBrowser({ url: args.url, conversationId, signal });
+        return workbench.browserInteract({ name: 'browser_status', tab: tab.id, conversationId, signal });
+      }
       return workbench.browserInteract({ name, ...args, conversationId, signal });
     },
     webFetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }),

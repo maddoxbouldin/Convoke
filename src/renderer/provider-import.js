@@ -54,6 +54,9 @@
     projectMode.setAttribute('aria-controls', projectList.id);
     const status = create('p', 'provider-import-status');
     status.setAttribute('role', 'status');
+    const search = Object.assign(create('input', 'provider-import-search'), { type: 'search', hidden: true, autocomplete: 'off' });
+    const noMatches = create('p', 'provider-import-status', 'No matches.');
+    noMatches.hidden = true;
     const linkChoice = create('label', 'provider-import-row provider-import-link-choice');
     const linkNative = Object.assign(create('input'), { type: 'checkbox', checked: true });
     const linkLabel = create('span');
@@ -70,7 +73,7 @@
     close.addEventListener('click', () => dialog.close());
     retry.addEventListener('click', () => void load());
     actions.append(retry, close, submit);
-    form.append(heading, description, modes, list, projectList, linkChoice, selectionLimit, status, actions);
+    form.append(heading, description, modes, search, list, projectList, noMatches, linkChoice, selectionLimit, status, actions);
     dialog.append(form);
 
     const selected = new Set();
@@ -107,6 +110,25 @@
       setStatus(message || fallback, true);
     }
 
+    function filterRows() {
+      const words = search.value.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+      const shown = projectModeActive ? projectList : list;
+      let matches = 0;
+      for (const row of shown.children) {
+        const text = row.dataset.search;
+        row.hidden = !words.every(word => text.includes(word));
+        if (!row.hidden) matches++;
+      }
+      search.hidden = !shown.children.length;
+      search.placeholder = projectModeActive ? 'Search projects' : 'Search conversations';
+      search.setAttribute('aria-label', search.placeholder);
+      noMatches.hidden = !shown.children.length || matches > 0;
+    }
+
+    search.addEventListener('input', filterRows);
+    // Enter in the search box must not start an import.
+    search.addEventListener('keydown', event => { if (event.key === 'Enter') event.preventDefault(); });
+
     function syncSelection() {
       const atLimit = selected.size >= batchLimit;
       selectionLimit.hidden = projectModeActive || !atLimit;
@@ -138,11 +160,13 @@
       linkLabel.textContent = projectModeActive ? 'Keep all conversations linked to ' + provider : 'Keep linked to ' + provider;
       linkNative.disabled = busy;
       retry.disabled = busy;
+      filterRows();
     }
 
     function changeMode(showProjects) {
       if (projectModeActive === showProjects) return;
       projectModeActive = showProjects;
+      search.value = '';
       setStatus(listStatus);
       syncSelection();
     }
@@ -168,6 +192,7 @@
         else selected.delete(id);
         syncSelection();
       });
+      label.dataset.search = (title || 'Untitled conversation').toLocaleLowerCase();
       label.append(checkbox, details, marker);
       list.append(label);
       rows.set(id, { checkbox, status: marker, imported });
@@ -188,6 +213,7 @@
         syncSelection();
       });
       row.append(radio, details, create('span', 'provider-import-marker', conversationCount(project.conversationCount)));
+      row.dataset.search = (project.name + ' ' + (project.cwd || '')).toLocaleLowerCase();
       projectList.append(row);
       projectRows.set(project.id, radio);
     }
