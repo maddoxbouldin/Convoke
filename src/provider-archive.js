@@ -134,7 +134,7 @@ function archiveProviders({ providers, sessionRoot }) {
     }
   }
 
-  return { list: providers.list, usage: providers.usage, forkCodex: providers.forkCodex,
+  return { list: providers.list, usage: providers.usage, forkCodex: providers.forkCodex, listCodexSkills: providers.listCodexSkills,
     refreshNativeCatalog: providers.refreshNativeCatalog, run, close };
 }
 

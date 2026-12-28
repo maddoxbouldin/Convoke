@@ -1847,10 +1847,44 @@
     draw();
   }
 
+  function codexSkills(host) {
+    const box = group(host, 'Codex skills',
+      'Use $name in a Codex chat to request a skill. Full Access includes enabled profile plugins. Available tools can vary by project and permissions.');
+    const notice = status();
+    const list = element('div', 'settings-records');
+    const filter = input('', { type: 'search', placeholder: 'Search Codex skills', hidden: true });
+    filter.setAttribute('aria-label', 'Search Codex skills');
+    let catalog = [];
+    function draw() {
+      const query = filter.value.trim().toLowerCase();
+      const matches = catalog.filter(item => ('$' + item.name + ' ' + item.description).toLowerCase().includes(query));
+      list.replaceChildren();
+      for (const item of matches) {
+        const mention = '$' + item.name;
+        const copy = button('Copy', () => void perform(copy, notice, 'Copying…', async () => {
+          await request('copyText', { text: mention });
+          message(notice, 'Copied ' + mention);
+        }));
+        copy.setAttribute('aria-label', 'Copy ' + mention);
+        list.append(row(mention, item.description, copy));
+      }
+      message(notice, catalog.length ? matches.length + ' of ' + catalog.length + ' skills' : 'No enabled Codex skills found.');
+    }
+    filter.addEventListener('input', draw);
+    const load = button('Show Codex skills', () => void perform(load, notice, 'Checking Codex…', async () => {
+      catalog = await request('listCodexSkills');
+      filter.hidden = !catalog.length;
+      load.textContent = 'Refresh';
+      draw();
+    }));
+    box.append(actions(load, filter), notice, list);
+  }
+
   function skills(host) {
     let entries = [];
     let editorVersion = 0;
-    const view = managementList(host, 'Installed skills', 'Create skill', edit, () => edit());
+    codexSkills(host);
+    const view = managementList(host, 'Convoke skills', 'Create skill', edit, () => edit());
     const add = view.top.firstElementChild;
     const importButton = button('Import files', () => void importFrom('importSkill', importButton, 'Opening file picker…'));
     const importFolder = button('Import folders', () => void importFrom('importSkillFolder', importFolder, 'Opening folder picker…'));
@@ -1869,7 +1903,7 @@
       'Drop folders containing SKILL.md or standalone Markdown files into .skills, then import all. Existing skills stay unchanged.'), inbox);
 
     function draw() {
-      view.draw(entries, 'No skills installed.', item => ['$' + item.id, item.description,
+      view.draw(entries, 'No Convoke skills installed.', item => ['$' + item.id, item.description,
         item.pluginId && 'From plugin ' + item.pluginId].filter(Boolean).join(' · '), item => !item.pluginId);
     }
 

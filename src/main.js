@@ -457,6 +457,7 @@ function registerIpc() {
   actions.getAgentInstructions = () => preferences.getAgentInstructions();
   actions.saveAgentInstructions = payload => preferences.saveAgentInstructions(payload);
   actions.listSkills = () => preferences.listSkills();
+  actions.listCodexSkills = () => providers.listCodexSkills();
   actions.saveSkill = payload => preferences.saveSkill(payload);
   actions.removeSkill = payload => preferences.removeSkill(payload);
   actions.openSkillsFolder = async () => {

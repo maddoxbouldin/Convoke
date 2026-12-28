@@ -862,6 +862,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             preventReplay();
             return approve(agent, action, toolSignal ? AbortSignal.any([actionSignal, toolSignal]) : actionSignal);
           } }),
+          ...(agent.provider === 'codex' && id === 'lead' && !internal && !chatMessage && { skillText: text }),
           sessionInfo: {
             ...call, agentId: id, agentLabel: agent.label,
             ...(chatMessage && { chatMessage: true }),

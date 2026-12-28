@@ -12,9 +12,10 @@ const { imageUrl } = require('../attachments');
 const { hasReference } = require('../renderer/markdown');
 const { screenshotResult } = require('./screenshot-result');
 const { createReasoningFeed } = require('./reasoning');
-const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory, hasNativeWriter, soundConfig } = require('./codex-session');
+const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory, hasNativeWriter, mediaConfig } = require('./codex-session');
 const { createCodexWorkerFeed } = require('./codex-workers');
 const { createSoundFiles, soundFiles } = require('./codex-sound');
+const { createCodexSkills, skillDirectory } = require('./codex-skills');
 const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
 const { commandAvailable, commandTool, runCommand } = require('./command');
@@ -24,8 +25,8 @@ const { estimate } = require('../renderer/openai-pricing');
 
 // Use a private stdio server, never the shared daemon or its thread list.
 const args = ['app-server', '--stdio', '-c', 'web_search="disabled"', '-c', 'notify=[]'];
-for (const feature of ['plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
-  'shell_tool', 'unified_exec', 'computer_use', 'remote_plugin', 'memories', 'code_mode']) {
+for (const feature of ['hooks', 'multi_agent', 'multi_agent_v2',
+  'shell_tool', 'unified_exec', 'computer_use', 'memories', 'code_mode']) {
   args.push('-c', `features.${feature}=false`);
 }
 const loginMessage = 'Sign in with your ChatGPT account using codex login.';
@@ -73,7 +74,8 @@ async function readAccount(call, signal, retryRead) {
 
 async function connect(command, options, work) {
   const launchArgs = [...args, '-c', `features.image_generation=${options.imageGeneration === true}`];
-  if (!options.soundGeneration) launchArgs.push('-c', 'features.apps=false');
+  if (!options.nativePlugins) launchArgs.push('-c', 'features.plugins=false', '-c', 'features.remote_plugin=false');
+  if (!options.soundGeneration && !options.videoUnderstanding && !options.nativePlugins) launchArgs.push('-c', 'features.apps=false');
   const open = retryRead => communicate(command, launchArgs, options, async ({ ask, send }) => {
     let seq = 0;
     const call = (method, params, timeout) => {
@@ -111,6 +113,16 @@ async function connect(command, options, work) {
     await delay(750, undefined, { signal: options.signal });
     return open(false);
   }
+}
+
+// Inspect the profile on demand without starting a thread or a model call.
+async function profileSkills(command, { cwd, signal }) {
+  return connect(command, { cwd, signal, readConfig: true, nativePlugins: true }, async (call, account, home, config) => {
+    if (account?.type !== 'chatgpt') throw new Error(loginMessage);
+    const skills = await createCodexSkills(call, cwd, signal, config.features).list();
+    return skills.map(({ name, description }) => ({ name, description: description?.slice(0, 300) || '' }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  });
 }
 
 // Cancellation closes the stdio server before turn/completed. Only clean up
@@ -274,11 +286,18 @@ async function run(command, options) {
   const logNativeUsage = !nativeSession && options.logNativeUsage === true;
   const imageGeneration = !toolsDisabled && options.imageGeneration !== false;
   const soundGeneration = !toolsDisabled && options.soundGeneration !== false;
+  const videoUnderstanding = !toolsDisabled && options.videoUnderstanding === true;
+  const nativeSkills = !toolsDisabled && options.nativeSkills === true;
+  // Third-party plugins can perform actions outside Convoke's approval flow.
+  // Keep the user's own Codex app/plug-in settings only for Full access.
+  const nativePlugins = nativeSkills && options.accessMode === 'full';
+  let skills;
   const hostCommandAvailable = commandAvailable(options);
   // An empty selection disables execution, including on resumed threads.
   // Convoke's host tools still authorize commands and desktop input separately.
   const environments = hostCommandAvailable ? [{ environmentId: 'local', cwd }] : [];
   const dynamicTools = toolsDisabled ? [] : [...workspace.tools];
+  if (nativeSkills) dynamicTools.push(skillDirectory);
   const audio = soundGeneration ? createSoundFiles(options) : null;
   if (audio) dynamicTools.push(soundFiles);
   if (hostCommandAvailable) dynamicTools.push(commandTool);
@@ -352,6 +371,7 @@ async function run(command, options) {
       ...(reference && { reference }) });
   }
   function executeHostTool(name, input, toolSignal) {
+    if (skills && name === skillDirectory.name) return skills.search(input);
     if (audio && name === soundFiles.name) return audio.saved().then(result => JSON.stringify(result));
     if (name === commandTool.name) return runCommand(input, { ...options, signal: toolSignal });
     if (mcpTools.some(tool => tool.name === name)) return options.mcp.execute(name, input, toolSignal);
@@ -427,6 +447,11 @@ async function run(command, options) {
     reasoning.codex(msg.method, p);
     if (activeTurnId && p.turnId === activeTurnId && (msg.method === 'item/started' || msg.method === 'item/completed')) {
       audio?.observe(p.item, msg.method === 'item/completed');
+      if (videoUnderstanding && p.item?.type === 'mcpToolCall' && p.item.server === 'codex_apps' &&
+          /^video_understanding\.(get_metadata|video_view)$/.test(p.item.tool)) {
+        onEvent({ type: 'mcp_tool_activity', activityId: 'video/' + p.item.id, server: 'Video Understanding',
+          tool: p.item.tool, status: msg.method === 'item/started' ? 'running' : p.item.status === 'completed' ? 'completed' : 'failed' });
+      }
     }
     if (activeTurnId && p.turnId === activeTurnId && imageGeneration) {
       if (msg.method === 'item/started' && p.item?.type === 'imageGeneration' && typeof p.item.id === 'string') {
@@ -501,13 +526,14 @@ async function run(command, options) {
         return executeHostTool(name, input, toolSignal);
       } });
     }
-    return await connect(command, { cwd: privateCwd, signal, onMessage, imageGeneration, soundGeneration, readConfig: true, envOverrides: hostBridge?.envOverrides,
+    return await connect(command, { cwd: privateCwd, signal, onMessage, imageGeneration, soundGeneration, videoUnderstanding, nativePlugins, readConfig: true, envOverrides: hostBridge?.envOverrides,
       onRoutingRetry: () => onEvent({ type: 'status', code: 'codex_workspace_routing_retry',
         text: 'Reconnecting to your ChatGPT workspace…' }),
     }, async (call, account, codexHome, config) => {
       if (account?.type !== 'chatgpt') throw new Error(loginMessage);
       imageHome = codexHome;
-      const sound = soundConfig(config, soundGeneration);
+      const apps = mediaConfig(config, soundGeneration, videoUnderstanding);
+      if (nativeSkills) skills = createCodexSkills(call, cwd, signal, config.features);
       // Config layers merge individual MCP server keys. Override each effective
       // entry before starting a thread so external user MCP tools cannot run.
       const servers = Object.fromEntries(Object.keys(config.mcp_servers || {}).map(key => [key, { enabled: false }]));
@@ -523,16 +549,24 @@ async function run(command, options) {
         cwd: privateCwd, model: model === 'default' ? null : model, modelProvider: 'openai',
         approvalPolicy: 'never', sandbox: 'read-only', config: {
           model_reasoning_summary: 'detailed',
-          ...(sound.settings && { apps: sound.settings }),
-          mcp_servers: servers, web_search: 'disabled', features: { image_generation: imageGeneration, remote_plugin: false,
-            apps: sound.apps, plugins: false, computer_use: false, shell_tool: false, unified_exec: false },
+          ...(!nativePlugins && { apps: apps.settings }),
+          mcp_servers: servers, web_search: 'disabled', features: { image_generation: imageGeneration,
+            ...(!nativePlugins && { apps: apps.apps, plugins: false, remote_plugin: false }),
+            computer_use: false, shell_tool: false, unified_exec: false },
         },
         developerInstructions: toolsDisabled ? 'Respond using only the information provided in this request. No desktop or command access is granted for this turn.' :
           (hostBridge ? `You are continuing a linked Codex conversation in Convoke. Use the ${hostBridge.name} MCP server for this turn’s Convoke tools. ` +
             `Its workspace tools operate in ${JSON.stringify(cwd)}, even when the native Codex thread has a different working folder. ` :
             'You are working in Convoke. ') + 'Use list_directory and read_text for files in the linked folder.' +
           hostCommandInstructions +
-          (sound.apps ? ' For requested audio generation, use tool search to find the native Sound app (sound.generate_audio, sound.get_audio_result, sound.extend_audio).' +
+          (skills ? ' Use matching enabled Codex skills. If needed, use list_codex_skills to discover skills by purpose or name and read their SKILL.md with run_command. Use tool search for their available apps. Respect disabled integrations and Convoke permissions.' : '') +
+          (apps.video ? ' For user-selected video analysis, use tool search for Video Understanding (video_understanding.get_metadata and video_understanding.video_view).' +
+            ' For an authorized YouTube link, use download_youtube in mp4 mode first. Never pass web URLs to video tools.' +
+            ' Inspect only the selected clip. A local path can upload video to OpenAI. Do not upload for offline tasks or simple file operations.' +
+            ' For local files call get_metadata once, then reuse its source_ref unchanged for video_view and follow-ups. For an uploaded sediment://file_ pointer use video_view directly.' +
+            ' Inspect requested timestamps or sample the full timeline before zooming in. Follow pagination. Request audio only when useful and supported.' +
+            ' Ground findings in timestamps. If unavailable, use available frame previews and explain what you could not inspect.' : '') +
+          (apps.sound ? ' For requested audio generation, use tool search to find the native Sound app (sound.generate_audio, sound.get_audio_result, sound.extend_audio).' +
             ' Follow the tool instructions. Convoke saves the WAV and matching .dat automatically. Call sound_files after completion to verify local files and link the WAV.' +
             ' Keep continuation files, task IDs and download URLs private. If unavailable, report that instead of synthesizing a substitute.' : '') +
           (dynamicTools.some(tool => tool.name === 'search_web') ? ' Use search_web to find current public sources.' : '') +
@@ -541,7 +575,7 @@ async function run(command, options) {
       };
       if (nativeSession && !nativeSession.adopted && !toolsDisabled) common.developerInstructions +=
         ' During Convoke turns, convoke_tools can list and call the tools currently available in Convoke.' +
-        (sound.apps && nativeSession.id ? ' If sound_files is missing, call it through convoke_tools.' : '') +
+        (apps.sound && nativeSession.id ? ' If sound_files is missing, call it through convoke_tools.' : '') +
         (mcpTools.some(tool => tool.name === questionToolName) ? ` If ${questionToolName} is missing from the thread’s direct tools, call it through convoke_tools to show clickable choices.` : '') +
         (mcpTools.some(tool => tool.name === 'list_subagents') ? ' If list_subagents or read_subagent is missing from this thread’s direct tools, call it through convoke_tools to look up prior worker history.' : '') +
         (mcpTools.some(tool => tool.name === 'send_convoke_chat_message') ? ' If chat messaging tools or replyToMessageId are missing, call the current tools through convoke_tools.' : '') +
@@ -553,7 +587,7 @@ async function run(command, options) {
       if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
       const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge, environments)
         : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: !logNativeUsage, environments,
-          selectedCapabilityRoots: [], dynamicTools });
+          dynamicTools });
       if (logNativeUsage) {
         if (started.thread?.ephemeral !== false || typeof started.thread.id !== 'string' || !nativeIdPattern.test(started.thread.id)) {
           throw new Error('Codex did not confirm a persistent thread for usage logging.');
@@ -575,7 +609,7 @@ async function run(command, options) {
       const startedTurn = await call('turn/start', { threadId, environments, summary: 'detailed',
         ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
         serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
-        input: turnInput(prompt, options.media ?? []) });
+        input: [...turnInput(prompt, options.media ?? []), ...(skills ? await skills.mentions(options.skillText) : [])] });
       const expectedTurnId = startedTurn.turn?.id;
       activeTurnId = expectedTurnId;
       if (logNativeUsage) {
@@ -595,9 +629,11 @@ async function run(command, options) {
       if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text, images }, deliverySignal, transport) => {
         if (turnFinished || signal?.aborted || deliverySignal?.aborted) return false;
         try {
+          const mentions = skills ? await skills.mentions(text) : [];
+          if (turnFinished || signal?.aborted || deliverySignal?.aborted) return false;
           transport?.onSubmitted?.();
           const reply = await call('turn/steer', { threadId, expectedTurnId, clientUserMessageId: id,
-            input: turnInput(text, images) });
+            input: [...turnInput(text, images), ...mentions] });
           if (reply.turnId !== expectedTurnId) throw new Error('Unexpected Codex steering receipt.');
           return true;
         } catch (error) {
@@ -666,4 +702,4 @@ async function run(command, options) {
   }
 }
 
-module.exports = { discover, run, forkNative, restoreNativeTitles, normalizedUsage, accountUsage, browserSignIn, checkNativeWriter };
+module.exports = { discover, run, profileSkills, forkNative, restoreNativeTitles, normalizedUsage, accountUsage, browserSignIn, checkNativeWriter };

@@ -99,6 +99,13 @@ function server() {
         mcp_servers: { [msg.params.cwd === originalCwd ? 'projectTool' : 'other']: { enabled: true } },
       } });
     }
+    if (msg.method === 'plugin/list') return reply({ marketplaces: [] });
+    if (msg.method === 'skills/list') return reply({ data: [{ skills: [
+      { enabled: true, name: 'video-tool:video-understanding', path: 'video/SKILL.md' },
+      { enabled: false, name: 'disabled', path: 'disabled/SKILL.md' },
+      { enabled: true, name: 'one:ambiguous', path: 'one/SKILL.md' },
+      { enabled: true, name: 'two:ambiguous', path: 'two/SKILL.md' },
+    ] }] });
     if (msg.method === 'project/create') return mode === 'no-project' ? error('Unknown method') : reply({ project: { id: 'project' } });
     if (msg.method === 'thread/start') {
       if (mode === 'invalid-thread-id') thread.id = '';
@@ -467,6 +474,50 @@ test('Codex steers an image and then text into the same turn while an early tool
   } finally {
     finishTool.resolve('Finished');
     await answer;
+  }
+});
+
+test('Settings lists enabled Codex skills without exposing paths or creating a thread', async t => {
+  const f = await setup(t, 'sound');
+  const entries = await require('./codex').profileSkills(f.command, { cwd: f.cwd, signal: AbortSignal.timeout(5000) });
+  assert.deepEqual(entries.map(item => item.name), ['one:ambiguous', 'two:ambiguous', 'video-tool:video-understanding']);
+  assert.ok(entries.every(item => !('path' in item)));
+  const methods = (await f.requests()).map(item => item.method);
+  assert.ok(methods.includes('plugin/list') && methods.indexOf('plugin/list') < methods.indexOf('skills/list'));
+  assert.ok(!methods.some(method => /^(thread|turn)\//.test(method)));
+});
+
+test('Full access inherits enabled Codex plugins and passes only unambiguous user-selected skills', async t => {
+  for (const native of [undefined, { group: false }, { id }, { id, adopted: true }]) {
+    const f = await setup(t, 'sound', native, { nativeSkills: true, accessMode: 'full', videoUnderstanding: true,
+      prompt: 'Prior history: $one:ambiguous', skillText: '$video-understanding $disabled $ambiguous $video-tool:video-understanding' });
+    await f.invoke();
+    const requests = await f.requests();
+    const { params } = requests.find(row => ['thread/start', 'thread/resume'].includes(row.method));
+    assert.equal(params.config.features.plugins, undefined);
+    assert.equal(params.config.features.remote_plugin, undefined);
+    assert.equal(params.config.apps, undefined);
+    assert.equal(params.config.features.apps, undefined);
+    assert.match(params.developerInstructions, /video_understanding\.get_metadata/);
+    assert.ok(requests.find(row => row.method === 'plugin/list'));
+    const input = requests.find(row => row.method === 'turn/start').params.input;
+    assert.deepEqual(input.filter(item => item.type === 'skill'),
+      [{ type: 'skill', name: 'video-tool:video-understanding', path: 'video/SKILL.md' }]);
+  }
+});
+
+test('Codex media settings preserve profile and project restrictions independently', () => {
+  const { mediaConfig } = require('./codex-session');
+  const video = 'connector_openai_video_tool';
+  const sound = 'connector_openai_audiogen';
+  const profile = mediaConfig({ apps: { [sound]: { enabled: false }, extra: { enabled: true } } }, true, true);
+  assert.equal(profile.settings[video].enabled, true);
+  assert.equal(profile.settings[sound].enabled, false);
+  assert.equal(profile.settings.extra.enabled, false);
+  for (const config of [{ features: { apps: false } }, { apps: { [video]: { enabled: false } } }]) {
+    const project = mediaConfig(config, false, true, profile.settings);
+    assert.equal(project.apps, false);
+    assert.equal(project.settings[video].enabled, false);
   }
 });
 

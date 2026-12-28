@@ -272,7 +272,7 @@ test('OpenAI file tools coexist with PC Control and honor permission decisions a
   assert.equal(approvals.length, 1);
   assert.equal(approvals[0].kind, 'command');
   assert.ok(calls[0].includes('computer_start'));
-  for (const tool of ['list_directory', 'read_text', 'run_command']) {
+  for (const tool of ['list_directory', 'read_text', 'run_command', 'download_youtube']) {
     assert.ok(calls[0].includes(tool));
     assert.ok(calls.slice(1).every(names => !names.includes(tool)));
   }

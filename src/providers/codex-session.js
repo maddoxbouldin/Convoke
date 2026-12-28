@@ -43,16 +43,16 @@ async function hasNativeWriter(home, id) {
 // App settings merge by connector ID. A default deny alone would still expose
 // connectors explicitly enabled in a user profile or an adopted project.
 const soundId = 'connector_openai_audiogen';
-function soundConfig(config, enabled, previous) {
+const videoId = 'connector_openai_video_tool';
+function mediaConfig(config, sound, video, previous) {
   const apps = config?.apps ?? {};
-  const allowed = enabled && config?.features?.apps !== false &&
-    (apps[soundId]?.enabled ?? apps._default?.enabled ?? true);
-  if (!allowed) return { apps: false };
-  const others = Object.keys(apps).filter(id => id !== soundId && id !== '_default');
-  return { apps: true, settings: {
-    ...previous, ...Object.fromEntries(others.map(id => [id, { enabled: false }])),
-    _default: { enabled: false }, [soundId]: { enabled: true },
-  } };
+  const allowed = id => config?.features?.apps !== false && (apps[id]?.enabled ?? apps._default?.enabled ?? true);
+  const settings = { _default: { enabled: false } };
+  for (const id of Object.keys({ ...previous, ...apps })) settings[id] = { enabled: false };
+  if (sound && allowed(soundId)) settings[soundId] = { enabled: true };
+  if (video && allowed(videoId)) settings[videoId] = { enabled: true };
+  return { apps: !!(settings[soundId]?.enabled || settings[videoId]?.enabled), settings,
+    sound: settings[soundId]?.enabled, video: settings[videoId]?.enabled };
 }
 
 async function preservedNativeConfig(call, common, originalCwd, hostBridge) {
@@ -69,11 +69,12 @@ async function preservedNativeConfig(call, common, originalCwd, hostBridge) {
     if (Object.hasOwn(mcp_servers, hostBridge.name)) throw new Error('The Convoke tool server name conflicts with an existing MCP server.');
     mcp_servers[hostBridge.name] = hostBridge.config;
   }
-  const sound = soundConfig(config, preserved.config?.features?.apps, preserved.config?.apps);
+  const previous = preserved.config?.apps;
+  const media = previous && mediaConfig(config, previous[soundId]?.enabled, previous[videoId]?.enabled, previous);
   return { ...preserved, config: {
     ...preserved.config, mcp_servers,
-    ...(sound.settings && { apps: sound.settings }),
-    features: { ...preserved.config?.features, apps: sound.apps, hooks: false, remote_plugin: false,
+    ...(media && { apps: media.settings }),
+    features: { ...preserved.config?.features, ...(media && { apps: media.apps }), hooks: false,
       shell_snapshot: false, shell_tool: false, multi_agent: false },
   } };
 }
@@ -172,7 +173,7 @@ async function openNativeThread(call, options, common, tools, codexHome, claimSe
   const result = resume
     ? await call('thread/resume', { ...resumeOptions, threadId: id, excludeTurns: true })
     : await call('thread/start', { ...common, ...(projectId && { projectId }), ephemeral: false,
-      allowProviderModelFallback: false, environments, selectedCapabilityRoots: [], dynamicTools: [...tools, toolDirectory] });
+      allowProviderModelFallback: false, environments, dynamicTools: [...tools, toolDirectory] });
   const { thread } = result;
   if (thread?.ephemeral !== false || typeof thread.id !== 'string' || !nativeIdPattern.test(thread.id) || (resume && thread.id !== id)) {
     throw new Error('Codex did not confirm the requested persistent chat.');
@@ -200,4 +201,4 @@ async function openNativeThread(call, options, common, tools, codexHome, claimSe
   return result;
 }
 
-module.exports = { openNativeThread, forkNativeThread, finalAnswer, toolDirectory, hasNativeWriter, soundConfig };
+module.exports = { openNativeThread, forkNativeThread, finalAnswer, toolDirectory, hasNativeWriter, mediaConfig };

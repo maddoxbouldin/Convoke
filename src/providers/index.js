@@ -16,6 +16,7 @@ const { withConversationTools } = require('./conversation-tools');
 const { withWorkerLaunchTool } = require('./worker-launch-tool');
 const { withWorkerHistoryTools } = require('./worker-history-tools');
 const { withWebSearch } = require('./web-search');
+const { withYouTube } = require('./youtube');
 const { withUserQuestionTool } = require('../user-question');
 const claude = require('./claude');
 const { createClaudeQuota } = require('./claude-quota');
@@ -213,7 +214,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
   }
 
   async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
-    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, workerDirectory, workerHistory, sessionInfo, attachments = [],
+    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, workerDirectory, workerHistory, sessionInfo, attachments = [], skillText,
     registerNativeSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession, logNativeUsage = false }) {
     if (reasoningMode === 'default') reasoningMode = '';
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
@@ -301,7 +302,13 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       if (computerEnabled && catalog.local && selected.supportsImageInput == null) {
         supportsDesktopImages = ollama?.images ?? await localModels?.supportsImageInput?.(provider, selected.id, runSignal) === true;
       }
-      const desktop = toolsDisabled || coordination ? search : withDesktopTools(search, {
+      const interactiveTools = commandsAllowed && !sessionInfo?.desktopPointerOnly &&
+        !['planning', 'review', 'coordination'].includes(sessionInfo?.phase);
+      const mediaTools = interactiveTools
+        ? withYouTube(search, { accessMode, approveAction, signal: runSignal, onEvent, preview: supportsDesktopImages,
+          cwd: (provider === 'claude' && nativeSession?.cwd) || cwd, cache: path.join(privateCwd, '..', 'media-tools') })
+        : search;
+      const desktop = toolsDisabled || coordination ? mediaTools : withDesktopTools(mediaTools, {
         dispatch: desktopDispatch, approveAction, conversationId: sessionInfo?.conversationId, signal: runSignal, desktopTurnSignal,
         provider, model: selected.id, cwd,
         modelLabel: selected.label, sessionInfo, agentLabel: sessionInfo?.agentLabel, agentId: sessionInfo?.agentId, onEvent,
@@ -401,6 +408,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
         ...(provider === 'claude' && { claudeQuota }),
+        ...(provider === 'codex' && interactiveTools && { videoUnderstanding: true, nativeSkills: true, skillText }),
         ...(!nativeSession && logNativeUsage === true && ['worker', 'coordination', 'agent_chat'].includes(sessionInfo?.phase) &&
           { logNativeUsage: true, usageLogName: usageLogName(sessionInfo) }),
         ...(provider === 'codex' && sessionInfo?.phase === 'planning' && { imageGeneration: false, soundGeneration: false }),
@@ -420,7 +428,14 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     return codex.forkNative(command, { ...options, privateCwd });
   }
 
-  return { list, run, usage, forkCodex, describe: (provider, { signal } = {}) => turnCatalog(provider, signal),
+  async function listCodexSkills() {
+    const command = commands.get('codex') || await locate('codex');
+    if (!command) throw new Error('Connect Codex in Providers to view its skills.');
+    await fs.mkdir(privateCwd, { recursive: true });
+    return codex.profileSkills(command, { cwd: privateCwd, signal: AbortSignal.timeout(15000) });
+  }
+
+  return { list, run, usage, forkCodex, listCodexSkills, describe: (provider, { signal } = {}) => turnCatalog(provider, signal),
     refreshNativeCatalog: id => Object.hasOwn(adapters, id) ? nativeCatalog(id, { refresh: true }) : null };
 }
 
