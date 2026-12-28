@@ -50,6 +50,14 @@
   color: var(--dim);
   overflow-wrap: anywhere;
 }
-.reply-media-unavailable .reply-media-caption::after {
-  content: " · Preview unavailable";
+.reply-media-retry {
+  margin-inline-start: .6em;
+  padding: 2px 5px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
 }
+.reply-media-retry:hover { color: var(--text); }

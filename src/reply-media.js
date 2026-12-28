@@ -6,7 +6,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { fileURLToPath } = require('node:url');
 const { scopedPath } = require('./providers/workspace');
-const { hasReference, portableFileExtensions } = require('./renderer/markdown');
+const { hasReference, portableFileExtensions, fileTarget } = require('./renderer/markdown');
 
 const scheme = 'convoke-media';
 const attachmentId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -37,7 +37,8 @@ function localPath(reference, anyPlatform = false) {
     if (/^file:\/\/(?!\/|localhost\/)/i.test(reference)) return null;
     const uri = /^file:\/\//i.test(reference);
     const winUri = /^file:\/\/(?:localhost)?\/[a-z]:[\\/]/i.test(reference);
-    const decoded = uri ? fileURLToPath(reference, anyPlatform ? { windows: winUri } : undefined) : decodeURIComponent(reference);
+    const decoded = uri ? fileURLToPath(reference, anyPlatform ? { windows: winUri } : undefined)
+      : decodeURIComponent(reference.replace(/%(?![a-f\d]{2})/gi, '%25'));
     const windows = anyPlatform || process.platform === 'win32';
     const file = windows ? decoded.replace(/^\/(?=[a-z]:[\\/])/i, '') : decoded;
     if (/^[\\/]{2}/.test(file)) return null;
@@ -71,9 +72,9 @@ function byteRange(header, size) {
 function createReplyMedia({ directory, openAttachment }) {
   const links = new Map();
   async function location(reference, turn, desktopPreview = false) {
-    const requested = localPath(reference);
+    const requested = localPath(desktopPreview && typeof reference === 'string' ? fileTarget(reference) : reference);
     const result = await directory({ ...turn, reference, absolutePath: Boolean(requested && path.isAbsolute(requested)),
-      previewPath: desktopPreview && requested && path.isAbsolute(requested) ? requested : null,
+      previewPath: desktopPreview ? requested : null,
       ...(!requested && { archivedOnly: true }) });
     return typeof result === 'string' ? requested && { root: result, requested } : result;
   }
@@ -134,7 +135,7 @@ function createReplyMedia({ directory, openAttachment }) {
   }
 
   async function resolve({ reference, ...turn } = {}) {
-    const original = localPath(reference, true);
+    const original = typeof reference === 'string' && localPath(fileTarget(reference), true);
     if (!original) return null;
     const name = original.split(/[\\/]/).at(-1);
     const format = formats[path.extname(name).toLowerCase()];

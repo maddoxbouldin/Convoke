@@ -13,6 +13,9 @@ test('Windows Markdown paths support spaces, drive roots, and local file URLs', 
   for (const reference of [
     expected,
     '/E:/Unreal Projects/Cinematic (v001)/shot.txt',
+    '/E:/Unreal Projects/Cinematic (v001)/shot.txt:42:8',
+    '/E:/Unreal Projects/Cinematic (v001)/shot.txt#L42-L50',
+    'file:///E:/Unreal%20Projects/Cinematic%20(v001)/shot.txt#L42C8',
     'file:///E:/Unreal%20Projects/Cinematic%20(v001)/shot.txt',
     'file://localhost/E:/Unreal%20Projects/Cinematic%20(v001)/shot.txt',
   ]) {
@@ -55,6 +58,8 @@ test('local links open directories and select files in Explorer', { skip: proces
   await openLocalLink(pathToFileURL(file).href, shell);
   await openLocalLink(encodedDirectory, shell);
   await openLocalLink(encodedDirectory + '/capture.exe', shell);
+  await openLocalLink(encodedDirectory + '/capture.exe:20', shell);
+  await assert.rejects(openLocalLink('src/missing.js:35', shell), /chat’s workspace/);
   await assert.rejects(openLocalLink(path.join(root, 'missing'), shell), /could not be found/);
   await assert.rejects(openLocalLink('E:/clip.exe:stream', shell), /absolute Windows drive path/);
 
@@ -62,5 +67,5 @@ test('local links open directories and select files in Explorer', { skip: proces
     (await fs.realpath(directory)) + '\\',
     (await fs.realpath(literalPercent)) + '\\',
   ]);
-  assert.deepEqual(revealed, [await fs.realpath(file), await fs.realpath(file)]);
+  assert.deepEqual(revealed, Array(3).fill(await fs.realpath(file)));
 });

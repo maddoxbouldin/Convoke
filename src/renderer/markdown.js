@@ -1,10 +1,16 @@
 'use strict';
 
 const markdown = (() => {
-  const inlinePattern = /\\(?<escaped>[\\`*_~[\]()])|(?<ticks>`+)(?<code>[^\n]+?)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]*)\](?<linkOpen>\\?\()(?:\\?<(?<angle>[^>\n]+?)(?<angleEnd>\\?)>|(?<target>[^)\n]+?))(?<linkEnd>\\?)\)|(?<emphasis>\*\*|__|~~|\*|_)(?=\S)(?<emphasized>[^\n]+?)\k<emphasis>| {2}\n/g;
+  const inlinePattern = /\\(?<escaped>[\\`*_~[\]()])|(?<ticks>`+)(?<code>[^\n]+?)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]*)\](?<linkOpen>\\?\()(?:\\?<(?<angle>[^>\n]+?)(?<angleEnd>\\?)>|(?<target>(?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))+?))(?<linkEnd>\\?)\)|(?<emphasis>\*\*|__|~~|\*|_)(?=\S)(?<emphasized>[^\n]+?)\k<emphasis>| {2}\n/g;
   const portableFileExtensions = new Set(('.exe .msi .msix .appx .dmg .pkg .deb .rpm .apk .zip .7z .rar .tar .gz ' +
     '.blend .fbx .glb .gltf .obj .stl .usd .usda .usdc .usdz .step .stp .ipt .rbxl .rbxm ' +
     '.pdf .docx .xlsx .pptx .odt .ods .csv .md .txt .wav .mp3 .flac .ogg .bmp .tif .tiff .svg').split(' '));
+
+  // Code citations commonly end in :line[:column] or #Lline[Ccolumn].
+  // Keep the original reference for authorization and strip only the locator for disk access.
+  function fileTarget(reference) {
+    return reference.replace(/(?<=\.[a-z0-9_+-]{1,32})(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$/i, '');
+  }
 
   function linkReference(groups) {
     const reference = (groups.angle ?? groups.target).trim();
@@ -116,7 +122,7 @@ const markdown = (() => {
   const imageSuffix = /\.(?:png|jpe?g|webp|gif)$/i;
   // Skip existing links, URLs and examples before recognizing a path. Paths
   // with spaces need a drive, a directory, quotes, or inline-code delimiters.
-  const existingLink = /!?\[[^\]\n]*\]\\?\((?:\\?<[^>\n]*>|[^)\n]*)\\?\)|(?:https?|data|blob):\S+/;
+  const existingLink = /!?\[[^\]\n]*\]\\?\((?:\\?<[^>\n]*>|(?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*)\\?\)|(?:https?|data|blob):\S+/;
   const delimitedPath = /(?<ticks>`+)(?<code>.+?)\k<ticks>|["'“‘](?<quoted>[^"'“”‘’\n]+?\.(?:png|jpe?g|webp|gif))["'”’]/;
   const pathStart = /(?:file:\/\/(?:localhost)?\/|\/?[a-z]:[\\/]|\/(?![\/\s])|(?:\.|[\p{L}\p{N}_@%+-]+)[\\/])/u;
   const filename = /[\p{L}\p{N}_@%+.-]+/u;
@@ -259,7 +265,7 @@ const markdown = (() => {
     return root;
   }
 
-  return { render, imagePathMarkup, imageSuffix, hasReference, visitReferences, localLink, portableFileExtensions };
+  return { render, imagePathMarkup, imageSuffix, hasReference, visitReferences, localLink, portableFileExtensions, fileTarget };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = markdown;

@@ -1766,10 +1766,20 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function commentaryReferences(run, agentId, reference) {
     const sections = new Map();
     let currentCall;
+    let reply;
     for (const [index, event] of (run.events ?? []).entries()) {
       if ((event.agentId ?? 'lead') !== agentId || event.phase === 'planning' || event.phase === 'review') continue;
       if (event.type === 'provider_call_started') currentCall = event.callId ?? index;
       if (event.type === 'provider_call_finished' && (event.callId == null || event.callId === currentCall)) currentCall = null;
+      // The renderer shows streamed replies before the final message exists.
+      // Never join pieces across tools, agents, calls or different sections.
+      if (event.type === 'text_delta' && typeof event.text === 'string') {
+        const call = event.callId ?? currentCall ?? event.phase;
+        if (!reply || reply.call !== call || reply.section !== event.sectionId) {
+          reply = { call, section: event.sectionId, key: index };
+        }
+        sections.set(reply.key, (sections.get(reply.key) ?? '') + event.text);
+      } else if (event.type !== 'usage') reply = null;
       if (!['assistant_commentary', 'assistant_commentary_delta'].includes(event.type) || typeof event.text !== 'string') continue;
       const key = JSON.stringify([event.callId ?? currentCall ?? event.phase, event.sectionId ?? index]);
       const prefix = event.type === 'assistant_commentary' ? '' : sections.get(key) ?? '';
@@ -1796,7 +1806,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         const { providerId, id: sourceId } = conversation.importedFrom;
         cwd = (await providerImport.original(providerId, sourceId).catch(() => null))?.cwd;
       }
-      return replyMediaRepository(cwd);
+      if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return null;
+      return absolutePath || !previewPath ? replyMediaRepository(cwd) : cwd;
     }
     const match = histories.find(({ history }) => history.runs.some(run => run.id === runId));
     const run = match?.history.runs.find(candidate => candidate.id === runId);
@@ -1814,15 +1825,22 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       match.history.messages.some(item => item.role === 'assistant' && item.runId === runId && inQuestion(item.question)));
     if (!questionImage && !containsReplyMediaReference(agent.text, reference) && !containsReplyMediaReference(message?.text, reference) &&
         !commentaryReferences(run, agentId, reference)) return null;
-    const generated = typeof reference === 'string' && /^generated_images\/([a-f\d-]+)\/[a-z0-9_-]{1,240}\.(?:png|gif)$/i.exec(reference);
+    // A desktop reply can use the absolute saved path while the Codex
+    // completion record always uses a path relative to its own home.
+    let generatedReference = reference;
+    if (previewPath && /(?:^|[\\/])generated_images[\\/]/i.test(previewPath)) {
+      const home = path.dirname(path.dirname(sessionRoot('codex')));
+      generatedReference = (absolutePath ? path.relative(home, previewPath) : previewPath).split(path.sep).join('/');
+    }
+    const generated = typeof generatedReference === 'string' && /^generated_images\/([a-f\d-]+)\/[a-z0-9_-]{1,240}\.(?:png|gif)$/i.exec(generatedReference);
     if (generated && nativeIdPattern.test(generated[1]) && run.events?.some(event => event.type === 'image_generation_activity' &&
-        event.status === 'completed' && event.provider === 'codex' && event.agentId === agentId && event.reference === reference)) {
+        event.status === 'completed' && event.provider === 'codex' && event.agentId === agentId && event.reference === generatedReference)) {
       if (agentId === laneAgentId && run.nativeSession?.id && run.nativeSession.id !== generated[1]) return null;
       const root = await fs.promises.realpath(path.dirname(path.dirname(sessionRoot('codex')))).catch(() => null);
       if (!root) return null;
-      const expected = path.join(root, reference);
+      const expected = path.join(root, generatedReference);
       const actual = await fs.promises.realpath(expected).catch(() => null);
-      return actual && !path.relative(expected, actual) ? { root, requested: reference } : null;
+      return actual && !path.relative(expected, actual) ? { root, requested: generatedReference } : null;
     }
     const cwd = run.events?.findLast(event => event.type === 'provider_call_started' && event.agentId === agentId &&
       event.phase !== 'planning' && event.phase !== 'review' && typeof event.cwd === 'string' && path.isAbsolute(event.cwd))?.cwd
@@ -1830,22 +1848,38 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     // A migrated chat can still link images left in its former app-managed workspace.
     const project = projectFor(conversation.projectId);
     const workspaceId = project?.id ?? conversation.workspaceId ?? conversation.id;
-    if (previewPath && !project?.folder &&
-        !path.relative(path.join(dataDir, 'Workspaces', workspaceId), cwd)) {
+    const current = path.join(dataDir, 'Workspaces', workspaceId);
+    const managed = folder => typeof folder === 'string' && path.isAbsolute(folder) &&
+      path.basename(folder) === workspaceId && path.basename(path.dirname(folder)) === 'Workspaces' &&
+      path.basename(path.dirname(path.dirname(folder))) === 'Data';
+    if (previewPath && !project?.folder && (managed(cwd) || !path.relative(current, cwd))) {
+      // Prefer the recorded copy. When a profile moves, map the same relative
+      // path into this workspace only. The opener still checks real paths.
+      const inWorkspace = (root, target) => {
+        const relative = path.relative(root, target);
+        return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+      };
+      const target = path.resolve(cwd, previewPath);
+      if (inWorkspace(cwd, target)) {
+        if (!path.relative(current, cwd) || await fs.promises.lstat(target).catch(() => null)) return cwd;
+        return { root: current, requested: path.relative(cwd, target) };
+      }
+      if (!absolutePath) return null;
+      if (inWorkspace(current, target)) return current;
       for (const { lane, history } of histories) {
         if (lane !== match.lane) continue;
         for (const pastRun of history.runs) {
-          if (pastRun.id === runId || pastRun.createdAt > run.createdAt ||
+          if (pastRun.createdAt > run.createdAt ||
               !pastRun.agents?.some(item => item.id === agentId && item.role !== 'reviewer')) continue;
           const previous = pastRun.events?.find(event => {
             if (event.type !== 'provider_call_started' || event.agentId !== agentId ||
-                ['planning', 'review'].includes(event.phase) || typeof event.cwd !== 'string' || !path.isAbsolute(event.cwd) ||
-                path.basename(event.cwd) !== workspaceId || path.basename(path.dirname(event.cwd)) !== 'Workspaces' ||
-                path.basename(path.dirname(path.dirname(event.cwd))) !== 'Data') return false;
-            const relative = path.relative(event.cwd, previewPath);
-            return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+                ['planning', 'review'].includes(event.phase) || !managed(event.cwd)) return false;
+            return inWorkspace(event.cwd, target);
           });
-          if (previous && path.relative(cwd, previous.cwd)) return previous.cwd;
+          if (previous) {
+            if (await fs.promises.lstat(target).catch(() => null)) return previous.cwd;
+            return { root: current, requested: path.relative(previous.cwd, target) };
+          }
         }
       }
     }

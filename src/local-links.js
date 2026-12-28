@@ -3,11 +3,13 @@
 const fs = require('node:fs/promises');
 const { win32 } = require('node:path');
 const { fileURLToPath } = require('node:url');
+const { fileTarget } = require('./renderer/markdown');
 
 const windowsDeviceName = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?: *\.|$)/i;
 
 function windowsLocalPath(reference) {
   if (typeof reference !== 'string' || !reference || reference.length > 32767 || /[\x00-\x1f\x7f]/.test(reference)) return null;
+  reference = fileTarget(reference);
   if (/^file:\/\/(?:localhost)?\/[a-z]:\//i.test(reference)) {
     try {
       const url = new URL(reference);
@@ -30,7 +32,12 @@ function decodeLocalPath(reference, requested) {
 
 async function openLocalLink(reference, shell) {
   const requested = process.platform === 'win32' && windowsLocalPath(reference);
-  if (!requested) throw new Error('This link needs an absolute Windows drive path.');
+  if (!requested) {
+    if (typeof reference === 'string' && !/^(?:\/?[a-z]:|file:)/i.test(reference)) {
+      throw new Error('The linked file or folder could not be found in this chat’s workspace.');
+    }
+    throw new Error('This link needs an absolute Windows drive path.');
+  }
   let target = await fs.realpath(requested).catch(() => null);
   if (!target) {
     const decoded = decodeLocalPath(reference, requested);

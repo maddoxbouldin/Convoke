@@ -20,6 +20,7 @@ function rendererFixture(resolveMedia) {
       tagName: tag.toUpperCase(), children: [], dataset: {}, className: '', textContent: '', height: 100,
       classList: {
         add(value) { node.className += ' ' + value; },
+        remove(value) { node.className = node.className.split(' ').filter(token => token !== value).join(' '); },
         contains(value) { return node.className.split(/\s+/).includes(value); },
       },
       get firstElementChild() { return this.children[0]; },
@@ -75,6 +76,7 @@ function rendererFixture(resolveMedia) {
   const window = { convoke: { replyMedia: resolveMedia }, convokeImageViewer: { open: value => opened.push(value) } };
   const document = { createElement: element };
   const markdown = {
+    fileTarget: require('./renderer/markdown').fileTarget,
     imagePathMarkup: source => source,
     localLink: (_reference, label) => Object.assign(element('button'), { textContent: label }),
     render(source, _openExternal, _depth, preview) {
@@ -89,7 +91,7 @@ function rendererFixture(resolveMedia) {
     observe() {}
     disconnect() {}
   }
-  const context = vm.createContext({ window, document, markdown, ResizeObserver });
+  const context = vm.createContext({ window, document, markdown, ResizeObserver, setTimeout });
   for (const file of ['reply-media', 'transcript-pagination']) {
     vm.runInContext(readFileSync(require.resolve('./renderer/' + file), 'utf8'), context);
   }
@@ -209,6 +211,22 @@ test('an expired preview URL is refreshed after its thumbnail moves to a newer r
   await new Promise(setImmediate);
   assert.equal(requests, 2);
   assert.equal(replacement.querySelectorAll('.reply-media-unavailable').length, 1);
+  replacement.querySelectorAll('.reply-media-retry')[0].dispatch('click');
+  await new Promise(setImmediate);
+  assert.equal(requests, 3);
+  assert.equal(replacement.querySelectorAll('.reply-media-unavailable').length, 0);
+  assert.equal(replacement.querySelectorAll('.reply-media-preview')[0].firstElementChild.src, 'convoke-media://file/3');
+});
+
+test('a missing preview is retried once without a transcript rerender', async () => {
+  let requests = 0;
+  const { transcript, pager, row } = rendererFixture(() => ++requests === 1 ? null : {
+    name: 'test.png', url: 'convoke-media://file/ready',
+  });
+  pager.replace(transcript, [row('answer', '[test](test.png)')]);
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  assert.equal(requests, 2);
+  assert.equal(transcript.querySelectorAll('.reply-media-preview')[0].firstElementChild.src, 'convoke-media://file/ready');
 });
 
 async function temporaryDirectory(t) {
@@ -240,6 +258,7 @@ test('Claude image paths are recognized without treating code examples or networ
   assert.deepEqual(references('See `' + windows + '` and **' + preview + '**?'), [windows, preview]);
   assert.deepEqual(references('Look at "gallery/Front view.jpeg" or /Users/me/view.gif.'), ['gallery/Front view.jpeg', '/Users/me/view.gif']);
   assert.deepEqual(references('![Preview](<' + windows + '>) or [map](' + preview + ')'), [windows, preview]);
+  assert.deepEqual(references('![A](' + windows + ') [B](docs/Model (rev (2)).png)'), [windows, 'docs/Model (rev (2)).png']);
   for (const example of ['`[Example](shot.png)`', '```js\nconst path = "demo.png"\n```', 'https://example.org/demo.png',
     'data:image/png,shot.png', '\\\\server\\share\\shot.png', '../outside.png', 'foo.png.txt', '`report.pdf`']) {
     assert.deepEqual(references(example), [], example);
@@ -313,6 +332,11 @@ test('progress previews require an exact public commentary link in the requested
   assert.equal(await media.resolve({ ...scope, agentId: 'worker' }), null);
   events.push({ ...first, type: 'assistant_commentary', text: 'Corrected update' });
   assert.equal(await media.resolve(scope), null);
+  events.push({ ...first, type: 'text_delta' }, { type: 'command_activity', agentId: 'lead' }, { ...last, type: 'text_delta' });
+  assert.equal(await media.resolve(scope), null);
+  events.push({ ...first, type: 'text_delta', sectionId: 'live' }, { ...last, type: 'text_delta', sectionId: 'live' });
+  assert.equal((await media.resolve(scope))?.mime, 'image/png');
+  assert.equal(await media.resolve({ ...scope, agentId: 'worker' }), null);
 });
 
 test('reply media is restricted to the recorded run and agent workspace', async t => {
@@ -390,7 +414,8 @@ test('Codex generation previews only exact output references recorded for the re
   await Promise.all([fs.writeFile(path.join(home, facts[0]), png), fs.writeFile(path.join(home, facts[1]), png),
     fs.writeFile(path.join(outside, 'outside.png'), png),
     fs.symlink(outside, path.join(home, 'generated_images', anotherThread), process.platform === 'win32' ? 'junction' : 'dir')]);
-  const text = facts.map(reference => `![Generated image](${reference})`).join('\n');
+  const absolute = facts.map(reference => pathToFileURL(path.join(home, reference)).href);
+  const text = [...facts, ...absolute].map(reference => `![Generated image](${reference})`).join('\n');
   const store = createSessionStore(dataDir);
   store.save({ ...store.load(), conversations: [{ id: 'chat', messages: [], runs: [{
     id: 'run', status: 'completed', agents: [{ id: 'lead', role: 'lead', text }, { id: 'worker', role: 'worker', text }],
@@ -402,6 +427,9 @@ test('Codex generation previews only exact output references recorded for the re
   const scope = { id: 'chat', runId: 'run', agentId: 'lead' };
   const asset = await media.resolve({ ...scope, reference: facts[0] });
   assert.equal(asset?.mime, 'image/png');
+  assert.equal((await media.resolve({ ...scope, reference: absolute[0] }))?.mime, 'image/png');
+  for (const reference of absolute.slice(1)) assert.equal(await media.resolve({ ...scope, reference }), null);
+  assert.equal(await media.resolve({ ...scope, agentId: 'worker', reference: absolute[0] }), null);
   const phone = await media.openPhoneFile({ ...scope, reference: facts[0] });
   assert.equal(phone?.mime, 'image/png');
   assert.deepEqual(await phone.handle.readFile(), png);
@@ -572,6 +600,47 @@ test('desktop previews can open images left in the same chat’s former managed 
   assert.deepEqual(Buffer.from(await (await media.serve(new Request(preview.url))).arrayBuffer()), bytes);
   for (const file of [outside, linked]) assert.equal(await media.resolve(query(file)), null);
   assert.equal(await media.openPhoneFile({ ...query(image), previewPath: image }).catch(() => null), null);
+  await workspace.close();
+});
+
+test('desktop previews and citations follow a relocated managed workspace without changing phone access', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const id = 'chat';
+  const current = path.join(dataDir, 'Workspaces', id);
+  const old = path.join(dataDir, 'old', 'Data', 'Workspaces', id);
+  const name = '100% (final).PNG';
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/tS8AAAAASUVORK5CYII=', 'base64');
+  await fs.mkdir(current, { recursive: true });
+  await fs.writeFile(path.join(current, name), bytes);
+  await fs.writeFile(path.join(current, 'main.cpp'), 'source');
+  const outside = path.join(dataDir, 'outside');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, name), bytes);
+  await fs.symlink(outside, path.join(current, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const absolute = pathToFileURL(path.join(old, name)).href;
+  const references = [name, absolute, 'main.cpp:42:7', 'main.cpp#L10', '../outside/' + name, 'linked/' + name];
+  const text = references.map(ref => '[file](<' + ref + '>)').join('\n');
+  const store = createSessionStore(dataDir);
+  store.save({ ...store.load(), conversations: [{ id, messages: [], runs: [{
+    id: 'run', status: 'completed', agents: [{ id: 'lead', role: 'lead', text }],
+    events: [{ type: 'provider_call_started', agentId: 'lead', phase: 'direct', cwd: old }],
+  }] }] });
+  const workspace = createWorkspace({ store, dataDir });
+  const media = createReplyMedia({ directory: workspace.replyMediaDirectory });
+  const query = reference => ({ id, runId: 'run', agentId: 'lead', reference });
+  for (const ref of references.slice(0, 2)) {
+    const preview = await media.resolve(query(ref));
+    assert.equal(preview?.mime, 'image/png');
+    assert.deepEqual(Buffer.from(await (await media.serve(new Request(preview.url))).arrayBuffer()), bytes);
+    assert.equal(await media.openPhoneFile(query(ref)).catch(() => null), null);
+  }
+  for (const ref of references.slice(2, 4)) {
+    assert.equal(await media.desktopItem(query(ref)), await fs.realpath(path.join(current, 'main.cpp')));
+  }
+  for (const ref of [...references.slice(4), 'main.cpp:21', 'main.cpp']) {
+    assert.equal(await media.resolve(query(ref)), null);
+    assert.equal(await media.desktopItem(query(ref)).catch(() => null), null);
+  }
   await workspace.close();
 });
 

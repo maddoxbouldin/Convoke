@@ -50,13 +50,35 @@
     if (state.photo) state.photo.unavailable = true;
     state.frame.classList.add('reply-media-unavailable');
     state.caption.title = 'Preview unavailable';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'reply-media-retry';
+    retry.textContent = 'Retry preview';
+    retry.addEventListener('click', () => {
+      retry.remove();
+      state.frame.classList.remove('reply-media-unavailable');
+      state.caption.title = '';
+      if (state.photo) state.photo.unavailable = false;
+      if (lookups.get(state.lookupKey) === state.entry) lookups.delete(state.lookupKey);
+      state.retried = false;
+      loadPreview(state);
+    });
+    state.caption.append(retry);
   }
 
   function loadPreview(state) {
     const entry = state.entry = lookup(state);
     entry.result.then(item => {
       if (state.discarded || state.tile || state.entry !== entry) return;
-      if (!item) return markUnavailable(state);
+      if (!item) {
+        // A streaming message can arrive just before the screenshot is saved.
+        if (state.retried) return markUnavailable(state);
+        state.retried = true;
+        setTimeout(() => {
+          if (!state.discarded && state.frame.isConnected && !state.tile && state.entry === entry) loadPreview(state);
+        }, retryDelay + 50);
+        return;
+      }
       const media = document.createElement(state.video ? 'video' : 'img');
       let tile = media;
       if (state.video) {
@@ -127,9 +149,10 @@
       const name = reference.split(/[\\/]/).filter(Boolean).at(-1);
       const file = localLink ?? markdown.localLink(reference, label || name || reference);
       attachReplyFileContext(file, turn);
-      if (!/\.(?:png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(reference)) return file;
+      const target = markdown.fileTarget(reference);
+      if (!/\.(?:png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(target)) return file;
 
-      const video = /\.(?:mp4|m4v|webm|mov)$/i.test(reference);
+      const video = /\.(?:mp4|m4v|webm|mov)$/i.test(target);
       const frame = document.createElement('span');
       frame.className = video ? 'reply-media' : 'reply-media reply-media-image';
       const slot = document.createElement('span');
