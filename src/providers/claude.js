@@ -19,7 +19,7 @@ const { questionToolName } = require('../user-question');
 const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
 const { isConversationTool } = require('./conversation-tools');
-const { workerLaunchToolName } = require('./worker-launch-tool');
+const { workerLaunchToolName, isWorkerDirectoryTool } = require('./worker-launch-tool');
 const { isWorkerHistoryTool } = require('./worker-history-tools');
 const { formatSteerDirections } = require('../steer-directions');
 
@@ -310,7 +310,7 @@ async function commandMessage(message, options) {
     case 'tools/list': {
       const available = [...(commandAvailable(options) ? [commandTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
-        ...((name === questionToolName || name === workerLaunchToolName || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
+        ...((name === questionToolName || name === workerLaunchToolName || isWorkerDirectoryTool(name) || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
           { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
     }

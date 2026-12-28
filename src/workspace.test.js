@@ -3925,6 +3925,44 @@ test('worker assignments persist before dispatch and blocked reports reach the l
   await workspace.close();
 });
 
+test('reopened chats can reuse Claude worker IDs beyond the recent eight after a model alias change', { timeout: 15000 }, async t => {
+  const dataDir = tempDir(t);
+  const pinned = 'claude-opus-5-6';
+  const old = [{ ...catalog[0], models: [{ id: 'opus', resolvedModel: pinned }] }, catalog[1]];
+  const original = await open(dataDir, ({ sessionInfo }) => {
+    if (sessionInfo.phase === 'planning') return { text: JSON.stringify({ agents:
+      Array.from({ length: 12 }, (_, i) => ({ provider: 'claude', model: 'opus', label: 'Artist ' + i, instructions: 'Review ' + i })) }) };
+    return { text: 'Review complete.' };
+  }, undefined, old);
+  const id = original.workspace.createConversation().activeConversationId;
+  let last;
+  try {
+    original.workspace.sendMessage({ id, text: 'Ask 12 sub-agents to review.', lead, autoDelegate: true });
+    await original.finished(id);
+    last = original.workspace.exportData({ id }).conversation.runs[0].agents.find(a => a.label === 'Artist 11');
+    assert.ok(last);
+  } finally { await original.workspace.close(); }
+
+  const current = [{ ...catalog[0], models: require('./providers/claude').modelCatalog({
+    account: { apiProvider: 'firstParty', subscriptionType: 'Claude Ultra' },
+    models: [{ value: 'opus', resolvedModel: 'claude-opus-5-5' }],
+  }) }, catalog[1]];
+  const reopened = await open(dataDir, async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'New review.' };
+    const options = input.workerDirectory.workers();
+    assert.equal(options.length, 12);
+    assert.equal(options.find(w => w.id === last.id).model, pinned);
+    const result = await input.launchWorker({ ...options.find(w => w.id === last.id), instructions: 'Review again.' });
+    return { text: result.text };
+  }, undefined, current);
+  try {
+    reopened.workspace.sendMessage({ id, text: 'Continue.', lead, autoDelegate: true });
+    await reopened.finished(id);
+    assert.deepEqual(reopened.calls.map(c => [c.sessionInfo.agentId, c.model]), [['lead', lead.model], [last.id, pinned]]);
+    assert.match(reopened.calls[1].prompt, /Review complete/);
+  } finally { await reopened.workspace.close(); }
+});
+
 test('the lead can use earlier dynamic worker results and selectively resume a stopped worker after reopening', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const modelCatalog = structuredClone(catalog);

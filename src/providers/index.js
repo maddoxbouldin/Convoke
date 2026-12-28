@@ -213,7 +213,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
   }
 
   async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
-    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, workerHistory, sessionInfo, attachments = [],
+    accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, workerDirectory, workerHistory, sessionInfo, attachments = [],
     registerNativeSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession, logNativeUsage = false }) {
     if (reasoningMode === 'default') reasoningMode = '';
     if (!['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Unsupported access mode.');
@@ -293,8 +293,9 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const leadTurn = !toolsDisabled && sessionInfo?.agentId === 'lead' && (coordination || ['direct', 'synthesis'].includes(sessionInfo.phase));
       const workerLaunch = leadTurn && launchWorker;
       const history = leadTurn && !sessionInfo.chatMessage && workerHistory;
+      const directory = leadTurn && !sessionInfo.chatMessage && workerDirectory;
       const ollama = catalog.local && provider === 'ollama' && !toolsDisabled &&
-        (requestQuestion || peers || chats || workerLaunch || history || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
+        (requestQuestion || peers || chats || workerLaunch || directory || history || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
         ? await localModels?.modelCapabilities?.(provider, selected.id, runSignal) : undefined;
       let supportsDesktopImages = imageTransport && (selected.supportsImageInput ?? knownImageModel(catalog.kind || provider, selected.resolvedModel || selected.id));
       if (computerEnabled && catalog.local && selected.supportsImageInput == null) {
@@ -307,7 +308,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         computerControl: computerEnabled ? computerControl : false, supportsDesktopImages, retainActivityScreenshot,
       });
       const questions = toolsDisabled ? desktop : withUserQuestionTool(desktop, requestQuestion, runSignal);
-      const workers = withWorkerLaunchTool(withWorkerHistoryTools(questions, history, runSignal), workerLaunch, runSignal);
+      const workers = withWorkerLaunchTool(withWorkerHistoryTools(questions, history, runSignal), workerLaunch, runSignal, directory);
       const conversationTools = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
       const managed = openAIWorkspace ? withOpenAIWorkspace(conversationTools, {
         cwd: await realpath(cwd), accessMode, approveAction, signal: runSignal, onEvent, toolsDisabled,

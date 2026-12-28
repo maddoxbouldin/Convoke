@@ -1683,9 +1683,11 @@ test('Codex and Claude advertise managed agent tools and return their results ov
       launch: [['computer_start', 'launch_convoke_worker'], { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' }],
       chat: [['find_convoke_chats', 'send_convoke_chat_message', 'read_convoke_chat_reply'], { conversationId: 'design', messageId: 'm1' }],
       history: [['list_subagents', 'read_subagent'], { id: 'review' }],
+      directory: [['list_reusable_workers', 'list_convoke_models'], { query: 'freeai auto' }],
     }[scenario];
     const readMessage = result => {
       const value = JSON.parse(result);
+      if (scenario === 'directory') return value.models[0].model;
       return value.text ?? value.messages[0].message;
     };
     if (process.argv[2] === 'auth') return send({ loggedIn: true, authMethod: 'claude.ai' });
@@ -1771,6 +1773,16 @@ test('Codex and Claude advertise managed agent tools and return their results ov
   }
   const request = { label: 'Review', provider: 'claude', model: 'opus-5.5', instructions: 'Review the design.' };
   assert.deepEqual(launches, [request, request]);
+  process.env.CONVOKE_FIXTURE_AGENT_TOOL = 'directory';
+  for (const provider of ['codex', 'claude']) {
+    const result = await providers.run({ provider, model: 'fixture', prompt: 'Find FreeAI Auto.',
+      sessionInfo: { phase: 'direct', agentId: 'lead' },
+      launchWorker() { assert.fail('A search must not launch a worker'); },
+      workerDirectory: { workers: () => [], models: () => [{ provider: 'opencode-1',
+        models: [{ id: 'opencode/native' }, { id: 'freeai/auto/coding:free' }] }] },
+    });
+    assert.equal(result.text, 'freeai/auto/coding:free');
+  }
   process.env.CONVOKE_FIXTURE_AGENT_TOOL = 'chat';
   for (const provider of ['codex', 'claude']) {
     const result = await providers.run({ provider, model: 'fixture', prompt: 'Check the reply.', sessionInfo: { phase: 'direct', agentId: 'lead' },
@@ -1877,6 +1889,29 @@ test('Ollama uses native tool calls when the Convoke worker launcher is the only
   assert.equal(result.text, 'Review finished.');
   assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), [workerLaunchToolName]);
   assert.deepEqual(JSON.parse(bodies[1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'worker-call').content), output);
+});
+
+test('private leads can look up connected models without granting worker launch permissions', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-model-directory-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const model = 'fixture:4b';
+  const localModels = mockOllama(model, ['completion', 'tools'], body => {
+    assert.deepEqual(body.tools.map(tool => tool.function.name), ['list_convoke_models']);
+    const result = body.messages.find(message => message.role === 'tool');
+    if (result) {
+      assert.deepEqual(JSON.parse(result.content), { models: [{ provider: 'connection', model: 'freeai/auto/coding:free' }], total: 1 });
+      return [{ message: { role: 'assistant', content: 'Found Auto Coding' }, done: true }];
+    }
+    return [{ message: { role: 'assistant', tool_calls: [
+      { id: 'lookup', function: { name: 'list_convoke_models', arguments: { query: 'FreeAI Auto' } } },
+    ] }, done: true }];
+  });
+  const providers = createProviders({ dataDir, localModels });
+  const result = await providers.run({ provider: 'ollama', model, prompt: 'Find Auto Coding',
+    sessionInfo: { phase: 'direct', agentId: 'lead' }, workerDirectory: {
+      models: () => [{ provider: 'connection', models: [{ id: 'freeai/auto/coding:free' }] }],
+    } });
+  assert.equal(result.text, 'Found Auto Coding');
 });
 
 test('Ollama exposes worker history on its native tool transport with delegation disabled', async t => {

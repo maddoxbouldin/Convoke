@@ -3875,10 +3875,14 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       for (const worker of run.settings?.workers || []) configured.add(worker.id);
       const desktop = wasComputerTurn(run);
       for (const agent of run.agents) {
-        if (agent.role !== 'worker' || (desktop && !agent.independentWorker) || configured.has(agent.id) || prior.has(agent.id) ||
-          !agent.events?.some(event => event.type === 'provider_call_started' && event.phase === 'worker')) continue;
-        prior.set(agent.id, withWorkerSelection(conversation.settings, agent));
-        if (prior.size === 8) return [...prior.values()];
+        if (agent.role !== 'worker' || (desktop && !agent.independentWorker) || configured.has(agent.id) || prior.has(agent.id)) continue;
+        const call = agent.events?.find(event => event.type === 'provider_call_started' && event.phase === 'worker');
+        if (!call) continue;
+        // Match the ID reported by worker history even if the CLI has since
+        // moved its family alias. An explicit user override still wins.
+        const selected = withWorkerSelection(conversation.settings, agent);
+        prior.set(agent.id, selected.provider === 'claude' && call.resolvedModel && !conversation.settings.workerModels?.[agent.id]
+          ? { ...selected, model: call.resolvedModel } : selected);
       }
     }
     return [...prior.values()];

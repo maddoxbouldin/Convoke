@@ -46,14 +46,16 @@ function validateModel(catalog, selection, allowClaudeNames = false) {
   return model;
 }
 
-function workerModels(catalog) {
-  return catalog.filter(provider => provider.installed !== false && provider.authenticated !== false && provider.models?.length)
+function workerModels(catalog, { includeLabels = false } = {}) {
+  return catalog.filter(provider => provider.installed !== false && provider.authenticated !== false && !provider.duplicateOf && provider.models?.length)
     .map(provider => ({
       provider: provider.id,
-      models: subscriptionModels(provider.models).map(model => ({
+      ...((provider.label || provider.kind) && { providerLabel: provider.label || provider.kind }),
+      models: subscriptionModels(provider.models).filter(model => model.installed !== false).map(model => ({
         id: model.id,
         reasoningModes: (model.reasoningModes ?? []).map(mode => mode.id),
-        ...(provider.id === 'claude' && { label: model.label, resolvedModel: model.resolvedModel }),
+        ...((includeLabels || provider.id === 'claude') && model.label && model.label !== model.id && { label: model.label }),
+        ...(provider.id === 'claude' && { resolvedModel: model.resolvedModel }),
       })),
     })).filter(provider => provider.models.length);
 }

@@ -1264,6 +1264,62 @@ test('idless plans reuse configured and historical chats, reserving named and ex
   }
 });
 
+test('a lead can search the full live OpenCode catalog, page through it and dispatch FreeAI Auto by exact IDs', async () => {
+  const auto = 'freeai/auto/coding:free';
+  const models = Array.from({ length: 511 }, (_, i) => ({ id: 'other/' + i, label: 'Long name '.repeat(26) }));
+  const connection = { id: 'connection-72', kind: 'opencode-cli', label: 'OpenCode CLI', models };
+  let current = [...catalog, connection];
+  const { run, calls } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      assert.equal(input.workerDirectory, undefined);
+      return { text: 'Reviewed.' };
+    }
+    assert.match(input.prompt, /list_convoke_models/);
+    const tools = withWorkerLaunchTool(undefined, input.launchWorker, input.signal, input.workerDirectory);
+    const list = async (query, offset = 0) => JSON.parse(await tools.execute('list_convoke_models', { query, offset }));
+    assert.match((await list('freeai.com')).message, /FreeAI connection/);
+    current = [...catalog, { ...connection, models: [...models, { id: auto, label: 'Auto Coding', secret: 'hidden' },
+      { id: 'freeai/paid', creditOnly: true }] }, { id: 'offline', authenticated: false, models: [{ id: auto }] }];
+    const ids = [];
+    let offset = 0;
+    do {
+      const page = await list('OpenCode', offset);
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) < 8192);
+      ids.push(...page.models.map(m => m.model));
+      offset = page.nextOffset;
+    } while (offset !== undefined);
+    assert.deepEqual(ids, [...models.map(m => m.id), auto]);
+    const page = await list('FreeAI AUTO');
+    assert.equal(page.total, 1);
+    assert.deepEqual(await list('OpenCode freeai.com auto'), page);
+    assert.ok(!JSON.stringify(page).includes('hidden'));
+    const [{ provider, model }] = page.models;
+    await assert.rejects(list('', -1), /offset/);
+    const result = await tools.execute(workerLaunchToolName, { provider, model, label: 'QA', instructions: 'Review.' });
+    assert.equal(JSON.parse(result).text, 'Reviewed.');
+    return { text: 'Done.' };
+  });
+  await run({ autoDelegate: true, accessMode: 'full', getWorkerCatalog: () => current });
+  assert.deepEqual(calls.map(c => c.model), [lead.model, auto]);
+});
+
+test('listed workers dispatch concurrently with the same IDs when Claude replaces family aliases with versioned IDs', async () => {
+  const id = 'claude-opus-5-6';
+  const current = [...catalog, { id: 'claude', models: [{ id, selectionAliases: ['opus'] }] }];
+  const priorWorkers = ['one', 'two', 'three'].map(label => ({ ...worker, label, id: label, provider: 'claude', model: 'opus' }));
+  const { run, calls } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Reviewed.' };
+    const tools = withWorkerLaunchTool(undefined, input.launchWorker, input.signal, input.workerDirectory);
+    const { workers } = JSON.parse(await tools.execute('list_reusable_workers', {}));
+    assert.deepEqual(workers.map(w => w.model), [id, id, id]);
+    await Promise.all(workers.map((w, i) => tools.execute(workerLaunchToolName,
+      { ...w, model: ['opus', 'Claude Opus 5.6', id][i], instructions: 'Review ' + i })));
+    return { text: 'Done.' };
+  }, async () => current);
+  await run({ priorWorkers, autoDelegate: true });
+  assert.deepEqual(calls.slice(1).map(c => c.sessionInfo.agentId), ['one', 'two', 'three']);
+});
+
 test('concurrent tool launches reuse distinct prior chats and cannot silently grow the team', async () => {
   const priorWorkers = ['Editor', 'Proof', 'Design'].map(label => ({ ...worker, id: label.toLowerCase(), label }));
   const { run } = setup(async input => {
