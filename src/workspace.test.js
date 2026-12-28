@@ -554,11 +554,16 @@ test('a cross-chat reply can steer the specific active agent named in the incomi
     workspace.renameConversation({ id: sourceId, title: 'Source chat' });
     workspace.sendAgentMessage({ id: targetId, agentId: worker.id, text: 'Worker task' });
     workspace.sendMessage({ id: sourceId, text: 'Coordinate', lead });
+    const idle = await messaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Lead is idle' });
+    assert.equal(idle.status, 'unavailable', 'Agents cannot message a sub-agent whose lead is not running');
+    const sourceMessaging = messaging;
+    workspace.sendMessage({ id: targetId, text: 'Lead work', lead });
+    messaging = sourceMessaging;
     const receipt = await messaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Reply only to Editor' });
     assert.equal(receipt.status, 'steering');
     const target = () => workspace.getState().conversations.find(chat => chat.id === targetId);
     await until(() => target().agentChats[0].messages.some(message => message.id === receipt.messageId));
-    assert.equal(target().messages.length, 0);
+    assert.deepEqual(target().messages.map(message => message.text), ['Lead work']);
     assert.ok(received.text.includes(JSON.stringify({ name: 'Lead agent · Source chat', conversationId: sourceId, agentId: 'lead' })));
     assert.deepEqual(messaging.read(receipt), { status: 'steered' });
     assert.equal(workerMessaging.reminder('lead'), undefined);
@@ -766,10 +771,11 @@ test('same-project agent delivery expires without a handler and can be sent to t
     const senderId = workspace.createConversation({ projectId }).activeConversationId;
     const readChat = id => workspace.getState().conversations.find(chat => chat.id === id);
     workspace.sendAgentMessage({ id: targetId, agentId: worker.id, text: 'Edit the draft.' });
+    workspace.sendMessage({ id: targetId, text: 'Lead the edit.', lead });
     workspace.sendMessage({ id: senderId, text: 'Coordinate', lead });
     const [match] = sourceCall.chatMessaging.list({ query: worker.label }).chats;
     assert.equal(match.id, targetId);
-    assert.deepEqual(match.agents, [{ agentId: worker.id, label: worker.label }]);
+    assert.deepEqual(match.agents.filter(item => item.agentId !== 'lead'), [{ agentId: worker.id, label: worker.label }]);
     const previousActivity = [senderId, targetId].map(id => readChat(id).updatedAt);
     const receipt = await sourceCall.chatMessaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Check the conclusion.' });
     const lane = () => readChat(targetId).agentChats[0];
@@ -6548,4 +6554,90 @@ test('Ctrl+Enter queues during live and completed questions and drains only afte
       ['Check the preview.', 'A', 'First separate request', 'Second separate request']);
     assert.equal(chat.queuedMessages.length, 0);
   } finally { finish.release(); await workspace.close(); }
+});
+
+test('agent messages to a sub-agent expire with the lead turn and never start work', { timeout: 8000 }, async t => {
+  const workerDone = gate(), leadDone = gate(), sourceDone = gate();
+  const agent = { id: 'lead', role: 'lead', label: 'Lead', ...lead };
+  let messaging, workerCall;
+  let turns = 0;
+  const { workspace, until } = await open(tempDir(t), undefined, undefined, catalog, {
+    orchestrator: { async run(call) {
+      turns++;
+      if (call.directWorker) {
+        workerCall = call;
+        call.onEvent({ type: 'agent_upsert', agent: { ...call.directWorker, role: 'worker', status: 'running' } });
+        await workerDone.promise;
+      } else {
+        call.onEvent({ type: 'agent_upsert', agent });
+        if (call.text === 'Lead work') await leadDone.promise;
+        else { messaging = call.chatMessaging; await sourceDone.promise; }
+      }
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode: 'full' });
+    const projectId = workspace.createProject({ name: 'Game' }).projects.at(-1).id;
+    const targetId = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.updateSettings({ id: targetId, lead, workers: [worker] });
+    const sourceId = workspace.createConversation({ projectId }).activeConversationId;
+    workspace.sendAgentMessage({ id: targetId, agentId: worker.id, text: 'Worker task' });
+    workspace.sendMessage({ id: targetId, text: 'Lead work', lead });
+    workspace.sendMessage({ id: sourceId, text: 'Coordinate', lead });
+    const receipt = await messaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Too late' });
+    assert.equal(receipt.status, 'steering');
+    const target = () => workspace.getState().conversations.find(chat => chat.id === targetId);
+    leadDone.release();
+    await until(() => target().runs[0].status === 'completed');
+    // The sub-agent is still running, but the message must no longer reach it.
+    let delivered = 0;
+    workerCall.registerSteer(worker.id, () => { delivered++; return true; });
+    await workerCall.notifySteerReady(worker.id);
+    assert.equal(delivered, 0);
+    assert.equal(target().agentChats[0].queuedMessages[0].deliveryStatus, 'manual');
+    assert.equal((await messaging.send({ agent, conversationId: targetId, agentId: worker.id, message: 'Again' })).status, 'unavailable');
+    workerDone.release();
+    await until(() => target().agentChats[0].runs[0].status === 'completed');
+    assert.equal(target().agentChats[0].runs.length, 1);
+    assert.equal(turns, 3);
+  } finally {
+    workerDone.release();
+    leadDone.release();
+    sourceDone.release();
+    await workspace.close();
+  }
+});
+
+test('stopping one sub-agent does not start queued work in any other sub-agent', { timeout: 8000 }, async t => {
+  const second = { ...worker, id: 'second', label: 'Second' };
+  const finish = gate();
+  const started = [];
+  const { workspace, until } = await open(tempDir(t), undefined, undefined, catalog, {
+    orchestrator: { async run(call) {
+      started.push(call.text);
+      await Promise.race([finish.promise, new Promise((_, reject) =>
+        call.signal.addEventListener('abort', () => reject(call.signal.reason), { once: true }))]);
+      return { text: 'Done.' };
+    } },
+  });
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead, workers: [worker, second] });
+    workspace.sendAgentMessage({ id, agentId: worker.id, text: 'First task' });
+    workspace.sendAgentMessage({ id, agentId: second.id, text: 'Second task' });
+    workspace.sendAgentMessage({ id, agentId: second.id, text: 'Queued task', followUpMode: 'queue' });
+    const chat = () => workspace.getState().conversations.find(item => item.id === id);
+    const lane = agentId => chat().agentChats.find(item => item.id === agentId);
+    workspace.cancelRun({ id, runId: lane(worker.id).runs[0].id });
+    await until(() => lane(worker.id).runs[0].status === 'cancelled');
+    assert.equal(lane(second.id).queuePaused, 'The turn was stopped.');
+    finish.release();
+    await until(() => lane(second.id).runs[0].status === 'completed');
+    assert.deepEqual(started, ['First task', 'Second task']);
+    assert.equal(lane(second.id).queuedMessages[0].text, 'Queued task');
+  } finally {
+    finish.release();
+    await workspace.close();
+  }
 });

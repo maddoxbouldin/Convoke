@@ -2239,6 +2239,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         conversation.updatedAt = run.finishedAt;
       }
       liveRuns.get(run.id).finishing = true;
+      if (lane === conversation) holdSubagentMessages(conversation);
       const lanes = lane === conversation ? [conversation, ...(conversation.agentChats || [])] :
         [lane, conversation, ...(conversation.agentChats ?? []).filter(child => child !== lane && child.nativeWorkerId &&
           child.queuedMessages?.some(entry => entry.afterRunId === run.id))];
@@ -2404,6 +2405,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     entry.deliveryStatus = attempt.inFlight || attempt.wasUnconfirmed ? 'unconfirmed' : 'manual';
     if (attempt.inFlight) heldAgentReceipts.set(entry, attempt);
     updateAgentReceipt(entry, entry.deliveryStatus);
+  }
+
+  function holdSubagentMessages(conversation) {
+    for (const lane of conversation.agentChats ?? []) {
+      for (const entry of lane.queuedMessages ?? []) {
+        if (entry.participant?.id !== CONVOKE_AGENT || !agentDeliveries.has(entry)) continue;
+        steerControllers.get(entry)?.abort();
+        holdAgentDelivery(entry);
+      }
+    }
   }
 
   function saveSteerResult(conversation, entry) {
@@ -2994,6 +3005,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     function receivingTurn(chat, agentId = 'lead') {
       const lane = agentId === 'lead' ? chat : chat.agentChats?.find(item => item.id === agentId);
       const turn = activeLaneRun(chat, lane, agentId);
+      // Agents can only reach a sub-agent while its lead is working.
+      if (agentId !== 'lead' && !chat.runs.some(run => run.status === 'running')) return;
       if (lane?.nativeWorkerId && !lane.runs.includes(turn)) return;
       const live = liveRuns.get(turn?.id);
       if (live && !live.finishing && !live.collaboration && !live.controller.signal.aborted && !queuedSteerBlock(chat, lane ?? chat)) return turn;
@@ -3906,10 +3919,12 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     for (const lane of lanes) {
       const run = lane.runs.at(-1);
       const dependsOnTurn = lane.queuedMessages?.some(entry => stopping.has(entry.afterRunId));
-      if (!pauseAll && !stopping.has(run?.id) && !dependsOnTurn) continue;
+      // Stopping any agent also freezes every sub-agent queue, so no other one starts in its place.
+      const subagent = lane !== conversation;
+      if (!subagent && !pauseAll && !stopping.has(run?.id) && !dependsOnTurn) continue;
       if (nextFollowUp(lane)) lane.queuePaused ||= 'The turn was stopped.';
       const limit = usageLimitTurn(lane)?.usageLimit;
-      if (pauseAll && limit?.autoContinue) limit.autoContinue = false;
+      if ((subagent || pauseAll) && limit?.autoContinue) limit.autoContinue = false;
     }
     for (const live of stopping.values()) live.controller.abort();
     scheduleUsageContinuations();
