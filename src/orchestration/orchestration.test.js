@@ -1271,7 +1271,9 @@ test('a lead can search the full live OpenCode catalog, page through it and disp
   let current = [...catalog, connection];
   const { run, calls } = setup(async input => {
     if (input.sessionInfo.phase === 'worker') {
-      assert.equal(input.workerDirectory, undefined);
+      const own = withWorkerLaunchTool(undefined, input.launchWorker, input.signal, input.workerDirectory);
+      assert.deepEqual(own.tools.map(tool => tool.name), ['list_convoke_models']);
+      assert.ok(JSON.parse(await own.execute('list_convoke_models', {})).total > 0);
       return { text: 'Reviewed.' };
     }
     assert.match(input.prompt, /list_convoke_models/);

@@ -844,7 +844,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             },
           } }),
           ...(canQuestion && { requestQuestion: askQuestion }),
-          ...((canLaunch || historyReader) && { workerDirectory: {
+          ...(!internal && !collaboration && { workerDirectory: {
             models: () => workerModels(getWorkerCatalog?.() ?? rosterCatalog, { includeLabels: true }),
             ...(canLaunch && { workers: availableWorkers }),
           } }),

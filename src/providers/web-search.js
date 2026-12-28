@@ -89,7 +89,7 @@ function withWebSearch(mcp, { accessMode, approveAction, toolsDisabled, signal, 
         return JSON.stringify({ query, sources });
       } catch (error) {
         const text = active.aborted ? 'Web search canceled.' : timeout.aborted ? 'Web search timed out.' :
-          /429|rate.?limit/i.test(error.message) ? 'Exa’s search rate limit was reached. Try again later.' :
+          /429|rate.?limit/i.test(error.message) ? 'Exa’s free search rate limit was reached. Do not retry yet. For the models available in Convoke, use list_convoke_models.' :
           'Web search failed. ' + String(error.message).slice(0, 500);
         onEvent?.({ ...event, status: active.aborted ? 'canceled' : 'failed', text });
         active.throwIfAborted();

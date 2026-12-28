@@ -4,7 +4,7 @@ const workerLaunchToolName = 'launch_convoke_worker';
 const modelList = 'list_convoke_models';
 const workerList = 'list_reusable_workers';
 const directoryTools = [
-  [modelList, 'Search the connected Convoke model catalog, including OpenCode and FreeAI. Returns exact provider and model IDs.'],
+  [modelList, 'Search the connected Convoke model catalog, including OpenCode and FreeAI. Returns exact provider and model IDs. It needs no web search or API key, so use it instead of searching online or running shell commands to find available models.'],
   [workerList, 'Find idle Convoke workers eligible for reuse in this chat. Match provider, model and reasoning mode before supplying an id.'],
 ].map(([name, description]) => ({
   type: 'function', name, description: description + ' Pass nextOffset as offset with the same query for more results.',

@@ -294,7 +294,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const leadTurn = !toolsDisabled && sessionInfo?.agentId === 'lead' && (coordination || ['direct', 'synthesis'].includes(sessionInfo.phase));
       const workerLaunch = leadTurn && launchWorker;
       const history = leadTurn && !sessionInfo.chatMessage && workerHistory;
-      const directory = leadTurn && !sessionInfo.chatMessage && workerDirectory;
+      // Every agent can read the model list, so none has to search the web or a shell for it.
+      const directory = !toolsDisabled && workerDirectory;
       const ollama = catalog.local && provider === 'ollama' && !toolsDisabled &&
         (requestQuestion || peers || chats || workerLaunch || directory || history || search?.tools?.length || desktopDispatch && approveAction && sessionInfo?.conversationId)
         ? await localModels?.modelCapabilities?.(provider, selected.id, runSignal) : undefined;
