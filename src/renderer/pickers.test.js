@@ -72,6 +72,32 @@ test('a cached Claude picker keeps both 5.6 choices and effort selected across p
   }
 });
 
+test('a missing saved connection can be reselected directly without routing the draft to Codex', () => {
+  const api = { id:'connection-new', kind:'openai', label:'OpenAI API', installed:true, authenticated:true,
+    models:[{ id:'gpt-6.2-sol', reasoningModes:['high'] }] };
+  const providers = [{ ...api, id:'codex', kind:'codex', label:'Codex' }, api,
+    { ...api, id:'connection-duplicate', duplicateOf:api.id }];
+  for (const warm of [false, true]) {
+    const menu = picker();
+    const host = Object.assign(element('div'), { hidden:true, isConnected:true });
+    let picked;
+    const selection = { provider:'connection-missing', model:'gpt-6.2-sol', reasoningMode:'high' };
+    const options = { selection, providers, onSelect(value) { picked = value; } };
+    if (warm) assert.ok(menu.prepare(host, options));
+    host.hidden = false;
+    menu.render(host, options, {opening:true});
+    assert.equal(picked, undefined);
+    assert.equal(host.querySelectorAll('.cvp-recover').length, 1);
+    const repair = host.querySelector('.cvp-recover');
+    assert.match(repair.textContent, /Use OpenAI API/);
+    repair.click();
+    assert.deepEqual({ ...picked }, { ...selection, provider:api.id });
+    menu.render(host, { ...options, selection:picked }, {opening:true});
+    assert.equal(host.querySelectorAll('.cvp-recover').length, 0);
+    assert.equal(host.querySelector('.cvp-mode[aria-pressed="true"]').textContent, 'High');
+  }
+});
+
 test('FreeAI has one lazy OpenCode section, independent search and complete nested dispatch IDs', () => {
   const host = element('div');
   let chosen;

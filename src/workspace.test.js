@@ -679,6 +679,60 @@ test('cross-chat messages that miss a steer stay recoverable without blocking or
   }
 });
 
+test('a user can steer an idle lead restarted by Send on a failed agent delivery', { timeout: 8000 }, async t => {
+  const hold = gate(), finish = gate();
+  const agent = { id:'lead', role:'lead', label:'Lead', ...lead };
+  let source, retried;
+  const steers = [];
+  const { workspace, until } = await open(tempDir(t), undefined, undefined, catalog, {
+    agentSteerTimeoutMs:100,
+    orchestrator:{ async run(call) {
+      call.onEvent({ type:'agent_upsert', agent });
+      if (call.chatMessage) {
+        retried = call;
+        call.registerSteer?.('lead', entry => { steers.push(entry.text); return true; });
+        await finish.promise;
+        return { text:'Private reply' };
+      }
+      if (call.text === 'Coordinate') source = call;
+      await Promise.race([hold.promise, new Promise(resolve => call.signal.addEventListener('abort', resolve, { once:true }))]);
+      return { text:'Done' };
+    } },
+  });
+  try {
+    workspace.updateAccessSettings({ accessMode:'full' });
+    const projectId = workspace.createProject({ name:'Test' }).projects.at(-1).id;
+    const id = workspace.createConversation({ projectId }).activeConversationId;
+    const sender = workspace.createConversation({ projectId }).activeConversationId;
+    const chat = () => workspace.getState().conversations.find(item => item.id === id);
+    workspace.sendMessage({ id, text:'First', lead });
+    workspace.sendMessage({ id:sender, text:'Coordinate', lead });
+    const receipt = await source.chatMessaging.send({ agent, conversationId:id, message:'Please check' });
+    await until(() => chat().queuedMessages[0]?.deliveryStatus === 'manual');
+    workspace.cancelRun({ id, runId:chat().runs[0].id });
+    await until(() => chat().runs[0].status === 'cancelled');
+    workspace.retryAgentMessage({ id, messageId:receipt.messageId });
+    const runId = chat().runs.at(-1).id;
+    assert.equal(retried.collaboration, true);
+    assert.equal(retried.desktopAllowed, false);
+    assert.equal(retried.chatMessaging, undefined);
+    assert.throws(() => workspace.sendMessage({ id, text:'Duplicate' }), /already has a running turn/);
+    const result = workspace.sendMessage({ id, text:'continue', followUpMode:'steer', followUpRunId:runId });
+    assert.equal(result.followUpResult.mode, 'steering');
+    await until(() => chat().messages.at(-1)?.followUpMode === 'steer');
+    assert.deepEqual(steers, ['continue']);
+    assert.equal(chat().messages.at(-1).runId, chat().runs[1].id);
+    finish.release();
+    await until(() => chat().runs[1].status === 'completed');
+    assert.equal(chat().runs.length, 2);
+    assert.deepEqual(source.chatMessaging.read(receipt), { status:'completed' });
+  } finally {
+    hold.release();
+    finish.release();
+    await workspace.close();
+  }
+});
+
 test('same-project agent delivery expires without a handler and can be sent to the idle worker once', { timeout: 8000 }, async t => {
   const receiver = gate();
   const sender = gate();

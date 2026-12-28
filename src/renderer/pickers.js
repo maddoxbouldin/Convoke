@@ -89,7 +89,7 @@
   }
 
   function providerGroups(providers = []) {
-    const hosted = providers.filter(provider => !isLocalProvider(provider));
+    const hosted = providers.filter(provider => !provider.duplicateOf && !isLocalProvider(provider));
     hosted.sort((first, second) => (nativeRank.get(first.id) ?? 2) - (nativeRank.get(second.id) ?? 2));
     const groups = hosted.map(provider => ({
       id: provider.id,
@@ -385,6 +385,24 @@
     return section;
   }
 
+  // A saved connection UUID alone proves neither the provider nor the account.
+  // Offer an explicit re-selection, never send the draft to a guessed account.
+  function appendRecovery(root, { providers, selection, onlyProvider }, local) {
+    if (onlyProvider || !selection?.model || !selection.provider?.startsWith('connection-')) return;
+    const previous = providers.find(item => item.id === selection.provider);
+    if (previous && (previous.kind !== 'openai' || providerReady(previous))) return;
+    for (const item of providers) {
+      if (item.kind !== 'openai' || item.duplicateOf || !providerReady(item)) continue;
+      const model = modelOptions(item).find(option => option.id === selection.model);
+      if (!model) continue;
+      const name = displayModelLabel(item.id, model.id, model.label);
+      const use = button('cvp-provider-toggle cvp-recover', 'Use ' + item.label + ' · ' + name);
+      const mode = reasoningModes(model).find(entry => entry.id === selection.reasoningMode);
+      use.addEventListener('click', () => local.onSelect({ provider:item.id, model:model.id, reasoningMode:mode?.id || '' }));
+      root.append(use);
+    }
+  }
+
   function hostState(host) {
     let local = hosts.get(host);
     if (!local) {
@@ -414,6 +432,7 @@
       draft = { providers: options.providers, onlyProvider: options.onlyProvider, selectionKey, root: document.createDocumentFragment(),
         work: [], afterMount: [], preparing: true };
       draft.work.push(() => {
+        appendRecovery(draft.root, options, local);
         for (const group of providerGroups(options.providers)) {
           if (options.onlyProvider && group.id !== options.onlyProvider) continue;
           draft.work.push(() => draft.root.append(providerSection(group, options, local, draft)));
@@ -511,6 +530,7 @@
         collapseOtherReasoningRows(host, local.expandedModel);
       } else {
         const root = document.createDocumentFragment();
+        appendRecovery(root, options, local);
         for (const group of providerGroups(options.providers)) {
           if (options.onlyProvider && group.id !== options.onlyProvider) continue;
           root.append(providerSection(group, options, local));

@@ -105,7 +105,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     return checking;
   }
 
-  async function list({ refresh = false, onCatalogUpdate, onProvider } = {}) {
+  async function list({ refresh = false, onCatalogUpdate, onProvider, verifiedConnection } = {}) {
     const native = Object.keys(adapters).map(async id => {
       const row = await nativeCatalog(id, { refresh, onCatalogUpdate });
       onProvider?.(row);
@@ -117,7 +117,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       return rows;
     };
     const results = await Promise.allSettled([
-      Promise.all(native), publishRows(connections?.list({ refresh })), publishRows(localModels?.list({ refresh })),
+      Promise.all(native), publishRows(connections?.list({ refresh, verifiedConnection })), publishRows(localModels?.list({ refresh })),
     ]);
     if (results[0].status === 'fulfilled') results[0].value = results[0].value.map(row => nativeViews.get(row.id)?.row ?? row);
     return results.flatMap(result => result.status === 'fulfilled' && Array.isArray(result.value) ? result.value : []);

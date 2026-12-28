@@ -411,9 +411,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     checkpointTimer = setTimeout(() => void flushCheckpoint().catch(reportError), checkpointDelay);
   }
 
-  function refreshProviders({ returnState = true, afterCurrent = false } = {}) {
+  function refreshProviders({ returnState = true, afterCurrent = false, verifiedConnection } = {}) {
     if (closing) return Promise.resolve(returnState ? getState() : undefined);
-    if (afterCurrent && discovery) return discovery.then(() => refreshProviders({ returnState }));
+    if (afterCurrent && discovery) return discovery.then(() => refreshProviders({ returnState, verifiedConnection }));
     if (!discovery) {
       const updateCatalog = result => {
         if (!closing && !isDeepStrictEqual(descriptions, result)) {
@@ -429,7 +429,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       const applyModels = rows => rows.map(provider => refresh.has(provider.id)
         ? { ...provider, models: refresh.get(provider.id) } : provider);
       discovery = Promise.resolve().then(() => providers.list({
-        refresh: true,
+        refresh: true, verifiedConnection,
         onProvider(provider) {
           if (catalogRefresh !== refresh) return;
           ready.add(provider.id);
@@ -2093,7 +2093,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             workerHistory: leadWorkerHistory(conversation, run, controller.signal),
           }),
         }),
-        ...((!details.collaboration || details.remotePhone) && { registerSteer(agentId, handler) {
+        ...(live.acceptsSteers && { registerSteer(agentId, handler) {
           live.steer.set(agentId, handler);
           void scheduleSteers(conversation, run, agentId);
           return () => { if (live.steer.get(agentId) === handler) live.steer.delete(agentId); };
@@ -2489,7 +2489,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   function scheduleSteers(conversation, run, agentId) {
     const live = liveRuns.get(run.id);
-    if (!live || live.finishing || (live.collaboration && !live.remotePhone) || live.controller.signal.aborted || !live.steer.has(agentId)) return Promise.resolve();
+    if (!live?.acceptsSteers || live.finishing || live.controller.signal.aborted || !live.steer.has(agentId)) return Promise.resolve();
     const running = live.steerPumps.get(agentId);
     if (running) {
       running.ready = true;
@@ -3171,7 +3171,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     const stopped = !shared && patch.followUpMode && stoppedTarget(conversation, conversation, patch.followUpRunId);
     if (running || stopped) {
-      if (shared || !patch.followUpMode || liveRuns.get(running?.id)?.collaboration) throw new Error('This conversation already has a running turn.');
+      if (shared || !patch.followUpMode || liveRuns.get(running?.id)?.acceptsSteers === false) throw new Error('This conversation already has a running turn.');
       return submitFollowUp(conversation, conversation, stopped || running, patch.followUpMode, text,
         { attachments, clientMessageId: patch.clientMessageId, saveAsync });
     }
@@ -3795,6 +3795,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     lane.runs.push(run);
     const controller = new AbortController();
     const live = { controller, accessPolicy, ...(run.pendingQuestion && { question: run.pendingQuestion }),
+      // Private phone and retried agent turns keep their restricted tools,
+      // but the local user can still steer them. Live Room turns stay separate.
+      acceptsSteers: !details.collaboration || Boolean(details.remotePhone || details.chatMessage),
       collaboration: details.collaboration, remotePhone: details.remotePhone, steer: new Map(), steerPumps: new Map() };
     liveRuns.set(run.id, live);
     function rollback(error) {

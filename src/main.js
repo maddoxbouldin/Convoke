@@ -540,7 +540,8 @@ function registerIpc() {
     const detected = detectedConnections.find(option => option.kind === payload?.kind);
     const connected = detected ? null : await connections.add(payload);
     const id = detected?.kind || connected.id;
-    let state = await workspace.refreshProviders({afterCurrent:true});
+    let state = await workspace.refreshProviders({afterCurrent:true,
+      verifiedConnection: connected?.kind === 'openai' ? connected : undefined });
     if (connected && !state.providers.some(provider => provider.id === id)) state = await workspace.refreshProviders();
     const provider = state.providers.find(item => item.id === id) ?? connected;
     const detaching = payload.kind === 'opencode-cli' && payload.freeai === false;

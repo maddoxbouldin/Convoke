@@ -198,7 +198,7 @@ function provider(id) {
 }
 
 function providerName(id) {
-  return provider(id)?.label || providerNames[id] || id || 'Provider';
+  return provider(id)?.label || providerNames[id] || (id?.startsWith('connection-') ? 'Saved connection' : id) || 'Provider';
 }
 
 function modelOptions(id) {
@@ -207,6 +207,8 @@ function modelOptions(id) {
 
 function resolveSavedModel(selection) {
   if (!selection?.model) return null;
+  const primary = provider(selection.provider)?.duplicateOf;
+  if (primary) selection = { ...selection, provider: primary };
   const saved = provider(selection.provider)?.models?.find(model => model.id === selection.model);
   const alias = window.convokePickers.isDefaultAlias(saved ?? { id: selection.model });
   if (saved && !alias) return selection;
@@ -1014,6 +1016,7 @@ function leadModelMenuOptions() {
     onFindLocal: () => closeMenu(true),
     onSelect(selection) {
       closeMenu(true);
+      showError('');
       report(updateSettings({ lead: selection }));
     },
   };
@@ -2096,9 +2099,12 @@ async function sendMessage(followUpMode = followUpBehavior, queueRequest) {
   if (!running && (!lead || !canSend)) {
     const codexProblem = lead?.provider === 'codex' && (leadProvider?.status === 'checking' ? 'Convoke is still checking Codex models.'
       : leadProvider?.message || 'Could not load the Codex model list. Refresh providers and try again.');
-    showError(codexProblem || (lead ? providerName(lead.provider) + ' is unavailable. Check the provider status or choose another lead.'
+    const connectionProblem = lead?.provider?.startsWith('connection-') && (
+      leadProvider?.message || (state.providerDiscoveryPending ? 'Convoke is still loading saved connections. Try again in a moment.'
+        : 'This chat’s saved connection is missing. Select the model under a connected provider to restore it.'));
+    showError(codexProblem || connectionProblem || (lead ? providerName(lead.provider) + ' is unavailable. Check the provider status or choose another lead.'
       : 'Connect a provider, then choose a lead model.'));
-    openMenu('model');
+    if (currentMenu !== 'model') openMenu('model');
     return;
   }
 
@@ -2313,6 +2319,12 @@ function showModelChange(previous, next) {
 function modelDivider(previous, next) {
   const divider = element('div', 'model-divider');
   divider.setAttribute('role', 'separator');
+  if (previous.provider !== next.provider && previous.model === next.model && previous.provider?.startsWith('connection-')) {
+    const label = providerName(previous.provider) + ' → ' + providerName(next.provider) + ' · ' + modelLabel(next);
+    divider.setAttribute('aria-label', 'Connection changed: ' + label);
+    divider.append(providerIcon(next.provider), label);
+    return divider;
+  }
   divider.setAttribute('aria-label', 'Model changed from ' + modelLabel(previous) + ' to ' + modelLabel(next));
   divider.append(providerIcon(previous.provider), modelLabel(previous), ' → ', providerIcon(next.provider), modelLabel(next));
   return divider;

@@ -25,6 +25,12 @@ class Element {
     }
   }
   replaceChildren(...children) { this.children = []; this.append(...children); }
+  get childElementCount() { return this.children.length; }
+  replaceWith(other) {
+    other.parentElement = this.parentElement;
+    this.parentElement.children[this.parentElement.children.indexOf(this)] = other;
+  }
+  reset() { for (const field of this.querySelectorAll('input')) field.value = field.defaultValue; }
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener(name, listener) { this.listeners[name] = listener; }
   dispatch(name = 'click') {
@@ -53,7 +59,7 @@ function response(connected = true) {
   return { provider, state:{ providers:[provider] } };
 }
 
-async function setup(overrides, preferred = 'freeai') {
+async function setup(overrides, preferred = 'freeai', providers = []) {
   const dialog = new Element('dialog');
   const window = {
     convoke:{
@@ -64,6 +70,9 @@ async function setup(overrides, preferred = 'freeai') {
     convokePickers:{ providerIcon:() => 'brand-opencode', providerReady:row => row.installed, modelOptions:row => row.models },
   };
   vm.runInNewContext(source, {
+    FormData: class {
+      constructor(form) { return form.querySelectorAll('input, select').map(item => [item.name, item.value]); }
+    },
     window, document:{
       getElementById:() => dialog,
       createElement:tag => new Element(tag),
@@ -71,10 +80,33 @@ async function setup(overrides, preferred = 'freeai') {
       createDocumentFragment:() => new Element('fragment'),
     },
   });
+  window.convokeProviderConnections.render({ providers });
   await window.convokeProviderConnections.open(preferred);
   await setImmediate();
   return dialog;
 }
+
+test('OpenAI reconnect targets the existing ID and shows one Disconnect for old same-key duplicates', async () => {
+  const provider = { kind:'openai', id:'connection-one', label:'OpenAI API', installed:true, models:[{id:'gpt-6.2-sol'}] };
+  const providers = [provider, { ...provider, id:'connection-two', duplicateOf:provider.id }];
+  let request;
+  const dialog = await setup({
+    providerOptions:async () => [{kind:'openai', label:'OpenAI API', needsKey:true}],
+    connectProvider:async payload => { request = { ...payload }; return { provider, state:{providers} }; },
+  }, 'openai', providers);
+  assert.equal(dialog.querySelectorAll('.cvpc-connection').length, 1);
+  const target = dialog.querySelector('.cvpc-key-target');
+  assert.equal(target.children[0].value, provider.id);
+  target.value = target.children[0].value;
+  const key = dialog.querySelector('.fields').querySelector('input');
+  key.value = 'test-only';
+  dialog.querySelector('form').dispatch('submit');
+  await setImmediate();
+  assert.deepEqual(request, {kind:'openai', connectionId:provider.id, apiKey:'test-only'});
+  assert.equal(key.value, '');
+  assert.ok(dialog.text('OpenAI API connected.'));
+  assert.equal(dialog.querySelectorAll('button').filter(b => b.textContent === 'Disconnect').length, 1);
+});
 
 test('FreeAI is searchable under OpenCode, installs it once and disconnects only FreeAI', async () => {
   const calls = [];

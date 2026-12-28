@@ -58,7 +58,7 @@
   }
 
   function connections(option) {
-    return providers.filter(provider => provider.id === option.kind || provider.kind === option.kind);
+    return providers.filter(provider => !provider.duplicateOf && (provider.id === option.kind || provider.kind === option.kind));
   }
 
   function freeAiProvider() {
@@ -127,7 +127,8 @@
 
   function connectionRows(option) {
     const block = element('div', 'cvpc-connections');
-    for (const provider of connections(option)) {
+    const saved = connections(option);
+    for (const provider of saved) {
       const row = element('div', 'cvpc-connection');
       const description = element('div');
       const ready = window.convokePickers.providerReady(provider);
@@ -145,6 +146,23 @@
         row.append(remove);
       }
       block.append(row);
+    }
+    if (option.kind === 'openai' && saved.length) {
+      const previous = details.querySelector('.cvpc-key-target')?.value;
+      const target = element('select', 'cvpc-key-target');
+      target.name = 'connectionId';
+      target.setAttribute('aria-label', 'Where to save the OpenAI API key');
+      for (const provider of saved) {
+        const choice = element('option', '', 'Update ' + provider.label);
+        choice.value = provider.id;
+        target.append(choice);
+      }
+      const separate = element('option', '', 'Add a separate connection');
+      separate.value = '';
+      target.append(separate);
+      if (previous === '' || saved.some(item => item.id === previous)) target.value = previous;
+      else if (saved.length > 1) target.value = '';
+      block.append(target);
     }
     return block;
   }
@@ -168,7 +186,7 @@
   function setBusy(value) {
     busy = value;
     search.disabled = value;
-    for (const control of dialog.querySelectorAll('button, input')) {
+    for (const control of dialog.querySelectorAll('button, input, select')) {
       if (control !== close) control.disabled = value || (control.dataset.setupKind && signingIn.has(control.dataset.setupKind));
     }
   }

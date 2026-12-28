@@ -127,6 +127,7 @@
 .cvpc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .cvpc-actions button { min-height: 29px; padding-inline: 9px; border-radius: 7px; }
 .cvpc-connections { margin-top: 10px; border-block: 1px solid var(--border); }
+.cvpc-key-target { width: 100%; margin: 2px 0 9px; padding: 6px; border: 1px solid var(--border); border-radius: 6px; color: var(--ink); background: var(--panel); font-size: 12px; }
 .cvpc-connection {
   display: flex;
   flex-wrap: wrap;

@@ -320,6 +320,87 @@ test('OpenAI never dispatches partial, repeated or invalid requests and can cont
   assert.equal(executions, 1);
 });
 
+async function openAIStore(t) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-api-'));
+  t.after(() => fs.rm(dataDir, { recursive:true, force:true }));
+  const encrypt = async s => Buffer.from(s).reverse();
+  const decrypt = async b => Buffer.from(b).reverse().toString();
+  const file = path.join(dataDir, 'provider-connections.json');
+  const calls = [];
+  t.mock.method(global, 'fetch', async (url, { headers }) => {
+    calls.push([url, headers.Authorization]);
+    if (headers.Authorization === 'Bearer rejected') return new Response(null, { status:401 });
+    if (url.endsWith('/models')) return Response.json({ data:[{ id:'gpt-6.2-sol' }] });
+    return sse([{type:'response.output_text.delta',delta:'OK'}, {type:'response.completed',response:{output:[]}}]);
+  });
+  return { file, calls, encrypt, decrypt, open: () => createConnections({ dataDir, encrypt, decrypt }) };
+}
+
+test('OpenAI reconnect keeps saved chat IDs across restart, rotation and a failed replacement', async t => {
+  const { open, calls, file } = await openAIStore(t);
+  const store = open();
+  const input = { kind:'openai', apiKey:'original' };
+  const [first, repeated] = await Promise.all([store.add(input), store.add(input)]);
+  assert.equal(first.id, repeated.id);
+  assert.equal((await store.list()).length, 1);
+  const restarted = open();
+  const verifiedConnection = await restarted.add({ ...input, connectionId:first.id, apiKey:'replacement' });
+  assert.equal(verifiedConnection.id, first.id);
+  const count = calls.length;
+  assert.equal((await restarted.list({refresh:true, verifiedConnection}))[0].models[0].id, 'gpt-6.2-sol');
+  assert.equal(calls.length, count);
+  const before = await fs.readFile(file, 'utf8');
+  await assert.rejects(restarted.add({ ...input, connectionId:first.id, apiKey:'rejected' }), /401/);
+  assert.equal(await fs.readFile(file, 'utf8'), before);
+  assert.ok(!before.includes('replacement'));
+  const reply = await open().run({ provider:first.id, model:'gpt-6.2-sol', prompt:'Test' });
+  assert.equal(reply.text, 'OK');
+  assert.deepEqual(calls.at(-1), ['https://api.openai.com/v1/responses', 'Bearer replacement']);
+});
+
+test('old OpenAI duplicates share a catalog and both IDs work without merging separate keys', async t => {
+  const { open, file, calls, decrypt, encrypt } = await openAIStore(t);
+  const store = open();
+  const input = { kind:'openai', apiKey:'one' };
+  const first = await store.add(input);
+  const second = await store.add({ ...input, apiKey:'two' });
+  const data = JSON.parse(await fs.readFile(file, 'utf8'));
+  const duplicate = { ...data.connections[0], id:'connection-old' };
+  const secret = JSON.parse(await decrypt(Buffer.from(duplicate.sealed, 'base64')));
+  duplicate.sealed = (await encrypt(JSON.stringify({ ...secret, id:duplicate.id }))).toString('base64');
+  data.connections.push(duplicate);
+  await fs.writeFile(file, JSON.stringify(data));
+  const restarted = open();
+  calls.length = 0;
+  const rows = await restarted.list();
+  assert.equal(calls.length, 2);
+  assert.equal(rows[2].duplicateOf, first.id);
+  assert.notEqual(rows[0].label, rows[1].label);
+  await restarted.add({ ...input, connectionId:first.id, apiKey:'rotated' });
+  for (const provider of [duplicate.id, first.id, second.id]) {
+    await restarted.run({ provider, prompt:'Test' });
+    assert.equal(calls.at(-1)[1], provider === second.id ? 'Bearer two' : 'Bearer rotated');
+  }
+  await restarted.remove(first.id);
+  assert.deepEqual((await open().list()).map(row => row.id), [second.id]);
+});
+
+test('a locked OpenAI key can be repaired in place without accepting a broken storage round trip', async t => {
+  const { open, file } = await openAIStore(t);
+  const input = { kind:'openai', apiKey:'test' };
+  const first = await open().add(input);
+  const data = JSON.parse(await fs.readFile(file, 'utf8'));
+  data.connections[0].sealed = 'invalid';
+  await fs.writeFile(file, JSON.stringify(data));
+  const store = open();
+  assert.equal((await store.get(first.id)).authenticated, false);
+  const broken = createConnections({ dataDir:path.dirname(file), encrypt:async () => Buffer.from('bad'), decrypt:async () => '' });
+  await assert.rejects(broken.add({ ...input, connectionId:first.id }), /unlocked/);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), data);
+  await store.add({ ...input, connectionId:first.id });
+  assert.deepEqual((await open().list()).map(r => [r.id,r.authenticated]), [[first.id,true]]);
+});
+
 test('loopback setup verifies models, persists encrypted origin-bound credentials and supports remove', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(),'convoke-connections-'));
   t.after(() => fs.rm(dataDir,{recursive:true,force:true}));

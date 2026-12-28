@@ -95,14 +95,97 @@ function createConnections({ dataDir, encrypt, decrypt }) {
     checking.set(record.id, task);
     return task;
   }
-  async function list({refresh = false} = {}) {
+  // Older versions gave the same OpenAI key a new ID on every Connect.
+  // Only group credentials we can actually verify. A label or model match
+  // cannot distinguish two different projects or billing accounts.
+  async function openAIGroups(records) {
+    const groups = new Map();
+    for (const record of records) {
+      if (record.kind !== 'openai') continue;
+      const key = (await unseal(record).catch(() => null))?.apiKey || record;
+      const group = groups.get(key) || [];
+      group.push(record);
+      groups.set(key, group);
+    }
+    return groups;
+  }
+  async function list({refresh = false, verifiedConnection} = {}) {
     await mutations;
-    return Promise.all((await read()).map(row => check(row, refresh)));
+    const records = await read();
+    const aliases = new Map();
+    if (records.filter(record => record.kind === 'openai').length > 1) {
+      for (const [first, ...rest] of (await openAIGroups(records)).values()) {
+        for (const other of rest) aliases.set(other.id, first);
+      }
+    }
+    const rows = new Map();
+    const visible = records.filter(r => r.kind === 'openai' && !aliases.has(r.id));
+    return Promise.all(records.map(async record => {
+      const primary = aliases.get(record.id) || record;
+      // Connect already verified this exact catalog. Avoid a second request
+      // during the immediate UI refresh, but honor subsequent manual refreshes.
+      const verified = verifiedConnection && views.get(primary.id)?.row === verifiedConnection;
+      if (!rows.has(primary.id)) rows.set(primary.id, check(primary, refresh && !verified));
+      const row = await rows.get(primary.id);
+      const numbered = visible.length > 1 && visible.includes(primary) &&
+        visible.some(other => other !== primary && other.label === primary.label);
+      const display = numbered ? { ...row, label: row.label + ' · ' + (visible.indexOf(primary) + 1) } : row;
+      if (primary === record) return display;
+      return { ...display, id: record.id, duplicateOf: primary.id };
+    }));
   }
   async function get(id) {
     await mutations;
     const record = (await read()).find(row => row.id === id);
     return record ? check(record) : undefined;
+  }
+  async function seal(record, apiKey) {
+    if (typeof encrypt !== 'function' || typeof decrypt !== 'function') throw new Error('Secure credential storage is unavailable.');
+    const { id, kind, baseUrl, model } = record;
+    const bytes = await encrypt(JSON.stringify({ id, kind, baseUrl, apiKey, ...(model && {model}) }));
+    if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error('Secure credential storage is unavailable.');
+    record.sealed = bytes.toString('base64');
+  }
+  async function connectOpenAI(input, apiKey, baseUrl, label) {
+    const kind = 'openai';
+    const models = await hosted.discover({ kind, baseUrl, apiKey }, AbortSignal.timeout(25000));
+    if (!models.length) throw new Error('No usable models were returned.');
+    return mutate(async () => {
+      const records = await read();
+      const groups = await openAIGroups(records);
+      const target = input.connectionId && [...groups.values()].find(group => group.some(r => r.id === input.connectionId));
+      if (input.connectionId && !target) throw new Error('This OpenAI connection changed. Refresh providers and try again.');
+      const matching = groups.get(apiKey);
+      if (target && matching && target !== matching && !groups.has(target[0])) {
+        throw new Error('That key is already connected. Choose its existing OpenAI connection.');
+      }
+      // Existing chats, queues and workers keep their original IDs even
+      // when the user repairs a locked key or rotates an entire duplicate group.
+      const previous = target || matching || [];
+      const ids = new Set(previous.map(r => r.id));
+      const next = records.slice();
+      if (!ids.size) {
+        const id = 'connection-' + randomUUID();
+        ids.add(id);
+        next.push({ id, kind, label, baseUrl });
+      }
+      for (const [index, saved] of next.entries()) {
+        if (!ids.has(saved.id)) continue;
+        const record = { id:saved.id, kind, label:saved.label, baseUrl };
+        await seal(record, apiKey);
+        if ((await unseal(record)).apiKey !== apiKey) throw new Error('Could not verify the saved OpenAI key.');
+        next[index] = record;
+      }
+      await write(next);
+      for (const saved of matching || []) ids.add(saved.id);
+      const primary = next.find(r => ids.has(r.id));
+      const row = publicRow(primary, models);
+      for (const id of ids) {
+        checking.delete(id);
+        views.set(id, { row: id === primary.id ? row : { ...row, id, duplicateOf:primary.id }, at:Date.now() });
+      }
+      return row;
+    });
   }
   async function add(input) {
     if (!input || (!Object.hasOwn(kinds, input.kind) && !Object.hasOwn(cli, input.kind))) throw new Error('Choose a supported provider type.');
@@ -123,18 +206,13 @@ function createConnections({ dataDir, encrypt, decrypt }) {
     }
     const label = typeof input.label === 'string' && input.label.trim() ? input.label.trim() : spec.label;
     if (label.length > 100 || /[\x00-\x1f]/.test(label)) throw new Error('Use a short, single-line provider name.');
+    if (kind === 'openai') return connectOpenAI(input, apiKey, baseUrl, label);
     if (openCode) await mutations;
     const prior = openCode && (await read()).find(r => r.kind === kind);
     if (openCode && input.freeai === false && !prior) throw new Error('OpenCode is already disconnected.');
     const record = prior && input.freeai === undefined ? prior : {
       id:prior?.id || 'connection-' + randomUUID(), kind, label:prior?.label || label, baseUrl, ...(spec.needsModel && {model}) };
-    if (apiKey || kind === 'aider-cli') {
-      if (typeof encrypt !== 'function' || typeof decrypt !== 'function') throw new Error('Secure credential storage is unavailable.');
-      const secret = JSON.stringify({ id:record.id, kind, baseUrl, apiKey, ...(record.model && {model:record.model}) });
-      const bytes = await encrypt(secret);
-      if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error('Secure credential storage is unavailable.');
-      record.sealed = bytes.toString('base64');
-    }
+    if (apiKey || kind === 'aider-cli') await seal(record, apiKey);
     const row = cliKind ? await inspect(record) : publicRow(record, await hosted.discover({ ...record, apiKey }, AbortSignal.timeout(25000)));
     if (connecting && (!row.freeai?.connected || row.freeai.message)) throw new Error(row.freeai?.message || row.message || 'Reconnect FreeAI.');
     if (input.freeai !== false && (!row.authenticated || !row.models.length)) throw new Error(row.message || 'No usable models were returned.');
@@ -164,9 +242,17 @@ function createConnections({ dataDir, encrypt, decrypt }) {
     return mutate(async () => {
       const records = await read();
       if (!records.some(r => r.id === id)) return false;
-      await write(records.filter(r => r.id !== id));
-      checking.delete(id);
-      views.delete(id);
+      const ids = new Set([id]);
+      if (records.some(r => r.id === id && r.kind === 'openai')) {
+        for (const group of (await openAIGroups(records)).values()) {
+          if (group.some(r => r.id === id)) for (const r of group) ids.add(r.id);
+        }
+      }
+      await write(records.filter(r => !ids.has(r.id)));
+      for (const removed of ids) {
+        checking.delete(removed);
+        views.delete(removed);
+      }
       return true;
     });
   }
