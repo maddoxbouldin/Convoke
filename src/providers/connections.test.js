@@ -186,6 +186,98 @@ test('OpenAI API uses one native tool call, preserving effort, phases, steering 
   assert.equal(events.filter(e => e.type === 'text_delta').map(e => e.text).join(''), 'Checking Studio.\n\nFound it.');
 });
 
+test('OpenAI Sol can use real local files in a standalone chat without PC Control', { timeout: 30000 }, async t => {
+  const { createWorkspace } = require('../workspace');
+  const { createSessionStore } = require('../session-store');
+  const { createOrchestrator } = require('../orchestration');
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-sol-'));
+  const model = 'gpt-6.2-sol';
+  const connections = createConnections({ dataDir, encrypt: async s => Buffer.from(s), decrypt: async b => b.toString() });
+  const requests = [];
+  const outside = path.join(dataDir, 'outside chat.txt');
+  await fs.writeFile(outside, 'external fixture');
+  const command = process.platform === 'win32'
+    ? "Get-Content -LiteralPath '" + outside.replaceAll("'", "''") + "' | Set-Content -Encoding ASCII -LiteralPath copied.txt"
+    : 'cat ' + JSON.stringify(outside) + ' > copied.txt';
+  const steps = [
+    ['list_directory', { path: '.' }],
+    ['read_text', { path: 'notes.txt' }],
+    ['run_command', { command, reason: 'Copy the requested local file', filePaths: ['copied.txt'] }],
+    ['read_text', { path: 'copied.txt' }],
+  ];
+  t.mock.method(global, 'fetch', async (url, opts) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: model }] });
+    const step = steps[requests.length];
+    requests.push(JSON.parse(opts.body));
+    if (!step) return sse([{ type: 'response.output_text.delta', delta: 'Verified.' }, { type: 'response.completed', response: {} }]);
+    return sse([{ type: 'response.completed', response: { output: [
+      { type: 'function_call', name: step[0], arguments: JSON.stringify(step[1]), call_id: 'file-' + requests.length },
+    ] } }]);
+  });
+  const row = await connections.add({ kind: 'openai', apiKey: 'test-only' });
+  const { run: runProvider } = createProviders({ dataDir, connections });
+  const providers = { run: runProvider, list: async () => [await connections.get(row.id)] };
+  const done = Promise.withResolvers();
+  const workspace = createWorkspace({ dataDir, providers, store: createSessionStore(dataDir),
+    orchestrator: createOrchestrator({ providers }), publish(state) {
+      const run = state.conversations[0]?.runs.at(-1);
+      if (run?.finishedAt) done.resolve(run);
+    } });
+  t.after(async () => { await workspace.close(); await fs.rm(dataDir, { recursive: true, force: true }); });
+  await workspace.refreshProviders();
+  workspace.updateAccessSettings({ accessMode: 'full' });
+  const id = workspace.createConversation().activeConversationId;
+  const cwd = workspace.workbenchDirectory({ id });
+  await fs.writeFile(path.join(cwd, 'notes.txt'), 'test notes');
+  await workspace.sendMessage({ id, lead: { provider: row.id, model }, text: 'Read my notes and copy the outside fixture here.', autoDelegate: false });
+  const run = await done.promise;
+  assert.equal(run.status, 'completed', run.error);
+  assert.equal(requests[0].model, model);
+  assert.match(requests[0].instructions, /even without a project/);
+  assert.equal(requests[0].tools.some(tool => tool.name === 'computer_start'), false);
+  for (const [name] of steps) assert.equal(requests[0].tools.filter(tool => tool.name === name).length, 1);
+  assert.match(requests[1].input.at(-1).output, /notes.txt/);
+  assert.equal(requests[2].input.at(-1).output, 'test notes');
+  assert.equal(requests[4].input.at(-1).output.trim(), 'external fixture');
+  assert.equal((await fs.readFile(path.join(cwd, 'copied.txt'), 'utf8')).trim(), 'external fixture');
+  assert.ok(run.events.some(e => e.type === 'command_activity' && e.status === 'succeeded'));
+  assert.ok(run.events.some(e => e.type === 'workspace_file' && e.tool === 'read_text'));
+});
+
+test('OpenAI file tools coexist with PC Control and honor permission decisions and restricted turns', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-api-access-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const model = 'gpt-6.3-astra';
+  const provider = 'api-fixture';
+  const calls = [];
+  const connections = {
+    get: async () => ({ kind: 'openai', authenticated: true, models: [{ id: model, supportsImageInput: true }] }),
+    run: async ({ mcp }) => {
+      calls.push(mcp?.tools.map(t => t.name) ?? []);
+      if (calls.length === 1) {
+        await assert.rejects(mcp.execute('read_text', { path: '../outside.txt' }), /outside/);
+        await assert.rejects(mcp.execute('run_command', { command: 'pwd', reason: 'Check location' }), /declined/);
+      }
+      return { text: 'Done' };
+    },
+  };
+  const providers = createProviders({ dataDir: cwd, connections, computerControl: true, desktopDispatch: async () => {} });
+  const approvals = [];
+  const sessionInfo = { conversationId: 'chat', phase: 'direct', desktopAllowed: true };
+  const input = { provider, model, cwd, prompt: 'Test', sessionInfo, approveAction: async action => { approvals.push(action); return false; } };
+  await providers.run(input);
+  await providers.run({ ...input, toolsDisabled: true });
+  await providers.run({ ...input, sessionInfo: { ...sessionInfo, desktopPointerOnly: true } });
+  await providers.run({ ...input, sessionInfo: { ...sessionInfo, phase: 'planning' } });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].kind, 'command');
+  assert.ok(calls[0].includes('computer_start'));
+  for (const tool of ['list_directory', 'read_text', 'run_command']) {
+    assert.ok(calls[0].includes(tool));
+    assert.ok(calls.slice(1).every(names => !names.includes(tool)));
+  }
+});
+
 test('OpenAI screenshot tools require image support and return typed images only to capable models', async t => {
   let captures = 0;
   const mcp = { tools: [{ name: 'computer_screenshot', inputSchema: { type: 'object' } }],

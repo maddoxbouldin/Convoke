@@ -22,6 +22,7 @@ const { createClaudeQuota } = require('./claude-quota');
 const { realpath } = require('./workspace');
 const { knownImageModel } = require('./capabilities');
 const { commandAvailable } = require('./command');
+const { withOpenAIWorkspace } = require('./openai-tools');
 const { steerDirection, formatSteerDirections } = require('../steer-directions');
 
 const adapters = { codex, claude };
@@ -236,7 +237,12 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     if (reasoningMode && !selected.reasoningModes?.some(m => m.id === reasoningMode)) throw new Error('This model does not offer the selected reasoning mode.');
     let media;
     const imageTransport = !catalog.kind?.endsWith('-cli') && !['cohere', 'deepseek', 'bedrock'].includes(catalog.kind);
-    const binaryReferences = Object.hasOwn(adapters, provider) && commandAvailable({ toolsDisabled, accessMode, approveAction });
+    const commandsAllowed = commandAvailable({ toolsDisabled, accessMode, approveAction });
+    // Standalone chats also have a working directory. Local tools do not
+    // depend on an active screen session or a linked project.
+    const openAIWorkspace = catalog.kind === 'openai' && commandsAllowed && path.isAbsolute(cwd || '') &&
+      !sessionInfo?.desktopPointerOnly && !['planning', 'review', 'coordination'].includes(sessionInfo?.phase);
+    const binaryReferences = (Object.hasOwn(adapters, provider) && commandsAllowed) || openAIWorkspace;
     // Codex turn/steer accepts text and images. Only expose a verified
     // stored document path when this turn has a permission-checked tool.
     const pdfReferences = provider === 'codex' && binaryReferences;
@@ -304,7 +310,10 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       });
       const questions = toolsDisabled ? desktop : withUserQuestionTool(desktop, requestQuestion, runSignal);
       const workers = withWorkerLaunchTool(withWorkerHistoryTools(questions, history, runSignal), workerLaunch, runSignal);
-      const managed = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
+      const conversationTools = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
+      const managed = openAIWorkspace ? withOpenAIWorkspace(conversationTools, {
+        cwd: await realpath(cwd), accessMode, approveAction, signal: runSignal, onEvent, toolsDisabled,
+      }) : conversationTools;
       if (!Object.hasOwn(adapters, provider)) {
         const service = catalog.local ? localModels : connections;
         if (!service) throw new Error('Unsupported provider.');
