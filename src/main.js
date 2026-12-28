@@ -1065,8 +1065,8 @@ async function initializeWorkspace() {
       }
       if (name === 'desktop_open') return openDesktopApp(args.app, cwd, signal);
       if (name === 'browser_visit') {
-        const tab = await openAgentBrowser({ url: args.url, conversationId, signal });
-        return workbench.browserInteract({ name: 'browser_status', tab: tab.id, conversationId, signal });
+        return openAgentBrowser({ url: args.url, conversationId, signal })
+          .then(tab => workbench.browserInteract({ name: 'browser_status', tab: tab.id, conversationId, signal }));
       }
       return workbench.browserInteract({ name, ...args, conversationId, signal });
     },
