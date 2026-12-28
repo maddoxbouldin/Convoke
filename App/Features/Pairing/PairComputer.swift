@@ -67,7 +67,7 @@ struct PairComputer: View {
             .task(id: flow.attempt?.id) {
                 guard let attempt = flow.attempt else { return }
                 do {
-                    try await hub.pair(attempt, name: name, remember: attempt.invite.isPrivateNetwork && remember,
+                    try await hub.pair(attempt, name: name, remember: !attempt.invite.isLAN && remember,
                                        replacing: destination.replacing?.id)
                     if !Task.isCancelled { dismiss() }
                 } catch {
@@ -136,12 +136,12 @@ struct PairComputer: View {
         flow.review(value)
         input = ""
         guard let invite = flow.invite else { return }
-        if destination.replacing != nil && !invite.isPrivateNetwork {
+        if destination.replacing != nil && invite.isLAN {
             flow = PairingFlow()
-            issue = "Choose a Tailscale link to replace a saved computer. Add a computer for a temporary session."
+            issue = "Choose a Tailscale or Internet link to replace a saved computer. Add a computer for a local session."
             return
         }
-        remember = invite.isPrivateNetwork
+        remember = !invite.isLAN
         name = destination.replacing?.name ?? (invite.isPrivateNetwork ?
             invite.origin.host?.components(separatedBy: ".").first ?? "" : "")
     }
@@ -158,7 +158,7 @@ struct PairComputer: View {
         .padding(18).frame(maxWidth: .infinity, alignment: .leading)
         .background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 20))
 
-        if invite.isPrivateNetwork {
+        if !invite.isLAN {
             if destination.replacing == nil {
                 Toggle("Remember this desktop", isOn: $remember)
             }
@@ -167,16 +167,16 @@ struct PairComputer: View {
                     Text("Device name").font(.subheadline.weight(.medium))
                     TextField("My laptop", text: $name)
                         .padding(14).background(ConvokeStyle.raised, in: RoundedRectangle(cornerRadius: 14))
-                    Text("The private link stays in Keychain on this iPhone. Turn on Resume private access on the desktop to reconnect after it restarts.")
+                    Text(invite.isPrivateNetwork ?
+                         "The private link stays in Keychain on this iPhone. Turn on Resume private access on the desktop to reconnect after it restarts." :
+                         "The link stays in Keychain on this iPhone. It runs through Cloudflare, which can see its contents, and changes when the computer restarts sharing. Then scan the new code with Replace link.")
                         .font(.footnote).foregroundStyle(ConvokeStyle.muted)
                     Text("This iPhone keeps text drafts and Outbox for saved computers. Replacing a saved link clears both.")
                         .font(.footnote).foregroundStyle(ConvokeStyle.muted)
                 }
             }
         } else {
-            Text(invite.isLAN ?
-                 "Local traffic is unencrypted. People on this network could read your chats and link. Access is read-only and ends when you leave or change networks." :
-                 "This temporary link runs through Cloudflare, which can see its contents. A new address requires a new scan.")
+            Text("Local traffic is unencrypted. People on this network could read your chats and link. Access is read-only and ends when you leave or change networks.")
                 .font(.subheadline).foregroundStyle(ConvokeStyle.muted)
         }
         if flow.canRequestActions {
@@ -212,7 +212,7 @@ struct SetupGuide: View {
                     Divider()
                     Text("Keep your computer awake with Convoke running. If it goes offline, this iPhone checks again when you return. Desktop permissions reset when the desktop app restarts.")
                         .foregroundStyle(ConvokeStyle.muted).font(.subheadline)
-                    Text("For a one-time connection, choose Internet on desktop. A local Wi-Fi link gives read-only access.")
+                    Text("Without Tailscale, choose Internet on desktop. The computer is still saved, but you scan a new code after it restarts sharing. A local Wi-Fi link gives read-only access and is not saved.")
                         .foregroundStyle(ConvokeStyle.muted).font(.subheadline)
                 }.frame(maxWidth: 510).padding(24)
             }

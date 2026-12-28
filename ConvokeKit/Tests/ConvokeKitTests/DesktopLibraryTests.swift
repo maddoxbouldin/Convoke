@@ -72,9 +72,18 @@ private func testInvite(_ origin: String = "https://studio.example.ts.net:8443",
     #expect(try await library.list().isEmpty)
 }
 
-@Test(arguments: ["https://temporary.trycloudflare.com", "http://192.168.1.10:55000"])
-func onlyPrivateInvitationsCanBePersisted(origin: String) async throws {
-    let invite = try testInvite(origin)
+@Test func severalInternetComputersCanBeSaved() async throws {
+    let library = DesktopLibrary(vault: LibraryTestVault(), legacy: LibraryTestVault())
+    let first = try await library.save(testInvite("https://first.trycloudflare.com"), name: "")
+    let second = try await library.save(testInvite("https://second.trycloudflare.com", letter: "b"), name: "Laptop")
+    #expect(try await library.list().map(\.name) == ["Computer 1", "Laptop"])
+    let renewed = try await library.save(testInvite("https://third.trycloudflare.com", letter: "c"), name: "", replacing: first.id)
+    #expect(renewed.id == first.id && renewed.name == "Computer 1" && second.id != first.id)
+    #expect(try await library.list().count == 2)
+}
+
+@Test func localLinksAreNeverPersisted() async throws {
+    let invite = try testInvite("http://192.168.1.10:55000")
     let vault = LibraryTestVault(), legacy = LibraryTestVault(Data(invite.link.utf8))
     let library = DesktopLibrary(vault: vault, legacy: legacy)
     #expect(try await library.list().isEmpty)

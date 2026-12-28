@@ -257,6 +257,12 @@ struct DesktopSettings: View {
             }
         }
 
+        Button { request(.pair(PairDestination())) } label: {
+            Label("Add another computer", systemImage: "plus")
+        }
+        .buttonStyle(PrimaryAction())
+        .disabled(hub.isBusy)
+
         Button { showSetup = true } label: {
             Label("Connection guide", systemImage: "questionmark.circle")
                 .font(.subheadline.weight(.medium))
@@ -334,7 +340,9 @@ struct DesktopSettings: View {
         if state == .offline {
             VStack(alignment: .leading, spacing: 4) {
                 if let seen = hub.lastSeen[device.id] { Text("Last online \(seen, style: .relative) ago") }
-                Text("Wake the computer and check that Convoke and Tailscale are running.")
+                Text(device.origin.host?.hasSuffix(".ts.net") == true ?
+                     "Wake the computer and check that Convoke and Tailscale are running." :
+                     "Wake the computer and check Convoke. If it restarted sharing, use … → Replace link and scan the new code.")
             }
             .font(.footnote)
             .foregroundStyle(ConvokeStyle.muted)

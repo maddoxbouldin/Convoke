@@ -16,7 +16,7 @@ public actor DesktopLibrary {
         let link: String
 
         func invite() throws -> DesktopInvite {
-            guard let invite = try? DesktopInvite(link), invite.isPrivateNetwork else {
+            guard let invite = try? DesktopInvite(link), invite.canBeSaved else {
                 throw ConnectionError.storage
             }
             return invite
@@ -55,7 +55,7 @@ public actor DesktopLibrary {
 
     @discardableResult
     public func save(_ invite: DesktopInvite, name: String, replacing id: UUID? = nil) throws -> SavedDesktop {
-        guard invite.isPrivateNetwork else { throw ConnectionError.invalidInvitation }
+        guard invite.canBeSaved else { throw ConnectionError.invalidInvitation }
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return try Self.lock.withLock {
             var current = try records()
@@ -70,7 +70,7 @@ public actor DesktopLibrary {
             }
             let previous = target.map { current[$0] }
             let record = Record(id: previous?.id ?? UUID(),
-                                name: label.isEmpty ? previous?.name ?? defaultName(invite) : label,
+                                name: label.isEmpty ? previous?.name ?? defaultName(invite, after: current.count) : label,
                                 link: invite.link)
             if let target { current[target] = record } else { current.append(record) }
             try store(current)
@@ -98,8 +98,10 @@ public actor DesktopLibrary {
         }
     }
 
-    private func defaultName(_ invite: DesktopInvite) -> String {
-        invite.origin.host?.components(separatedBy: ".").first ?? "Desktop"
+    private func defaultName(_ invite: DesktopInvite, after count: Int = 0) -> String {
+        // An Internet address is random words, so number those computers instead.
+        guard invite.isPrivateNetwork else { return "Computer \(count + 1)" }
+        return invite.origin.host?.components(separatedBy: ".").first ?? "Desktop"
     }
 
     private func matching(_ invite: DesktopInvite, in records: [Record]) throws -> Int? {

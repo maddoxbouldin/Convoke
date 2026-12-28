@@ -22,6 +22,8 @@ public struct DesktopInvite: Sendable, CustomStringConvertible, CustomReflectabl
     let link: String
     var chatID: String? { value.chatID }
     public var isPrivateNetwork: Bool { origin.host?.hasSuffix(".ts.net") == true }
+    /// HTTPS links (Tailscale or Internet) can be kept. Local HTTP links never are.
+    public var canBeSaved: Bool { !isLAN }
     public init(_ input: String) throws { value = try Invitation(input); link = input }
     static let vault = KeychainStore(service: "Convoke.Tailnet.v1")
     public func remember() throws {
@@ -67,7 +69,7 @@ public actor DesktopBridge: ConvokeClient, ApprovalService {
     @discardableResult
     static func probe(_ invite: DesktopInvite, transport: any HTTPTransport,
                       timeout: Duration = .seconds(4)) async throws -> [ChatSummary] {
-        guard invite.isPrivateNetwork else { throw ConnectionError.invalidInvitation }
+        guard invite.canBeSaved else { throw ConnectionError.invalidInvitation }
         return try await withThrowingTaskGroup(of: [ChatSummary].self) { tasks in
             tasks.addTask {
                 let client = DesktopClient(transport: transport, credentials: SessionOnly(), cacheURL: nil)
