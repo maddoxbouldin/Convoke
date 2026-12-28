@@ -22,6 +22,14 @@ function subscriptionModels(models) {
   return models.filter(model => model && !restricted.has(key(model)));
 }
 
+// Exact selections win over legacy names. Only Claude's subscription
+// catalog defines these aliases, after applying its entitlement checks.
+function findSelectedModel(models, provider, id) {
+  return models.find(model => model.id === id) ??
+    (provider === 'claude' && id ? models.find(model => model.id !== 'default' &&
+      (model.resolvedModel === id || model.selectionAliases?.includes(id))) : undefined);
+}
+
 function imageInputCapability(model) {
   const inputs = model.architecture?.input_modalities ?? model.input_modalities ?? model.inputModalities;
   if (Array.isArray(inputs)) return inputs.some(value => String(value).toLowerCase() === 'image');
@@ -57,4 +65,4 @@ function usageSummary(rows) {
     : { windows: [], status: 'unavailable', message: 'The signed-in CLI did not report subscription usage windows.' };
 }
 
-module.exports = { subscriptionModels, reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel };
+module.exports = { subscriptionModels, findSelectedModel, reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel };

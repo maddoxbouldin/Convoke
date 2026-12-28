@@ -14,7 +14,7 @@ const { questionForLane } = require('./renderer/agent-question');
 const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
 const { createPhoneTerminal } = require('./phone-terminal');
 const { createLiveUpdates } = require('./phone-live-updates');
-const { subscriptionModels } = require('./providers/capabilities');
+const { subscriptionModels, findSelectedModel } = require('./providers/capabilities');
 const { providerIdPattern } = require('./providers/session-paths');
 const { createPhoneArtifacts } = require('./phone-artifacts');
 const tokenTotals = require('./renderer/token-totals');
@@ -274,7 +274,7 @@ function publicModel(selection, providers) {
   if (!selection?.provider) return undefined;
   const provider = providers?.find(item => item.id === selection.provider);
   const models = provider?.models?.filter(item => !item.creditOnly) ?? [];
-  const model = selection.model ? models.find(item => item.id === selection.model)
+  const model = selection.model ? findSelectedModel(models, selection.provider, selection.model)
     : models.find(item => item.isDefault) ?? models.find(item => item.id === 'default') ?? models[0];
   const modes = model?.reasoningModes ?? [];
   const mode = modes.find(item => item.id === (selection.reasoningMode || model?.defaultReasoningMode));
@@ -331,7 +331,7 @@ function phoneModelCatalog(providers, lead) {
     if (provider.id === lead?.provider) {
       const stored = (provider.models || []).find(item => item.id === lead.model ||
         (!lead.model && item.isDefault));
-      const chosen = models.find(item => item.id === lead.model) ??
+      const chosen = findSelectedModel(models, provider.id, lead.model) ??
         (stored?.resolvedModel && models.find(item => item.id === stored.resolvedModel || item.resolvedModel === stored.resolvedModel));
       if (chosen) {
         models.unshift(...models.splice(models.indexOf(chosen), 1));

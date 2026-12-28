@@ -52,6 +52,26 @@ const provider = {
   models: [{ id: 'opencode/native', featured: true }, { id: 'other/regular' }, auto, ...catalog, auto],
 };
 
+test('a cached Claude picker keeps both 5.6 choices and effort selected across partial refreshes', () => {
+  const { modelCatalog } = require('../providers/claude');
+  const host = element('div');
+  const menu = picker();
+  const account = { apiProvider: 'firstParty', subscriptionType: 'Max' };
+  const selection = { provider: 'claude', model: 'claude-opus-5-6', reasoningMode: 'high' };
+  const opus = { value: 'opus', displayName: 'Claude Opus 5.6', resolvedModel: selection.model, supportedEffortLevels: ['high'] };
+  let chosen;
+  for (const models of [[opus], [{ value: 'claude-haiku-5-5' }], [{ ...opus, value: selection.model }, opus]]) {
+    const item = { id: 'claude', installed: true, authenticated: true, models: modelCatalog({ account, models }) };
+    menu.render(host, { providers: [item], selection, onSelect(value) { chosen = value; } }, { opening: true });
+    const labels = host.querySelectorAll('.cvp-name').map(node => node.textContent);
+    assert.deepEqual(labels.filter(label => label.endsWith('5.6')), ['Opus 5.6', 'Sonnet 5.6']);
+    const active = host.querySelector('.cvp-mode[aria-pressed="true"]');
+    assert.equal(active.textContent, 'High');
+    active.click();
+    assert.deepEqual({ ...chosen }, selection);
+  }
+});
+
 test('FreeAI has one lazy OpenCode section, independent search and complete nested dispatch IDs', () => {
   const host = element('div');
   let chosen;

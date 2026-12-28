@@ -8,6 +8,7 @@ const { parseArgs } = require('node:util');
 const { createOrchestrator } = require('./orchestration');
 const { createHeadlessProviders } = require('./headless-providers');
 const { validId } = require('./providers/hosted-catalog');
+const { findSelectedModel } = require('./providers/capabilities');
 
 const help = `Convoke headless
 
@@ -113,7 +114,7 @@ async function readFileWithin(root, file, limit) {
 function resolvedSelection(selection, catalog) {
   const provider = catalog.find(item => item.id === selection.provider);
   const models = provider.models.filter(model => !model.creditOnly);
-  const model = selection.model === 'default' ? models.find(model => model.isDefault) ?? models[0] : models.find(model => model.id === selection.model);
+  const model = selection.model === 'default' ? models.find(model => model.isDefault) ?? models[0] : findSelectedModel(models, provider.id, selection.model);
   if (!model) throw new Error(`Model '${selection.model}' is unavailable for '${selection.provider}'.`);
   return { ...selection, model: model.id };
 }

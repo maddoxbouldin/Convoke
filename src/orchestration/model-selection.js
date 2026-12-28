@@ -1,6 +1,6 @@
 'use strict';
 
-const { subscriptionModels } = require('../providers/capabilities');
+const { subscriptionModels, findSelectedModel } = require('../providers/capabilities');
 
 function claudeModelName(value) {
   const match = typeof value === 'string' && /^(?:claude[\s-]+)?(fable|opus|sonnet|haiku)[\s-]+(\d+(?:[.\s-]\d+)?)(?:\s*(\[1m\]))?$/i.exec(value.trim());
@@ -32,7 +32,7 @@ function validateModel(catalog, selection, allowClaudeNames = false) {
   if (provider.installed === false) throw new Error(`Provider '${provider.id}' is not installed.`);
   if (provider.authenticated === false) throw new Error(`Sign in to provider '${provider.id}'.`);
   const models = subscriptionModels(provider.models ?? []);
-  const model = models.find(item => item.id === selection.model) ??
+  const model = findSelectedModel(models, provider.id, selection.model) ??
     (allowClaudeNames && provider.id === 'claude' ? plannedClaudeModel(models, selection.model) : undefined);
   if (!model) {
     throw new Error(`Model '${selection.model ?? ''}' is unavailable for provider '${provider.id}'.`);

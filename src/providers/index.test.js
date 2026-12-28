@@ -738,7 +738,7 @@ test('Claude Pro can launch the exact Opus 5.6 ID when the 5.6 catalog still def
   assert.equal(opus(account, models.slice(0, 1))[0].id, direct.id);
   assert.deepEqual(opus(account, []), []);
   const native = { value: 'opus', resolvedModel: direct.id };
-  assert.deepEqual(opus(account, [...models, native]).map(m => m.id), ['opus']);
+  assert.deepEqual(opus(account, [...models, native]).map(m => m.id), [direct.id]);
   assert.deepEqual(opus(account, [...models, { ...native, requiresUsageCredits: true }]), []);
 });
 
@@ -757,10 +757,37 @@ test('Pro hides Fable through every alias and exposes the exact 5.6 choices even
   assert.equal(pro.filter(m => m.isDefault).length, 1);
   assert.deepEqual(pro.slice(-2).map(m => m.label), ['Opus 5.6', 'Sonnet 5.6']);
   const max = claude.modelCatalog({ account: { ...account, subscriptionType: 'Claude Max' }, models });
-  assert.deepEqual(max.map(m => m.id), models.map(m => m.value));
+  assert.deepEqual(max.map(m => m.id), [...models.map(m => m.value), 'claude-opus-5-6', 'claude-sonnet-5-6']);
   const restricted = claude.modelCatalog({ account, models: [...models,
     { value: 'claude-sonnet-5-6', requiresExtraUsage: true }, { value: 'opus', creditOnly: true }] });
   assert.deepEqual(restricted.map(m => m.id), ['sonnet', 'claude-opus-5-5']);
+});
+
+test('Claude 5.6 selections stay pinned across aliases, partial catalogs and changed labels', () => {
+  const { validateModel } = require('../orchestration/model-selection');
+  for (const subscriptionType of ['Pro', 'Claude Max']) {
+    const account = { subscriptionType, apiProvider: 'firstParty' };
+    for (const family of ['opus', 'sonnet']) {
+      const id = 'claude-' + family + '-5-6';
+      const label = family === 'opus' ? 'Opus 5.6' : 'Sonnet 5.6';
+      const alias = { value: family, resolvedModel: id, displayName: 'Claude ' + label, supportedEffortLevels: ['high'] };
+      for (const rows of [[alias], [alias, { value: id }], [{ ...alias, value: 'default' }],
+        [{ ...alias, value: id }], [{ value: 'claude-haiku-5-5' }]]) {
+        const models = claude.modelCatalog({ account, models: rows });
+        const choices = models.filter(m => m.id !== 'default' && m.resolvedModel === id);
+        assert.deepEqual(choices.map(m => [m.id, m.label]), [[id, label]]);
+        for (const model of [family, id, label, 'Claude ' + label]) {
+          const selected = validateModel([{ id: 'claude', models }], { provider: 'claude', model, reasoningMode: 'high' });
+          assert.equal(selected.id, id);
+        }
+      }
+      const restricted = claude.modelCatalog({ account, models: [{ value: 'claude-haiku-5-5' },
+        { ...alias, requiresCredits: true }, { value: id }] });
+      assert.ok(!restricted.some(m => m.resolvedModel === id));
+      const older = claude.modelCatalog({ account, models: [{ ...alias, resolvedModel: id.slice(0, -1) + '5' }] });
+      assert.ok(!older.find(m => m.id === id).selectionAliases.includes(family));
+    }
+  }
 });
 
 test('a matching Max profile restores CLI-listed Fable across discovery, quota refresh and restart', async t => {
@@ -843,7 +870,7 @@ test('Pro creates a named choice for a default-only model and preserves its repo
   const models = [{ value: 'default', resolvedModel: 'claude-opus-5-6', supportsImageInput: false,
     supportedEffortLevels: ['medium', 'high'] }, { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6' }];
   const choices = claude.modelCatalog({ models }, auth).filter(m => m.id !== 'default');
-  assert.deepEqual(choices.map(m => m.id), ['sonnet', 'claude-opus-5-6']);
+  assert.deepEqual(choices.map(m => m.id), ['claude-sonnet-5-6', 'claude-opus-5-6']);
   assert.deepEqual(choices.map(m => m.label), ['Sonnet 5.6', 'Opus 5.6']);
   assert.equal(choices[1].supportsImageInput, false);
   assert.deepEqual(choices[1].reasoningModes.map(m => m.id), ['medium', 'high']);
@@ -1044,20 +1071,26 @@ test('Claude usage checks apply the signed-in plan even when the CLI catalog omi
   const providers = createProviders({ dataDir, onTurnCatalog: row => updates.push(row.models.map(model => model.id)) });
   const setPlan = (plan, fable) => fs.writeFile(config, JSON.stringify({ plan, fable }));
   await setPlan('pro', true);
-  assert.deepEqual((await providers.describe('claude')).models.map(m => m.id), ['sonnet', 'claude-opus-5-6']);
+  const pinned = ['claude-sonnet-5-6', 'claude-opus-5-6'];
+  assert.deepEqual((await providers.describe('claude')).models.map(m => m.id), pinned);
   await setPlan('max', true);
   await providers.usage();
-  assert.deepEqual((await providers.describe('claude')).models.map(m => m.id), ['sonnet', 'fable']);
+  const max = [pinned[0], 'fable', pinned[1]];
+  assert.deepEqual((await providers.describe('claude')).models.map(m => m.id), max);
   await providers.usage();
   assert.equal(updates.length, 1);
   // A change within the same plan is picked up on the next quota refresh.
   now += 301000;
   await setPlan('max', false);
   await providers.usage();
-  assert.deepEqual(updates, [['sonnet', 'fable'], ['sonnet']]);
+  assert.deepEqual(updates, [max, pinned]);
+  for (const model of ['opus', 'sonnet']) {
+    const reply = await providers.run({ provider: 'claude', model, prompt: 'Fixture', toolsDisabled: true });
+    assert.equal(reply.text, 'claude-' + model + '-5-6');
+  }
   await setPlan('pro', true);
   await providers.usage();
-  assert.deepEqual(updates.at(-1), ['sonnet', 'claude-opus-5-6']);
+  assert.deepEqual(updates.at(-1), pinned);
   for (const model of ['claude-sonnet-5-6', 'claude-opus-5-6']) {
     const reply = await providers.run({ provider: 'claude', model, prompt: 'Fixture', toolsDisabled: true });
     assert.equal(reply.text, model);

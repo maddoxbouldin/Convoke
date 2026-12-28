@@ -20,7 +20,7 @@ const { withUserQuestionTool } = require('../user-question');
 const claude = require('./claude');
 const { createClaudeQuota } = require('./claude-quota');
 const { realpath } = require('./workspace');
-const { knownImageModel } = require('./capabilities');
+const { knownImageModel, findSelectedModel } = require('./capabilities');
 const { commandAvailable } = require('./command');
 const { withOpenAIWorkspace } = require('./openai-tools');
 const { steerDirection, formatSteerDirections } = require('../steer-directions');
@@ -128,10 +128,10 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const row = await nativeCatalog(provider);
       // Sign-in in the provider's app or a terminal doesn't notify Convoke.
       const signedOut = retrySignIn && row.status === 'sign_in';
-      // The picker can still show a model from before Codex reloaded its catalog.
-      const missingCodexModel = provider === 'codex' && row.authenticated && requestedModel && requestedModel !== 'default' &&
-        !row.models.some(item => item.id === requestedModel);
-      return (signedOut || missingCodexModel) && !signal?.aborted ? nativeCatalog(provider, { refresh: true }) : row;
+      // The picker may still be showing the catalog from before a quota refresh.
+      const missingModel = row.authenticated && requestedModel && requestedModel !== 'default' &&
+        !findSelectedModel(row.models, provider, requestedModel);
+      return (signedOut || missingModel) && !signal?.aborted ? nativeCatalog(provider, { refresh: true }) : row;
     }
     const connection = await connections?.get(provider).catch(() => undefined);
     return connection ?? await localModels?.get(provider).catch(() => undefined);
@@ -223,10 +223,8 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     const catalog = await turnCatalog(provider, signal, { retrySignIn: true, requestedModel: model });
     if (Object.hasOwn(adapters, provider)) onTurnCatalog?.(catalog);
     if (!catalog?.authenticated) throw new Error(catalog?.message || 'Connect this provider and refresh its models.');
-    // A Pro fallback saved by exact ID may return under a CLI alias after refresh.
     const selected = !model || model === 'default' ? catalog.models.find(m => m.isDefault)
-      : catalog.models.find(m => m.id === model) ??
-        (provider === 'claude' && catalog.models.find(m => m.resolvedModel === model && m.id !== 'default'));
+      : findSelectedModel(catalog.models, provider, model);
     if (!selected && provider === 'codex' && model && model !== 'default') {
       const detail = catalog.status === 'stale' || !catalog.models.length ? catalog.message
         : 'The signed-in Codex CLI no longer lists this model.';

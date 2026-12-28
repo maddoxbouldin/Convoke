@@ -92,7 +92,7 @@
         });
         cache.set(id, identity);
         // A shared label alone is not proof that two catalog IDs are aliases.
-        for (const value of [id, resolvedModel, label]) {
+        for (const value of [id, resolvedModel, label, ...(model.selectionAliases ?? [])]) {
           if (!value) continue;
           const name = key(value);
           names.set(name, names.has(name) && names.get(name) !== identity ? null : identity);

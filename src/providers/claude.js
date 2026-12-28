@@ -78,6 +78,7 @@ function modelCatalog(initialized, auth = {}) {
   const provider = initialized.account?.apiProvider || auth.apiProvider;
   const firstParty = provider ? provider === 'firstParty' : auth.authMethod === 'claude.ai';
   const pro = firstParty && /^(?:claude\s+)?pro$/i.test(plan);
+  const max = firstParty && /^(?:claude\s+)?max(?:\s+\d+x)?$/i.test(plan);
   const matchingMaxProfile = pro && auth.profileSubscriptionType === 'max' && auth.orgId && auth.email &&
     initialized.stored_login_organization_uuid === auth.orgId && initialized.account?.email === auth.email;
   const raw = initialized.models || [];
@@ -108,30 +109,32 @@ function modelCatalog(initialized, auth = {}) {
       ...(proFable && { verifyFableAllowance: true }),
       reasoningModes: reasoningModes(levels), defaultReasoningMode: levels.includes(defaultMode) ? defaultMode : '' });
   }
-  // Some CLI catalogs lag the Pro rollout or list a model only as
-  // "default", which the model picker intentionally hides. Keep named
-  // choices pinned to the exact ID, without relabeling older aliases.
-  if (pro && included.length) {
+  // Discovery, /usage and the next CLI process can each return a different
+  // spelling, only "default", or a partial catalog. Save the versioned ID
+  // and accept older selections only when the family is unambiguous.
+  if ((pro || max) && included.length) {
     const excluded = raw.filter(m => m && !included.includes(m));
     for (const family of ['opus', 'sonnet']) {
       const id = 'claude-' + family + '-5-6';
       const label = (family === 'opus' ? 'Opus' : 'Sonnet') + ' 5.6';
-      const named = catalog.find(m => m.resolvedModel === id && m.id !== 'default');
-      if (named) {
-        // The picker displays the CLI label, which can lag the pinned ID.
-        named.label = label;
-        continue;
-      }
-      if (catalog.some(m => m.id === id)) continue;
-      // Never restore a paid-only model or circumvent an explicit restriction.
-      const names = [id, label.toLowerCase(), family];
-      if (excluded.some(m => [m.resolvedModel, m.value, m.displayName]
-        .some(name => names.includes(String(name).toLowerCase())))) continue;
-      const reported = catalog.find(m => m.resolvedModel === id);
-      const model = reported || { resolvedModel: id, source: 'Claude Pro direct model ID',
+      const aliases = [family, label, 'Claude ' + label];
+      const named = catalog.filter(m => m.resolvedModel === id && m.id !== 'default');
+      if (catalog.some(m => m.id === id && m.resolvedModel !== id)) continue;
+      const names = [id, ...aliases].map(name => name.toLowerCase());
+      if (!named.length && excluded.some(m => [m.resolvedModel, m.value, m.displayName]
+        .some(name => names.includes(String(name).trim().toLowerCase())))) continue;
+      const reported = named.find(m => m.id === family) || named[0] || catalog.find(m => m.resolvedModel === id);
+      const model = reported || { resolvedModel: id, source: 'Claude subscription direct model ID',
         description: label + ' via Claude Code', supportsImageInput: knownImageModel('claude', id),
         reasoningModes: reasoningModes(['low', 'medium', 'high', 'xhigh', 'max']), defaultReasoningMode: '' };
-      catalog.push({ ...model, id, label, isDefault: false });
+      const selectionAliases = aliases.filter(alias => !raw.some(m => m?.value === alias &&
+        (!included.includes(m) || (m.resolvedModel && m.resolvedModel !== id))));
+      const choice = { ...model, id, label, selectionAliases, isDefault: false };
+      if (!named.length) catalog.push(choice);
+      else {
+        for (const duplicate of named.slice(1)) catalog.splice(catalog.indexOf(duplicate), 1);
+        catalog[catalog.indexOf(named[0])] = choice;
+      }
     }
     if (catalog.length && !catalog.some(m => m.isDefault)) {
       catalog[0].isDefault = true;
@@ -159,6 +162,9 @@ async function discover(command, options) {
   return new Promise((resolve, reject) => {
     void communicate(command, baseArgs, { ...options, onMessage }, async ({ ask, send }) => {
       const result = await initialize(ask);
+      // Treat a missing snapshot like a failed refresh. An explicit list
+      // containing only excluded models must still replace the old list.
+      if (!result.models?.length) throw new Error('Claude Code returned no model choices.');
       const catalog = catalogResult(result, auth);
       let { models } = catalog;
       resolve(catalog);
@@ -681,7 +687,9 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
   return communicate(command, args, { ...options, onMessage }, async ({ ask, send }) => {
     const init = await initialize(ask);
     if (['on', 'cooldown'].includes(init.fast_mode_state)) throw new Error('Claude reported active credit-billed fast mode. Turn off fast mode before sending.');
-    const live = modelCatalog(init, auth).find(m => m.resolvedModel === model);
+    const choices = modelCatalog(init, auth);
+    const live = choices.find(m => m.id === model && m.resolvedModel === model) ||
+      choices.find(m => m.resolvedModel === model);
     if (!live) throw new Error('The selected Claude model is excluded or no longer available. Refresh the model list.');
     if (reasoningMode && !live.reasoningModes.some(m => m.id === reasoningMode)) throw new Error('Claude no longer offers this reasoning mode for the selected model.');
     if (live.verifyFableAllowance) {

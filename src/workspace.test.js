@@ -151,6 +151,61 @@ test('an unavailable Codex catalog keeps the saved model and does not start a di
   }
 });
 
+test('desktop sends recover saved Claude families from a partial refresh and keep the version after the alias moves', { timeout: 10000 }, async t => {
+  const { modelCatalog } = require('./providers/claude');
+  const account = { apiProvider: 'firstParty', subscriptionType: 'max' };
+  const rows = models => ({ ...catalog[0], status: 'ready', models: modelCatalog({ account, models }) });
+  const providers = [rows([{ value: 'claude-haiku-5-5' }]), catalog[1]];
+  const { workspace, calls, finished } = await open(tempDir(t), async () => ({ text: 'Done' }), undefined, providers);
+  try {
+    const id = workspace.createConversation().activeConversationId;
+    workspace.updateSettings({ id, lead: { provider: 'claude', model: 'opus', reasoningMode: 'high' } });
+    workspace.sendMessage({ id, text: 'First' });
+    await finished(id);
+    providers[0] = rows([{ value: 'opus', resolvedModel: 'claude-opus-5-5' }]);
+    await workspace.refreshProviders();
+    workspace.sendMessage({ id, text: 'Next' });
+    await finished(id);
+    assert.deepEqual(calls.map(call => [call.model, call.reasoningMode]),
+      [['claude-opus-5-6', 'high'], ['claude-opus-5-6', 'high']]);
+  } finally {
+    await workspace.close();
+  }
+});
+
+test('desktop rechecks a missing Claude selection once before sending and never substitutes a different model', async t => {
+  const dataDir = tempDir(t);
+  const partial = { ...catalog[0], status: 'ready', models: [{ id: 'haiku' }] };
+  const calls = [];
+  const dispatched = Promise.withResolvers();
+  let refreshes = 0;
+  const providers = {
+    list: async () => [partial],
+    async refreshNativeCatalog() {
+      refreshes++;
+      return { ...partial, models: [{ id: 'claude-sonnet-5-6', selectionAliases: ['sonnet'] }] };
+    },
+    async run(input) { calls.push(input.model); dispatched.resolve(); return { text: 'Done' }; },
+  };
+  const workspace = createWorkspace({ dataDir, providers, store: createSessionStore(dataDir),
+    orchestrator: createOrchestrator({ providers }) });
+  const send = model => workspace.sendMessage({ id: null, text: 'Test', lead: { provider: 'claude', model } },
+    null, null, { saveAsync: true });
+  try {
+    await workspace.refreshProviders();
+    await assert.rejects(send('opus'), /Choose an available/);
+    assert.equal(refreshes, 1);
+    assert.deepEqual(calls, []);
+    await workspace.refreshProviders();
+    await send('sonnet');
+    await dispatched.promise;
+    assert.equal(refreshes, 2);
+    assert.deepEqual(calls, ['claude-sonnet-5-6']);
+  } finally {
+    await workspace.close();
+  }
+});
+
 test('desktop lead and agent sends refresh a stale native sign-in before validating their model', { timeout: 5000 }, async t => {
   const dataDir = tempDir(t);
   const opus = { id: 'opus', label: 'Opus 5.5', reasoningModes: [{ id: 'high' }] };

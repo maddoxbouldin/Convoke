@@ -211,7 +211,8 @@ function resolveSavedModel(selection) {
   const alias = window.convokePickers.isDefaultAlias(saved ?? { id: selection.model });
   if (saved && !alias) return selection;
   const resolved = alias ? saved?.resolvedModel : selection.model;
-  const exactModel = resolved && modelOptions(selection.provider).find(model => model.id === resolved || model.resolvedModel === resolved);
+  const exactModel = resolved && modelOptions(selection.provider).find(model => model.id === resolved || model.resolvedModel === resolved ||
+    (selection.provider === 'claude' && model.selectionAliases?.includes(resolved)));
   return exactModel ? { ...selection, model: exactModel.id } : alias ? null : selection;
 }
 

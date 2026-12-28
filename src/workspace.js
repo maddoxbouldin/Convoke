@@ -18,6 +18,7 @@ function containsReplyMediaReference(text, reference) {
 }
 const { archivedMediaLocation } = require('./conversation-transfer-media');
 const { convokeSessionRoot, providerIdPattern } = require('./providers/session-paths');
+const { findSelectedModel } = require('./providers/capabilities');
 const { accessModes, createActionApprovals } = require('./action-approvals');
 const { hasWorkerRepository, ensureWorkerWorktree } = require('./workbench/git');
 const { requestsComputerUse, wasComputerTurn } = require('./orchestration/computer-turn');
@@ -474,11 +475,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return descriptions;
   }
 
-  function refreshNativeSignIn(selections) {
+  function refreshNativeSelection(selections) {
     if (!providers.refreshNativeCatalog) return;
     const pending = descriptions.filter(row => Object.hasOwn(PROVIDER_LABELS, row.id) &&
-      (row.status === 'sign_in' || (row.status === 'unavailable' && row.authenticated == null)) &&
-      selections.some(selection => selection?.provider === row.id));
+      selections.some(selection => selection?.provider === row.id && (
+        row.status === 'sign_in' || (row.status === 'unavailable' && row.authenticated == null) ||
+        (row.id === 'claude' && row.authenticated && selection.model &&
+          !findSelectedModel(row.models, row.id, selection.model)))));
     if (pending.length) return Promise.all(pending.map(row => refreshNativeCatalog(row.id)));
   }
 
@@ -1692,7 +1695,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     const models = provider.models.filter(item => !item.creditOnly);
     const chosen = selection.model
-      ? models.find(item => item.id === selection.model) ?? models.find(item => item.id !== 'default' && item.resolvedModel === selection.model)
+      ? findSelectedModel(models, provider.id, selection.model) ?? models.find(item => item.id !== 'default' && item.resolvedModel === selection.model)
       : models.find(item => item.isDefault) ?? models.find(item => item.id === 'default') ?? models[0];
     if (!chosen) throw new Error('Choose an available ' + name + ' model.');
     const { reasoningMode } = selection;
@@ -3175,7 +3178,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const settings = settingsFor(conversation, patch);
     if (saveAsync && checkSignIn && !edit) {
       const selections = !participant && turnKeepsWorkers(conversation, text, shared) ? [settings.lead, ...settings.workers] : [settings.lead];
-      const refresh = refreshNativeSignIn(selections);
+      const refresh = refreshNativeSelection(selections);
       if (refresh) return refresh.then(() => sendMessage(patch, participant, edit, { saveAsync, compactReceipt, checkSignIn: false }));
     }
     const userMessageId = edit?.userMessageId ?? followUpMessageId(conversation, patch.clientMessageId);
@@ -3500,7 +3503,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (running) throw new Error('This agent chat already has a running turn.');
     const requested = edit?.worker ?? withWorkerSelection(conversation.settings, worker);
     if (saveAsync && checkSignIn && !edit) {
-      const refresh = refreshNativeSignIn([requested]);
+      const refresh = refreshNativeSelection([requested]);
       if (refresh) return refresh.then(() => sendAgentMessage(patch, edit, remoteAccess, { saveAsync, compactReceipt, checkSignIn: false }));
     }
     const userMessageId = edit?.userMessageId ?? followUpMessageId(lane, clientMessageId);
@@ -4021,7 +4024,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const main = lane === conversation;
     const run = lane.runs.find(item => item.id === message.runId);
     if (saveAsync && checkSignIn) {
-      const refresh = refreshNativeSignIn([run?.model, main ? conversation.settings.lead : lane, ...(run?.settings?.workers ?? [])]);
+      const refresh = refreshNativeSelection([run?.model, main ? conversation.settings.lead : lane, ...(run?.settings?.workers ?? [])]);
       if (refresh) return refresh.then(() => editMessage(options, { saveAsync, checkSignIn: false }));
     }
     const selection = editSelection(run?.model, main ? conversation.settings.lead : lane);
