@@ -83,7 +83,13 @@ function rendererFixture(resolveMedia) {
       return node;
     },
   };
-  const context = vm.createContext({ window, document, markdown });
+  let resize;
+  class ResizeObserver {
+    constructor(callback) { resize = () => callback([], this); }
+    observe() {}
+    disconnect() {}
+  }
+  const context = vm.createContext({ window, document, markdown, ResizeObserver });
   for (const file of ['reply-media', 'transcript-pagination']) {
     vm.runInContext(readFileSync(require.resolve('./renderer/' + file), 'utf8'), context);
   }
@@ -96,8 +102,34 @@ function rendererFixture(resolveMedia) {
     if (source) article.append(window.convokeReplyMedia.format(source, null, { id, runId: 'run', agentId: 'lead', messageId }));
     return article;
   }
-  return { scroller, transcript, pager, opened, row };
+  return { scroller, transcript, pager, opened, row, resize: () => resize() };
 }
+
+test('sending follows late layout changes until the reader scrolls up or switches chats', () => {
+  const { scroller, transcript, pager, row, resize } = rendererFixture();
+  const messages = [row('first'), row('second'), row('sent')];
+  pager.replace(transcript, messages);
+  scroller.scrollTop = 10;
+  pager.jumpToBottom();
+  assert.equal(scroller.scrollTop, 200);
+  messages[2].height += 46;
+  resize();
+  assert.equal(scroller.scrollTop, 246);
+  const response = row('response');
+  pager.replace(transcript, [...messages, response]);
+  assert.equal(scroller.scrollTop, 346);
+  scroller.scrollTop = 180;
+  scroller.dispatch('scroll');
+  response.height += 20;
+  resize();
+  assert.equal(scroller.scrollTop, 180);
+  pager.jumpToBottom();
+  assert.equal(scroller.scrollTop, 366);
+  pager.cancel();
+  scroller.scrollTop = 12;
+  resize();
+  assert.equal(scroller.scrollTop, 12);
+});
 
 test('streaming transcript updates share pending requests and move loaded screenshots into the new gallery', async () => {
   const outputs = new Map();

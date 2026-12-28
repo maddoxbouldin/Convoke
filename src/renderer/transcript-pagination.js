@@ -22,12 +22,39 @@ window.convokeTranscriptPagination = (() => {
     let scrollCorrection = 0;
     function sync(top = scroller.scrollTop) { lastScroll = top; }
 
-    function jumpToBottom() {
+    let tailObserver;
+    function stopFollowing() {
+      tailObserver?.disconnect();
+      tailObserver = undefined;
+    }
+
+    function scrollToEnd() {
       // A programmatic scroll to the latest message should not request earlier pages.
       lastScroll = 0;
       scroller.scrollTop = Number.MAX_SAFE_INTEGER;
     }
+
+    function jumpToBottom() {
+      cancel();
+      scrollToEnd();
+      sync();
+      // Sending replaces the pending row and resizes the sticky composer
+      // independently. Follow both until the reader scrolls away.
+      tailObserver = new ResizeObserver((_, observer) => {
+        if (observer !== tailObserver) return;
+        if (!scroller.isConnected) return stopFollowing();
+        if (scroller.clientHeight) {
+          scrollToEnd();
+          sync();
+        }
+      });
+      tailObserver.observe(scroller);
+      for (const child of scroller.children) {
+        if (child !== loading) tailObserver.observe(child, { box: 'border-box' });
+      }
+    }
     function cancel() {
+      stopFollowing();
       if (frame !== undefined) cancelAnimationFrame(frame);
       frame = undefined;
       loading.hidden = true;
@@ -48,7 +75,7 @@ window.convokeTranscriptPagination = (() => {
     function replace(container, nodes, { forceBottom = false } = {}) {
       const prior = [...container.children];
       const top = scroller.scrollTop;
-      const following = forceBottom || scroller.scrollHeight - top - scroller.clientHeight <= 2;
+      const following = forceBottom || tailObserver || scroller.scrollHeight - top - scroller.clientHeight <= 2;
       const wanted = new Set(nodes);
       let anchor;
       let anchorTop;
@@ -81,8 +108,10 @@ window.convokeTranscriptPagination = (() => {
       }
       window.convokeReplyMedia?.reuse(removed, added);
       for (const node of removed) node.remove();
-      if (following) jumpToBottom();
-      else {
+      if (following) {
+        scrollToEnd();
+        if (tailObserver) sync();
+      } else {
         scroller.scrollTop = anchor ? scroller.scrollTop + anchor.getBoundingClientRect().top - anchorTop : top;
         sync();
       }
@@ -107,16 +136,23 @@ window.convokeTranscriptPagination = (() => {
 
     scroller.addEventListener('scroll', () => {
       const top = scroller.scrollTop;
+      if (tailObserver && top < lastScroll && scroller.scrollHeight - top - scroller.clientHeight > 2) stopFollowing();
       const approachingStart = top < lastScroll && top <= nearStart;
       lastScroll = top;
       if (approachingStart) load();
     }, { passive: true });
     // A short first page may fit the viewport and never dispatch a scroll event.
     scroller.addEventListener('wheel', event => {
-      if (event.deltaY < 0 && !event.ctrlKey && scroller.scrollTop <= 1) load();
+      if (event.deltaY < 0 && !event.ctrlKey) {
+        stopFollowing();
+        if (scroller.scrollTop <= 1) load();
+      }
     }, { passive: true });
     scroller.addEventListener('keydown', event => {
-      if (event.target === scroller && ['ArrowUp', 'PageUp', 'Home'].includes(event.key) && scroller.scrollTop <= 1) load();
+      if (event.target === scroller && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
+        stopFollowing();
+        if (scroller.scrollTop <= 1) load();
+      }
     });
     return { sync, cancel, insert, replace, jumpToBottom };
   }

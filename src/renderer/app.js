@@ -1926,7 +1926,7 @@ async function submitLeadAnswer(id, { attachments = [], ...payload }) {
   else optimisticLeadAnswers.set(id, entry);
   showError('');
   paintLeadFollowUps(chat);
-  transcript.scrollTop = transcript.scrollHeight;
+  historyPager.jumpToBottom();
   try {
     if (attachments.length) {
       return await mutate('sendMessage', { id, text: payload.text, reply: payload,
@@ -2032,7 +2032,7 @@ async function steerLeadQueueMessage(messageId) {
   if (entry) {
     optimisticLeadSteers.set(messageId, { ...entry, chatId: id, fromQueue: true });
     paintLeadFollowUps(chat);
-    transcript.scrollTop = transcript.scrollHeight;
+    historyPager.jumpToBottom();
   }
   try {
     const { followUpResult } = await mutate('steerQueuedMessage', { id, messageId });
@@ -2149,8 +2149,8 @@ async function sendMessage(followUpMode = followUpBehavior, queueRequest) {
     } else {
       if (!running && group.title) renderChatNavigation(currentConversation(), currentProject());
       paintLeadFollowUps();
-      transcript.scrollTop = transcript.scrollHeight;
     }
+    historyPager.jumpToBottom();
     const { followUpResult } = await operation;
     finishAttachments?.(true);
     if ((state.activeConversationId ?? null) === group.id) {

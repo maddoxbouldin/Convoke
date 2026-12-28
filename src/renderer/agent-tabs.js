@@ -1183,7 +1183,7 @@ window.convokeAgentTabs = (() => {
     if (entry) {
       record.optimisticSteers.set(messageId, { ...entry, fromQueue: true });
       paintAgentPane(record, tab);
-      record.transcript.scrollTop = record.transcript.scrollHeight;
+      record.historyPager.jumpToBottom();
     }
     try {
       const { followUpResult } = await context.onSteerQueue(record.id, messageId);
@@ -1205,7 +1205,7 @@ window.convokeAgentTabs = (() => {
     else record.optimisticAnswer = entry;
     showPaneError(record, null);
     paintAgentPane(record, tab);
-    record.transcript.scrollTop = record.transcript.scrollHeight;
+    record.historyPager.jumpToBottom();
     try {
       const result = await answer(tab.id, { ...payload, clientMessageId: entry.id });
       acknowledgeNativeSend(record, entry);
@@ -1278,9 +1278,9 @@ window.convokeAgentTabs = (() => {
       } else {
         if (record.nativeState) rebuildTabs();
         else if (tab) paintAgentPane(record, tab);
-        record.transcript.scrollTop = record.transcript.scrollHeight;
       }
       syncComposer(record);
+      record.historyPager.jumpToBottom();
       const { followUpResult } = await operation;
       finishAttachments(true);
       acknowledgeNativeSend(record, followUpResult?.mode === 'queue' ? undefined : { id: clientMessageId, text, attachments });
