@@ -152,7 +152,13 @@ function modelRow(kind, m) {
   const isFree = kind === 'kilo' && (m.isFree === true || (m.isFree == null && id.endsWith(':free')));
   if (isFree && !/\bfree\b/i.test(label)) label += ' (free)';
   const contextWindow = m.inputTokenLimit || m.context_length || m.max_input_tokens || m.context_window;
+  // OpenRouter publishes USD per token, including zero for free routes.
+  const price = value => typeof value === 'string' && /^\d+(\.\d+)?$/.test(value) && Number.isFinite(Number(value)) ? Number(value) : null;
+  const input = price(m.pricing?.prompt), output = price(m.pricing?.completion);
+  const rates = kind === 'openrouter' && input != null && output != null
+    ? { input, output, cached: price(m.pricing.input_cache_read) ?? input } : null;
   return { id, ...(kind === 'kilo' && { isFree }), supportsImageInput: imageInputCapability(m), ...(Number.isSafeInteger(contextWindow) && contextWindow > 0 && { contextWindow }), label: label.slice(0,300), source: 'Provider model catalog', reasoningModes: reasoningModes(levels),
+    ...(rates && { tokenRatesUsd: rates }),
     defaultReasoningMode: '', isDefault: false };
 }
 

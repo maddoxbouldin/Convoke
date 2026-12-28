@@ -1087,10 +1087,10 @@ window.convokeResponseActivity = (() => {
     return { body, elapsed };
   }
 
-  function metadata({ run, agentId, text, key, live, totals = run?.tokenTotals }) {
+  function metadata({ run, agentId, text, key, live, totals = run?.tokenTotals, lookupProvider }) {
     if (!run) return null;
     const worker = agentId && agentId !== 'lead' && !run.agents?.some(agent => agent.id === agentId && agent.role === 'lead');
-    const data = totals ?? window.convokeTokenTotals.summarize(run, worker ? agentId : null, live, text);
+    const data = totals ?? window.convokeTokenTotals.summarize(run, worker ? agentId : null, live, text, lookupProvider);
     if (!data) return null;
     const { main, workers, mainApproximate, workersApproximate } = data;
     const value = main + workers;
@@ -1111,6 +1111,16 @@ window.convokeResponseActivity = (() => {
     tokenDisplays.set(key, { value, formatted });
     if (tokenDisplays.size > 800) tokenDisplays.delete(tokenDisplays.keys().next().value);
     line.append(count);
+    if (Number.isFinite(data.costUsd)) {
+      const usd = data.costUsd;
+      const amount = usd > 0 && usd < 0.0001 ? '<$0.0001' : '$' + usd.toFixed(usd > 0 && usd < 1 ? 4 : 2);
+      const price = node('span', 'message-api-cost', (data.costEstimated ? '~' : '') + amount + (data.costPartial ? '+' : ''));
+      price.title = (data.costEstimated ? 'Estimated' : 'Reported') + ' API cost for input and output tokens' +
+        (live ? ' so far' : '') + (worker ? ' for this subagent' : ' for this turn, including subagents') +
+        (data.costPartial ? '. Some calls have no price available.' : '.');
+      price.setAttribute('aria-label', price.textContent + ' · ' + price.title);
+      line.append(price);
+    }
     return line;
   }
 

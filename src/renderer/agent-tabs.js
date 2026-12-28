@@ -1364,7 +1364,7 @@ window.convokeAgentTabs = (() => {
     const model = tab.recovered ? tab.model : selection?.model && context.describeAgentModel(selection);
     if (model) heading.append(make('span', 'message-model', model));
     const metadata = window.convokeResponseActivity.metadata({ run, agentId: tab.id, text, key: activityKey,
-      live: working.has(status) });
+      live: working.has(status), lookupProvider: context.lookupProvider });
     if (metadata) heading.append(metadata);
     if (reportAgent) heading.append(make('span', 'agent-report-label', reviewing ? 'Action review' : 'Report to lead'));
     const statusIcon = context.statusTag?.(status, agent?.serviceTier || run?.model?.serviceTier);

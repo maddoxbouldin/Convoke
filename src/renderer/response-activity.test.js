@@ -1040,6 +1040,46 @@ test('token badges use provisional counts until OpenCode reports its cumulative 
   assert.equal(label('provider_call_finished',{totalTokens:51}),'51 tokens');
 });
 
+test('API badge replaces streaming estimates with cumulative receipts and separates subscription costs', () => {
+  const lookup = id => ({ kind: id === 'api' ? 'openai' : id });
+  const main = { agentId: 'lead', callId: 'one', provider: 'api', model: 'gpt-6.2-sol' };
+  const run = { status: 'running', agents: [{ id: 'lead', text: 'a'.repeat(400) }], events: [
+    { ...main, type: 'provider_call_started' }, { ...main, type: 'usage', usage: { estimatedTokens: 1000 } },
+  ] };
+  const badge = () => window.convokeResponseActivity.metadata({ run, key: 'api', live: run.status === 'running',
+    totals: window.convokeTokenTotals.turn(run, lookup) }).children[1];
+  assert.equal(badge().textContent, '~$0.0030');
+  run.agents[0].text = 'a'.repeat(800);
+  assert.equal(badge().textContent, '~$0.0040');
+  run.events.push({ ...main, type: 'usage', usage: { inputTokens: 10000, cachedInputTokens: 10000, outputTokens: 200 } });
+  assert.equal(badge().textContent, '~$0.0030');
+  run.events.push({ ...main, type: 'provider_call_finished', usage: { totalTokens: 12000, estimatedCostUsd: 0.07 } },
+    { type: 'provider_call_finished', agentId: 'subscription', provider: 'codex', usage: { totalTokens: 200, estimatedCostUsd: 15 } },
+    { type: 'provider_call_finished', agentId: 'sub', provider: 'openrouter', usage: { totalTokens: 100, reportedCostUsd: 0.03 } });
+  run.status = 'completed';
+  assert.equal(badge().textContent, '~$0.1000');
+  const worker = id => window.convokeResponseActivity.metadata({ run, key: id, agentId: id, lookupProvider: lookup }).children[1];
+  assert.equal(worker('subscription'), undefined);
+  assert.equal(worker('sub').textContent, '$0.0300');
+  run.events.push({ ...main, type: 'provider_call_finished', callId: 'second', model: 'unknown', usage: { totalTokens: 5 } });
+  assert.equal(badge().textContent, '~$0.1000+');
+});
+
+test('OpenRouter badge uses advertised rates until the actual charge arrives', () => {
+  const { modelRow } = require('../providers/hosted-catalog');
+  const model = modelRow('openrouter', { id: 'vendor/model', pricing: { prompt: '0.000002', completion: '0.00001' } });
+  const lookup = () => ({ kind: 'openrouter', models: [model] });
+  const event = { provider: 'connection-one', model: model.id, callId: 'one' };
+  const run = { status: 'running', events: [{ ...event, type: 'usage', usage: { estimatedTokens: 1000 } }] };
+  const cost = () => window.convokeResponseActivity.metadata({ run, key: 'router', text: 'a'.repeat(400),
+    live: run.status === 'running', lookupProvider: lookup }).children[1];
+  assert.equal(cost().textContent, '~$0.0030');
+  run.events.push({ ...event, type: 'provider_call_finished', usage: { totalTokens: 1130, reportedCostUsd: 0.0022 } });
+  run.status = 'completed';
+  assert.equal(cost().textContent, '$0.0022');
+  assert.match(cost().title, /Reported API cost/);
+});
+
 test('turn badge resets between replies and counts each main and worker call once', () => {
   const receipt = (agentId, totalTokens, phase) => ({ type: 'provider_call_finished', agentId, callId: 'same', phase, usage: { totalTokens } });
   const first = { id: 'one', events: [receipt('lead', 1000, 'planning'), receipt('worker', 300)], usage: { totalTokens: 1300 } };

@@ -142,6 +142,7 @@ p.response-thinking-label { margin: 3px 0; }
 .response-metadata { flex: 0 0 auto; color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .response-metadata::before { content: '·'; margin-inline-end: 6px; }
 .message-token-count { display: inline-block; }
+.message-api-cost { margin-inline-start: 7px; padding-inline-start: 7px; border-inline-start: 1px solid color-mix(in srgb, currentColor 45%, transparent); }
 .response-metadata[data-live] .message-token-count[data-increased] { animation: response-token-roll 190ms cubic-bezier(.2,.65,.35,1) both; }
 @keyframes response-token-roll { from { transform: perspective(90px) rotateX(-43deg) translateY(2px); opacity: .62; } to { transform: none; opacity: 1; } }
 

@@ -4,6 +4,7 @@
 // snapshots before the one final receipt for the same call.
 const convokeTokenTotals = (() => {
   const completed = new WeakMap();
+  const pricing = typeof module === 'object' ? require('./openai-pricing') : window.convokeOpenAIPricing;
 
   function count(value) { return Number.isFinite(value) && value >= 0 ? value : null; }
 
@@ -26,7 +27,40 @@ const convokeTokenTotals = (() => {
     total[key + 'Approximate'] ||= approximate;
   }
 
-  function summarize(run, selected, live, text) {
+  // Use the same deduplicated receipts as the token badge. Prices estimated
+  // from streaming text are display-only and never enter usage history.
+  function addCost(total, selection, usage, lookup, extra = 0, provisional = false) {
+    if (!lookup || !selection?.provider || !usage) return;
+    const id = selection.provider;
+    const provider = lookup(id);
+    const kind = provider?.kind || id;
+    if (provider?.local || ['claude', 'codex'].includes(id) || kind.endsWith('-cli')) return;
+    const model = selection.resolvedModel || selection.model;
+    const input = count(usage.inputTokens) ?? (provisional ? count(usage.estimatedTokens) : null);
+    const output = count(usage.outputTokens) ?? (provisional ? 0 : null);
+    const cached = count(usage.cachedInputTokens) ?? 0;
+    const options = { tier: selection.serviceTier, at: selection.at };
+    const rates = kind === 'openrouter' && provider?.models?.find(row => row.id === model)?.tokenRatesUsd;
+    function estimate(prompt, completion, cache) {
+      if (kind === 'openai') return pricing?.estimate(model, { ...usage, inputTokens: prompt,
+        outputTokens: completion, cachedInputTokens: cache, cacheCreationInputTokens: prompt ? usage.cacheCreationInputTokens : 0 }, options);
+      if (rates && cache <= prompt) return (prompt - cache) * rates.input + cache * rates.cached + completion * rates.output;
+      return null;
+    }
+    const reported = count(usage.reportedCostUsd);
+    let usd = reported ?? count(usage.estimatedCostUsd);
+    if (usd == null && input != null && output != null) usd = estimate(input, output, cached);
+    if (usd == null) {
+      if (provider?.kind || id.startsWith('connection-')) total.costPartial = true;
+      return;
+    }
+    const increment = extra ? estimate(0, extra, 0) : 0;
+    if (increment == null) total.costPartial = true;
+    total.costUsd = (total.costUsd ?? 0) + usd + (increment ?? 0);
+    if (reported == null || extra) total.costEstimated = true;
+  }
+
+  function summarize(run, selected, live, text, lookup) {
     const groups = new Map();
     const native = new Map();
     for (const event of run.events ?? []) {
@@ -42,7 +76,8 @@ const convokeTokenTotals = (() => {
       const key = event.callId ?? 'legacy';
       const previous = calls.get(key);
       if (previous?.finished || (previous && event.type === 'provider_call_started')) continue;
-      calls.set(key, { usage: reported(event.usage) ? event.usage : previous?.usage, finished: event.type === 'provider_call_finished' });
+      calls.set(key, { usage: reported(event.usage) ? event.usage : previous?.usage,
+        selection: event.provider ? event : previous?.selection, finished: event.type === 'provider_call_finished' });
     }
     const total = empty();
     const agents = new Map((run.agents ?? []).map(agent => [agent.id, agent]));
@@ -54,30 +89,37 @@ const convokeTokenTotals = (() => {
       const key = id === lead ? 'main' : 'workers';
       const calls = groups.get(id);
       let output = 0, missing = false, unfinished = false, found = false;
+      let active;
+      const selection = agent?.provider ? agent : id === lead ? run.model : null;
       for (const call of calls?.values() ?? []) {
         const part = reported(call.usage);
         unfinished ||= !call.finished;
         if (!part) { missing = true; continue; }
         add(total, key, part.value, part.approximate || !call.finished);
         output += count(call.usage.outputTokens) ?? 0;
+        if (live && !call.finished) {
+          if (active) addCost(total, active.selection ?? selection, active.usage, lookup, 0, true);
+          active = call;
+        } else addCost(total, call.selection ?? selection, call.usage, lookup);
         seen = found = true;
       }
       const fallback = !found && reported(agent?.usage);
       if (fallback) {
         add(total, key, fallback.value, fallback.approximate || (live && unfinished));
         output = count(agent.usage.outputTokens) ?? 0;
+        addCost(total, selection, agent.usage, lookup);
         seen = true;
       } else if (missing) total[key + 'Approximate'] = true;
       const body = (id === lead && text) || agent?.text;
-      if (live && (unfinished || !calls) && body) {
-        const extra = Math.ceil(body.length / 4) - output;
-        if (extra > 0) { add(total, key, extra, true); seen = true; }
-      }
+      const extra = live && (unfinished || !calls) && body ? Math.max(0, Math.ceil(body.length / 4) - output) : 0;
+      if (extra > 0) { add(total, key, extra, true); seen = true; }
+      if (active) addCost(total, active.selection ?? selection, active.usage, lookup, extra, true);
     }
     // Older snapshots may only retain the aggregate. It already includes
     // orchestrated workers, so only assign the unaccounted remainder.
     const receipt = !selected && !live && reported(run.usage);
     if (receipt && (!seen || receipt.value > total.main + total.workers)) {
+      if (!seen) addCost(total, run.model, run.usage, lookup);
       const key = total.main && ids.size > 1 ? 'workers' : 'main';
       add(total, key, receipt.value - total.main - total.workers, receipt.approximate || ids.size > 1);
       seen = true;
@@ -97,12 +139,13 @@ const convokeTokenTotals = (() => {
 
   // Only calls owned by this turn contribute. Other direct chat lanes have
   // their own receipts, even when they run alongside a lead response.
-  function turn(run) {
+  function turn(run, lookup, catalogRevision) {
     if (!run) return null;
-    if (completed.has(run)) return completed.get(run);
+    const cached = completed.get(run);
+    if (cached && cached.lookup === lookup && cached.catalogRevision === catalogRevision) return cached.result;
     const live = run.status === 'running';
-    const result = summarize(run, null, live);
-    if (!live && run.finishedAt) completed.set(run, result);
+    const result = summarize(run, null, live, null, lookup);
+    if (!live && run.finishedAt) completed.set(run, { result, lookup, catalogRevision });
     return result;
   }
   return { summarize, turn };

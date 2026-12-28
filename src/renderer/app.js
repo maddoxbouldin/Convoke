@@ -2488,8 +2488,9 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     return modelAppearances.get(key);
   }
   function addAssistant(key, message, run, needsInput) {
-    const totals = window.convokeTokenTotals.turn(run);
-    const tokenFields = totals ? [totals.main, totals.workers, totals.mainApproximate, totals.workersApproximate] : [];
+    const totals = window.convokeTokenTotals.turn(run, provider, state.providerRevision);
+    const tokenFields = totals ? [totals.main, totals.workers, totals.mainApproximate, totals.workersApproximate,
+      totals.costUsd, totals.costEstimated, totals.costPartial] : [];
     const lead = leadAgent(run);
     const appearance = describeModel(lead ?? run?.model ?? message?.participant);
     const steers = steersByRun.get(run?.id) ?? [];
@@ -2782,6 +2783,7 @@ function render() {
         workerSpeed: { id: selection.id, serviceTier: next.serviceTier },
       })));
     },
+    lookupProvider: provider,
     describeAgentModel: selection => [modelLabel(selection), reasoningLabel(selection)].filter(Boolean).join(' · '),
     onContextMenu: (id, label, trigger, event, choices, tool) => openAgentContext(id, label, trigger, event, chat, choices, tool),
   });
