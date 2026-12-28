@@ -3,7 +3,7 @@
 const { imageUrl } = require('../attachments');
 const { formatSteerDirections } = require('../steer-directions');
 const { screenshotResult } = require('./screenshot-result');
-const { workerLaunchToolName } = require('./worker-launch-tool');
+const { createToolProgress } = require('./tool-progress');
 const { commandTool, runCommand } = require('./command');
 const workspace = require('./workspace');
 
@@ -35,7 +35,7 @@ async function runOpenAITools(body, options, stream) {
   const { mcp, signal, onEvent = () => {}, preventSteerRestart, takePendingSteers, supportsDesktopImages } = options;
   const known = new Set(mcp.tools.map(tool => tool.name));
   const seen = new Set();
-  let remaining = known.has('computer_start') ? 32 : 8;
+  const progress = createToolProgress();
   const usage = {};
   function count(snapshot) {
     for (const [key, value] of Object.entries(snapshot || {})) {
@@ -63,7 +63,10 @@ async function runOpenAITools(body, options, stream) {
       if (section && takePendingSteers) {
         const additions = await takePendingSteers();
         signal?.throwIfAborted();
-        if (additions.length) body.input.push({ role: 'user', content: formatSteerDirections(additions) });
+        if (additions.length) {
+          progress.reset();
+          body.input.push({ role: 'user', content: formatSteerDirections(additions) });
+        }
       }
       const sectionId = 'openai/' + ++section;
       let separate = hadText;
@@ -86,9 +89,6 @@ async function runOpenAITools(body, options, stream) {
         if (typeof call.call_id !== 'string' || !call.call_id || seen.has(call.call_id) ||
             (call.status && call.status !== 'completed')) throw new Error('OpenAI returned an incomplete or duplicate tool call.');
         seen.add(call.call_id);
-        if ((call.name !== workerLaunchToolName || !known.has(call.name)) && --remaining < 0) {
-          throw new Error('OpenAI reached the tool-call limit for this response.');
-        }
       }
       // store:false requires replaying the output items, including opaque
       // reasoning items and message phases. Keep them inside this call only.
@@ -111,8 +111,10 @@ async function runOpenAITools(body, options, stream) {
             { type: 'input_text', text: image.text || 'Screenshot captured.' },
             { type: 'input_image', image_url: imageUrl(image), detail: 'auto' },
           ] : typeof value === 'string' ? value : JSON.stringify(value) ?? '';
+          progress.reset();
         } catch (error) {
           signal?.throwIfAborted();
+          progress.failed();
           output = 'Tool error: ' + error.message;
         }
         const reminder = mcp.chatReminder?.(name);

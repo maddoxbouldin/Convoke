@@ -5,7 +5,7 @@ const standardMarker = '[[CONVOKE_MCP]]';
 const { screenshotResult } = require('./screenshot-result');
 const { nativeToolResult } = require('../native-conversations');
 const { formatSteerDirections } = require('../steer-directions');
-const { workerLaunchToolName } = require('./worker-launch-tool');
+const { createToolProgress } = require('./tool-progress');
 
 function addUsage(total, usage) {
   for (const [name, count] of Object.entries(usage || {})) {
@@ -48,7 +48,7 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
   const directions = [];
   const usage = {};
   const toolNames = new Set(mcp.tools.map(tool => tool.name));
-  let remaining = toolNames.has('computer_start') ? 32 : 8;
+  const progress = createToolProgress();
   let repairs = 0;
   let nextImage;
   for (;;) {
@@ -56,6 +56,10 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
     const additions = messages.length && takePendingSteers ? await takePendingSteers() : [];
     signal?.throwIfAborted();
     directions.push(...additions);
+    if (additions.length) {
+      progress.reset();
+      repairs = 0;
+    }
     let output = '';
     let visible = 0;
     let pending = '';
@@ -136,10 +140,9 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
       }
     }
     catch { parseError = new Error('Send one valid JSON object with a tool name and an input object. No tool ran.'); }
-    const workerLaunch = !parseError && request?.name === workerLaunchToolName && toolNames.has(workerLaunchToolName);
-    if (!workerLaunch && remaining-- <= 0) throw Object.assign(new Error('The model reached the MCP call limit for this response.'), { usage });
     preventSteerRestart?.();
     let value;
+    let executed = false;
     try {
       if (parseError) throw parseError;
       if (!toolNames.has(request?.name)) {
@@ -161,10 +164,15 @@ async function runWithMcpText({ prompt, signal, onEvent, mcp, run, supportsDeskt
         nextImage = image;
         value = image.text || 'Screenshot captured.';
       }
+      executed = !repeatedList;
     } catch (error) {
       if (signal?.aborted) throw Object.assign(new Error('Run stopped.'), { name: 'AbortError', usage });
       value = 'Tool error: ' + error.message;
     }
+    if (executed) {
+      progress.reset();
+      repairs = 0;
+    } else progress.failed(usage);
     const reminder = mcp.chatReminder?.(request?.name);
     messages.push({ name: request?.name, input: request?.input, result: value, ...(reminder && { reminder }) });
   }

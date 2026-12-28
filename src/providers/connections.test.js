@@ -278,6 +278,53 @@ test('OpenAI file tools coexist with PC Control and honor permission decisions a
   }
 });
 
+test('OpenAI continues long tool turns with steering, once-only execution and cumulative usage', async t => {
+  let round;
+  t.mock.method(global, 'fetch', async (_url, opts) => {
+    const { input } = JSON.parse(opts.body);
+    assert.equal(input.filter(item => item.type === 'function_call_output').length, round);
+    const users = input.filter(item => item.role === 'user');
+    assert.equal(users.length, round < 33 ? 1 : 2);
+    if (round >= 33) assert.match(users[1].content, /new direction/);
+    const output = round < 40 ? [{ type: 'function_call', name: 'inspect', call_id: 'item-' + round,
+      arguments: JSON.stringify({ index: round }) }] : [];
+    round++;
+    return sse([
+      ...(!output.length ? [{ type: 'response.output_text.delta', delta: 'Done' }] : []),
+      { type: 'response.completed', response: { output, usage: { total_tokens: 2 } } },
+    ]);
+  });
+  for (const desktop of [false, true]) {
+    round = 0;
+    const seen = [];
+    const tools = [{ name: 'inspect' }];
+    if (desktop) tools.push({ name: 'computer_start' });
+    const result = await streamTurn({ kind: 'openai', baseUrl: 'https://example.com' }, {
+      model: 'test', prompt: 'inspect', takePendingSteers: () => round === 33 ? ['new direction'] : [],
+      mcp: { tools, execute(name, { index }) { seen.push(index); return 'ok'; } },
+    });
+    assert.equal(result.text, 'Done');
+    assert.equal(result.usage.totalTokens, 82);
+    assert.deepEqual(seen, Array.from({ length: 40 }, (_, i) => i));
+  }
+});
+
+test('OpenAI only breaks consecutive tool failures and counts their usage once', async t => {
+  let round = 0;
+  t.mock.method(global, 'fetch', async () => {
+    assert.ok(++round <= 16);
+    return sse([{ type: 'response.completed', response: { usage: { total_tokens: 2 }, output: [
+      { type: 'function_call', name: 'inspect', arguments: '{}', call_id: 'call-' + round },
+    ] } }]);
+  });
+  await assert.rejects(streamTurn({ kind: 'openai', baseUrl: 'https://example.com' }, {
+    model: 'test', prompt: 'inspect', mcp: { tools: [{ name: 'inspect' }], execute() {
+      if (round === 8) return 'ok';
+      throw new Error('lookup failed');
+    } },
+  }), { message: /in a row failed/, usage: { totalTokens: 32 } });
+});
+
 test('OpenAI screenshot tools require image support and return typed images only to capable models', async t => {
   let captures = 0;
   const mcp = { tools: [{ name: 'computer_screenshot', inputSchema: { type: 'object' } }],

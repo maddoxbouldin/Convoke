@@ -1865,6 +1865,25 @@ function mockOllama(model, capabilities, reply) {
   } });
 }
 
+test('Ollama continues tool batches beyond the old desktop limit', async () => {
+  const model = 'fixture:4b';
+  const seen = [];
+  const localModels = mockOllama(model, ['completion', 'tools'], body => {
+    const count = body.messages.filter(message => message.role === 'tool').length;
+    const message = count < 40 ? { role: 'assistant', tool_calls: Array.from({ length: 5 }, (_, i) => ({
+      id: 'item-' + (count + i), function: { name: 'inspect', arguments: { index: count + i } },
+    })) } : { role: 'assistant', content: 'Done' };
+    return [{ message, done: true, prompt_eval_count: 1, eval_count: 1 }];
+  });
+  const result = await localModels.run({ provider: 'ollama', model, prompt: 'inspect',
+    mcp: { tools: [{ name: 'inspect' }, { name: 'computer_start' }],
+      execute(name, { index }) { seen.push(index); return 'ok'; } },
+  });
+  assert.equal(result.text, 'Done');
+  assert.equal(result.usage.totalTokens, 18);
+  assert.deepEqual(seen, Array.from({ length: 40 }, (_, i) => i));
+});
+
 test('Ollama uses native tool calls when the Convoke worker launcher is the only managed capability', async t => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-ollama-worker-launch-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));

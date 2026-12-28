@@ -537,6 +537,33 @@ test('ambiguous markers get a bounded correction without execution or leaking JS
   assert.equal(result.text,example);
 });
 
+test('text providers continue long tool turns and still stop when cancelled', async () => {
+  for (const cancel of [false, true]) {
+    const controller = new AbortController();
+    let calls = 0;
+    const turn = runWithMcpText({ prompt: 'inspect', signal: controller.signal, onEvent() {},
+      mcp: { tools: [{ name: 'inspect' }], execute() {
+        if (++calls === 35 && cancel) controller.abort();
+        return 'ok';
+      } },
+      run: async () => ({ text: calls < 40 ? '[[CONVOKE_MCP]]\n{"name":"inspect","input":{}}' : 'Done',
+        usage: { totalTokens: 2 } }),
+    });
+    if (cancel) await assert.rejects(turn, { name: 'AbortError' });
+    else assert.deepEqual(await turn, { text: 'Done', usage: { totalTokens: 82 } });
+    assert.equal(calls, cancel ? 35 : 40);
+  }
+});
+
+test('text providers stop a loop of redundant tool directory requests', async () => {
+  let runs = 0;
+  await assert.rejects(runWithMcpText({ prompt: 'list', onEvent() {},
+    mcp: { tools: [{ name: 'list_mcp_tools' }], execute: () => 'already found' },
+    run: async () => ({ text: ++runs < 10 ? '[[CONVOKE_MCP]]\n{"name":"list_mcp_tools","input":{}}' : 'Done',
+      usage: { totalTokens: 2 } }),
+  }), { message: /no progress/, usage: { totalTokens: 18 } });
+});
+
 test('a model repeating the same tool lookup sees the existing result without rerunning it', async () => {
   let calls = 0, turns = 0;
   const result = await runWithMcpText({prompt:'Which tools?',onEvent:()=>{},mcp:{
