@@ -1301,6 +1301,10 @@ function makeChatRow(chat, agents = []) {
     const spinner = statusTag(status);
     spinner.classList.add('chat-row-status');
     actions.append(spinner);
+  } else if (status === 'waiting_for_input') {
+    const badge = element('span', 'chat-needs-you chat-row-status', 'Needs you');
+    badge.title = turnStatuses[status];
+    actions.append(badge);
   } else if (status) {
     const dot = element('span', 'chat-status-dot ' + status);
     dot.classList.add('chat-row-status');
@@ -1862,6 +1866,19 @@ function renderLeadModelControl(lead) {
   byId('model-picker').title = lead ? providerName(lead.provider) + ' · ' + modelName : 'Choose lead model';
   byId('composer-provider-icon').setAttribute('class', 'provider-' + (lead?.provider ?? ''));
   byId('composer-provider-icon').firstElementChild.setAttribute('href', '#i-' + providerIconName(lead?.provider));
+}
+
+function renderContextMeter(chat) {
+  const meter = byId('context-meter');
+  const shown = describeContext(contextUsage(chat, (provider, model) =>
+    modelOptions(provider).find(item => item.id === model)?.contextWindow));
+  meter.hidden = !shown;
+  if (!shown || meter.title === shown.title) return;
+  meter.title = shown.title;
+  meter.setAttribute('aria-label', shown.title);
+  meter.classList.toggle('high', shown.high);
+  meter.style.setProperty('--used', shown.percent + '%');
+  byId('context-meter-value').textContent = shown.label;
 }
 
 function renderComposer() {
@@ -2710,6 +2727,7 @@ function render() {
   renderOnce('access', [state.accessSettings ?? chat?.settings, catalog], () => renderAccessMenu());
   renderOnce('composer', [chat?.id, project, state.projects, currentSettings(), catalog, state.providerDiscoveryPending,
     Boolean(running), chat?.archived, chat?.runs?.at(-1)?.status, followUpBehavior], renderComposer);
+  renderContextMeter(chat);
   renderLeadQuestion({
     formatReplyMarkup,
     id: chat?.id,

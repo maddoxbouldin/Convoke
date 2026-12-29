@@ -360,6 +360,9 @@ function registerIpc() {
     'forkConversation', 'reorderQueuedMessage', 'resumeQueue', 'steerQueuedMessage', 'selectMessageVersion']) {
     actions[method] = payload => workspace[method](payload, { compact: true });
   }
+  for (const method of ['createProject', 'renameProject', 'deleteProject']) {
+    actions[method] = payload => workspace[method](payload, { background: true });
+  }
   actions.cancelRun = payload => { workspace.cancelRun(payload); };
   actions.answerQuestion = async payload => {
     const { followUpResult } = await workspace.answerQuestion(payload, { saveAsync: true });
@@ -583,8 +586,8 @@ function registerIpc() {
     'browserOpen', 'browserFocus', 'browserClose', 'browserNavigate', 'browserViewport',
   ];
   for (const method of workbenchMethods) actions[method] = payload => workbench[method](payload);
-  actions.archiveConversation = payload => {
-    const state = workspace.archiveConversation(payload);
+  actions.archiveConversation = async payload => {
+    const state = await workspace.archiveConversation(payload, { background: true });
     if (payload.archived) remoteControl.revoke(payload.id);
     return state;
   };
@@ -599,7 +602,8 @@ function registerIpc() {
     if (!ids.length) return;
     const older = previous ?? await previousConversationData();
     if (older.unavailable.length) return;
-    const retained = referencedAttachments([...workspace.getState().conversations, ...older.conversations]);
+    // A chat whose deletion is still being saved may yet be put back.
+    const retained = referencedAttachments([...workspace.getState().conversations, ...workspace.pendingRemovals(), ...older.conversations]);
     try { await attachmentStore.remove(ids.filter(id => !retained.has(id))); }
     catch (error) { console.error('Could not remove unused attachments:', error); }
   }
@@ -612,7 +616,8 @@ function registerIpc() {
     const deleting = workspace.getState().conversations.find(chat => chat.id === payload?.id);
     const previous = await previousConversationData();
     const retainedInPreviousStorage = Boolean(previous.unavailable.length || previous.conversations.some(chat => chat.id === payload?.id));
-    const state = await workspace.deleteConversation(payload, { retainArchivedLogs: retainedInPreviousStorage });
+    const state = await workspace.deleteConversation(payload,
+      { retainArchivedLogs: retainedInPreviousStorage, background: true });
     if (!retainedInPreviousStorage) await composerDrafts.removeConversation(payload.id).catch(reportDraftError);
     remoteControl.revoke(payload.id);
     activityScreenshots.clearConversation(payload.id);
@@ -926,6 +931,10 @@ const questionNotifications = createQuestionNotifications({
   },
 });
 
+function flushWorkspace() {
+  void workspace?.flush().catch(error => console.error('Convoke data error', error));
+}
+
 function createWindow() {
   const appearance = effectiveAppearance();
   const location = new URL(rendererFileUrl);
@@ -955,6 +964,7 @@ function createWindow() {
     void fs.promises.appendFile(path.join(dataDir, 'renderer-recovery.log'), diagnostic, { mode: 0o600 }).catch(() => {});
   };
   if (process.platform === 'win32') watchWindowPaint(owner, { app, screen, powerMonitor, report });
+  if (process.platform === 'win32') owner.on('session-end', flushWorkspace);
   const publishWindowState = () => {
     if (window === owner && !owner.isDestroyed()) emit('window-state', { maximized: owner.isMaximized(), fullscreen: owner.isFullScreen() });
   };
@@ -1096,6 +1106,10 @@ async function initializeWorkspace() {
   });
   questionNotifications.update(workspace.getState(), true);
   powerMonitor.on('resume', workspace.scheduleUsageContinuations);
+  // Streamed output may be waiting on a slow save timer. Sleep and Windows
+  // sign-out do not go through quit.
+  powerMonitor.on('suspend', flushWorkspace);
+  if (process.platform !== 'win32') powerMonitor.on('shutdown', flushWorkspace);
   liveRoom = createLiveRoomBridge({ workspace, providers, dataDir, tunnelCacheDir: path.join(chromiumDir, 'Cloudflare'),
     publish: state => emit('live-room-state', state), notifyError: message => emit('live-room-error', message),
     async confirm({ provider, model, name, prompt }) {

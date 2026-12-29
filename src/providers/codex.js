@@ -505,7 +505,8 @@ async function run(command, options) {
       if (Number.isSafeInteger(p.tokenUsage?.modelContextWindow)) {
         onEvent({ type: 'context_window', tokens: p.tokenUsage.modelContextWindow });
       }
-      onEvent({ type: 'usage', usage });
+      const context = (last.inputTokens ?? 0) + (last.outputTokens ?? 0);
+      onEvent({ type: 'usage', usage, ...(context > 0 && { context }) });
     }
     if (msg.method === 'error' && p.willRetry) onEvent({ type: 'status', text: 'Codex is reconnecting.' });
     if (msg.method === 'model/rerouted') {

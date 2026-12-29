@@ -540,7 +540,11 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
     const signature = JSON.stringify(usage);
     if (signature === lastUsageReport) return;
     lastUsageReport = signature;
-    if (Object.keys(usage).length) onEvent({ type: 'usage', usage });
+    // The latest call's prompt and reply are what now fills the context.
+    const latest = calls.get(activeMessage) ?? {};
+    const context = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens']
+      .reduce((total, key) => total + (Number.isFinite(latest[key]) ? latest[key] : 0), 0);
+    if (Object.keys(usage).length) onEvent({ type: 'usage', usage, ...(context > 0 && { context }) });
   }
   const onMessage = async (msg, send) => {
     if (msg.type === 'control_cancel_request') {

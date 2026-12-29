@@ -3248,7 +3248,7 @@ test('a checkpoint preserves one snapshot while nested workspace state changes d
   });
   const conversation = { messages: [{ text: 'x'.repeat(512 * 1024 - 1) + '🐀"\n\\\ud800' }], runs: [] };
   const state = { ...store.load(), conversations: [conversation] };
-  const expected = JSON.stringify(state);
+  const expected = JSON.stringify({ ...state, version: 2 });
   const saving = store.saveCheckpoint(state);
   await entered.promise;
   conversation.messages[0].text = 'a later reply';
@@ -6640,4 +6640,123 @@ test('stopping one sub-agent does not start queued work in any other sub-agent',
     finish.release();
     await workspace.close();
   }
+});
+
+test('a slow save spaces out activity-only saves without delaying user actions', { timeout: 20000 }, async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  let clock = 0, writes = 0, writing = Promise.resolve(), onEvent;
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const started = gate(), finish = gate();
+  const { workspace } = await open(dataDir, async input => {
+    onEvent = input.onEvent;
+    started.release();
+    await finish.promise;
+    return { text: 'Done' };
+  }, undefined, catalog, { publishConversationUpdates: () => {}, store: { ...store, saveCheckpoint(state) {
+    writes++;
+    writing = store.saveCheckpoint(state).then(() => { clock += 20_000; });
+    return writing;
+  } } });
+  async function after(milliseconds) {
+    t.mock.timers.tick(milliseconds);
+    await writing;
+    await new Promise(setImmediate);
+  }
+  const id = workspace.sendMessage({ id: null, text: 'Stream a long reply.', lead }).activeConversationId;
+  await started.promise;
+  const rename = title => workspace.renameConversation({ id, title }, { compact: true });
+  rename('One');
+  await after(3000);
+  const measured = writes;
+
+  onEvent({ type: 'text_delta', text: 'activity' });
+  await after(19_999);
+  assert.equal(writes, measured, 'activity waits while saves are slow');
+  await after(1);
+  assert.equal(writes, measured + 1);
+
+  onEvent({ type: 'text_delta', text: ' more' });
+  rename('Two');
+  await after(3000);
+  assert.equal(writes, measured + 2, 'a user action does not wait behind the slow timer');
+  assert.equal(store.load().conversations[0].title, 'Two');
+  await after(60_000);
+  assert.equal(writes, measured + 2);
+
+  finish.release();
+  await workspace.close();
+});
+
+test('desktop deletion keeps logs until the background save succeeds', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const id = 'background-delete';
+  const sessionRoot = provider => path.join(dataDir, 'archive', provider);
+  const log = path.join(sessionRoot('codex'), id, 'run-one', 'call-one.jsonl');
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.writeFileSync(log, JSON.stringify({ type: 'session_started', version: 1, provider: 'codex',
+    conversationId: id, runId: 'run-one', callId: 'call-one' }) + '\n');
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, { store, sessionRoot });
+  workspace.migrateConversationStorage({ projects: [], conversations: [
+    { id, title: 'Delete me', messages: [], runs: [] }, { id: 'keep', title: 'Keep', messages: [], runs: [] }] });
+  const save = store.save, checkpoint = store.saveCheckpoint;
+  const order = () => workspace.getState().conversations.map(chat => chat.id);
+  const before = order();
+  store.save = () => assert.fail('Desktop deletion must not save synchronously');
+
+  store.saveCheckpoint = async () => { throw new Error('Disk full'); };
+  await assert.rejects(workspace.deleteConversation({ id }, { background: true }), /Disk full/);
+  assert.deepEqual(order(), before);
+  assert.ok(fs.existsSync(log));
+  assert.deepEqual(workspace.pendingRemovals(), []);
+
+  const blocked = gate();
+  store.saveCheckpoint = async state => { await blocked.promise; return checkpoint(state); };
+  const deleting = workspace.deleteConversation({ id }, { background: true });
+  assert.equal(workspace.deleteConversation({ id }, { background: true }), deleting);
+  assert.deepEqual(order(), ['keep']);
+  assert.deepEqual(workspace.pendingRemovals().map(chat => chat.id), [id]);
+  assert.equal(workspace.canChangeConversationStorage(), false);
+  await new Promise(setImmediate);
+  assert.ok(fs.existsSync(log), 'logs stay until the deletion is saved');
+  blocked.release();
+  await deleting;
+  assert.ok(!fs.existsSync(log));
+  assert.deepEqual(store.load().conversations.map(chat => chat.id), ['keep']);
+  assert.deepEqual(store.load().pendingLogDeletes, []);
+  store.save = save;
+  store.saveCheckpoint = checkpoint;
+  await workspace.close();
+});
+
+test('desktop project and archive changes save without blocking', async t => {
+  const dataDir = tempDir(t);
+  const store = createSessionStore(dataDir);
+  const { workspace } = await open(dataDir, undefined, undefined, catalog, { store });
+  workspace.migrateConversationStorage({ projects: [], conversations: [{ id: 'chat', title: 'Chat', messages: [], runs: [] }] });
+  const save = store.save, checkpoint = store.saveCheckpoint;
+  const background = { background: true };
+  store.save = () => assert.fail('Unexpected synchronous save');
+  const project = (await workspace.createProject({ name: 'First' }, background)).projects[0];
+  await workspace.renameProject({ id: project.id, name: 'Renamed' }, background);
+  assert.equal(store.load().projects[0].name, 'Renamed');
+  store.save = save;
+  workspace.moveConversation({ id: 'chat', projectId: project.id });
+  store.save = () => assert.fail('Unexpected synchronous save');
+
+  store.saveCheckpoint = async () => { throw new Error('Disk full'); };
+  await assert.rejects(workspace.deleteProject({ id: project.id }, background), /Disk full/);
+  assert.equal(workspace.getState().projects[0].id, project.id);
+  assert.equal(workspace.getState().conversations[0].projectId, project.id);
+
+  store.saveCheckpoint = checkpoint;
+  await workspace.deleteProject({ id: project.id }, background);
+  await workspace.archiveConversation({ id: 'chat', archived: true }, background);
+  assert.deepEqual(store.load().projects, []);
+  assert.equal(store.load().conversations[0].archived, true);
+  assert.equal(store.load().conversations[0].projectId, null);
+  store.save = save;
+  await workspace.close();
 });

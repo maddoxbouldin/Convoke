@@ -1,8 +1,11 @@
 const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
 const path = require('node:path');
+const { createSessionEncoder, decodeChat } = require('./session-format');
 
+// The in-memory shape. STORED_VERSION is the smaller layout used on disk.
 const FILE_VERSION = 1;
+const STORED_VERSION = 2;
 const CHECKPOINT_CHUNK_LENGTH = 512 * 1024;
 // V8 cannot hold a string much beyond 512 MB, but a saved chat can be larger.
 const NATIVE_PARSE_LENGTH = 256 * 1024 * 1024;
@@ -10,6 +13,14 @@ const NATIVE_PARSE_LENGTH = 256 * 1024 * 1024;
 // Loaded, completed activity makes up most of a large workspace. Retain the
 // chunk boundaries with the immutable arrays, without caching their JSON.
 const archivedActivity = new WeakMap();
+const encoder = createSessionEncoder(entries => archivedActivity.has(entries),
+  entries => { archivedActivity.set(entries, checkpointSnapshot(entries, false, true)); });
+
+function storedState(state) {
+  // The version goes first so a saved file can be recognized from its start.
+  const { version, ...rest } = state;
+  return { version: STORED_VERSION, ...rest, conversations: state.conversations.map(chat => encoder.encodeChat(chat)) };
+}
 
 // Workspace updates mutate objects and arrays in place. Copy the containers in
 // one turn, sharing immutable strings (including command output and attachments).
@@ -113,8 +124,14 @@ function parseSessionState(contents, stateFile) {
   } catch (error) {
     throw new Error('Convoke could not read its session file at ' + stateFile + '.', { cause: error });
   }
-  if (state?.version !== FILE_VERSION || !Array.isArray(state.projects) || !Array.isArray(state.conversations)) {
+  if (![FILE_VERSION, STORED_VERSION].includes(state?.version) || !Array.isArray(state.projects) ||
+      !Array.isArray(state.conversations)) {
     throw new Error('Convoke cannot open this version of the session file at ' + stateFile + '.');
+  }
+  if (state.version === STORED_VERSION) {
+    try { state.conversations.forEach(decodeChat); }
+    catch (error) { throw new Error('Convoke could not read its session file at ' + stateFile + '.', { cause: error }); }
+    state.version = FILE_VERSION;
   }
   return state;
 }
@@ -281,8 +298,10 @@ async function readSession(stateFile, reuseActivity, input) {
           if (inEntry && depth === 2) {
             entry.push(chunk.slice(start, i + 1));
             entryLength += i + 1 - start;
-            const chat = entryLength > NATIVE_PARSE_LENGTH ? parseLargeJson(entry, strings) : JSON.parse(entry.join(''));
+            const chat = decodeChat(entryLength > NATIVE_PARSE_LENGTH ? parseLargeJson(entry, strings) : JSON.parse(entry.join('')));
             restoreHistory(chat, strings, reuseActivity);
+            // Encode finished activity now rather than during the first save.
+            if (reuseActivity) encoder.encodeChat(chat);
             chats.push(chat);
             start = i + 1;
             entry = [];
@@ -429,7 +448,75 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
   let queuedCheckpoint;
   let checkpointWrite;
   let checkpointAbort;
+  const backupFile = path.join(dataDir, 'sessions.v1-backup.json');
+  let format;
   fs.mkdirSync(dataDir, { recursive: true });
+
+  // A version 1 file must be copied aside before anything replaces it, because
+  // older releases cannot read version 2. Returns where to put the copy.
+  function backupTarget() {
+    let source;
+    try { source = fs.openSync(stateFile, 'r'); }
+    catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    let info;
+    try {
+      const header = Buffer.alloc(64);
+      const length = fs.readSync(source, header, 0, header.length, 0);
+      if (/^\s*\{\s*"version"\s*:\s*2\s*[,}]/.test(header.toString('utf8', 0, length))) return null;
+      info = fs.fstatSync(source);
+    } finally { fs.closeSync(source); }
+    // An earlier backup is never overwritten.
+    const earlier = fs.statSync(backupFile, { throwIfNoEntry: false });
+    if (!earlier) return backupFile;
+    if (earlier.size === info.size && Math.abs(earlier.mtimeMs - info.mtimeMs) < 1) return null;
+    return path.join(dataDir, 'sessions.v1-backup-' + Date.now() + '.json');
+  }
+
+  function flushFile(filename) {
+    const fd = fs.openSync(filename, 'r+');
+    try { fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+  }
+
+  // After a failed copy this run keeps writing version 1.
+  function backupFailed(error) {
+    fs.rmSync(backupFile + '.pending', { force: true });
+    console.warn('Could not back up the session file; keeping the previous format', error);
+    format = FILE_VERSION;
+  }
+
+  function prepareFormatSync() {
+    if (format) return format;
+    try {
+      const target = backupTarget();
+      if (target) {
+        fs.copyFileSync(stateFile, backupFile + '.pending');
+        flushFile(backupFile + '.pending');
+        fs.renameSync(backupFile + '.pending', target);
+      }
+      format = STORED_VERSION;
+    } catch (error) { backupFailed(error); }
+    return format;
+  }
+
+  // The same, without blocking startup. Nothing saves until loading resolves.
+  async function prepareFormat() {
+    if (format) return;
+    try {
+      const target = backupTarget();
+      if (target) {
+        await fs.promises.copyFile(stateFile, backupFile + '.pending');
+        flushFile(backupFile + '.pending');
+        await fs.promises.rename(backupFile + '.pending', target);
+      }
+      format = STORED_VERSION;
+    } catch (error) { backupFailed(error); }
+  }
+
+  const fileState = state => prepareFormatSync() === STORED_VERSION ? storedState(state) : state;
 
   function emptyState() {
     return { version: FILE_VERSION, projects: [], conversations: [], activeConversationId: null };
@@ -445,22 +532,26 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
   }
 
   async function loadAsync({ reuseActivity = false } = {}) {
+    let state;
     try {
-      return journal.load(await readSession(stateFile, reuseActivity));
+      state = await readSession(stateFile, reuseActivity);
     } catch (error) {
       if (error.code === 'ENOENT') return journal.load(emptyState());
       throw error;
     }
+    await prepareFormat();
+    return journal.load(state);
   }
 
   function save(state) {
     state = journal.snapshot(state);
     const pendingFile = stateFile + '.pending';
+    const stored = fileState(state);
     // The synchronous path cannot be mutated mid-write. Use the same
     // bounded encoder without retaining another tree or a workspace-sized string.
     const fd = fs.openSync(pendingFile, 'w');
     try {
-      for (const chunk of checkpointChunks(checkpointSnapshot(state, false))) {
+      for (const chunk of checkpointChunks(checkpointSnapshot(stored, false))) {
         fs.writeFileSync(fd, chunk, 'utf8');
       }
       fs.fsyncSync(fd);
@@ -483,7 +574,7 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
         checkpointAbort = new AbortController();
         const { signal } = checkpointAbort;
         try {
-          const snapshot = checkpointSnapshot(state);
+          const snapshot = checkpointSnapshot(fileState(state));
           await fs.promises.writeFile(checkpointFile, checkpointChunks(snapshot), { encoding: 'utf8', flush: true, signal });
         } catch (error) {
           if (!signal.aborted || error.name !== 'AbortError') throw error;

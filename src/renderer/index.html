@@ -302,6 +302,7 @@
                               <button type="button" class="tool-button add-agent" id="add-agent"><svg><use href="#i-agent-plus"></use></svg><span>Add agent</span></button>
                             </div>
                             <div class="composer-submit">
+                              <span id="context-meter" class="context-meter" role="img" hidden><span class="context-ring" aria-hidden="true"></span><span id="context-meter-value"></span></span>
                               <div class="menu-anchor">
                                 <button type="button" class="tool-button" id="model-picker" aria-expanded="false" aria-controls="model-menu"><svg id="composer-provider-icon"><use href="#i-codex"></use></svg><span id="composer-model">Lead model</span><svg class="caret"><use href="#i-chevron-down"></use></svg></button>
                                 <div class="popover composer-popover model-popover" id="model-menu" hidden></div>
@@ -559,6 +560,7 @@
   <script src="./application-menu.js" defer></script>
   <script src="./notifications.js" defer></script>
   <script src="./chat-sidebar-status.js" defer></script>
+  <script src="./context-meter.js" defer></script>
   <dialog class="release-update" id="release-update" aria-labelledby="release-update-heading" aria-describedby="release-update-description">
     <div class="release-update-content">
       <div class="release-update-brand">

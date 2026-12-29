@@ -37,6 +37,8 @@ const SAVED_QUEUE_NOTICE = 'Saved locally until you continue.';
 const DEFAULT_CHAT_TITLE = 'New conversation';
 const backgroundCheckpointMinimumMs = 600;
 const backgroundCheckpointMaximumMs = 3000;
+// Streamed agent activity alone may wait longer when a save is slow.
+const activityCheckpointMaximumMs = 60_000;
 const codexPluginTitle = /^<recommended_plugins>(?:\s|$)/;
 const USAGE_FIELDS = [
   'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
@@ -169,6 +171,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let checkpointTimer;
   let checkpointWrite;
   let checkpointDelay = backgroundCheckpointMinimumMs;
+  let activityCheckpointDelay = backgroundCheckpointMinimumMs;
+  // Whether the pending timer, or the save wanted after the current write, is only for activity.
+  let checkpointTimerForActivity = false;
   let checkpointWaiting = false;
   let usageContinuationTimer;
   let nativeSyncTimer;
@@ -343,6 +348,28 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
   }
 
+  // Chats being deleted while their save is still being written.
+  const pendingDeletions = new Map();
+
+  // Quit and storage changes wait for this, so no log is left half removed.
+  function trackDeletion(id, conversation, result) {
+    pendingDeletions.set(id, { conversation, result });
+    const done = () => pendingDeletions.delete(id);
+    result.then(done, done);
+    pendingForks.add(result);
+    const release = () => pendingForks.delete(result);
+    result.then(release, release);
+    return result;
+  }
+
+  // change() for a desktop action whose save must not freeze the app. The
+  // screen updates at once; the promise resolves after the save.
+  function changeInBackground() {
+    announce(true);
+    scheduleUsageContinuations();
+    return flushCheckpoint().then(getState);
+  }
+
   function change(conversation, { added = false } = {}) {
     commit();
     if (added && publishConversationUpdates) pendingAddedConversations.add(conversation.id);
@@ -365,15 +392,21 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       await writing;
       // An active run should not immediately start another full-workspace write
       // when time spent saving is already competing with input and rendering.
-      checkpointDelay = Math.min(backgroundCheckpointMaximumMs,
-        Math.max(backgroundCheckpointMinimumMs, Math.ceil((performance.now() - startedAt) * 3)));
+      const took = performance.now() - startedAt;
+      const scaled = Math.max(backgroundCheckpointMinimumMs, Math.ceil(took * 3));
+      checkpointDelay = Math.min(backgroundCheckpointMaximumMs, scaled);
+      // A change can wait out the current write, the delay and its own write.
+      // Together those stay within about a minute.
+      activityCheckpointDelay = Math.min(scaled, Math.max(backgroundCheckpointMaximumMs,
+        activityCheckpointMaximumMs - Math.ceil(took * 2)));
     }
     finally {
       if (checkpointWrite === writing) {
         checkpointWrite = undefined;
         if (checkpointWaiting && !closing) {
+          const activity = checkpointWaiting === 'activity';
           checkpointWaiting = false;
-          checkpoint();
+          checkpoint(activity);
         }
       }
     }
@@ -402,13 +435,22 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (!closing && saved.conversations.includes(conversation)) return announce(true, conversation);
   }
 
-  function checkpoint() {
-    if (checkpointTimer) return;
+  // activity: only streamed agent output changed. Anything the user did must
+  // use the default, which also brings forward a slow pending save.
+  function checkpoint(activity = false) {
+    if (checkpointTimer) {
+      if (activity || !checkpointTimerForActivity) return;
+      clearTimeout(checkpointTimer);
+      checkpointTimer = undefined;
+    }
     if (checkpointWrite) {
-      checkpointWaiting = true;
+      if (!activity) checkpointWaiting = 'prompt';
+      else checkpointWaiting ||= 'activity';
       return;
     }
-    checkpointTimer = setTimeout(() => void flushCheckpoint().catch(reportError), checkpointDelay);
+    checkpointTimerForActivity = activity;
+    checkpointTimer = setTimeout(() => void flushCheckpoint().catch(reportError),
+      activity ? activityCheckpointDelay : checkpointDelay);
   }
 
   function refreshProviders({ returnState = true, afterCurrent = false, verifiedConnection } = {}) {
@@ -1409,13 +1451,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
   }
 
-  function archiveConversation({ id, archived }) {
+  function archiveConversation({ id, archived }, { background = false } = {}) {
     if (typeof archived !== 'boolean') throw new Error('Archived must be true or false.');
     const conversation = conversationFor(id);
     if (archived) requireIdle(conversation);
     conversation.archived = archived;
     if (archived) selectRemaining(id);
-    return change();
+    return background && store.saveCheckpoint ? changeInBackground() : change();
   }
 
   function finishLogDeletion(entry, plan = prepareConversationLogRemoval(entry.id, entry.roots)) {
@@ -1423,6 +1465,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const pendingLogDeletes = saved.pendingLogDeletes.filter(item => item !== entry);
     store.save({ ...saved, pendingLogDeletes });
     saved.pendingLogDeletes = pendingLogDeletes;
+  }
+
+  function finishLogDeletionInBackground(entry, plan = prepareConversationLogRemoval(entry.id, entry.roots)) {
+    plan?.purge();
+    saved.pendingLogDeletes = saved.pendingLogDeletes.filter(item => item !== entry);
+    return flushCheckpoint().catch(error => {
+      // Purging again is harmless, so keep the entry for a retry.
+      saved.pendingLogDeletes = [...saved.pendingLogDeletes, entry];
+      throw error;
+    });
   }
 
   function conversationLogRoots(conversation) {
@@ -1453,10 +1505,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return roots;
   }
 
-  function deleteConversation({ id }, { retainArchivedLogs = false } = {}) {
+  function deleteConversation({ id }, { retainArchivedLogs = false, background = false } = {}) {
+    // A repeated delete must not reach the logs before the first one is saved.
+    const deleting = pendingDeletions.get(id);
+    if (deleting) return deleting.result;
+    const useBackground = background && Boolean(store.saveCheckpoint);
     const pending = saved.pendingLogDeletes?.find(entry => entry.id === id);
     if (pending && !saved.conversations.some(chat => chat.id === id)) {
-      finishLogDeletion(pending, retainArchivedLogs ? null : undefined);
+      const plan = retainArchivedLogs ? null : undefined;
+      if (useBackground) return trackDeletion(id, null, finishLogDeletionInBackground(pending, plan).then(getState));
+      finishLogDeletion(pending, plan);
       return getState();
     }
     const conversation = conversationFor(id);
@@ -1468,6 +1526,31 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const pendingLogDeletes = (saved.pendingLogDeletes ?? []).filter(item => item.id !== id);
     if (entry) pendingLogDeletes.push(entry);
     // Commit the deletion and its retry information together before touching a log.
+    if (useBackground) {
+      const following = saved.conversations[saved.conversations.indexOf(conversation) + 1];
+      const previousActive = saved.activeConversationId;
+      // Leaving memory first puts the deletion in every save from here on, and
+      // stops anything new from using the chat while it is written.
+      saved.conversations = next;
+      saved.activeConversationId = active;
+      saved.pendingLogDeletes = pendingLogDeletes;
+      announce(true);
+      return trackDeletion(id, conversation, flushCheckpoint().then(async () => {
+        if (entry) await finishLogDeletionInBackground(entry, plan);
+        return getState();
+      }, error => {
+        // No log has been touched. Put the chat back where it was.
+        const restored = [...saved.conversations];
+        const at = restored.indexOf(following);
+        restored.splice(at < 0 ? restored.length : at, 0, conversation);
+        saved.conversations = restored;
+        if (saved.activeConversationId === active) saved.activeConversationId = previousActive;
+        saved.pendingLogDeletes = saved.pendingLogDeletes.filter(item => item !== entry);
+        announce(true);
+        if (!closing) checkpoint();
+        throw error;
+      }));
+    }
     store.save({ ...saved, conversations: next, activeConversationId: active, pendingLogDeletes });
     saved.conversations = next;
     saved.activeConversationId = active;
@@ -1488,7 +1571,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return projectName;
   }
 
-  function createProject({ name, folder }) {
+  function createProject({ name, folder }, { background = false } = {}) {
     const project = { id: randomUUID(), name: projectNameFor(name), createdAt: new Date().toISOString() };
     if (folder) {
       if (typeof folder !== 'string' || !path.isAbsolute(folder) || !fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
@@ -1497,23 +1580,36 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       project.folder = fs.realpathSync.native(folder);
     }
     saved.projects.push(project);
-    return change();
+    return background && store.saveCheckpoint ? changeInBackground() : change();
   }
 
-  function renameProject({ id, name }) {
+  function renameProject({ id, name }, { background = false } = {}) {
     const project = projectFor(id);
     if (!project) throw new Error('Choose a project to rename.');
     project.name = projectNameFor(name, id);
-    return change();
+    return background && store.saveCheckpoint ? changeInBackground() : change();
   }
 
-  function deleteProject({ id }) {
+  function deleteProject({ id }, { background = false } = {}) {
     const project = projectFor(id);
     if (!project) throw new Error('Choose a project to delete.');
     const projects = saved.projects;
     const chats = saved.conversations.filter(chat => chat.projectId === id);
+    const index = projects.indexOf(project);
     saved.projects = projects.filter(item => item !== project);
     for (const chat of chats) chat.projectId = null;
+    if (background && store.saveCheckpoint) {
+      announce(true);
+      return flushCheckpoint().then(getState, error => {
+        const restored = [...saved.projects];
+        restored.splice(Math.min(index, restored.length), 0, project);
+        saved.projects = restored;
+        for (const chat of chats) chat.projectId ??= id;
+        announce(true);
+        if (!closing) checkpoint();
+        throw error;
+      });
+    }
     try { commit(); }
     catch (error) {
       saved.projects = projects;
@@ -1903,7 +1999,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const agent = run.agents.find(item => item.id === event.agentId);
     // Tool actions can occur several times a second. Keep their audit history in
     // the normal checkpoint queue instead of flushing all chats for every decision.
-    checkpoint();
+    checkpoint(approval.status !== 'pending' && approval.decidedBy !== 'user');
     announceRecordedEvent(conversation, lane, run, agent, { type: 'agent_event', event, approval },
       false, undefined, approval.decidedBy === 'user');
   }
@@ -1928,7 +2024,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     next.updatedAt = new Date().toISOString();
     if (index < 0) children.push(next);
     else children[index] = next;
-    checkpoint();
+    checkpoint(last?.status === next.status);
     announce(false, conversation);
   }
 
@@ -1968,6 +2064,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     let agent = run.agents.find(item => item.id === agentId);
     const textFrom = event.type === 'text_delta' && agent ? (agent.text ?? '').length : undefined;
     let item;
+    const previousStatus = agent?.status;
     if (event.type === 'agent_upsert') {
       if (!agent) {
         agent = { events: [] };
@@ -2000,7 +2097,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       last.sectionId === item.sectionId && last.text?.length < 4000) {
       last.text += item.text;
       last.updatedAt = at;
-      checkpoint();
+      checkpoint(true);
       announceRecordedEvent(conversation, lane, run, agent, event, true, textFrom, firstText);
       return;
     }
@@ -2011,7 +2108,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     run.events.push(item);
     if (agent) agent.events.push(item);
-    checkpoint();
+    // A worker starting or finishing, and messages between chats, save promptly.
+    checkpoint(item.type !== 'convoke_chat_message' &&
+      !(event.type === 'agent_upsert' && agent.status !== previousStatus));
     announceRecordedEvent(conversation, lane, run, agent, event, false, textFrom, firstText);
   }
 
@@ -4419,6 +4518,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,
     listCodexSideConversations, readCodexSideConversation, listRecoveredClaudeWorkers, readRecoveredClaudeWorker,
     listCodexWorkers, readCodexWorker,
+    pendingRemovals: () => [...pendingDeletions.values()].map(item => item.conversation).filter(Boolean),
+    // Writes anything still waiting on a slow timer, e.g. before sleep or sign-out.
+    flush: () => closing ? Promise.resolve() : flushCheckpoint(),
     renameConversation, renameProject, deleteProject, setConversationPinned, updateSettings, updateAccessSettings, sendMessage, sendAgentMessage,
     forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, reorderQueuedMessage, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
     editQueuedMessage, steerQueuedMessage, retryAgentMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,
