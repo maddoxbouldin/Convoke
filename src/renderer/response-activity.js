@@ -1051,6 +1051,10 @@ window.convokeResponseActivity = (() => {
     return { visible, history, answer };
   }
 
+  function markReply(box) {
+    if ([...box.children ?? []].some(child => child.classList?.contains('markdown'))) box.classList.add('with-reply');
+  }
+
   function render({ run, agentId, key, live, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup,
     allAgentChanges = false }) {
     const box = node('div', 'response-activities');
@@ -1080,6 +1084,7 @@ window.convokeResponseActivity = (() => {
     if (answer?.trim()) box.append(reveal('remainder', formatAnswer(answer)));
     const files = !live && fileSummary(key, run, agentId, allAgentChanges);
     if (files) box.append(files);
+    markReply(box);
     return { activity: box.childElementCount ? box : null, leadingSteers, workInfo };
   }
 
@@ -1096,6 +1101,7 @@ window.convokeResponseActivity = (() => {
     if (!work.length) return { body: null, elapsed };
     const body = node('div', 'response-activities');
     drawRows(body, work, { run, key, live: false, answer: text, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });
+    markReply(body);
     return { body, elapsed };
   }
 

@@ -11,7 +11,7 @@
   z-index: 2;
 }
 .app:not(.empty-chat) .conversation-scroll > .composer-area::before,
-.agent-conversation-scroll:has(> .agent-conversation-messages:not(.empty)) > .agent-composer-area::before {
+.agent-conversation-scroll > .agent-conversation-messages:not(.empty) ~ .agent-composer-area::before {
   content: '';
   position: absolute;
   inset: auto 0 0;

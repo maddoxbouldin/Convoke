@@ -61,6 +61,12 @@ window.convokeTranscriptPagination = (() => {
       scrollCorrection = 0;
     }
 
+    // The composer queue hides while a message is being edited. Styles cannot
+    // ask this cheaply with :has() on a long transcript, so note it here.
+    function markEditing() {
+      scroller.classList?.toggle?.('editing-message', Boolean(scroller.querySelector?.('.user-inline-editor')));
+    }
+
     function insert(container, ...nodes) {
       const anchor = container.firstElementChild;
       const before = anchor?.getBoundingClientRect().top;
@@ -108,6 +114,7 @@ window.convokeTranscriptPagination = (() => {
       }
       window.convokeReplyMedia?.reuse(removed, added);
       for (const node of removed) node.remove();
+      markEditing();
       if (following) {
         scrollToEnd();
         if (tailObserver) sync();

@@ -5,7 +5,7 @@
 .agent-state-mark.running::before, .agent-state-mark.planning::before { width: 11px; height: 11px; border: 1.5px solid color-mix(in srgb, currentColor 26%, transparent); border-right-color: currentColor; opacity: 1; animation: agent-status-spin .9s linear infinite; }
 .agent-state-mark.completed { color: var(--green); }
 .agent-state-mark.failed { color: var(--red); }
-.agent-state-mark:has(svg)::before { display: none; }
+.agent-state-mark:is(.completed, .failed, .cancelled)::before { display: none; }
 .agent-state-mark svg { grid-area: 1 / 1; width: 14px; height: 14px; stroke-width: 2; }
 @keyframes agent-status-spin { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) {

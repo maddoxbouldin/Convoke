@@ -4,7 +4,7 @@
   --activity-rail-indent: calc(var(--activity-toggle-inset) + var(--activity-icon-size) / 2);
 }
 .response-activities { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; margin: 2px 0 9px; }
-.response-activities:has(> .markdown) { margin: 0; }
+.response-activities.with-reply { margin: 0; }
 .response-activities > .markdown:not(:last-child) { margin-bottom: 7px; }
 .response-activities > :not(.markdown) + .markdown { margin-top: 7px; }
 .streaming-word { animation: stream-word-in var(--stream-word-duration) ease-out var(--stream-word-delay) backwards; }

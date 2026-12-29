@@ -354,6 +354,8 @@ function showSettings(open) {
   activeSpeedMenu?.close();
   closeChatContext();
   app.classList.toggle('showing-settings', open);
+  // A class rather than body:has(), which restyles the page on every transcript change.
+  document.body?.classList.toggle('showing-settings-view', open);
   byId('open-settings').setAttribute('aria-pressed', String(open));
   if (open) {
     closeWebChat();

@@ -5,7 +5,7 @@
 .message-action-button svg { width: 14px; height: 14px; }
 .message-action-error { margin: 4px 0 0; color: var(--red); font-size: 11px; overflow-wrap: anywhere; }
 .message :is(.message-timestamp, .user-message-edit, .message-action-button) { opacity: 0; pointer-events: none; transition: opacity 110ms ease; }
-.message:is(:hover, :has(:focus-visible)) :is(.message-timestamp, .user-message-edit, .message-action-button) { opacity: var(--message-action-opacity, 1); pointer-events: auto; }
+.message:is(:hover, :focus-within) :is(.message-timestamp, .user-message-edit, .message-action-button) { opacity: var(--message-action-opacity, 1); pointer-events: auto; }
 .message-timestamp { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .assistant-message-toolbar .message-timestamp { margin-inline-end: 4px; }
 .user-message-line { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; width: 100%; min-width: 0; }
@@ -49,7 +49,7 @@
 .user-inline-editor-actions button { min-height: 27px; padding: 0 9px; }
 .user-inline-editor-actions .dictation-button { height: 27px; padding: 0; }
 .composer-queue:has(~ .composer-queue-editing),
-:is(.conversation-scroll, .agent-conversation-scroll):has(> :is(.conversation-inner, .agent-conversation-messages) .user-inline-editor)
+:is(.conversation-scroll, .agent-conversation-scroll).editing-message
   > :is(.composer-area, .agent-composer-area) .composer-queue { display: none; }
 .fork-confirm-dialog { width: min(360px, calc(100% - 32px)); }
 .fork-confirm-dialog .dialog-form h2 { margin-top: 0; }

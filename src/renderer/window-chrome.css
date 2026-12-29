@@ -83,7 +83,7 @@ body > #app { flex: 1 1 auto; min-height: 0; height: auto; position: relative; }
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
-body:has(.app.showing-settings) .window-workspace-actions { display: none; }
+body.showing-settings-view .window-workspace-actions { display: none; }
 .window-controls {
   display: flex;
   flex: none;

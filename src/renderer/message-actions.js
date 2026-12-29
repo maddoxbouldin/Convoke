@@ -328,7 +328,13 @@ window.convokeMessageActions = (() => {
     const line = messageLine(editor.message, { ...editor.actions,
       onEdit: () => editMessage(editor.article, editor.message, editor.key, editor.actions) });
     editor.article.replaceChildren(line);
+    markEditing(editor.article);
     if (restore) line.querySelector('.user-message-edit')?.focus({ preventScroll: true });
+  }
+
+  function markEditing(article) {
+    const scroll = article.closest?.('.conversation-scroll, .agent-conversation-scroll');
+    scroll?.classList.toggle('editing-message', Boolean(scroll.querySelector('.user-inline-editor')));
   }
 
   function editMessage(article, message, key, actions) {
@@ -351,6 +357,7 @@ window.convokeMessageActions = (() => {
     const editor = { key, line, input, message, article, actions, pending: false };
     editors.set(key, editor);
     article.replaceChildren(line);
+    markEditing(article);
     input.focus({ preventScroll: true });
     input.setSelectionRange(input.value.length, input.value.length);
 
