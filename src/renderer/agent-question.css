@@ -5,6 +5,7 @@
 .agent-question-attribution { color: var(--muted); font-size: 12px; font-weight: 600; }
 .agent-question-choices { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
 .agent-question .primary-button, .agent-question .outline-button { min-height: 29px; max-width: 100%; padding: 4px 9px; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.agent-question-choices button { user-select: text; }
 .agent-question .outline-button { color: var(--muted); background: var(--panel); }
 .agent-question .outline-button:hover { color: var(--ink); background: var(--hover); }
 .agent-question .outline-button:disabled { opacity: .55; }

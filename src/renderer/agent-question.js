@@ -161,6 +161,11 @@
     };
   }
 
+  function selects(node) {
+    const selection = window.getSelection?.();
+    return Boolean(selection && !selection.isCollapsed && selection.containsNode(node, true));
+  }
+
   function view(question, asker, key, composer, host, markup) {
     const section = document.createElement('section');
     const attribution = document.createElement('span');
@@ -204,7 +209,11 @@
       const recommended = index === question.recommended;
       const option = button(text, recommended ? 'primary-button' : 'outline-button');
       if (recommended) option.setAttribute('aria-description', 'Recommended');
-      option.addEventListener('click', () => void submit(text, option));
+      option.addEventListener('click', event => {
+        // Dragging across an answer highlights it for copying. Don't send it as well.
+        if (event?.detail && selects(option)) return;
+        void submit(text, option);
+      });
       return option;
     });
     if (form) form.hidden = options.length > 0;

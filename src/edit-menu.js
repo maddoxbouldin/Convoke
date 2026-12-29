@@ -1,6 +1,12 @@
 function installEditMenu(owner, Menu) {
-  owner.webContents.on('context-menu', (_event, { isEditable, editFlags, menuSourceType }) => {
-    if (!isEditable) return;
+  owner.webContents.on('context-menu', (_event, { isEditable, editFlags, selectionText, menuSourceType }) => {
+    if (!isEditable) {
+      // Highlighted text outside a field can be copied from the right-click menu too.
+      if (!selectionText?.trim()) return;
+      Menu.buildFromTemplate([{ role: 'copy', accelerator: 'CommandOrControl+C' }])
+        .popup({ window: owner, sourceType: menuSourceType });
+      return;
+    }
 
     Menu.buildFromTemplate([
       { role: 'cut', accelerator: 'CommandOrControl+X', enabled: editFlags.canCut },

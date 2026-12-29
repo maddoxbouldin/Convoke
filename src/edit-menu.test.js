@@ -13,7 +13,14 @@ test('the native edit menu reflects the field at the time of each invocation', (
   });
 
   owner.webContents.emit('context-menu', {}, { isEditable: false });
+  owner.webContents.emit('context-menu', {}, { isEditable: false, selectionText: ' \n' });
   assert.equal(popups.length, 0);
+
+  owner.webContents.emit('context-menu', {}, { isEditable: false, selectionText: 'a question', menuSourceType: 'mouse' });
+  assert.deepEqual(popups.pop(), {
+    template: [{ role: 'copy', accelerator: 'CommandOrControl+C' }],
+    options: { window: owner, sourceType: 'mouse' },
+  });
 
   owner.webContents.emit('context-menu', {}, {
     isEditable: true,
