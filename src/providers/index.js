@@ -41,12 +41,12 @@ function usageLogName({ phase, agentLabel, callId }) {
 }
 
 function createProviders({ dataDir, connections, localModels, mcp, webFetch, desktopDispatch, computerControl, attachmentStore, retainActivityScreenshot,
-  onTurnCatalog } = {}) {
+  onTurnCatalog, onUsage } = {}) {
   const privateCwd = path.resolve(dataDir || path.join(os.tmpdir(), 'Convoke'), 'provider-workspace');
   const commands = new Map();
   const nativeViews = new Map();
   const nativeDiscoveries = new Map();
-  const claudeQuota = createClaudeQuota(dataDir);
+  const claudeQuota = createClaudeQuota(dataDir, Date.now, row => onUsage?.('claude', [row]));
   let pendingUsage;
   // Model discovery and quota checks can start together. Run one CLI per
   // subscription at a time to avoid competing startup and credential checks.
@@ -171,13 +171,13 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     onTurnCatalog?.(row);
   }
 
-  async function subscriptionLimits(id) {
+  async function subscriptionLimits(id, fresh) {
     const signal = AbortSignal.timeout(60000);
     let failure;
     for await (const command of usageCommands(id)) {
       let result;
       try {
-        result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal, ...(id === 'claude' && { claudeQuota, onUsageCatalog: acceptClaudeCatalog }) });
+        result = await adapters[id].accountUsage(command, { cwd: privateCwd, signal, ...(id === 'claude' && { fresh, claudeQuota, onUsageCatalog: acceptClaudeCatalog }) });
       } catch (error) {
         const timedOut = signal.aborted || error.code === 'ETIMEDOUT' || error.killed === true;
         result = { status: 'unavailable', windows: [], timedOut, message: timedOut
@@ -190,11 +190,11 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     return { id, ...(failure || { windows: [], status: 'missing', message: `Install the ${labels[id]} CLI and refresh.` }) };
   }
 
-  async function usage({ onProvider } = {}) {
+  async function usage({ onProvider, fresh = false } = {}) {
     if (pendingUsage) return pendingUsage;
     pendingUsage = (async () => {
       await fs.mkdir(privateCwd, { recursive: true });
-      const subscriptionUsage = Object.keys(adapters).map(id => checkProvider(id, () => subscriptionLimits(id)).then(async row => {
+      const subscriptionUsage = Object.keys(adapters).map(id => checkProvider(id, () => subscriptionLimits(id, fresh)).then(async row => {
         if (row.status === 'sign_in' && nativeViews.get(id)?.row.authenticated === true) {
           // Quota checks can use a different CLI installation. Confirm an
           // apparent sign-out with the CLI used for turns before reporting it.
@@ -409,6 +409,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
         cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
         ...(provider === 'claude' && { claudeQuota }),
+        ...(provider === 'codex' && { onRateLimits: windows => onUsage?.('codex', windows) }),
         ...(provider === 'codex' && interactiveTools && { videoUnderstanding: true, nativeSkills: true, skillText }),
         ...(!nativeSession && logNativeUsage === true && ['worker', 'coordination', 'agent_chat'].includes(sessionInfo?.phase) &&
           { logNativeUsage: true, usageLogName: usageLogName(sessionInfo) }),

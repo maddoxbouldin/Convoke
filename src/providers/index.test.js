@@ -342,13 +342,51 @@ test('Claude throttles usage reads across restarts, backs off on empty reports a
   assert.equal((await quota.read(auth, request)).status, 'stale');
   now += 2 * minute;
   assert.deepEqual((await quota.read(auth, request)).windows, [rows[1]]);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   now += 3 * minute;
   assert.equal((await quota.read(auth, request)).status, 'stale');
   now += 9 * minute;
   assert.equal((await quota.read(auth, request)).status, 'unavailable');
-  assert.equal(calls, 3);
+  assert.equal(calls, 4);
   assert.ok(!(await fs.readFile(path.join(dir, 'claude-usage-cache.json'), 'utf8')).includes(auth.email));
+});
+
+test('Claude reads newer limits when asked and reports live ones only for the shown account', async () => {
+  const { createClaudeQuota } = require('./claude-quota');
+  const auth = { email: 'a@example.invalid' };
+  let now = Date.UTC(2026, 11, 21);
+  let calls = 0;
+  let status = 'ready';
+  const seen = [];
+  const quota = createClaudeQuota(null, () => now, row => seen.push(row));
+  const request = async () => {
+    calls++;
+    return status === 'ready' ? { status, windows: [{ label: '5h', remainingPercent: 80 }] }
+      : { status, transient: true, windows: [] };
+  };
+  const info = { rateLimitType: 'five_hour', resetsAt: now / 1000 + 3600, status: 'allowed', utilization: 0.4 };
+  quota.observe(auth, info);
+  assert.deepEqual(seen, []);
+  await quota.read(auth, request);
+  now += 10_000;
+  await quota.read(auth, request, { fresh: true });
+  assert.equal(calls, 1);
+  now += 15_000;
+  await quota.read(auth, request);
+  assert.equal(calls, 1);
+  await quota.read(auth, request, { fresh: true });
+  assert.equal(calls, 2);
+  quota.observe({ email: 'b@example.invalid' }, info);
+  assert.deepEqual(seen, []);
+  quota.observe(auth, info);
+  assert.deepEqual(seen.map(row => [row.label, row.remainingPercent]), [['5h', 60]]);
+  status = 'unavailable';
+  now += 90_000;
+  await quota.read(auth, request);
+  assert.equal(calls, 3);
+  now += 25_000;
+  await quota.read(auth, request, { fresh: true });
+  assert.equal(calls, 3, 'a failing service keeps its backoff');
 });
 
 test('Claude uses real turn limits during quota outages without mixing accounts or guessing missing percentages', async () => {

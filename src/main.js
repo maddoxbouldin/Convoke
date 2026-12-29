@@ -91,8 +91,11 @@ let rendererUrl;
 let webPanel;
 const icon = path.join(sourceRoot, 'assets', 'convoke.ico');
 const appId = 'Convoke.Desktop';
-const quotaPollInterval = 150_000;
+const quotaPollInterval = 60_000;
+const quotaBackgroundInterval = 180_000; // on screen, but another window has focus
+const quotaFocusAge = 20_000;
 const quotaQuietSeconds = 5;
+const quotaPatience = 15_000;
 
 app.setName('Convoke');
 if (process.platform === 'win32') app.setAppUserModelId(appId);
@@ -157,6 +160,7 @@ let qrEncoder;
 let warmingQr = false;
 let quotaPoll;
 let nextQuotaPollAt;
+let lastQuotaPollAt = 0;
 let backgroundServicesStarted = false;
 const startupTasks = new Set();
 let pendingInvite = process.argv.find(isLiveRoomInvite) || '';
@@ -259,7 +263,7 @@ app.on('open-url', (event, url) => {
 
 function canPollProviderQuota() {
   return nextQuotaPollAt !== undefined && !shutdown && window && !window.isDestroyed() &&
-    window.isFocused() && window.isVisible() && !window.isMinimized();
+    window.isVisible() && !window.isMinimized();
 }
 
 function scheduleQuotaPoll(minimumDelay = 0) {
@@ -273,11 +277,13 @@ function scheduleQuotaPoll(minimumDelay = 0) {
 function pollProviderQuota() {
   if (!canPollProviderQuota()) return;
   const timeUntilQuiet = (quotaQuietSeconds - powerMonitor.getSystemIdleTime()) * 1000;
-  if (timeUntilQuiet > 0) {
+  // Let typing settle first, but never let constant use keep the limits stale.
+  if (timeUntilQuiet > 0 && performance.now() - nextQuotaPollAt < quotaPatience) {
     scheduleQuotaPoll(timeUntilQuiet);
     return;
   }
-  nextQuotaPollAt = performance.now() + quotaPollInterval;
+  lastQuotaPollAt = performance.now();
+  nextQuotaPollAt = lastQuotaPollAt + (window.isFocused() ? quotaPollInterval : quotaBackgroundInterval);
   scheduleQuotaPoll();
   void workspace.refreshUsage({ returnState: false }).catch(error => console.error('Could not refresh provider limits', error));
 }
@@ -468,7 +474,7 @@ function registerIpc() {
   // The state subscription delivers changes. Avoid copying the chat history back
   // through each refresh invocation as well.
   for (const method of ['refreshProviders', 'refreshUsage']) {
-    actions[method] = () => workspace[method]({ returnState: false });
+    actions[method] = () => workspace[method]({ returnState: false, fresh: true });
   }
   actions.siteIcon = siteIcon;
   actions.cliState = () => cliHost.state();
@@ -1021,9 +1027,16 @@ function createWindow() {
   owner.on('unmaximize', publishWindowState);
   owner.on('restore', publishWindowState);
   if (taskbarAttention) owner.on('focus', taskbarAttention.clear);
-  // A quota check can start provider CLI processes. Give focus and user input time to settle.
-  owner.on('focus', () => scheduleQuotaPoll(quotaQuietSeconds * 1000));
-  owner.on('blur', () => clearTimeout(quotaPoll));
+  // Coming back to the window should show current numbers almost at once.
+  // A quota check can start provider CLI processes, so give focus a moment to settle.
+  owner.on('focus', () => {
+    if (nextQuotaPollAt !== undefined) {
+      nextQuotaPollAt = Math.min(nextQuotaPollAt, Math.max(performance.now(), lastQuotaPollAt + quotaFocusAge));
+    }
+    scheduleQuotaPoll(1000);
+  });
+  owner.on('restore', () => scheduleQuotaPoll(1000));
+  owner.on('show', () => scheduleQuotaPoll(1000));
   owner.on('minimize', () => clearTimeout(quotaPoll));
   owner.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || !input.control || input.alt || input.meta || input.isComposing) return;
@@ -1105,6 +1118,7 @@ async function initializeWorkspace() {
   const sessionRoot = (provider, cwd) => convokeSessionRoot(dataDir, provider, cwd);
   providers = archiveProviders({ providers: createProviders({ dataDir, connections, localModels, mcp, attachmentStore, computerControl,
     onTurnCatalog: row => workspace?.updateNativeCatalog(row),
+    onUsage: (id, windows) => workspace?.observeUsage(id, windows),
     retainActivityScreenshot: activityScreenshots.retain,
     desktopDispatch: (name, args, context) => {
       if (name.startsWith('computer_')) {

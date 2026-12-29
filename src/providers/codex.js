@@ -197,17 +197,21 @@ async function discover(command, options) {
   });
 }
 
+function rateWindows(bucket) {
+  return [bucket?.primary, bucket?.secondary].filter(Boolean).map(w => {
+    const mins = w.windowDurationMins;
+    const label = mins === 10080 ? 'Weekly' : mins === 300 ? '5h' : mins > 0 ? `${mins} min` : 'Usage window';
+    const reset = Number.isFinite(w.resetsAt) ? new Date(w.resetsAt * 1000).toISOString() : null;
+    return usageWindow(label, mins, w.usedPercent, reset);
+  });
+}
+
 async function accountUsage(command, options) {
   return connect(command, options, async (call, account) => {
     if (account?.type !== 'chatgpt') return { windows: [], status: 'sign_in', message: loginMessage };
     const report = await call('account/rateLimits/read', {});
     const bucket = report.rateLimitsByLimitId?.codex || report.rateLimits;
-    const summary = usageSummary([bucket?.primary, bucket?.secondary].filter(Boolean).map(w => {
-      const mins = w.windowDurationMins;
-      const label = mins === 10080 ? 'Weekly' : mins === 300 ? '5h' : mins > 0 ? `${mins} min` : 'Usage window';
-      const reset = Number.isFinite(w.resetsAt) ? new Date(w.resetsAt * 1000).toISOString() : null;
-      return usageWindow(label, mins, w.usedPercent, reset);
-    }));
+    const summary = usageSummary(rateWindows(bucket));
     const credits = bucket?.credits ?? report.rateLimits?.credits;
     const balance = typeof credits?.balance === 'string' ? credits.balance.trim() : '';
     const remaining = /^-?\d+(?:\.\d+)?$/.test(balance) ? Number(balance) : NaN;
@@ -384,6 +388,11 @@ async function run(command, options) {
     let p = msg.params || {};
     if (msg.method === 'account/rateLimits/updated') {
       rateLimits = p.rateLimits;
+      // An update can leave fields out. Pass on only windows it fully describes.
+      if (!rateLimits?.limitId || rateLimits.limitId === 'codex') {
+        const windows = rateWindows(rateLimits).filter(row => row?.windowMinutes > 0);
+        if (windows.length) options.onRateLimits?.(windows);
+      }
       return;
     }
     if (queuedMessages && (msg.id == null || p.threadId === threadId)) { queuedMessages.push([msg, send]); return; }

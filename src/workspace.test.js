@@ -6126,6 +6126,28 @@ test('quota windows publish before slow providers finish and retain the last val
   await workspace.close();
 });
 
+test('limits reported during a turn are shown at once without dropping the other windows', async t => {
+  const dataDir = tempDir(t);
+  const rows = [{ id: 'codex', status: 'stale', message: 'Old.', windows: [
+    { label: '5h', remainingPercent: 80 }, { label: 'Weekly', remainingPercent: 50 }] }];
+  const workspace = createWorkspace({ dataDir, store: createSessionStore(dataDir),
+    providers: { usage: async () => rows }, publish: () => {} });
+  await workspace.refreshUsage();
+  const codex = () => workspace.getState().providerUsage.find(row => row.id === 'codex');
+  workspace.observeUsage('codex', [{ label: '5h', remainingPercent: 70 }]);
+  assert.deepEqual(codex().windows.map(window => window.remainingPercent), [70, 50]);
+  assert.equal(codex().status, 'stale');
+  workspace.observeUsage('codex', [{ label: '5h', remainingPercent: 60 }, { label: 'Weekly', remainingPercent: 40 }]);
+  assert.equal(codex().status, 'ready');
+  assert.equal(codex().message, undefined);
+  assert.deepEqual(codex().windows.map(window => window.remainingPercent), [60, 40]);
+  const shown = codex();
+  workspace.observeUsage('codex', [{ label: '5h', remainingPercent: 60 }]);
+  workspace.observeUsage('unknown', [{ label: '5h', remainingPercent: 1 }]);
+  assert.equal(codex(), shown);
+  await workspace.close();
+});
+
 test('desktop forks yield to navigation, copy history independently and publish only references', async t => {
   const dataDir = tempDir(t);
   const store = createSessionStore(dataDir);

@@ -241,7 +241,7 @@ async function accountUsage(command, options) {
     if (init.models?.length) options.onUsageCatalog?.(catalogResult(init, auth));
     return summary;
   };
-  return options.claudeQuota ? options.claudeQuota.read(auth, request) : request();
+  return options.claudeQuota ? options.claudeQuota.read(auth, request, { fresh: options.fresh }) : request();
 }
 
 function hasFableAllowance(limits) {

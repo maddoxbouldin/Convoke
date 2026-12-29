@@ -559,7 +559,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         if (closing || !at) return;
         const timer = setTimeout(() => {
           modelResetTimers.delete(id);
-          if (Date.now() >= at) refresh();
+          if (Date.now() >= at) {
+            refresh();
+            // The window has refilled. Do not leave the old reading up until the next check.
+            void refreshUsage({ returnState: false, fresh: true }).catch(reportError);
+          }
           schedule();
         }, Math.min(at - time, 2_147_483_647));
         timer.unref();
@@ -569,7 +573,32 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
   }
 
-  function refreshUsage({ refresh = true, returnState = true } = {}) {
+  // Providers report limits while a turn runs. Show them without waiting for the next check.
+  function observeUsage(id, windows) {
+    if (closing || !Array.isArray(windows) || !windows.length) return;
+    const index = providerUsage.findIndex(entry => entry.id === id);
+    const previous = providerUsage[index];
+    if (!previous || !['ready', 'stale', 'unavailable', 'checking'].includes(previous.status)) return;
+    const merged = [...previous.windows || []];
+    for (const window of windows) {
+      const at = merged.findIndex(item => item.label === window.label);
+      if (at < 0) merged.push(window);
+      else merged[at] = { ...merged[at], ...window };
+    }
+    const next = { ...previous, windows: merged };
+    if (merged.every(item => windows.some(window => window.label === item.label))) {
+      next.status = 'ready';
+      delete next.message;
+    }
+    if (isDeepStrictEqual(previous, next)) return;
+    const rows = [...providerUsage];
+    rows[index] = next;
+    watchModelResets(rows);
+    providerUsage = rows;
+    announceProviderState({ providerUsage });
+  }
+
+  function refreshUsage({ refresh = true, returnState = true, fresh = false } = {}) {
     if (closing || typeof providers.usage !== 'function') return Promise.resolve(returnState ? getState() : undefined);
     if (!usageDiscovery) {
       function retainOnTimeout(row) {
@@ -596,7 +625,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         next[index < 0 ? next.length : index] = retainOnTimeout(row);
         update(next);
       }
-      usageDiscovery = Promise.resolve().then(() => providers.usage({ refresh, onProvider })).then(result => {
+      usageDiscovery = Promise.resolve().then(() => providers.usage({ refresh, onProvider, fresh })).then(result => {
         if (Array.isArray(result)) update(result.map(retainOnTimeout));
       }).catch(error => {
         reportError(error);
@@ -2371,7 +2400,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         if (!publishConversationUpdates && !closing && saved.conversations.includes(conversation)) announce(true, conversation);
         scheduleUsageContinuations();
       }
-      if (!closing && !controller.signal.aborted) void refreshUsage({ returnState: false });
+      if (!closing && !controller.signal.aborted) void refreshUsage({ returnState: false, fresh: true });
     }
   }
 
@@ -4520,7 +4549,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   return {
-    republishConversation, getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
+    republishConversation, getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, observeUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
     createRemoteChat, sendRemoteText, sendRemoteAgentText, canSendRemoteAgentText, remoteLeadControls, steerRemoteMessage,
     changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,

@@ -162,6 +162,16 @@ function server() {
           { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Done.' },
         ] } });
       }
+      if (mode === 'live-limits') {
+        reply({ turn: { id: 'turn' } });
+        emit('account/rateLimits/updated', { rateLimits: { limitId: 'codex',
+          primary: { usedPercent: 25, windowDurationMins: 300 }, secondary: { usedPercent: 40 } } });
+        emit('account/rateLimits/updated', { rateLimits: { limitId: 'other',
+          primary: { usedPercent: 90, windowDurationMins: 300 } } });
+        return emit('turn/completed', { turn: { id: 'turn', status: 'completed', items: [
+          { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Done.' },
+        ] } });
+      }
       if (mode === 'summary-snapshot') {
         const item = { type:'reasoning', id:'step', summary:[], content:['private fixture'] };
         emit('item/started', { item });
@@ -329,6 +339,13 @@ async function setup(t, mode, nativeSession, overrides = {}) {
   return { cwd, events, command, invoke: () => run(command, options),
     requests: async () => (await fs.readFile(path.join(cwd, 'requests.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('Codex passes on complete limit windows reported during a turn', async t => {
+  const seen = [];
+  const f = await setup(t, 'live-limits', undefined, { onRateLimits: windows => seen.push(windows) });
+  await f.invoke();
+  assert.deepEqual(seen, [[{ label: '5h', remainingPercent: 75, windowMinutes: 300 }]]);
+});
 
 test('Codex requests public summaries and collects the final turn snapshot without replaying deltas', async t => {
   for (const session of [undefined, { id }]) {

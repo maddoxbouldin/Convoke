@@ -18,7 +18,7 @@ function identity(auth) {
 
 // Claude's /usage command can succeed with rate_limits: null when the usage
 // service throttles it. Don't issue another network request after every turn.
-function createClaudeQuota(dataDir, now = Date.now) {
+function createClaudeQuota(dataDir, now = Date.now, onObserve) {
   const file = dataDir && path.join(dataDir, 'claude-usage-cache.json');
   const live = new Map();
   let cache;
@@ -33,9 +33,11 @@ function createClaudeQuota(dataDir, now = Date.now) {
     if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) return;
     const row = usageWindow(...period, fraction * 100, new Date(reset).toISOString());
     live.set(info.rateLimitType, { key, at: now(), row });
+    // Only the account whose limits are on screen may update them right away.
+    if (cache?.key === key) onObserve?.(row);
   }
 
-  async function read(auth, request) {
+  async function read(auth, request, { fresh = false } = {}) {
     const key = identity(auth);
     if (!key) return request();
     if (!cache && file) {
@@ -48,7 +50,9 @@ function createClaudeQuota(dataDir, now = Date.now) {
     }
     if (cache?.key !== key) cache = { key, at: 0, next: 0, windows: [], failures: 0 };
     const start = now();
-    if (start >= cache.next) {
+    // A finished turn or a click on Refresh wants newer numbers than the timer
+    // would ask for. A failing service still gets its full backoff.
+    if (start >= cache.next || fresh && !cache.failures && start - cache.at >= 20_000) {
       let report;
       try { report = await request(); }
       catch (error) {
@@ -56,11 +60,11 @@ function createClaudeQuota(dataDir, now = Date.now) {
         report = { status: 'unavailable', windows: [] };
       }
       if (report.status === 'ready' && report.windows.length) {
-        cache = { key, at: start, windows: report.windows, failures: 0, next: start + 5 * minute };
+        cache = { key, at: start, windows: report.windows, failures: 0, next: start + 1.5 * minute };
       } else {
         if (report.message && !report.transient) return report;
         const failures = Math.min(4, (cache.failures || 0) + 1);
-        cache = { ...cache, failures, next: start + Math.min(30, 5 * 2 ** (failures - 1)) * minute };
+        cache = { ...cache, failures, next: start + Math.min(16, 2 ** failures) * minute };
       }
       if (file) await fs.writeFile(file, JSON.stringify(cache), { mode: 0o600 }).catch(() => {});
     }
