@@ -254,3 +254,22 @@ test('long commands run in one piece and each rejection says what is wrong', asy
   await assert.rejects(run('echo \u0007'), /U\+0007.*Length is not the problem/);
   await assert.rejects(run('  '), /Provide a command to run/);
 });
+
+test('a background process does not hold the command open, and long output keeps its end', async () => {
+  const command = windows
+    ? "Start-Process -NoNewWindow powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep 12'\n'x' * 100000\nWrite-Output 'the end'"
+    : "sleep 12 &\nhead -c 100000 /dev/zero | tr '\\0' x\necho\necho 'the end'";
+  const started = Date.now();
+  const text = await runCommand({ command, reason }, { cwd: os.tmpdir(), accessMode: 'full' });
+  assert.ok(Date.now() - started < 10000);
+  assert.match(text, /Exit code: 0/);
+  assert.match(text, /Output truncated/);
+  assert.match(text, /the end/);
+});
+
+test('a command can be given its own time limit within bounds', async () => {
+  const command = windows ? 'Start-Sleep 30' : 'sleep 30';
+  const options = { cwd: os.tmpdir(), accessMode: 'full' };
+  await assert.rejects(runCommand({ command, reason, timeoutSeconds: 1 }, options), /1-second time limit/);
+  await assert.rejects(runCommand({ command, reason, timeoutSeconds: 4000 }, options), /from 1 to 3600/);
+});

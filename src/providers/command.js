@@ -13,13 +13,18 @@ const shell = windows ? 'PowerShell' : 'sh';
 const hostInspections = new WeakSet();
 const MAX_COMMAND_LENGTH = 100000;
 const maxCommandLabel = MAX_COMMAND_LENGTH.toLocaleString('en-US');
+const DEFAULT_SECONDS = 600;
+const MAX_SECONDS = 3600;
+// Kept from the start and the end of long output; errors are usually last.
+const OUTPUT_HALF = 24000;
 const unsafeCharacter = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|\r(?!\n)/u;
 const commandTool = {
   type: 'function', name: 'run_command',
-  description: `Run one local ${shell} command from the working folder. Use this for development work, file edits and network requests. Provide the exact command and its purpose. Wait for the result before assuming it ran. A command can be up to ${maxCommandLabel} characters, so write a whole file or script in one call instead of splitting it.`,
+  description: `Run one local ${shell} command from the working folder. Use this for development work, file edits and network requests. Provide the exact command and its purpose. Wait for the result before assuming it ran. A command can be up to ${maxCommandLabel} characters, so write a whole file or script in one call instead of splitting it. It is stopped after ${DEFAULT_SECONDS} seconds unless timeoutSeconds allows longer, up to ${MAX_SECONDS}. Processes it starts in the background keep running after it returns; redirect their output to a file.`,
   inputSchema: { type: 'object', properties: { command: { type: 'string' }, reason: { type: 'string' },
     filePaths: { type: 'array', items: { type: 'string' }, maxItems: 96,
-      description: 'Optional workspace paths you expect to create, edit, move or delete. Include both ends of moves. Convoke checks their actual changes.' } },
+      description: 'Optional workspace paths you expect to create, edit, move or delete. Include both ends of moves. Convoke checks their actual changes.' },
+    timeoutSeconds: { type: 'integer', minimum: 1, maximum: MAX_SECONDS, description: 'Optional time limit for a long build, test or download.' } },
     required: ['command', 'reason'], additionalProperties: false }
 };
 
@@ -102,7 +107,7 @@ function outputSummary() {
   };
 }
 
-function execute(command, cwd, signal, summary) {
+function execute(command, cwd, signal, summary, seconds) {
   const file = windows ? path.join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe') : '/bin/sh';
   const env = environment({});
   // Pass the original text as data, including quotes and newlines. Standard
@@ -124,16 +129,22 @@ function execute(command, cwd, signal, summary) {
     // A shell that exits early closes the pipe; its exit code reports why.
     child.stdin?.on('error', () => {});
     child.stdin?.end(command, 'utf8');
-    let output = '';
-    let truncated = false;
+    let head = '';
+    let tail = '';
+    let dropped = false;
     let stopped;
     for (const stream of [child.stdout, child.stderr]) {
       stream.setEncoding('utf8').on('data', chunk => {
         if (stream === child.stdout) summary.stdout(chunk);
         else summary.stderr(chunk);
-        const remaining = 48000 - output.length;
-        if (chunk.length > remaining) truncated = true;
-        output += chunk.slice(0, remaining);
+        const remaining = OUTPUT_HALF - head.length;
+        head += chunk.slice(0, remaining);
+        if (chunk.length <= remaining) return;
+        tail += chunk.slice(remaining);
+        if (tail.length > OUTPUT_HALF) {
+          dropped = true;
+          tail = tail.slice(-OUTPUT_HALF);
+        }
       });
     }
     function stop(error) {
@@ -149,16 +160,26 @@ function execute(command, cwd, signal, summary) {
       });
     }
     const abort = () => stop(canceled());
-    const timer = setTimeout(() => stop(new Error('Command reached its 120-second time limit.')), 120000);
+    const timer = setTimeout(() => stop(new Error(`Command reached its ${seconds}-second time limit.`)), seconds * 1000);
+    let drain;
+    // A background process can hold the output pipes open after the shell ends.
+    child.once('exit', () => {
+      drain = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 2000);
+    });
     function clean() {
       clearTimeout(timer);
+      clearTimeout(drain);
       signal?.removeEventListener('abort', abort);
     }
     child.once('error', err => { clean(); reject(err); });
     child.once('close', (code, termSignal) => {
       clean();
       if (stopped) reject(stopped);
-      else resolve({ code, termSignal, text: `Exit code: ${code}\n${output}${truncated ? '\n[Output truncated.]' : ''}` });
+      else resolve({ code, termSignal,
+        text: `Exit code: ${code}\n${head}${dropped ? '\n[Output truncated.]\n' : ''}${tail}` });
     });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -179,6 +200,10 @@ async function runCommand(input, { cwd, accessMode, approveAction, signal, onEve
     throw new Error(`This command contains a disallowed control or text-direction character (U+${code}) at position ${unsafe.index + 1}. Remove it and try again. Length is not the problem.`);
   }
   if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) throw new Error('Provide a short purpose for this command.');
+  const seconds = input.timeoutSeconds ?? DEFAULT_SECONDS;
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_SECONDS) {
+    throw new Error(`timeoutSeconds must be a whole number from 1 to ${MAX_SECONDS}.`);
+  }
   if (signal?.aborted) throw canceled();
   if (mcp?.tools?.some(tool => tool.name === workerLaunchToolName) && claudeWorkerInvocation(command, reason)) {
     throw new Error(`Use ${workerLaunchToolName} with the Claude provider, requested model, and assignment so the worker appears in Convoke's Agents panel.`);
@@ -203,7 +228,7 @@ async function runCommand(input, { cwd, accessMode, approveAction, signal, onEve
       const text = await read();
       summary.stdout(text);
       result = { code: 0, text };
-    } else result = await execute(command, cwd, signal, summary);
+    } else result = await execute(command, cwd, signal, summary, seconds);
     return result.text;
   } catch (error) {
     failure = error;

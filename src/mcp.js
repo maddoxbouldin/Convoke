@@ -153,7 +153,7 @@ async function connect(server, { signal, cwd, fetchImpl = fetch } = {}) {
     transport = new StreamableHTTPClientTransport(new URL(server.url), {
       requestInit: { redirect: 'error', headers: token ? { Authorization: 'Bearer ' + token } : {} },
       fetch: async (url, init = {}) => {
-        const life = [signal, init.signal, AbortSignal.timeout(120000)].filter(Boolean);
+        const life = [signal, init.signal, AbortSignal.timeout(630000)].filter(Boolean);
         const response = await fetchImpl(url, { ...init, redirect: 'error', signal: AbortSignal.any(life) });
         if (!response.body) return response;
         let received = 0;
@@ -314,7 +314,7 @@ function createMcpService({ getServers, addServer, importPlugin, listConvokeExte
         const { client } = await sessions.get(server.id);
         active.throwIfAborted();
         if (!listing) {
-          const result = await client.callTool({ name: input.tool, arguments: JSON.parse(argumentsText) }, undefined, { signal: active, timeout: 90000 });
+          const result = await client.callTool({ name: input.tool, arguments: JSON.parse(argumentsText) }, undefined, { signal: active, timeout: 600000 });
           return textResult(result);
         }
         const all = await listTools(client, active);

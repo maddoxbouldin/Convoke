@@ -15,7 +15,8 @@ const loopback = '127.0.0.1';
 const endpoint = '/mcp';
 const maxTextLength = 60000;
 const maxImageLength = 4 * 1024 * 1024;
-const maxCallSeconds = 900;
+// Longer than the longest command, so the command's own limit applies first.
+const maxCallSeconds = 3900;
 const hash = value => createHash('sha256').update(value).digest();
 
 function textResult(text, isError = false) {
