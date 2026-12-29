@@ -76,6 +76,8 @@ function createSessionEncoder(isArchived, archive) {
 
   function encodeRun(run) {
     if (!isObject(run)) return run;
+    // Already stored apart from the session file; see session-activity.
+    if (run.storedPositions || run.events?.$activity || run.approvals?.$activity) return run;
     const events = Array.isArray(run.events) ? run.events : NONE;
     const { encoded, commandAt } = encodeEvents(events);
     const approvals = Array.isArray(run.approvals) ? encodeApprovals(run.approvals, events, commandAt) : run.approvals;

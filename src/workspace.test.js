@@ -3248,7 +3248,7 @@ test('a checkpoint preserves one snapshot while nested workspace state changes d
   });
   const conversation = { messages: [{ text: 'x'.repeat(512 * 1024 - 1) + '🐀"\n\\\ud800' }], runs: [] };
   const state = { ...store.load(), conversations: [conversation] };
-  const expected = JSON.stringify({ ...state, version: 2 });
+  const expected = JSON.stringify({ ...state, version: 3 });
   const saving = store.saveCheckpoint(state);
   await entered.promise;
   conversation.messages[0].text = 'a later reply';
