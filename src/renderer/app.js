@@ -900,7 +900,8 @@ function reasoningLabel(selection, includeDefault = true) {
   const resolved = resolveSavedModel(selection);
   const model = modelOptions(resolved?.provider).find(item => item.id === resolved?.model);
   const effort = window.convokePickers.effectiveReasoningMode(selection, includeDefault ? model : null);
-  if (!effort) return '';
+  // Without a chosen or default effort, the provider decides how much to think.
+  if (!effort) return window.convokePickers.reasoningModes(model ?? {}).length ? (resolved.provider === 'claude' ? 'Adaptive' : 'Auto') : '';
   return window.convokePickers.reasoningModes(model ?? {}).find(mode => mode.id === effort)?.label || humanize(effort);
 }
 

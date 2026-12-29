@@ -313,7 +313,7 @@ test('Cancel reaches only the pending steer, including inside a running timeline
   lane.queuedMessages[0].steerSubmitted = true;
   const waiting = queue.steeringMessage(queue.timelineSteers(lane).pending.get(steer.id), 'submitted');
   assert.equal(find(waiting), undefined);
-  assert.ok(labels(waiting).includes('Awaiting confirmation…'));
+  assert.ok(labels(waiting).includes('Steering…'));
 });
 
 test('each delivered steer reopens one Claude display summary even across tools and in completed chats', () => {

@@ -11,9 +11,12 @@ const { workerLaunchToolName } = require('./worker-launch-tool');
 const windows = process.platform === 'win32';
 const shell = windows ? 'PowerShell' : 'sh';
 const hostInspections = new WeakSet();
+const MAX_COMMAND_LENGTH = 100000;
+const maxCommandLabel = MAX_COMMAND_LENGTH.toLocaleString('en-US');
+const unsafeCharacter = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|\r(?!\n)/u;
 const commandTool = {
   type: 'function', name: 'run_command',
-  description: `Run one local ${shell} command from the working folder. Use this for development work, file edits and network requests. Provide the exact command and its purpose. Wait for the result before assuming it ran.`,
+  description: `Run one local ${shell} command from the working folder. Use this for development work, file edits and network requests. Provide the exact command and its purpose. Wait for the result before assuming it ran. A command can be up to ${maxCommandLabel} characters, so write a whole file or script in one call instead of splitting it.`,
   inputSchema: { type: 'object', properties: { command: { type: 'string' }, reason: { type: 'string' },
     filePaths: { type: 'array', items: { type: 'string' }, maxItems: 96,
       description: 'Optional workspace paths you expect to create, edit, move or delete. Include both ends of moves. Convoke checks their actual changes.' } },
@@ -102,20 +105,25 @@ function outputSummary() {
 function execute(command, cwd, signal, summary) {
   const file = windows ? path.join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe') : '/bin/sh';
   const env = environment({});
-  // Pass the original text as data, including quotes and newlines. A
+  // Pass the original text as data, including quotes and newlines. Standard
+  // input avoids Windows' 32,767-character limit on arguments and variables. A
   // separate script block also preserves leading param/using declarations.
   const bootstrap = [
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$ProgressPreference = "SilentlyContinue"',
     "$epilogue = 'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'",
-    '$script = [ScriptBlock]::Create($env:CONVOKE_RUN_COMMAND + [Environment]::NewLine + $epilogue)',
-    'Remove-Item Env:CONVOKE_RUN_COMMAND',
+    '$reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false))',
+    '$script = [ScriptBlock]::Create($reader.ReadToEnd() + [Environment]::NewLine + $epilogue)',
+    '$reader.Dispose()',
+    'Remove-Variable reader',
     '& $script'
   ].join('\n');
-  if (windows) env.CONVOKE_RUN_COMMAND = command;
   const args = windows ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-Command', bootstrap] : ['-c', command];
   return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { cwd, env, windowsHide: true, detached: !windows, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(file, args, { cwd, env, windowsHide: true, detached: !windows, stdio: [windows ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    // A shell that exits early closes the pipe; its exit code reports why.
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(command, 'utf8');
     let output = '';
     let truncated = false;
     let stopped;
@@ -161,9 +169,14 @@ async function runCommand(input, { cwd, accessMode, approveAction, signal, onEve
   if (toolsDisabled || !['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Commands are unavailable for this run.');
   const command = input?.command;
   const reason = input?.reason;
-  if (typeof command !== 'string' || !command.trim() || command.length > 10000 ||
-      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|\r(?!\n)/u.test(command)) {
-    throw new Error('Provide a command of up to 10,000 characters without control characters.');
+  if (typeof command !== 'string' || !command.trim()) throw new Error('Provide a command to run.');
+  if (command.length > MAX_COMMAND_LENGTH) {
+    throw new Error(`This command is ${command.length.toLocaleString('en-US')} characters. The limit is ${maxCommandLabel}, so split it into smaller commands.`);
+  }
+  const unsafe = unsafeCharacter.exec(command);
+  if (unsafe) {
+    const code = unsafe[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+    throw new Error(`This command contains a disallowed control or text-direction character (U+${code}) at position ${unsafe.index + 1}. Remove it and try again. Length is not the problem.`);
   }
   if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) throw new Error('Provide a short purpose for this command.');
   if (signal?.aborted) throw canceled();

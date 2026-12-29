@@ -32,7 +32,7 @@ function shellWords(text) {
 }
 
 function claudeAssignment(command, purpose) {
-  if (typeof command !== 'string' || command.length > 10_000) return null;
+  if (typeof command !== 'string' || command.length > 100_000) return null;
   const words = shellWords(command.trim());
   if (!words?.length) return null;
   const pipe = words.findIndex(word => word.operator === '|');

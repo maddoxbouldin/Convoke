@@ -425,7 +425,7 @@
       const entry = tail.get(event.messageId);
       if (!entry || entry.steerDeferred) continue;
       const rows = byRun.get(run.id) ?? [];
-      rows.push({ ...entry, createdAt: event.at, deliveryStatus: entry.steerSubmitted ? 'Awaiting confirmation…' : 'Steering…' });
+      rows.push({ ...entry, createdAt: event.at, deliveryStatus: 'Steering…' });
       byRun.set(run.id, rows);
       tail.delete(entry.id);
     }
@@ -438,7 +438,7 @@
     const text = entry.text || (!attachments?.length && count ? (count === 1 ? '1 attachment' : count + ' attachments') : '');
     const message = window.convokeMessageActions.user({
       message: { ...entry, text }, key, deliveryStatus: entry.steerDeferred ? 'Queued for next turn' :
-        entry.steerSubmitted ? 'Awaiting confirmation…' : 'Steering…',
+        'Steering…',
     });
     message.classList.add('response-steer-message');
     return message;

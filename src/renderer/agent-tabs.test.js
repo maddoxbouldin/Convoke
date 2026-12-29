@@ -35,7 +35,7 @@ test('pending steers stay at the latest dispatch boundary while other messages r
   const sent = timelineSteers(lane, [], 'chat');
   anchorPendingSteers(run, sent.byRun, sent.pending);
   assert.equal(sent.byRun.get(run.id)[0].cancelTarget, undefined);
-  assert.equal(sent.byRun.get(run.id)[0].deliveryStatus, 'Awaiting confirmation…');
+  assert.equal(sent.byRun.get(run.id)[0].deliveryStatus, 'Steering…');
   lane.messages = [{ id: 'a', runId: run.id, followUpMode: 'steer' }];
   const accepted = timelineSteers(lane);
   anchorPendingSteers(run, accepted.byRun, accepted.pending);

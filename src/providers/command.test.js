@@ -240,3 +240,17 @@ test('historical patches bound stored bytes and keep private, binary and oversiz
   }
   assert.doesNotMatch(JSON.stringify(files), /private-test-value/);
 });
+
+test('long commands run in one piece and each rejection says what is wrong', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-long-command-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const run = command => runCommand({ command, reason: 'Check command length' }, { cwd, accessMode: 'full' });
+  const filler = ('# ' + 'x'.repeat(98) + '\n').repeat(600);
+  const output = process.platform === 'win32' ? "Write-Output 'caf\u00e9\t\u2713 end'" : "echo 'caf\u00e9\t\u2713 end'";
+  const command = filler + output;
+  assert.ok(command.length > 60000);
+  assert.match(await run(command), /Exit code: 0\s+caf\u00e9\t\u2713 end/);
+  await assert.rejects(run('x'.repeat(100001)), /100,001 characters\. The limit is 100,000/);
+  await assert.rejects(run('echo \u0007'), /U\+0007.*Length is not the problem/);
+  await assert.rejects(run('  '), /Provide a command to run/);
+});

@@ -89,7 +89,7 @@ test('the Codex bridge requires loopback host, valid bearer, the MCP path, and a
     raw(new URL('/unrelated', url), { headers, body }),
     raw(url, { method: 'GET', headers }),
     raw(url, { headers, body }),
-    raw(url, { headers, body: ' '.repeat(64 * 1024 + 1) }),
+    raw(url, { headers, body: ' '.repeat(1024 * 1024 + 1) }),
   ]), [401, 403, 403, 404, 405, 400, 413]);
 
   await bridge.close();

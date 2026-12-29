@@ -281,7 +281,7 @@ function publicModel(selection, providers) {
   return {
     provider: field(provider?.label || selection.provider, 100),
     model: field(model?.label || model?.id || selection.model, 140),
-    reasoning: field(mode?.label || selection.reasoningMode || (modes.length ? 'Default' : ''), 60)
+    reasoning: field(mode?.label || selection.reasoningMode || (modes.length ? (selection.provider === 'claude' ? 'Adaptive' : 'Auto') : ''), 60)
   };
 }
 
@@ -1056,7 +1056,7 @@ function createPhoneSession({
     const granted = hasActions(id);
     const approvals = granted ? (snapshot.pendingApprovals ?? []).filter(item => item.conversationId === id).map(item => ({
       id: field(item.id, 96), title: field(item.title, 180), agent: field(item.agentLabel, 100),
-      details: field(item.command || item.details, 10_000), justification: field(item.justification, 500),
+      details: field(item.command || item.details, 100_000), justification: field(item.justification, 500),
     })) : [];
     return { accessMode, granted, ...(granted && runId && { runId }),
       ...(granted && chatOnlyTurn && { chatOnlyTurn: true }), approvals };

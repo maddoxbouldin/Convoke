@@ -70,7 +70,8 @@ async function openCodexHostBridge({ tools, execute, signal, chatReminder }) {
   async function openSession() {
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
-      maxRequestBodySize: 64 * 1024,
+      // Room for the longest command, even when JSON escapes every character.
+      maxRequestBodySize: 1024 * 1024,
       onsessioninitialized: id => { sessions.set(id, transport); },
       onsessionclosed: id => { sessions.delete(id); transports.delete(transport); },
     });
