@@ -4511,8 +4511,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   recover();
+  // Sends one chat to the window again, e.g. after it asks for more of a turn.
+  function republishConversation({ id } = {}) {
+    const conversation = saved.conversations.find(chat => chat.id === id);
+    if (!conversation) throw new Error('This chat is no longer available.');
+    announce(true, conversation);
+    return getState();
+  }
+
   return {
-    getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
+    republishConversation, getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
     createRemoteChat, sendRemoteText, sendRemoteAgentText, canSendRemoteAgentText, remoteLeadControls, steerRemoteMessage,
     changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,

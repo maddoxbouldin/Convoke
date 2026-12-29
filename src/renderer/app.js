@@ -1873,13 +1873,25 @@ function renderContextMeter(chat) {
   const shown = describeContext(contextUsage(chat, (provider, model) =>
     modelOptions(provider).find(item => item.id === model)?.contextWindow));
   meter.hidden = !shown;
-  if (!shown || meter.title === shown.title) return;
+  if (!shown) return;
+  // Clicking keeps the full figures on screen.
+  const detailed = localStorage.getItem('convoke.contextDetail') === '1';
+  const text = detailed ? shown.detail : shown.label;
+  if (meter.title === shown.title && byId('context-meter-value').textContent === text) return;
+  meter.setAttribute('aria-pressed', String(detailed));
   meter.title = shown.title;
   meter.setAttribute('aria-label', shown.title);
   meter.classList.toggle('high', shown.high);
   meter.style.setProperty('--used', shown.percent + '%');
-  byId('context-meter-value').textContent = shown.label;
+  byId('context-meter-value').textContent = text;
 }
+
+byId('context-meter').addEventListener('click', () => {
+  localStorage.setItem('convoke.contextDetail', localStorage.getItem('convoke.contextDetail') === '1' ? '0' : '1');
+  renderContextMeter(currentConversation());
+});
+
+window.convokeLinks.highlight(prompt);
 
 function renderComposer() {
   const project = currentProject();

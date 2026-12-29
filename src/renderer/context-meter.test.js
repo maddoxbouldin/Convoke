@@ -12,7 +12,7 @@ test('the context meter follows the latest lead call and ignores sub-agents', ()
     { events: [call(50000), call(82000), call(190000, { agentId: 'worker' }), { type: 'usage', agentId: 'lead' }] }] };
   assert.deepEqual(contextUsage(chat), { used: 82000, window: 200000, percent: 41 });
   assert.deepEqual(describeContext(contextUsage(chat)),
-    { label: '41%', title: 'Context used: 82k of 200k tokens (41%)', percent: 41, high: false });
+    { label: '41%', detail: '82k / 200k · 41%', title: 'Context used: 82k of 200k tokens (41%)', percent: 41, high: false });
 });
 
 test('without a known window it shows tokens, and without data it stays hidden', () => {

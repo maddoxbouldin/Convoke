@@ -67,7 +67,7 @@
       const { run, agentId, text, steers, report } = record;
       if (!run) return null;
       const activity = window.convokeResponseActivity;
-      const revision = JSON.stringify([run.status, run.finishedAt, run.events?.length, run.events?.at(-1)?.updatedAt, steers]);
+      const revision = JSON.stringify([run.status, run.finishedAt, Boolean(run.activityDeferred), run.events?.length, run.events?.at(-1)?.updatedAt, steers]);
       const previous = turnViews.get(key);
       const unchanged = previous?.revision === revision && previous.agentId === agentId && previous.text === text;
       const { startedAt, endedAt } = workDates(run, agentId, report);
@@ -101,6 +101,17 @@
       function populate() {
         if (populated) return;
         populated = true;
+        if (run.activityDeferred) {
+          const notice = element('p', 'response-work-empty', 'Loading activity…');
+          notice.setAttribute('role', 'status');
+          body.replaceChildren(notice);
+          // The reply redraws with the full turn once it arrives.
+          window.convoke.loadRunActivity(run.activityDeferred).catch(() => {
+            populated = false;
+            notice.textContent = 'Could not load this activity. Close and reopen to try again.';
+          });
+          return;
+        }
         const { body: work } = activity.history({ run, agentId, text, steers, key: key + '/work', openSource, makeChatLink, makeSteerMessage,
           formatMarkup, formatAnswer: record.formatAnswer, omitTranscript: true });
         if (work) body.append(...work.childNodes);

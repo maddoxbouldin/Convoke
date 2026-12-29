@@ -33,6 +33,7 @@ function describeContext(usage) {
   const { used, window, percent } = usage;
   return {
     label: percent === null ? shortTokens(used) : percent + '%',
+    detail: percent === null ? shortTokens(used) + ' tokens' : `${shortTokens(used)} / ${shortTokens(window)} · ${percent}%`,
     title: percent === null ? `Context used: ${shortTokens(used)} tokens`
       : `Context used: ${shortTokens(used)} of ${shortTokens(window)} tokens (${percent}%)`,
     percent: percent ?? 0,

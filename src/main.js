@@ -1,5 +1,5 @@
 const setConsoleDiagnosticDirectory = require('./console-pipes').guardConsolePipes();
-const { app, BrowserWindow, Notification, Menu, dialog, ipcMain, session, shell, clipboard, safeStorage, net, powerMonitor, powerSaveBlocker,
+const { app, BrowserWindow, Tray, crashReporter, Notification, Menu, dialog, ipcMain, session, shell, clipboard, safeStorage, net, powerMonitor, powerSaveBlocker,
   screen, desktopCapturer, globalShortcut, systemPreferences, nativeTheme, protocol } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,6 +8,7 @@ const { isIP } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
 const { createSessionStore } = require('./session-store');
 const { watchWindowPaint, watchRendererRecovery } = require('./window-paint');
+const { createBackgroundTray } = require('./background-tray');
 const { installEditMenu } = require('./edit-menu');
 const { createConversationStorage } = require('./conversation-storage');
 const { createProviderImport } = require('./provider-import');
@@ -26,7 +27,10 @@ const { createScreenStreaming } = require('./screen-stream');
 const { openMonitor } = require('./workbench/monitor-stream');
 const { createCliHost } = require('./cli/host');
 const { createCliDispatch } = require('./cli/dispatch');
-const { packForks, desktopSnapshot } = require('./renderer/stream-updates');
+const { packForks, desktopSnapshot: projectSnapshot } = require('./renderer/stream-updates');
+// Turns the user opened keep their full activity in later updates.
+const openedRuns = new Set();
+const desktopSnapshot = value => projectSnapshot(value, id => openedRuns.has(id));
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
 const { createProviders } = require('./providers');
@@ -100,6 +104,20 @@ const chromiumDir = process.env.CONVOKE_DATA_DIR
 app.setPath('userData', chromiumDir);
 app.setPath('sessionData', chromiumDir);
 
+// Keep a local record of anything that goes wrong. Nothing is uploaded.
+crashReporter.start({ uploadToServer: false });
+function recordFailure(event, details) {
+  try {
+    fs.appendFileSync(path.join(dataDir, 'main-errors.log'),
+      JSON.stringify({ at: new Date().toISOString(), version: app.getVersion(), event, ...details }) + '\n', { mode: 0o600 });
+  } catch { /* Logging must never cause a second failure. */ }
+}
+// A monitor records the error without changing how it is handled.
+process.on('uncaughtExceptionMonitor', (error, origin) => recordFailure(origin, { error: String(error?.stack ?? error) }));
+app.on('child-process-gone', (_event, { type, reason, exitCode }) => {
+  if (reason !== 'clean-exit') recordFailure('child-process-gone', { type, reason, exitCode });
+});
+
 let window;
 let workspace;
 let workspaceReady;
@@ -116,6 +134,9 @@ let liveRoom;
 let remoteControl;
 let screens;
 let cliHost;
+let backgroundTray;
+let windowRecovery;
+let sessionEnding = false;
 const privateStore = {
   get file() { return path.join(chromiumDir, 'private-phone.bin'); },
   read() {
@@ -385,6 +406,17 @@ function registerIpc() {
     return { ...snapshot, ...remoteControl.workspaceChatActionsState(id) };
   }
   actions.remoteControlState = ({ id } = {}) => chatPhoneSnapshot(id);
+  actions.loadRunActivity = ({ id, runId } = {}) => {
+    if (typeof id !== 'string' || typeof runId !== 'string') throw new Error('Choose a turn to open.');
+    openedRuns.delete(runId);
+    openedRuns.add(runId);
+    // Only the last two stay loaded, so opening old turns cannot rebuild the backlog.
+    if (openedRuns.size > 2) openedRuns.delete(openedRuns.values().next().value);
+    const chat = desktopSnapshot(workspace.republishConversation({ id })).conversations.find(item => item.id === id);
+    const run = [chat, ...(chat?.agentChats ?? [])].flatMap(lane => lane?.runs ?? []).find(item => item.id === runId);
+    if (!run) throw new Error('This turn is no longer available.');
+    return run;
+  };
   actions.getComputerControlState = () => computerControl?.state() ?? null;
   actions.stopComputerControl = () => computerControl?.stop();
   actions.remoteControlSetEnabled = async payload => {
@@ -924,12 +956,22 @@ const questionNotifications = createQuestionNotifications({
   Notification,
   open(target) {
     if (!window || window.isDestroyed() || shutdown) return;
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+    showWindow();
     emit('open-question', target);
   },
 });
+
+function showWindow() {
+  if (shutdown) return;
+  if (!window || window.isDestroyed()) {
+    if (workspaceReady) void createWindow().catch(error => console.error('Could not reopen the window:', error));
+    return;
+  }
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+  if (window.webContents.isCrashed()) windowRecovery?.reload();
+}
 
 function flushWorkspace() {
   void workspace?.flush().catch(error => console.error('Convoke data error', error));
@@ -964,7 +1006,12 @@ function createWindow() {
     void fs.promises.appendFile(path.join(dataDir, 'renderer-recovery.log'), diagnostic, { mode: 0o600 }).catch(() => {});
   };
   if (process.platform === 'win32') watchWindowPaint(owner, { app, screen, powerMonitor, report });
-  if (process.platform === 'win32') owner.on('session-end', flushWorkspace);
+  if (process.platform === 'win32') {
+    owner.on('session-end', flushWorkspace);
+    // Sign-out and installers must be able to close the app.
+    owner.on('query-session-end', () => { sessionEnding = true; });
+    backgroundTray?.attach(owner);
+  }
   const publishWindowState = () => {
     if (window === owner && !owner.isDestroyed()) emit('window-state', { maximized: owner.isMaximized(), fullscreen: owner.isFullScreen() });
   };
@@ -997,7 +1044,7 @@ function createWindow() {
   window.webContents.on('did-start-navigation', event => {
     if (event.isMainFrame && !event.isSameDocument) workbench?.browserViewport({ bounds: null });
   });
-  watchRendererRecovery(owner, {
+  windowRecovery = watchRendererRecovery(owner, {
     report, dialog, rendererUrl, stopping: () => shutdown || window !== owner,
     onGone() {
       dictation.cancelAll();
@@ -1182,8 +1229,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', (_event, argv) => {
     const invite = argv.find(isLiveRoomInvite);
     if (invite) receiveInvite(invite);
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
+    showWindow();
   });
 
   app.whenReady().then(async () => {
@@ -1204,6 +1250,12 @@ if (!app.requestSingleInstanceLock()) {
         (permission === 'fullscreen' || permission === 'local-fonts' || permission === 'media' && details.mediaType === 'audio')
     );
     registerIpc();
+    if (process.platform === 'win32') {
+      backgroundTray = createBackgroundTray({ Tray, Menu, icon,
+        isBusy: () => Boolean(workspace) && !workspace.canChangeConversationStorage(),
+        isEnding: () => Boolean(shutdown) || sessionEnding,
+        show: showWindow, reload: () => { showWindow(); windowRecovery?.reload(); }, quit: () => app.quit() });
+    }
     workspaceReady = initializeWorkspace();
     await Promise.all([createWindow(), workspaceReady]);
     if (fs.existsSync(privateStore.file) && !remoteControl.workspaceState().enabled) {
@@ -1243,6 +1295,7 @@ if (!app.requestSingleInstanceLock()) {
       dialog.showErrorBox('Convoke could not save its data', error.message);
     }).finally(() => {
       shutdown = 'done';
+      backgroundTray?.destroy();
       app.quit();
     });
   });

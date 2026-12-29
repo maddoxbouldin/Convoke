@@ -214,6 +214,15 @@
 .context-meter { display: inline-flex; flex: none; align-items: center; gap: 5px; padding: 0 5px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .context-ring { width: 14px; height: 14px; border-radius: 50%; background: conic-gradient(currentColor var(--used, 0%), var(--border-strong) 0); -webkit-mask: radial-gradient(circle, transparent 4px, #000 4.5px); }
 .context-meter.high { color: #c9772f; }
+button.context-meter { min-height: 26px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; white-space: nowrap; }
+button.context-meter[hidden] { display: none; }
+button.context-meter:hover { background: var(--hover); }
+:root { --text-link: #1763d1; }
+:root[data-theme="dark"] { --text-link: #6db3ff; }
+.text-link, .user-bubble a.text-link { color: var(--text-link); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.link-highlights { position: absolute; z-index: 1; overflow: hidden; margin: 0; border: 0; box-sizing: border-box; color: transparent; white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; user-select: none; }
+.link-highlights[hidden] { display: none; }
+.link-highlights .text-link { text-decoration: none; }
 .chat-status-dot { width: 6px; height: 6px; border-radius: 50%; }
 .chat-status-dot.completed, .chat-status-dot.unread { background: #4679c7; }
 .chat-status-dot.waiting_for_input { background: #be6b29; }

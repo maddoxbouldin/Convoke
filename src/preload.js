@@ -27,7 +27,7 @@ const methods = [
   'exportConversation', 'exportAllConversations', 'exportUsage', 'importUsage', 'openExternal', 'copyText', 'prepareDictation', 'transcribeAudio', 'cancelDictationAudio', 'readAloud', 'stopReadAloud',
   'getDictationApiKeyStatus', 'setDictationApiKey', 'getDictationModels', 'downloadDictationModel',
   'workspaceInteractive', 'getWindowState', 'minimizeWindow', 'toggleWindowMaximize', 'closeWindow', 'editWindow',
-  'getComputerControlState', 'stopComputerControl',
+  'getComputerControlState', 'stopComputerControl', 'loadRunActivity',
   'archiveConversation', 'deleteConversation', 'resolveActionApproval',
   'siteIcon',
   'checkForRelease', 'openReleasePage',

@@ -89,16 +89,132 @@
     return next;
   }
 
+  // A long-running chat can record hundreds of thousands of events. Copying all
+  // of them into the window on every change freezes it, so only recent turns
+  // travel in full. Older ones carry what their collapsed view shows, and the
+  // rest is loaded when the turn is opened.
+  const FULL_ACTIVITY_EVENTS = 3000;
+  const compactedEvents = new WeakMap();
+  const bulkTypes = new Set(['command_activity', 'reasoning_status', 'reasoning_delta', 'usage', 'context_window',
+    'action_approval', 'workspace_file', 'status', 'web_search_activity', 'mcp_tool_activity', 'computer_activity',
+    'browser_opened', 'native_worker_usage', 'checklist']);
+  // These shape a turn's work history. One stand-in of each kind per gap between
+  // replies keeps the history's toggle and the split between those replies.
+  const standInKinds = new Map([['reasoning_status', 'reasoning'], ['reasoning_delta', 'reasoning'],
+    ['action_approval', 'approval'], ...['command_activity', 'workspace_file', 'web_search_activity', 'mcp_tool_activity',
+      'computer_activity', 'browser_opened'].map(type => [type, 'action'])]);
+  const replyTypes = new Set(['text_delta', 'assistant_commentary', 'assistant_commentary_delta', 'user_steered']);
+  const heavyFields = ['command', 'files', 'text', 'lastLine', 'error', 'query', 'sources'];
+
+  function stub(event) {
+    const copy = { ...event };
+    for (const field of heavyFields) delete copy[field];
+    return copy;
+  }
+
+  const commandKey = event => JSON.stringify([event.agentId ?? 'lead', event.callId ?? event.phase, event.commandId]);
+
+  // The last command_activity for each command repeats the earlier ones.
+  function lastCommands(events) {
+    const last = new Map();
+    for (const event of events) {
+      if (event.type === 'command_activity' && event.commandId != null) last.set(commandKey(event), event);
+    }
+    return last;
+  }
+
+  // For a running turn. Its stream patches address events by position, so
+  // nothing is removed; only text that a later event repeats is dropped.
+  function slimRunningRun(run) {
+    const last = lastCommands(run.events ?? []);
+    const replaced = new Map();
+    const events = run.events?.map(event => {
+      if (event.type !== 'command_activity' || event.commandId == null) return event;
+      const final = last.get(commandKey(event));
+      if (final === event || final.command !== event.command) return event;
+      const { command, ...rest } = event;
+      replaced.set(event, rest);
+      return rest;
+    });
+    if (!replaced.size) return run;
+    return { ...run, events,
+      agents: run.agents?.map(agent => ({ ...agent, events: agent.events?.map(event => replaced.get(event) ?? event) })) };
+  }
+
+  function compactEvents(events) {
+    const cached = compactedEvents.get(events);
+    if (cached?.length === events.length) return cached.result;
+    const keep = new Set(), latest = new Map(), stoodIn = new Map();
+    const kinds = agent => stoodIn.get(agent) ?? stoodIn.set(agent, new Set()).get(agent);
+    const commands = lastCommands(events);
+    for (const [index, event] of events.entries()) {
+      if (!bulkTypes.has(event.type)) { keep.add(index); continue; }
+      const agent = event.agentId ?? 'lead';
+      // Token badges, the context meter and checklists read the latest of each.
+      if (event.type === 'usage') {
+        const call = JSON.stringify(['usage', agent, event.callId]);
+        latest.set(call, index);
+        if (event.usage) latest.set(call + 'usage', index);
+        if (event.provider) latest.set(call + 'provider', index);
+        if (event.context > 0) latest.set(JSON.stringify(['context', agent]), index);
+      } else if (event.type === 'context_window') {
+        latest.set(JSON.stringify(['window', agent, event.provider, event.model]), index);
+      } else if (event.type === 'checklist' || event.type === 'status') {
+        latest.set(JSON.stringify([event.type, agent]), index);
+      } else if (event.type === 'native_worker_usage') {
+        latest.set(JSON.stringify([event.type, event.workerId]), index);
+      }
+    }
+    for (const index of latest.values()) keep.add(index);
+    const result = [];
+    for (const [index, event] of events.entries()) {
+      // The changed-files summary needs each command's final file list.
+      const changed = event.type === 'command_activity' && event.files?.length &&
+        (event.commandId == null || commands.get(commandKey(event)) === event);
+      const agent = event.agentId ?? 'lead';
+      if (changed) {
+        const copy = stub(event);
+        copy.files = event.files.map(({ patch, ...file }) => file);
+        result.push(copy);
+        kinds(agent).add('action');
+      } else if (keep.has(index)) result.push(event);
+      else if (standInKinds.has(event.type) && !kinds(agent).has(standInKinds.get(event.type))) {
+        result.push(stub(event));
+        kinds(agent).add(standInKinds.get(event.type));
+      }
+      if (replyTypes.has(event.type)) stoodIn.delete(agent);
+    }
+    compactedEvents.set(events, { length: events.length, result });
+    return result;
+  }
+
   // The desktop sidebar needs messages, assignments, and usage, but not every
-  // command and diff from every closed chat. Keep live streams intact because
-  // their patches address both event arrays by index.
-  function desktopChat(chat, selected) {
-    function projectRun(run) {
-      if (!run.finishedAt || run.status === 'running') return run;
+  // command and diff from every closed chat. Live streams keep every event
+  // because their patches address both event arrays by index.
+  function desktopChat(chat, selected, isPinned = () => false) {
+    // Newest turns first, the lane's recent activity stays complete.
+    function fullRuns(runs) {
+      const full = new Set();
+      let budget = FULL_ACTIVITY_EVENTS;
+      for (let index = (runs?.length ?? 0) - 1; index >= 0 && budget > 0; index--) {
+        const size = runs[index].events?.length ?? 0;
+        if (size <= budget) full.add(runs[index]);
+        budget -= size;
+      }
+      return full;
+    }
+    function projectRun(run, full) {
+      if (!run.finishedAt || run.status === 'running') return selected ? slimRunningRun(run) : run;
       const reviewed = selected && run.approvals?.length
         ? new Set(run.agents?.map(agent => agent.approvalId).filter(Boolean)) : null;
+      // A turn already compacted by the main process stays that way.
+      const whole = selected && !run.activityDeferred && (full.has(run) || isPinned(run.id));
+      const compacted = selected && !whole && run.events ? compactEvents(run.events) : null;
+      const deferred = run.activityDeferred ?? (compacted && compacted.length !== run.events.length
+        ? { id: chat.id, runId: run.id } : undefined);
       return { ...run,
-        events: selected ? run.events : run.events?.filter(event =>
+        ...(deferred && { activityDeferred: deferred }),
+        events: selected ? compacted ?? run.events : run.events?.filter(event =>
           event.type === 'provider_call_finished' || event.type === 'provider_call_started' || event.type === 'agent_assignment'),
         // Activity uses run.events. Only worker search and dispatch detection
         // need the separate per-agent index once streaming has ended.
@@ -107,18 +223,21 @@
         approvals: reviewed?.size ? run.approvals.filter(item => reviewed.has(item.id)) : [],
       };
     }
-    const lane = value => ({ ...value, runs: value.runs?.map(projectRun) });
+    const lane = value => {
+      const full = selected ? fullRuns(value.runs) : null;
+      return { ...value, runs: value.runs?.map(run => projectRun(run, full)) };
+    };
     return { ...lane(chat), ...(chat.agentChats && { agentChats: chat.agentChats.map(lane) }) };
   }
 
-  function desktopSnapshot(value) {
+  function desktopSnapshot(value, isPinned) {
     if (value?.state?.conversations && Number.isSafeInteger(value.state.revision)) {
-      return { ...value, state: desktopSnapshot(value.state) };
+      return { ...value, state: desktopSnapshot(value.state, isPinned) };
     }
     if (!Array.isArray(value?.conversations) || !Number.isSafeInteger(value.revision) ||
         !Object.hasOwn(value, 'activeConversationId')) return value;
     return { ...value, activityConversationId: value.activeConversationId,
-      conversations: value.conversations.map(chat => desktopChat(chat, chat.id === value.activeConversationId)) };
+      conversations: value.conversations.map(chat => desktopChat(chat, chat.id === value.activeConversationId, isPinned)) };
   }
 
   // A fork usually contains only history that is already in the renderer.

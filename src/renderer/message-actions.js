@@ -260,6 +260,8 @@ window.convokeMessageActions = (() => {
   function messageLine(message, { onEdit, onSelectVersion, deliveryStatus, makeChatLink } = {}, form = null) {
     const line = node('div', 'user-message-line user-message-layout');
     const bubble = form ?? node('div', 'user-bubble', message.text);
+    if (!form) window.convokeLinks?.fill(bubble, message.text,
+      url => typeof viewExternal === 'function' ? viewExternal(url) : window.convoke.openExternal({ url }));
     if (message.attachments?.length) bubble.prepend(window.convokeAttachments.gallery(message.attachments));
     const content = node('div', 'user-message-content');
     const sender = crossChatSender(message.participant);

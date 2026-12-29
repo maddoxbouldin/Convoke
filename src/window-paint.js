@@ -195,6 +195,18 @@ function watchRendererRecovery(owner, { rendererUrl, stopping, onGone, report, d
     clearTimeout(stableTimer);
     dismiss();
   });
+
+  // For the tray: recover a window that is blank or frozen, keeping agents running.
+  function reloadWindow() {
+    if (!active()) return;
+    dismiss();
+    report('manual-reload');
+    if (contents.isCrashed()) return reload();
+    manual = true;
+    contents.forcefullyCrashRenderer();
+  }
+
+  return { reload: reloadWindow };
 }
 
 module.exports = { watchWindowPaint, watchRendererRecovery };

@@ -328,7 +328,7 @@ window.convokeResponseActivity = (() => {
     return counts;
   }
 
-  function fileSummary(key, run, agentId, allAgentChanges) {
+  function changedFiles(run, agentId, allAgentChanges) {
     const commands = new Map();
     for (const [index, event] of relevant(run, agentId, type => type === 'command_activity', allAgentChanges).entries()) {
       const id = JSON.stringify([event.agentId ?? 'lead', event.callId ?? event.phase, event.commandId ?? index]);
@@ -336,17 +336,29 @@ window.convokeResponseActivity = (() => {
     }
     const changed = new Map();
     recordFileChanges(changed, [...commands.values()].flatMap(event => Array.isArray(event.files) ? event.files : []));
-    if (!changed.size) return null;
     const churn = file => file.counted ? file.added + file.removed : -1;
-    const files = [...changed.values()].sort((a, b) => churn(b) - churn(a) || a.path.localeCompare(b.path));
-    const openChanges = selectedPath => window.convokeTurnChanges?.open({ key, files, selectedPath });
+    return [...changed.values()].sort((a, b) => churn(b) - churn(a) || a.path.localeCompare(b.path));
+  }
+
+  function fileSummary(key, run, agentId, allAgentChanges) {
+    const files = changedFiles(run, agentId, allAgentChanges);
+    if (!files.length) return null;
+    // An older turn arrives without its diffs, so fetch them before showing any.
+    async function openChanges(selectedPath) {
+      let shown = files;
+      if (run.activityDeferred) {
+        const full = await window.convoke.loadRunActivity(run.activityDeferred).catch(() => null);
+        if (full) shown = changedFiles(full, agentId, allAgentChanges);
+      }
+      window.convokeTurnChanges?.open({ key, files: shown, selectedPath });
+    }
     const footer = node('section', 'response-file-summary');
     footer.setAttribute('aria-label', 'Changed files');
     const header = node('div', 'response-file-summary-header');
     const mark = node('span', 'response-file-summary-mark');
     mark.append(icon('file'));
     const overview = node('div', 'response-file-summary-overview');
-    overview.append(node('p', 'response-file-summary-heading', changed.size === 1 ? '1 file changed' : `${integer.format(changed.size)} files changed`));
+    overview.append(node('p', 'response-file-summary-heading', files.length === 1 ? '1 file changed' : `${integer.format(files.length)} files changed`));
     const known = files.filter(file => file.counted);
     if (known.length) {
       const totals = fileCounts(known.reduce((sum, file) => sum + file.added, 0), known.reduce((sum, file) => sum + file.removed, 0));

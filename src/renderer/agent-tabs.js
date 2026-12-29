@@ -836,6 +836,7 @@ window.convokeAgentTabs = (() => {
     toolbar.append(tools, actions);
     const field = make('div', 'suggestion-field');
     field.append(input);
+    window.convokeLinks?.highlight(input);
     form.append(editBanner, field, toolbar);
     transcript.append(composerArea);
 
