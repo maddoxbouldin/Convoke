@@ -1,6 +1,10 @@
 'use strict';
 
 const workerLaunchToolName = 'launch_convoke_worker';
+// Claude Code and Codex run an MCP tool's calls one at a time unless it is marked
+// read-only. A launch waits for its report, so sub-agents would queue behind each other.
+const launchAnnotations = { readOnlyHint: true };
+const maxParallelLaunches = 32;
 const modelList = 'list_convoke_models';
 const workerList = 'list_reusable_workers';
 const directoryTools = [
@@ -47,7 +51,7 @@ function directoryPage(directory, name, input = {}) {
 }
 const tool = {
   type: 'function', name: workerLaunchToolName,
-  description: 'Launch a sub-agent tracked in Convoke using a provider and model from the available catalog. Reuse an available worker by id. Omit id for automatic reuse or creation when allowed by the current access mode and delegation instructions. Wait for the tool result before reporting the worker’s outcome.',
+  description: 'Launch a sub-agent tracked in Convoke using a provider and model from the available catalog. Reuse an available worker by id. Omit id for automatic reuse or creation when allowed by the current access mode and delegation instructions. Wait for the tool result before reporting the worker’s outcome. To run independent assignments in parallel, make all of their calls in the same response.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -106,4 +110,4 @@ function withWorkerLaunchTool(mcp, launchWorker, signal, directory) {
   };
 }
 
-module.exports = { workerLaunchToolName, withWorkerLaunchTool, isWorkerDirectoryTool };
+module.exports = { workerLaunchToolName, launchAnnotations, maxParallelLaunches, withWorkerLaunchTool, isWorkerDirectoryTool };

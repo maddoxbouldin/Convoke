@@ -1773,6 +1773,8 @@ test('Codex and Claude advertise managed agent tools and return their results ov
       if (response.request_id === 'list') {
         const { tools } = response.response.mcp_response.result;
         assert.ok(toolNames.every(name => tools.find(tool => tool.name === name)?._meta?.['anthropic/alwaysLoad']));
+        assert.ok(tools.every(tool => Boolean(tool.annotations?.readOnlyHint) === (tool.name === 'launch_convoke_worker')));
+        assert.equal(process.env.CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY, '32');
         return mcp('read', 'tools/call', { name: toolNames.at(-1), arguments: toolInput });
       }
       const { content, isError } = response.response.mcp_response.result;

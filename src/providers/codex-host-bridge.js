@@ -10,6 +10,7 @@ const { WebStandardStreamableHTTPServerTransport } = require('@modelcontextproto
 const { CallToolRequestSchema, ListToolsRequestSchema } = require('@modelcontextprotocol/sdk/types.js');
 const { AjvJsonSchemaValidator } = require('@modelcontextprotocol/sdk/validation/ajv');
 const { screenshotResult } = require('./screenshot-result');
+const { workerLaunchToolName, launchAnnotations, maxParallelLaunches } = require('./worker-launch-tool');
 
 const loopback = '127.0.0.1';
 const endpoint = '/mcp';
@@ -31,7 +32,8 @@ async function openCodexHostBridge({ tools, execute, signal, chatReminder }) {
   const envKey = 'CONVOKE_MCP_TOKEN_' + nonce.toUpperCase();
   const token = randomBytes(32).toString('base64url');
   const authorizationDigest = hash('Bearer ' + token);
-  const catalog = tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  const catalog = tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
+    ...(name === workerLaunchToolName && { annotations: launchAnnotations }) }));
   const validator = new AjvJsonSchemaValidator();
   const allowlist = new Map(catalog.map(tool => [tool.name, validator.getValidator(tool.inputSchema)]));
   const lifetime = new AbortController();
@@ -43,7 +45,8 @@ async function openCodexHostBridge({ tools, execute, signal, chatReminder }) {
     if (!validate) return textResult('This Convoke tool is unavailable for this turn.', true);
     const input = params.arguments ?? {};
     if (!validate(input).valid) return textResult('The arguments do not match the Convoke tool schema.', true);
-    if (activeCalls >= 8) return textResult('Too many Convoke tool calls are pending.', true);
+    // A lead waits on every sub-agent it launched together, on top of its other calls.
+    if (activeCalls >= maxParallelLaunches + 8) return textResult('Too many Convoke tool calls are pending.', true);
     const active = AbortSignal.any([lifetime.signal, extra.signal, extra.authInfo.extra.signal,
       AbortSignal.timeout(maxCallSeconds * 1000)]);
     activeCalls++;
@@ -139,7 +142,7 @@ async function openCodexHostBridge({ tools, execute, signal, chatReminder }) {
         }
       }
     });
-  http.maxConnections = 24;
+  http.maxConnections = 64;
   let closing;
   function close() {
     if (closing) return closing;

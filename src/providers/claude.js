@@ -19,7 +19,7 @@ const { questionToolName } = require('../user-question');
 const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
 const { isConversationTool } = require('./conversation-tools');
-const { workerLaunchToolName, isWorkerDirectoryTool } = require('./worker-launch-tool');
+const { workerLaunchToolName, launchAnnotations, maxParallelLaunches, isWorkerDirectoryTool } = require('./worker-launch-tool');
 const { isWorkerHistoryTool } = require('./worker-history-tools');
 const { formatSteerDirections } = require('../steer-directions');
 
@@ -310,6 +310,7 @@ async function commandMessage(message, options) {
     case 'tools/list': {
       const available = [...(commandAvailable(options) ? [commandTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
+        ...(name === workerLaunchToolName && { annotations: launchAnnotations }),
         ...((name === questionToolName || name === workerLaunchToolName || isWorkerDirectoryTool(name) || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
           { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
@@ -388,7 +389,9 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
     '--name=' + (runOptions.usageLogName || 'Convoke worker')] : ephemeralArgs;
   // Native conversations use Claude's own session-scoped task list, including
   // after a Desktop handoff. Auxiliary calls keep their independent task lists.
-  const envOverrides = { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', CLAUDE_CODE_TASK_LIST_ID: sessionId ? null : randomUUID() };
+  const envOverrides = { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', CLAUDE_CODE_TASK_LIST_ID: sessionId ? null : randomUUID(),
+    // Claude Code runs 10 tool calls at once by default. Teams can be larger than that.
+    CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY: String(maxParallelLaunches) };
   if (reasoningMode) envOverrides.MAX_THINKING_TOKENS = reasoningMode === 'off' ? '0' : null;
   const options = { cwd, signal, envOverrides };
   const auth = await account(command, options, { retrySignedOut: true });

@@ -7,6 +7,7 @@ const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
 const { openCodexHostBridge } = require('./codex-host-bridge');
 const { commandTool } = require('./command');
+const { workerLaunchToolName } = require('./worker-launch-tool');
 
 const args = { command: 'pwd', reason: 'Check the working directory' };
 
@@ -32,6 +33,22 @@ async function connect(bridge) {
   }));
   return client;
 }
+
+test('sub-agent launches are offered as safe to run together and many can be pending at once', async t => {
+  const names = [workerLaunchToolName, 'other'];
+  let pending = 0;
+  let release;
+  const all = new Promise(resolve => { release = resolve; });
+  const bridge = await openCodexHostBridge({ tools: names.map(name => ({ name, inputSchema: { type: 'object' } })),
+    execute: async () => { if (++pending === 24) release(); await all; return 'Done'; } });
+  t.after(bridge.close);
+  const client = await connect(bridge);
+  t.after(() => client.close());
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.annotations?.readOnlyHint), [true, undefined]);
+  const results = await Promise.all(Array.from({ length: 24 }, () => client.callTool({ name: workerLaunchToolName, arguments: {} })));
+  assert.equal(results.filter(result => result.isError).length, 0);
+});
 
 test('the Codex bridge advertises only current tools and dispatches validated calls through the supplied handler', async t => {
   const screenshot = { name: 'computer_screenshot', inputSchema: { type: 'object', additionalProperties: false } };
