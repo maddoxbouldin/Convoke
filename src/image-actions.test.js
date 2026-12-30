@@ -38,12 +38,14 @@ test('copy, save, reveal and drag work only from an address the window can show'
     nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
     fileIcon: async () => 'file icon' });
   const owner = { webContents: { copyImageAt: (x, y) => copied.push([x, y]), startDrag: item => drags.push(item) } };
-  const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+  const settle = async count => {
+    for (let tries = 0; popups.length < count && tries < 500; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  };
 
   assert.equal(actions.menu(owner, { mediaType: 'none' }), false);
   assert.equal(actions.menu(owner, { mediaType: 'image', srcURL: 'file:///C:/private.png' }), false);
   assert.equal(actions.menu(owner, { mediaType: 'image', srcURL: url, x: 3, y: 4 }), true);
-  await settle();
+  await settle(1);
   const [copy, save, reveal] = popups[0];
   copy.click();
   assert.deepEqual(copied, [[3, 4]]);
@@ -65,7 +67,7 @@ test('copy, save, reveal and drag work only from an address the window can show'
   assert.equal(path.basename(drags[0].file), 'pasted.png');
   assert.deepEqual(await fs.readFile(drags[0].file), png);
   actions.menu(owner, { mediaType: 'image', srcURL: attachment });
-  await settle();
+  await settle(2);
   assert.deepEqual(popups[1].map(item => item.label), ['Copy image', 'Save image as…']);
 });
 
