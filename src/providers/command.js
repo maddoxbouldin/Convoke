@@ -28,6 +28,95 @@ const commandTool = {
     required: ['command', 'reason'], additionalProperties: false }
 };
 
+const checkTool = {
+  type: 'function', name: 'check_command',
+  description: 'Get the result of a command that was handed back while still running. It waits until the command finishes, or until the user sends a follow-up. Set stop to true to end the command instead.',
+  inputSchema: { type: 'object', properties: { commandId: { type: 'string' },
+    waitSeconds: { type: 'integer', minimum: 0, maximum: MAX_SECONDS, description: 'Optional: return after this long if it is still running.' },
+    stop: { type: 'boolean' } },
+    required: ['commandId'], additionalProperties: false }
+};
+
+// Neither CLI reads a follow-up until the current tool call returns, and a command
+// can run for an hour. So the call is handed back and the command keeps running.
+function createCommandJobs({ graceMs = 2000 } = {}) {
+  const running = new Map();
+  const waiting = new Set();
+  let heldUntil = 0;
+  let handedBack = false;
+  const resume = () => { heldUntil = 0; };
+  return {
+    // The user sent a follow-up. Release every call that is waiting on a command,
+    // and any that the model makes before it has read the follow-up.
+    interrupt() {
+      heldUntil = Date.now() + 60_000;
+      handedBack = false;
+      for (const release of waiting) release();
+    },
+    resume,
+    // A model response finished. It had the follow-up if a call was handed back.
+    settle() { if (handedBack) resume(); },
+    get: id => running.get(id),
+    forget: id => { running.delete(id); },
+    async wait(job, millis, signal) {
+      let timer;
+      let grace;
+      let release;
+      let abort;
+      const early = new Promise(resolve => {
+        // A command that is about to finish still returns its result.
+        release = () => { grace ??= setTimeout(() => resolve('follow_up'), graceMs); };
+        abort = () => resolve('canceled');
+        if (Number.isFinite(millis)) timer = setTimeout(() => resolve('time'), millis);
+      });
+      waiting.add(release);
+      signal?.addEventListener('abort', abort, { once: true });
+      if (Date.now() < heldUntil) release();
+      try {
+        const outcome = await Promise.race([job.done.then(() => 'done'), early]);
+        if (outcome === 'canceled') throw canceled();
+        if (outcome === 'follow_up') handedBack = true;
+        if (outcome === 'done') running.delete(job.id);
+        else running.set(job.id, job);
+        return outcome;
+      } finally {
+        waiting.delete(release);
+        signal?.removeEventListener('abort', abort);
+        clearTimeout(timer);
+        clearTimeout(grace);
+      }
+    },
+  };
+}
+
+function stillRunning(job, outcome) {
+  return (outcome === 'follow_up'
+    ? 'The user sent a follow-up, so Convoke handed this call back early. Read and act on the follow-up first. '
+    : '') +
+    `The command is still running with commandId ${job.id}. Call check_command with it to get the result or to stop it, ` +
+    'through convoke_tools if it is not a direct tool. The command is stopped when your turn ends, so collect it before you finish.\n' +
+    'Output so far:\n' + (job.live.output?.() || '(none)');
+}
+
+async function checkCommand(input, { commandJobs, signal } = {}) {
+  const job = typeof input?.commandId === 'string' && commandJobs?.get(input.commandId);
+  if (!job) throw new Error('No command is waiting under that commandId. Its result may already have been returned.');
+  const seconds = input.waitSeconds;
+  if (seconds != null && (!Number.isInteger(seconds) || seconds < 0 || seconds > MAX_SECONDS)) {
+    throw new Error(`waitSeconds must be a whole number from 0 to ${MAX_SECONDS}.`);
+  }
+  if (signal?.aborted) throw canceled();
+  if (input.stop === true && !job.settled) {
+    job.live.stop?.();
+    // Ending the process is quick, and a follow-up must not report it early.
+    await job.done;
+    commandJobs.forget(job.id);
+    return 'Stopped the command.\nOutput:\n' + (job.live.output?.() || '(none)');
+  }
+  const outcome = await commandJobs.wait(job, seconds == null ? Infinity : seconds * 1000, signal);
+  return outcome === 'done' ? job.work : stillRunning(job, outcome);
+}
+
 function commandAvailable({ toolsDisabled, accessMode, approveAction }) {
   return !toolsDisabled && (accessMode === 'full' || typeof approveAction === 'function');
 }
@@ -107,7 +196,7 @@ function outputSummary() {
   };
 }
 
-function execute(command, cwd, signal, summary, seconds) {
+function execute(command, cwd, signal, summary, seconds, live) {
   const file = windows ? path.join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe') : '/bin/sh';
   const env = environment({});
   // Pass the original text as data, including quotes and newlines. Standard
@@ -159,6 +248,8 @@ function execute(command, cwd, signal, summary, seconds) {
         reject(error);
       });
     }
+    live.output = () => head + (dropped ? '\n[Output truncated.]\n' : '') + tail;
+    live.stop = () => stop(canceled());
     const abort = () => stop(canceled());
     const timer = setTimeout(() => stop(new Error(`Command reached its ${seconds}-second time limit.`)), seconds * 1000);
     let drain;
@@ -186,7 +277,7 @@ function execute(command, cwd, signal, summary, seconds) {
   });
 }
 
-async function runCommand(input, { cwd, accessMode, approveAction, signal, onEvent, toolsDisabled, mcp }) {
+async function runCommand(input, { cwd, accessMode, approveAction, signal, onEvent, toolsDisabled, mcp, commandJobs }) {
   if (toolsDisabled || !['ask', 'auto', 'full'].includes(accessMode)) throw new Error('Commands are unavailable for this run.');
   const command = input?.command;
   const reason = input?.reason;
@@ -220,28 +311,37 @@ async function runCommand(input, { cwd, accessMode, approveAction, signal, onEve
   onEvent?.({ ...activity, status: 'running' });
   const summary = outputSummary();
   const changes = onEvent && !read ? await observeFiles(cwd, command, input.filePaths) : async () => [];
-  let result;
-  let failure;
-  try {
-    if (signal?.aborted) throw canceled();
-    if (read) {
-      const text = await read();
-      summary.stdout(text);
-      result = { code: 0, text };
-    } else result = await execute(command, cwd, signal, summary, seconds);
-    return result.text;
-  } catch (error) {
-    failure = error;
-    throw error;
-  } finally {
-    const files = await changes();
-    const { lastLine, diagnostic } = summary.read();
-    const status = failure?.name === 'AbortError' ? 'canceled' : result?.code === 0 ? 'succeeded' : 'failed';
-    const error = failure?.message || diagnostic || (result?.termSignal ? 'Stopped by ' + result.termSignal :
-      Number.isInteger(result?.code) ? `Command exited with code ${result.code}.` : 'Command ended without an exit code.');
-    onEvent?.({ ...activity, status, exitCode: result?.code ?? null, lastLine,
-      error: status === 'succeeded' ? '' : error.slice(0, 600), files });
+  const live = {};
+  async function finish() {
+    let result;
+    let failure;
+    try {
+      if (signal?.aborted) throw canceled();
+      if (read) {
+        const text = await read();
+        summary.stdout(text);
+        result = { code: 0, text };
+      } else result = await execute(command, cwd, signal, summary, seconds, live);
+      return result.text;
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      const files = await changes();
+      const { lastLine, diagnostic } = summary.read();
+      const status = failure?.name === 'AbortError' ? 'canceled' : result?.code === 0 ? 'succeeded' : 'failed';
+      const error = failure?.message || diagnostic || (result?.termSignal ? 'Stopped by ' + result.termSignal :
+        Number.isInteger(result?.code) ? `Command exited with code ${result.code}.` : 'Command ended without an exit code.');
+      onEvent?.({ ...activity, status, exitCode: result?.code ?? null, lastLine,
+        error: status === 'succeeded' ? '' : error.slice(0, 600), files });
+    }
   }
+  const work = finish();
+  if (!commandJobs || read) return work;
+  const job = { id: activity.commandId, work, live, settled: false };
+  job.done = work.then(() => { job.settled = true; }, () => { job.settled = true; });
+  const outcome = await commandJobs.wait(job, Infinity);
+  return outcome === 'done' ? work : stillRunning(job, outcome);
 }
 
-module.exports = { commandAvailable, commandTool, runCommand, isHostInspection: action => hostInspections.has(action) };
+module.exports = { commandAvailable, commandTool, checkTool, runCommand, checkCommand, createCommandJobs, isHostInspection: action => hostInspections.has(action) };

@@ -162,6 +162,12 @@ function server() {
           { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Done.' },
         ] } });
       }
+      if (mode === 'follow-up-command') {
+        const command = process.platform === 'win32' ? 'Start-Sleep -Seconds 60' : 'sleep 60';
+        send({ id: 101, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'run_command',
+          arguments: { command, reason: 'A long build.' } } });
+        return reply({ turn: { id: 'turn' } });
+      }
       if (mode === 'live-limits') {
         reply({ turn: { id: 'turn' } });
         emit('account/rateLimits/updated', { rateLimits: { limitId: 'codex',
@@ -307,6 +313,11 @@ function server() {
         return send({ id: 101, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', ...request } });
       }
     } else if (msg.id !== 101 && msg.id !== 102) return;
+    if (mode === 'follow-up-command' && msg.id === 101) {
+      const commandId = /commandId (\S+?)\./.exec(msg.result.contentItems[0].text)[1];
+      return send({ id: 102, method: 'item/tool/call', params: { threadId: id, turnId: 'turn', tool: 'check_command',
+        arguments: { commandId, stop: true } } });
+    }
     emit('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 60 }, last: { totalTokens: 4 } } });
     emit('item/completed', { item: { type: 'agentMessage', phase: 'final_answer', id: 'a', text: 'Answer' } });
     emit('turn/completed', { turn: { id: 'turn', status: 'completed' } });
@@ -322,7 +333,8 @@ test('Codex prices individual requests and ignores duplicate usage notifications
 
 async function setup(t, mode, nativeSession, overrides = {}) {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-native-codex-'));
-  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  // A command the test stopped can hold the folder for a moment on Windows.
+  t.after(() => fs.rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const fixture = path.join(cwd, 'stdio.cjs');
   await fs.writeFile(fixture, '(' + server.toString() + ')()');
   await fs.writeFile(path.join(cwd, 'mode.json'), JSON.stringify({ id, mode,
@@ -339,6 +351,17 @@ async function setup(t, mode, nativeSession, overrides = {}) {
   return { cwd, events, command, invoke: () => run(command, options),
     requests: async () => (await fs.readFile(path.join(cwd, 'requests.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('Codex gets a running command back for a follow-up and can stop it', async t => {
+  const commandJobs = require('./command').createCommandJobs({ graceMs: 100 });
+  commandJobs.interrupt();
+  const f = await setup(t, 'follow-up-command', undefined, { accessMode: 'full', commandJobs, approveAction: async () => true });
+  await f.invoke();
+  const requests = await f.requests();
+  const answer = id => requests.find(row => row.id === id && row.result).result.contentItems[0].text;
+  assert.match(answer(101), /handed this call back early/);
+  assert.match(answer(102), /Stopped the command/);
+});
 
 test('Codex passes on complete limit windows reported during a turn', async t => {
   const seen = [];

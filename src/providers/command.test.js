@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { commandAvailable, runCommand } = require('./command');
+const { commandAvailable, runCommand, checkCommand, createCommandJobs } = require('./command');
 const { observeFiles } = require('./command-files');
 const { workerLaunchToolName } = require('./worker-launch-tool');
 
@@ -272,4 +272,40 @@ test('a command can be given its own time limit within bounds', async () => {
   const options = { cwd: os.tmpdir(), accessMode: 'full' };
   await assert.rejects(runCommand({ command, reason, timeoutSeconds: 1 }, options), /1-second time limit/);
   await assert.rejects(runCommand({ command, reason, timeoutSeconds: 4000 }, options), /from 1 to 3600/);
+});
+
+test('a follow-up hands a running command back, and check_command collects or stops it', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-follow-up-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const commandJobs = createCommandJobs({ graceMs: 100 });
+  const events = [];
+  const options = { cwd, accessMode: 'full', commandJobs, onEvent: event => events.push(event) };
+  const windows = process.platform === 'win32';
+  const sleep = seconds => windows ? 'Start-Sleep -Seconds ' + seconds : 'sleep ' + seconds;
+  const run = command => runCommand({ command, reason: 'Exercise follow-ups.' }, options);
+  const id = text => /commandId (\S+?)\./.exec(text)[1];
+
+  const slow = run(windows ? '"started"; Start-Sleep -Seconds 4; "finished"' : 'echo started; sleep 4; echo finished');
+  setTimeout(() => commandJobs.interrupt(), 1500);
+  const handedBack = await slow;
+  assert.match(handedBack, /sent a follow-up/);
+  assert.match(handedBack, /Output so far/);
+  assert.equal(events.filter(event => event.status === 'succeeded').length, 0);
+  // Until the model has read the follow-up, another wait returns early too.
+  assert.match(await checkCommand({ commandId: id(handedBack) }, options), /still running/);
+  commandJobs.resume();
+  assert.match(await checkCommand({ commandId: id(handedBack) }, options), /Exit code: 0[\s\S]*started[\s\S]*finished/);
+  assert.equal(events.filter(event => event.status === 'succeeded').length, 1);
+  await assert.rejects(checkCommand({ commandId: id(handedBack) }, options), /No command is waiting/);
+
+  // A command about to finish still returns its result.
+  const patient = createCommandJobs({ graceMs: 20000 });
+  patient.interrupt();
+  assert.match(await runCommand({ command: windows ? '"quick"' : 'echo quick', reason: 'Finish at once.' },
+    { ...options, commandJobs: patient }), /Exit code: 0[\s\S]*quick/);
+
+  commandJobs.interrupt();
+  const endless = await run(sleep(60));
+  assert.match(await checkCommand({ commandId: id(endless), stop: true }, options), /Stopped the command/);
+  assert.equal(events.at(-1).status, 'canceled');
 });

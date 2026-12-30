@@ -4,11 +4,11 @@ const { imageUrl } = require('../attachments');
 const { formatSteerDirections } = require('../steer-directions');
 const { screenshotResult } = require('./screenshot-result');
 const { createToolProgress } = require('./tool-progress');
-const { commandTool, runCommand } = require('./command');
+const { commandTool, checkTool, runCommand, checkCommand } = require('./command');
 const workspace = require('./workspace');
 
 function withOpenAIWorkspace(mcp, options) {
-  const local = [...workspace.tools, commandTool];
+  const local = [...workspace.tools, commandTool, checkTool];
   const names = new Set(local.map(tool => tool.name));
   return {
     ...mcp,
@@ -20,6 +20,7 @@ function withOpenAIWorkspace(mcp, options) {
       const active = signal && signal !== options.signal ? AbortSignal.any([options.signal, signal]) : options.signal;
       active.throwIfAborted();
       if (name === commandTool.name) return runCommand(input, { ...options, signal: active, mcp });
+      if (name === checkTool.name) return checkCommand(input, { ...options, signal: active });
       if (names.has(name)) {
         return workspace.readWorkspace(options.cwd, name, input, file => {
           options.onEvent({ type: 'workspace_file', path: file, tool: name });

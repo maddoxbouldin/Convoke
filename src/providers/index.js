@@ -22,7 +22,7 @@ const claude = require('./claude');
 const { createClaudeQuota } = require('./claude-quota');
 const { realpath } = require('./workspace');
 const { knownImageModel, findSelectedModel } = require('./capabilities');
-const { commandAvailable } = require('./command');
+const { commandAvailable, createCommandJobs } = require('./command');
 const { withOpenAIWorkspace } = require('./openai-tools');
 const { steerDirection, formatSteerDirections } = require('../steer-directions');
 
@@ -318,19 +318,28 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       const questions = toolsDisabled ? desktop : withUserQuestionTool(desktop, requestQuestion, runSignal);
       const workers = withWorkerLaunchTool(withWorkerHistoryTools(questions, history, runSignal), workerLaunch, runSignal, directory);
       const conversationTools = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
+      const commandJobs = createCommandJobs();
+      // A follow-up from the user should reach the agent now, not when a long command ends.
+      const releaseCommands = handler => async (entry, ...rest) => {
+        const delivery = handler(entry, ...rest);
+        if (!entry?.fromConvokeAgent) commandJobs.interrupt();
+        const delivered = await delivery;
+        if (delivered === false) commandJobs.resume();
+        return delivered;
+      };
       const managed = openAIWorkspace ? withOpenAIWorkspace(conversationTools, {
-        cwd: await realpath(cwd), accessMode, approveAction, signal: runSignal, onEvent, toolsDisabled,
+        cwd: await realpath(cwd), accessMode, approveAction, signal: runSignal, onEvent, toolsDisabled, commandJobs,
       }) : conversationTools;
       if (!Object.hasOwn(adapters, provider)) {
         const service = catalog.local ? localModels : connections;
         if (!service) throw new Error('Unsupported provider.');
         const directions = [];
-        const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(async (entry, deliverySignal, transport) => {
+        const rememberSteer = registerNativeSteer && (handler => registerNativeSteer(releaseCommands(async (entry, deliverySignal, transport) => {
           deliverySignal?.throwIfAborted();
           const delivered = await handler(entry, deliverySignal, transport);
           if (delivered === true) directions.push(steerDirection(entry));
           return delivered;
-        }));
+        })));
         const link = !toolsDisabled && !catalog.local && catalog.nativeSessions === true && nativeSession
           ? { ...nativeSession } : null;
         const collectSteers = takePendingSteers && (async () => {
@@ -398,7 +407,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         };
       }
       const registerSteer = registerNativeSteer
-        ? handler => registerNativeSteer(withSteerAttachments(handler, () => selected, 'deferred')) : registerNativeSteer;
+        ? handler => registerNativeSteer(releaseCommands(withSteerAttachments(handler, () => selected, 'deferred'))) : registerNativeSteer;
       const registerWorkerSteer = provider === 'codex' && registerNativeWorkerSteer && ((workerId, handler) => {
         const targetModel = () => {
           const model = workerModels.get(workerId);
@@ -407,7 +416,7 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
         return registerNativeWorkerSteer(workerId, withSteerAttachments(handler, targetModel, false));
       });
       return await adapters[provider].run(command, { model: selected.resolvedModel || selected.id, reasoningMode, serviceTier, prompt, media,
-        cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed,
+        cwd: root, privateCwd, signal: runSignal, toolsDisabled, accessMode, approveAction, mcp: managed, commandJobs,
         ...(provider === 'claude' && { claudeQuota }),
         ...(provider === 'codex' && { onRateLimits: windows => onUsage?.('codex', windows) }),
         ...(provider === 'codex' && interactiveTools && { videoUnderstanding: true, nativeSkills: true, skillText }),

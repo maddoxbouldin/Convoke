@@ -18,7 +18,7 @@ const { createSoundFiles, soundFiles } = require('./codex-sound');
 const { createCodexSkills, skillDirectory } = require('./codex-skills');
 const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
-const { commandAvailable, commandTool, runCommand } = require('./command');
+const { commandAvailable, commandTool, checkTool, runCommand, checkCommand } = require('./command');
 const { reasoningModes, usageWindow, usageSummary, imageInputCapability } = require('./capabilities');
 const { detectUsageLimit } = require('../usage-limit');
 const { estimate } = require('../renderer/openai-pricing');
@@ -304,7 +304,7 @@ async function run(command, options) {
   if (nativeSkills) dynamicTools.push(skillDirectory);
   const audio = soundGeneration ? createSoundFiles(options) : null;
   if (audio) dynamicTools.push(soundFiles);
-  if (hostCommandAvailable) dynamicTools.push(commandTool);
+  if (hostCommandAvailable) dynamicTools.push(commandTool, checkTool);
   const mcpTools = toolsDisabled ? [] : options.mcp?.tools || [];
   dynamicTools.push(...mcpTools);
   const reasoning = createReasoningFeed(onEvent);
@@ -378,6 +378,7 @@ async function run(command, options) {
     if (skills && name === skillDirectory.name) return skills.search(input);
     if (audio && name === soundFiles.name) return audio.saved().then(result => JSON.stringify(result));
     if (name === commandTool.name) return runCommand(input, { ...options, signal: toolSignal });
+    if (name === checkTool.name) return checkCommand(input, { ...options, signal: toolSignal });
     if (mcpTools.some(tool => tool.name === name)) return options.mcp.execute(name, input, toolSignal);
     onEvent({ type: 'status', text: `Reading workspace · ${name}` });
     return workspace.readWorkspace(cwd, name, input, file => {
@@ -453,6 +454,9 @@ async function run(command, options) {
     }
     if (!toolsDisabled && !turnFinished) receiveWorkerEvent(msg.method, p, threadId);
     if (!threadId || p.threadId !== threadId) return;
+    // Codex records a follow-up as it hands it to the model.
+    if (msg.method === 'item/started' && p.item?.type === 'userMessage') options.commandJobs?.resume();
+    if (msg.method === 'thread/tokenUsage/updated') options.commandJobs?.settle();
     reasoning.codex(msg.method, p);
     if (activeTurnId && p.turnId === activeTurnId && (msg.method === 'item/started' || msg.method === 'item/completed')) {
       audio?.observe(p.item, msg.method === 'item/completed');

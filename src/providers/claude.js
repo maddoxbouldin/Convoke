@@ -14,7 +14,7 @@ const { createChecklistFeed, taskTools } = require('./claude-checklist');
 const { capture, communicate } = require('./process');
 const { subscriptionModels, reasoningModes, usageWindow, usageSummary, imageInputCapability, knownImageModel } = require('./capabilities');
 const { scopedPath } = require('./workspace');
-const { commandAvailable, commandTool, runCommand } = require('./command');
+const { commandAvailable, commandTool, checkTool, runCommand, checkCommand } = require('./command');
 const { questionToolName } = require('../user-question');
 const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
@@ -308,10 +308,10 @@ async function commandMessage(message, options) {
       reply.result = {};
       break;
     case 'tools/list': {
-      const available = [...(commandAvailable(options) ? [commandTool] : []), ...(options.mcp?.tools || [])];
+      const available = [...(commandAvailable(options) ? [commandTool, checkTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
         ...(name === workerLaunchToolName && { annotations: launchAnnotations }),
-        ...((name === questionToolName || name === workerLaunchToolName || isWorkerDirectoryTool(name) || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
+        ...((name === checkTool.name || name === questionToolName || name === workerLaunchToolName || isWorkerDirectoryTool(name) || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
           { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
     }
@@ -319,6 +319,7 @@ async function commandMessage(message, options) {
       try {
         let text;
         if (params?.name === commandTool.name) text = await runCommand(params.arguments, options);
+        else if (params?.name === checkTool.name) text = await checkCommand(params.arguments, options);
         else if (options.mcp?.tools.some(tool => tool.name === params?.name)) {
           text = await options.mcp.execute(params.name, params.arguments, options.signal);
         } else throw new Error('Unknown Convoke tool.');
@@ -406,7 +407,7 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
   const settings = { fastMode: false, fallbackModel: [] };
   if (reasoningMode === 'off') settings.alwaysThinkingEnabled = false;
   const commandsEnabled = commandAvailable(runOptions);
-  const bridgeTools = [...(commandsEnabled ? [commandTool] : []), ...(toolsDisabled ? [] : runOptions.mcp?.tools || [])];
+  const bridgeTools = [...(commandsEnabled ? [commandTool, checkTool] : []), ...(toolsDisabled ? [] : runOptions.mcp?.tools || [])];
   const builtIns = [reads, ...taskTools].join(',');
   const tools = ['--tools', toolsDisabled ? '' : builtIns];
   if (!toolsDisabled) tools.push('--allowedTools', [builtIns, ...bridgeTools.map(tool => 'mcp__convoke__' + tool.name)].join(','));
@@ -642,6 +643,8 @@ async function runTurn(command, runOptions, sessionId, sessionArgs) {
     if (msg.type === 'stream_event') {
       const e = msg.event || {};
       if (e.type === 'message_start') {
+        // A new response has read any follow-up, so commands may be waited on again.
+        runOptions.commandJobs?.resume();
         startMessage(e.message?.id);
         if (activeMessage && e.message.usage) {
           calls.set(activeMessage, e.message.usage);
