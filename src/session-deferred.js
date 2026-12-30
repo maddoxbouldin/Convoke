@@ -52,7 +52,7 @@ function readList(directory, field, value, texts, strings, loaded) {
     const file = pieceFile(directory, name);
     const start = list.length;
     for (const entry of readPiece(directory, field, name, texts?.get(file) ?? fs.readFileSync(file, 'utf8'))) {
-      pool(entry, strings);
+      if (strings) pool(entry, strings);
       list.push(entry);
     }
     loaded?.push({ list, start, end: list.length, field, name });
@@ -151,7 +151,7 @@ async function writeJson(file, value) {
 
 // Summaries are a cache: named for the pieces they describe, and rebuilt from
 // them when absent. A missing piece still fails the load.
-async function summaryFor(directory, run, files, strings) {
+async function summaryFor(directory, run, files) {
   const references = [run.events.$activity, run.approvals?.$activity ?? [],
     run.agents.map(agent => [agent.id, agent.approvalId ?? null, agent.events ?? null])];
   const key = createHash('sha256').update(JSON.stringify([SUMMARY_VERSION, ...references])).digest('hex').slice(0, 40);
@@ -169,8 +169,8 @@ async function summaryFor(directory, run, files, strings) {
       const file = pieceFile(directory, name);
       texts.set(file, await fs.promises.readFile(file, 'utf8'));
     }
-    const events = readList(directory, 'events', run.events, texts, strings);
-    const approvals = readList(directory, 'approvals', run.approvals, texts, strings);
+    const events = readList(directory, 'events', run.events, texts);
+    const approvals = readList(directory, 'approvals', run.approvals, texts);
     const agents = run.agents.map(agent => ({ ...agent, events: ownEvents(events, agent.events ?? []) }));
     const summary = summarize(events, approvals, agents);
     turn = summary.turn;
@@ -190,11 +190,10 @@ async function summaryFor(directory, run, files, strings) {
 // restored. Returns what puts them back, not loaded, once the rest is ready.
 async function holdBack(directory, chat, files) {
   const attach = [];
-  const strings = new Map();
   for (const lane of [chat, ...(chat.agentChats ?? [])]) {
     for (const run of lane.runs ?? []) {
       if (!canDefer(run)) continue;
-      const summary = await summaryFor(directory, run, files, strings);
+      const summary = await summaryFor(directory, run, files);
       const value = { events: run.events, approvals: run.approvals };
       const agents = new Map(run.agents.filter(agent => Array.isArray(agent.events) && agent.events.length)
         .map(agent => [agent, agent.events]));
