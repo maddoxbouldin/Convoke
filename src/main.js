@@ -28,9 +28,10 @@ const { openMonitor } = require('./workbench/monitor-stream');
 const { createCliHost } = require('./cli/host');
 const { createCliDispatch } = require('./cli/dispatch');
 const { packForks, desktopSnapshot: projectSnapshot } = require('./renderer/stream-updates');
+const { standIn } = require('./session-deferred');
 // Turns the user opened keep their full activity in later updates.
 const openedRuns = new Set();
-const desktopSnapshot = value => projectSnapshot(value, id => openedRuns.has(id));
+const desktopSnapshot = value => projectSnapshot(value, id => openedRuns.has(id), standIn);
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
 const { createProviders } = require('./providers');
@@ -387,6 +388,12 @@ function registerIpc() {
     'forkConversation', 'reorderQueuedMessage', 'resumeQueue', 'steerQueuedMessage', 'selectMessageVersion']) {
     actions[method] = payload => workspace[method](payload, { compact: true });
   }
+  // A copy of a chat carries its whole history.
+  const fork = actions.forkConversation;
+  actions.forkConversation = async payload => {
+    await workspace.loadTurnActivity({ id: payload?.id });
+    return fork(payload);
+  };
   for (const method of ['createProject', 'renameProject', 'deleteProject']) {
     actions[method] = payload => workspace[method](payload, { background: true });
   }
@@ -412,8 +419,10 @@ function registerIpc() {
     return { ...snapshot, ...remoteControl.workspaceChatActionsState(id) };
   }
   actions.remoteControlState = ({ id } = {}) => chatPhoneSnapshot(id);
-  actions.loadRunActivity = ({ id, runId } = {}) => {
+  actions.loadRunActivity = async ({ id, runId } = {}) => {
     if (typeof id !== 'string' || typeof runId !== 'string') throw new Error('Choose a turn to open.');
+    // Read it a file at a time, so opening a long turn does not stall the app.
+    await workspace.loadTurnActivity({ id, runId });
     openedRuns.delete(runId);
     openedRuns.add(runId);
     // Only the last two stay loaded, so opening old turns cannot rebuild the backlog.
@@ -763,6 +772,7 @@ function registerIpc() {
     }
   }
   actions.exportConversation = async payload => {
+    await workspace.loadTurnActivity({ id: payload?.id });
     const output = workspace.exportData({ id: payload?.id });
     const title = output.conversation.title.replace(/[<>:"/\\|?*\x00-\x1F]/g, '').replace(/[. ]+$/, '').slice(0, 65) || 'Conversation';
     const answer = await dialog.showSaveDialog(window, {
@@ -782,6 +792,7 @@ function registerIpc() {
     });
     if (answer.canceled || !answer.filePath) return { saved: false };
     await protectConversationFiles(answer.filePath);
+    await workspace.loadTurnActivity();
     const { conversations, ...metadata } = workspace.exportAllConversations({ localOnly: payload?.localOnly === true });
     await writeJsonArchive(answer.filePath, { metadata, collectionKey: 'conversations', items: conversations });
     return { saved: true, conversations: conversations.length };
@@ -819,6 +830,7 @@ function registerIpc() {
       if (answer.canceled || !answer.filePath) return { cancelled: true };
       if (path.extname(answer.filePath).toLowerCase() !== '.zip') throw new Error('Choose a ZIP filename.');
       await workspace.stopConversationArchiveRuns({ stopActive: stopActive === true });
+      await workspace.loadTurnActivity();
       const snapshot = workspace.exportAllConversations();
       const previous = await previousConversationData({ includeProjects: true });
       const chatIds = new Set(snapshot.conversations.map(chat => chat.id));
@@ -1074,7 +1086,7 @@ function createWindow() {
 
 async function initializeWorkspace() {
   const store = createSessionStore(conversationStorage.directory, { journalQueues: true });
-  const savedState = await store.loadAsync({ reuseActivity: true });
+  const savedState = await store.loadAsync({ reuseActivity: true, deferActivity: true });
   if (shutdown) return;
   const mcp = createMcpService({
     getServers: () => preferences.get().mcpServers,

@@ -3,6 +3,7 @@
 // Reading a worker is independent of dispatch eligibility. Never hand a model
 // the stored run, tool payloads, hidden reasoning, or the parent's messages.
 const { nativeIdPattern } = require('../native-conversations');
+const { indexed, load } = require('../session-deferred');
 
 function preview(value, max) {
   return typeof value === 'string' ? value.length <= max ? value : value.slice(0, max - 1) + '…' : undefined;
@@ -12,7 +13,7 @@ function preview(value, max) {
 // a different model after a refresh or subscription change.
 function recordedModel(source) {
   return source.resolvedModel || source.modelId ||
-    source.events?.find(event => event.type === 'provider_call_started')?.resolvedModel || source.model;
+    (source.calls ?? indexed(source))?.find(event => event.type === 'provider_call_started')?.resolvedModel || source.model;
 }
 
 function metadata(id, source, at) {
@@ -46,7 +47,7 @@ function localIndex(chat) {
       const agent = run?.agents.find(a => a.id === lane.id);
       const last = lane.messages.at(-1);
       if (run || last) add(lane.id, {label:lane.label, provider:lane.provider, model:lane.model,
-        reasoningMode:lane.reasoningMode,...run?.model,events:agent?.events,status:run?.status || 'idle'},
+        reasoningMode:lane.reasoningMode,...run?.model,calls:agent && indexed(agent),status:run?.status || 'idle'},
         run?.finishedAt || run?.createdAt || last?.createdAt, agent?.text || (last?.role === 'assistant' && last.text));
     }
   }
@@ -174,6 +175,8 @@ function createWorkerHistory(chat, {assertActive,listCodex,readCodex,listClaude,
         return transcript({...local,...worker,model:worker.model || local?.model},child.messages || [],offset);
       }
       if (!local) throw Error('Choose a subagent from this conversation using list_subagents.');
+      await load(chat.runs.filter(run => run.agents.some(agent => agent.id === id)));
+      assertActive();
       return transcript(local,localMessages(chat,id),offset);
     },
   };

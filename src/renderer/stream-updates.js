@@ -141,6 +141,21 @@
       agents: run.agents?.map(agent => ({ ...agent, events: agent.events?.map(event => replaced.get(event) ?? event) })) };
   }
 
+  // A closed turn's lists seldom change. Filtering a whole history again for
+  // every update stalls the app.
+  const indexEvents = new WeakMap();
+  const workerEvents = new WeakMap();
+  const indexTypes = new Set(['provider_call_finished', 'provider_call_started', 'agent_assignment']);
+  const workerTypes = new Set(['agent_assignment', 'provider_call_started']);
+  function only(cache, types, events) {
+    if (!events) return events;
+    const known = cache.get(events);
+    if (known && known.length === events.length && known.last === events[events.length - 1]) return known.result;
+    const result = events.filter(event => types.has(event.type));
+    cache.set(events, { length: events.length, last: events[events.length - 1], result });
+    return result;
+  }
+
   function compactEvents(events) {
     const cached = compactedEvents.get(events);
     if (cached?.length === events.length) return cached.result;
@@ -191,19 +206,22 @@
   // The desktop sidebar needs messages, assignments, and usage, but not every
   // command and diff from every closed chat. Live streams keep every event
   // because their patches address both event arrays by index.
-  function desktopChat(chat, selected, isPinned = () => false) {
+  // standIn answers for a turn whose activity is not loaded.
+  function desktopChat(chat, selected, isPinned = () => false, standIn = () => undefined) {
     // Newest turns first, the lane's recent activity stays complete.
     function fullRuns(runs) {
       const full = new Set();
       let budget = FULL_ACTIVITY_EVENTS;
       for (let index = (runs?.length ?? 0) - 1; index >= 0 && budget > 0; index--) {
-        const size = runs[index].events?.length ?? 0;
+        const size = standIn(runs[index])?.length ?? runs[index].events?.length ?? 0;
         if (size <= budget) full.add(runs[index]);
         budget -= size;
       }
       return full;
     }
     function projectRun(run, full) {
+      const unloaded = standIn(run);
+      if (unloaded && (!selected || (!full.has(run) && !isPinned(run.id)))) return unloaded.project(selected, chat.id);
       if (!run.finishedAt || run.status === 'running') return selected ? slimRunningRun(run) : run;
       const reviewed = selected && run.approvals?.length
         ? new Set(run.agents?.map(agent => agent.approvalId).filter(Boolean)) : null;
@@ -214,12 +232,10 @@
         ? { id: chat.id, runId: run.id } : undefined);
       return { ...run,
         ...(deferred && { activityDeferred: deferred }),
-        events: selected ? compacted ?? run.events : run.events?.filter(event =>
-          event.type === 'provider_call_finished' || event.type === 'provider_call_started' || event.type === 'agent_assignment'),
+        events: selected ? compacted ?? run.events : only(indexEvents, indexTypes, run.events),
         // Activity uses run.events. Only worker search and dispatch detection
         // need the separate per-agent index once streaming has ended.
-        agents: run.agents?.map(agent => ({ ...agent, events: agent.events?.filter(event =>
-          event.type === 'agent_assignment' || event.type === 'provider_call_started') })),
+        agents: run.agents?.map(agent => ({ ...agent, events: only(workerEvents, workerTypes, agent.events) })),
         approvals: reviewed?.size ? run.approvals.filter(item => reviewed.has(item.id)) : [],
       };
     }
@@ -230,14 +246,15 @@
     return { ...lane(chat), ...(chat.agentChats && { agentChats: chat.agentChats.map(lane) }) };
   }
 
-  function desktopSnapshot(value, isPinned) {
+  function desktopSnapshot(value, isPinned, standIn) {
     if (value?.state?.conversations && Number.isSafeInteger(value.state.revision)) {
-      return { ...value, state: desktopSnapshot(value.state, isPinned) };
+      return { ...value, state: desktopSnapshot(value.state, isPinned, standIn) };
     }
     if (!Array.isArray(value?.conversations) || !Number.isSafeInteger(value.revision) ||
         !Object.hasOwn(value, 'activeConversationId')) return value;
     return { ...value, activityConversationId: value.activeConversationId,
-      conversations: value.conversations.map(chat => desktopChat(chat, chat.id === value.activeConversationId, isPinned)) };
+      conversations: value.conversations.map(chat =>
+        desktopChat(chat, chat.id === value.activeConversationId, isPinned, standIn)) };
   }
 
   // A fork usually contains only history that is already in the renderer.
@@ -312,6 +329,6 @@
     return next;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { desktopSnapshot, desktopChat, apply, applyQueues, packForks, expandFork, eventTailFor, sameSnapshotValue };
+  if (typeof module === 'object' && module.exports) module.exports = { compactEvents, desktopSnapshot, desktopChat, apply, applyQueues, packForks, expandFork, eventTailFor, sameSnapshotValue };
   else window.convokeStreamUpdates = { desktopChat, apply, applyQueues, expandFork, eventTailFor, sameSnapshotValue };
 })();

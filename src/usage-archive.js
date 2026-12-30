@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { writeJsonArchive } = require('./json-archive');
 const { reasoningModes } = require('./providers/capabilities');
 const { metrics, totalsFor, usageCatalog, usageRuns } = require('./renderer/usage-data');
+const { indexed } = require('./session-deferred');
 
 const format = 'Convoke usage';
 const version = 1;
@@ -22,7 +23,7 @@ function summarize(usage) {
 
 function pickRun(run) {
   const { id, status, createdAt, finishedAt } = run;
-  const events = (run.events ?? []).filter(event => event.type === 'provider_call_finished').map(event => {
+  const events = (indexed(run) ?? []).filter(event => event.type === 'provider_call_finished').map(event => {
     const { type, callId, agentId, phase, status, at } = event;
     return { type, callId, agentId, phase, status, at, ...selectionFor(event),
       ...(event.resolvedModel && { resolvedModel: event.resolvedModel }),
@@ -40,7 +41,7 @@ function pickRun(run) {
 function* runSelections(run) {
   yield run.model;
   yield* (run.agents ?? []);
-  for (const event of run.events ?? []) {
+  for (const event of indexed(run) ?? []) {
     if (event.type === 'provider_call_started' || event.type === 'provider_call_finished') yield event;
   }
 }

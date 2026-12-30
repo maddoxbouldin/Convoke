@@ -18,6 +18,8 @@ function containsReplyMediaReference(text, reference) {
   return hasReference(imageSuffix.test(reference) ? imagePathMarkup(text) : text, reference);
 }
 const { archivedMediaLocation } = require('./conversation-transfer-media');
+const { indexed, load: loadActivity, mediaOf } = require('./session-deferred');
+const { replyTexts } = require('./session-activity');
 const { convokeSessionRoot, providerIdPattern } = require('./providers/session-paths');
 const { findSelectedModel } = require('./providers/capabilities');
 const { accessModes, createActionApprovals } = require('./action-approvals');
@@ -1894,32 +1896,40 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   // Progress updates are separate from the final answer. Reassemble streamed
   // Markdown only within the same public agent, provider call and section.
+  // Each picture or file link in a transcript asks about its turn's activity.
+  // Read that once, until the turn records more.
+  const runActivity = new WeakMap();
+  function activityOf(run) {
+    const unloaded = mediaOf(run);
+    if (unloaded) {
+      return { questions: unloaded.questions, images: unloaded.images, replies: new Map(Object.entries(unloaded.replies)),
+        folders: new Map(Object.entries(unloaded.folders)) };
+    }
+    const events = run.events ?? [];
+    const last = events.at(-1);
+    let known = runActivity.get(events);
+    if (!known || known.length !== events.length || known.last !== last || known.text !== last?.text) {
+      known = { length: events.length, last, text: last?.text, replies: new Map(), folders: new Map(),
+        questions: events.filter(event => event.type === 'user_question'),
+        images: events.filter(event => event.type === 'image_generation_activity') };
+      runActivity.set(events, known);
+    }
+    return known;
+  }
+
   function commentaryReferences(run, agentId, reference) {
-    const sections = new Map();
-    let currentCall;
-    let reply;
-    for (const [index, event] of (run.events ?? []).entries()) {
-      if ((event.agentId ?? 'lead') !== agentId || event.phase === 'planning' || event.phase === 'review') continue;
-      if (event.type === 'provider_call_started') currentCall = event.callId ?? index;
-      if (event.type === 'provider_call_finished' && (event.callId == null || event.callId === currentCall)) currentCall = null;
-      // The renderer shows streamed replies before the final message exists.
-      // Never join pieces across tools, agents, calls or different sections.
-      if (event.type === 'text_delta' && typeof event.text === 'string') {
-        const call = event.callId ?? currentCall ?? event.phase;
-        if (!reply || reply.call !== call || reply.section !== event.sectionId) {
-          reply = { call, section: event.sectionId, key: index };
-        }
-        sections.set(reply.key, (sections.get(reply.key) ?? '') + event.text);
-      } else if (event.type !== 'usage') reply = null;
-      if (!['assistant_commentary', 'assistant_commentary_delta'].includes(event.type) || typeof event.text !== 'string') continue;
-      const key = JSON.stringify([event.callId ?? currentCall ?? event.phase, event.sectionId ?? index]);
-      const prefix = event.type === 'assistant_commentary' ? '' : sections.get(key) ?? '';
-      sections.set(key, prefix + event.text);
-    }
-    for (const text of sections.values()) {
-      if (containsReplyMediaReference(text, reference)) return true;
-    }
-    return false;
+    const { replies } = activityOf(run);
+    let texts = replies.get(agentId);
+    if (!texts) replies.set(agentId, texts = replyTexts(run.events ?? [], agentId));
+    return texts.some(text => containsReplyMediaReference(text, reference));
+  }
+
+  function callFolder(run, agentId) {
+    const { folders } = activityOf(run);
+    if (!folders.has(agentId)) folders.set(agentId, run.events?.findLast(event => event.type === 'provider_call_started' &&
+      event.agentId === agentId && event.phase !== 'planning' && event.phase !== 'review' && typeof event.cwd === 'string' &&
+      path.isAbsolute(event.cwd))?.cwd);
+    return folders.get(agentId);
   }
 
   async function replyMediaDirectory({ id, runId, agentId, messageId, reference, absolutePath, archivedOnly, previewPath }) {
@@ -1952,7 +1962,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const inQuestion = question => question && (question.askedByAgentId ?? question.agentId ?? laneAgentId) === agentId &&
       containsReplyMediaReference(question.prompt, reference);
     const questionImage = imageSuffix.test(reference) && (inQuestion(run.pendingQuestion) ||
-      run.events?.some(event => event.type === 'user_question' && inQuestion(event.question)) ||
+      activityOf(run).questions.some(event => inQuestion(event.question)) ||
       match.history.messages.some(item => item.role === 'assistant' && item.runId === runId && inQuestion(item.question)));
     if (!questionImage && !containsReplyMediaReference(agent.text, reference) && !containsReplyMediaReference(message?.text, reference) &&
         !commentaryReferences(run, agentId, reference)) return null;
@@ -1964,7 +1974,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       generatedReference = (absolutePath ? path.relative(home, previewPath) : previewPath).split(path.sep).join('/');
     }
     const generated = typeof generatedReference === 'string' && /^generated_images\/([a-f\d-]+)\/[a-z0-9_-]{1,240}\.(?:png|gif)$/i.exec(generatedReference);
-    if (generated && nativeIdPattern.test(generated[1]) && run.events?.some(event => event.type === 'image_generation_activity' &&
+    if (generated && nativeIdPattern.test(generated[1]) && activityOf(run).images.some(event =>
         event.status === 'completed' && event.provider === 'codex' && event.agentId === agentId && event.reference === generatedReference)) {
       if (agentId === laneAgentId && run.nativeSession?.id && run.nativeSession.id !== generated[1]) return null;
       const root = await fs.promises.realpath(path.dirname(path.dirname(sessionRoot('codex')))).catch(() => null);
@@ -1973,9 +1983,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       const actual = await fs.promises.realpath(expected).catch(() => null);
       return actual && !path.relative(expected, actual) ? { root, requested: generatedReference } : null;
     }
-    const cwd = run.events?.findLast(event => event.type === 'provider_call_started' && event.agentId === agentId &&
-      event.phase !== 'planning' && event.phase !== 'review' && typeof event.cwd === 'string' && path.isAbsolute(event.cwd))?.cwd
-      ?? workingDirectory(conversation);
+    const cwd = callFolder(run, agentId) ?? workingDirectory(conversation);
     // A migrated chat can still link images left in its former app-managed workspace.
     const project = projectFor(conversation.projectId);
     const workspaceId = project?.id ?? conversation.workspaceId ?? conversation.id;
@@ -2002,7 +2010,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         for (const pastRun of history.runs) {
           if (pastRun.createdAt > run.createdAt ||
               !pastRun.agents?.some(item => item.id === agentId && item.role !== 'reviewer')) continue;
-          const previous = pastRun.events?.find(event => {
+          const previous = indexed(pastRun)?.find(event => {
             if (event.type !== 'provider_call_started' || event.agentId !== agentId ||
                 ['planning', 'review'].includes(event.phase) || !managed(event.cwd)) return false;
             return inWorkspace(event.cwd, target);
@@ -4096,7 +4104,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       const desktop = wasComputerTurn(run);
       for (const agent of run.agents) {
         if (agent.role !== 'worker' || (desktop && !agent.independentWorker) || configured.has(agent.id) || prior.has(agent.id)) continue;
-        const call = agent.events?.find(event => event.type === 'provider_call_started' && event.phase === 'worker');
+        const call = indexed(agent)?.find(event => event.type === 'provider_call_started' && event.phase === 'worker');
         if (!call) continue;
         // Match the ID reported by worker history even if the CLI has since
         // moved its family alias. An explicit user override still wins.
@@ -4659,6 +4667,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
 
   recover();
   // Sends one chat to the window again, e.g. after it asks for more of a turn.
+  // Brings unloaded turns in a file at a time, ahead of work that reads them.
+  async function loadTurnActivity({ id, runId } = {}) {
+    const chats = id == null ? saved.conversations : saved.conversations.filter(chat => chat.id === id);
+    await loadActivity(chats.flatMap(chat => [chat, ...(chat.agentChats ?? [])].flatMap(lane => lane.runs))
+      .filter(run => runId == null || run.id === runId));
+  }
+
   function republishConversation({ id } = {}) {
     const conversation = saved.conversations.find(chat => chat.id === id);
     if (!conversation) throw new Error('This chat is no longer available.');
@@ -4667,7 +4682,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   return {
-    republishConversation, getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, observeUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
+    loadTurnActivity, republishConversation, getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, observeUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
     createRemoteChat, sendRemoteText, sendRemoteAgentText, canSendRemoteAgentText, remoteLeadControls, steerRemoteMessage,
     changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,

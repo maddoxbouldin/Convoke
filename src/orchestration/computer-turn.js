@@ -1,5 +1,7 @@
 'use strict';
 
+const { computerUse } = require('../session-deferred');
+
 function desktopRequest(text) {
   return text.trim().replace(/^(?:(?:please|now|let's)\s+|(?:can|could|would|will) you\s+|(?:I want|I'd like) you to\s+)+/i, '');
 }
@@ -41,7 +43,10 @@ function isComputerAction(kind) {
 
 function wasComputerTurn(run) {
   // Existing saved turns predate the explicit routing event.
-  return run?.computerUse === true || run?.events?.some(event => event.type === 'computer_activity') ||
+  if (run?.computerUse === true) return true;
+  const known = computerUse(run);
+  if (known !== undefined) return known;
+  return run?.events?.some(event => event.type === 'computer_activity') ||
     run?.approvals?.some(entry => isComputerAction(entry.kind)) || false;
 }
 

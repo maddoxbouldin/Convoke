@@ -2,7 +2,8 @@ const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
 const path = require('node:path');
 const { createSessionEncoder, decodeChat } = require('./session-format');
-const { existing, storeChat, storedApart, restoreChat, restoreChatSync, removeUnused } = require('./session-activity');
+const { beginSave, existing, fixedArrays, storeChat, storedApart, restoreChat, restoreChatSync, removeUnused } = require('./session-activity');
+const { holdBack, storedForm } = require('./session-deferred');
 
 // The in-memory shape. STORED_VERSION is the smaller layout used on disk.
 const FILE_VERSION = 1;
@@ -29,8 +30,10 @@ function storedState(state, directory, used) {
   // The version goes first so a saved file can be recognized from its start.
   const { version, ...rest } = state;
   const files = existing(directory);
+  beginSave();
   return { version: STORED_VERSION, ...rest,
-    conversations: state.conversations.map(chat => encoder.encodeChat(finish(storeChat(directory, chat, used, files)))) };
+    conversations: state.conversations.map(chat =>
+      encoder.encodeChat(finish(storeChat(directory, chat, used, files, storedForm)))) };
 }
 
 // Writes activity not yet stored apart a piece at a time, without stalling.
@@ -38,7 +41,7 @@ async function storeActivity(state, directory) {
   const used = new Set();
   const files = existing(directory);
   for (const chat of state.conversations) {
-    const steps = storeChat(directory, chat, used, files);
+    const steps = storeChat(directory, chat, used, files, storedForm);
     while (!steps.next().done) await new Promise(setImmediate);
   }
 }
@@ -55,7 +58,7 @@ function checkpointSnapshot(state, clone = true, freeze = false) {
       return typeof value === 'function' ? undefined : value;
     }
     if (value instanceof Number || value instanceof Boolean || value instanceof String) return copy(value.valueOf(), key);
-    const archived = Array.isArray(value) && archivedActivity.get(value);
+    const archived = Array.isArray(value) && (archivedActivity.get(value) ?? fixedArrays.get(value));
     if (archived) {
       length += archived.length;
       return value;
@@ -296,8 +299,9 @@ function parseLargeJson(pieces, strings = new Map()) {
 // Consume a workspace one conversation at a time. Leave a null for each
 // extracted object so JSON.parse still checks commas, brackets and metadata.
 // The decoder handles split UTF-8 sequences, including inside escaped strings.
-async function readSession(stateFile, reuseActivity, input, onVersion) {
+async function readSession(stateFile, reuseActivity, input, onVersion, deferActivity = false) {
   const strings = new Map();
+  const files = deferActivity ? existing(path.dirname(stateFile)) : null;
   const chats = [];
   let metadata = '', entry = [], entryLength = 0, depth = 0, quoted = false, escaped = false;
   let inChats = false, inEntry = false, found = false;
@@ -329,6 +333,8 @@ async function readSession(stateFile, reuseActivity, input, onVersion) {
             entry.push(chunk.slice(start, i + 1));
             entryLength += i + 1 - start;
             const chat = entryLength > NATIVE_PARSE_LENGTH ? parseLargeJson(entry, strings) : JSON.parse(entry.join(''));
+            // Finished turns stay on disk until something reads them.
+            const held = files ? await holdBack(path.dirname(stateFile), chat, files) : [];
             const remember = await restoreChat(path.dirname(stateFile), chat, strings);
             decodeChat(chat);
             restoreHistory(chat, strings, reuseActivity);
@@ -338,6 +344,7 @@ async function readSession(stateFile, reuseActivity, input, onVersion) {
               const small = lane => ({ ...lane, runs: lane.runs?.filter(run => !storedApart(run)) });
               encoder.encodeChat({ ...small(chat), ...(chat.agentChats && { agentChats: chat.agentChats.map(small) }) });
             }
+            for (const attach of held) attach();
             chats.push(chat);
             start = i + 1;
             entry = [];
@@ -581,11 +588,11 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
     }
   }
 
-  async function loadAsync({ reuseActivity = false } = {}) {
+  async function loadAsync({ reuseActivity = false, deferActivity = false } = {}) {
     let state;
     let version;
     try {
-      state = await readSession(stateFile, reuseActivity, undefined, found => { version = found; });
+      state = await readSession(stateFile, reuseActivity, undefined, found => { version = found; }, deferActivity);
     } catch (error) {
       if (error.code === 'ENOENT') return journal.load(emptyState());
       throw error;

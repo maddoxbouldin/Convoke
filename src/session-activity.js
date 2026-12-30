@@ -22,6 +22,21 @@ const pieceName = /^[a-f0-9]{40}$/;
 // Remembers which entries each written piece holds, so it is not written again.
 const written = new WeakMap();
 const positions = new WeakMap();
+// Finished turns keep their stored form, so a save does not compare a whole
+// history value by value. Appends and removals show in the lists themselves.
+const settled = new WeakMap();
+// Built once and never edited, so a save need not copy them.
+const fixedArrays = new WeakMap();
+// Receipts are the only known edit to finished activity. In case of another,
+// each save also compares a slice of the settled turns in full, in rotation.
+const AUDIT_ENTRIES = 20_000;
+const audit = { round: 1, left: AUDIT_ENTRIES, behind: false };
+
+function beginSave() {
+  if (!audit.behind) audit.round++;
+  audit.left = AUDIT_ENTRIES;
+  audit.behind = false;
+}
 const encoder = createSessionEncoder(() => false, () => {});
 
 const pieceFile = (directory, name) => path.join(directory, ACTIVITY_FOLDER, name + '.json');
@@ -129,34 +144,125 @@ function storedApart(run) {
   return Boolean(run.finishedAt && run.status !== 'running') || events >= 2 * PIECE.events;
 }
 
+// Progress updates are separate from the final answer. Reassemble streamed
+// Markdown only within the same public agent, provider call and section.
+function replyTexts(events, agentId) {
+  const sections = new Map();
+  let currentCall;
+  let reply;
+  for (const [index, event] of events.entries()) {
+    if ((event.agentId ?? 'lead') !== agentId || event.phase === 'planning' || event.phase === 'review') continue;
+    if (event.type === 'provider_call_started') currentCall = event.callId ?? index;
+    if (event.type === 'provider_call_finished' && (event.callId == null || event.callId === currentCall)) currentCall = null;
+    // The renderer shows streamed replies before the final message exists.
+    // Never join pieces across tools, agents, calls or different sections.
+    if (event.type === 'text_delta' && typeof event.text === 'string') {
+      const call = event.callId ?? currentCall ?? event.phase;
+      if (!reply || reply.call !== call || reply.section !== event.sectionId) {
+        reply = { call, section: event.sectionId, key: index };
+      }
+      sections.set(reply.key, (sections.get(reply.key) ?? '') + event.text);
+    } else if (event.type !== 'usage') reply = null;
+    if (!['assistant_commentary', 'assistant_commentary_delta'].includes(event.type) || typeof event.text !== 'string') continue;
+    const key = JSON.stringify([event.callId ?? currentCall ?? event.phase, event.sectionId ?? index]);
+    const prefix = event.type === 'assistant_commentary' ? '' : sections.get(key) ?? '';
+    sections.set(key, prefix + event.text);
+  }
+  return [...sections.values()];
+}
+
 // An agent's timeline repeats entries of run.events; store their positions.
 function agentPositions(events, own) {
   const cached = positions.get(own);
+  const same = (at, i) => typeof at === 'number' ? events[at] === own[i] : cached.own[i] === own[i];
   if (cached && cached.events === events && cached.length === events.length && cached.result.length === own.length &&
-      cached.result.every((at, i) => typeof at === 'number' ? events[at] === own[i] : cached.own[i] === own[i])) {
+      cached.result.every(same)) {
     return cached.result;
   }
-  const index = new Map(events.map((item, position) => [item, position]));
-  const result = own.map(entry => {
-    const at = index.get(entry);
-    if (at !== undefined) return at;
-    return entry === null || typeof entry !== 'object' || Object.hasOwn(entry, '$lit') ? { $lit: entry } : entry;
-  });
-  positions.set(own, { events, length: events.length, own: own.slice(), result });
+  const stored = (entry, at) => at !== undefined ? at
+    : entry === null || typeof entry !== 'object' || Object.hasOwn(entry, '$lit') ? { $lit: entry } : entry;
+  let result;
+  // A running turn only appends. Extend the last answer while it still holds.
+  if (cached && cached.events === events && cached.length && events.length >= cached.length &&
+      events[cached.length - 1] === cached.last && own.length >= cached.result.length && cached.result.every(same)) {
+    const index = new Map();
+    for (let i = cached.length; i < events.length; i++) index.set(events[i], i);
+    const added = own.slice(cached.result.length);
+    if (added.every(entry => index.has(entry))) result = cached.result.concat(added.map(entry => index.get(entry)));
+  }
+  if (!result) {
+    const index = new Map(events.map((item, position) => [item, position]));
+    result = own.map(entry => stored(entry, index.get(entry)));
+  }
+  positions.set(own, { events, length: events.length, last: events[events.length - 1], own: own.slice(), result });
   return result;
 }
 
-function* storeRun(directory, run, used, files) {
-  if (!storedApart(run)) return run;
-  const result = { ...run };
-  if (Array.isArray(run.events)) {
-    result.events = yield* storeList(directory, run, 'events', used, files);
+// What would show that a finished turn gained, lost or replaced activity.
+function shape(run) {
+  const found = [];
+  for (const list of [run.events, run.approvals, ...(Array.isArray(run.agents) ? run.agents.map(agent => agent?.events) : [])]) {
+    found.push(list, list?.length, list?.[list.length - 1]);
   }
-  if (Array.isArray(run.approvals)) result.approvals = yield* storeList(directory, run, 'approvals', used, files);
-  if (result.events === run.events && result.approvals === run.approvals) return run;
+  return found;
+}
+
+function settledParts(directory, run, files) {
+  const known = settled.get(run);
+  if (!known || known.directory !== directory) return;
+  const now = shape(run);
+  if (now.length !== known.shape.length || now.some((value, i) => value !== known.shape[i])) return;
+  // A reply or delivery receipt from another chat is edited in place.
+  if (!known.receipts.every(({ entry, values }) => unchanged(values, [entry], 0, 1))) return;
+  for (const name of known.names) if (!files.has(name + '.json')) return;
+  return known;
+}
+
+function* storeParts(directory, run, files) {
+  const names = new Set();
+  const parts = { directory, names };
+  if (Array.isArray(run.events)) parts.events = yield* storeList(directory, run, 'events', names, files);
+  if (Array.isArray(run.approvals)) parts.approvals = yield* storeList(directory, run, 'approvals', names, files);
   if (Array.isArray(run.agents) && Array.isArray(run.events)) {
-    result.agents = run.agents.map(agent => !Array.isArray(agent?.events) || !agent.events.length ? agent
-      : { ...agent, events: agentPositions(run.events, agent.events) });
+    parts.positions = run.agents.map(agent => !Array.isArray(agent?.events) || !agent.events.length ? null
+      : agentPositions(run.events, agent.events));
+  }
+  return parts;
+}
+
+function* storeRun(directory, run, used, files, deferredForm) {
+  const unloaded = deferredForm?.(directory, run, used, files, fixedArrays);
+  if (unloaded) return unloaded;
+  if (!storedApart(run)) return run;
+  const finished = Boolean(run.finishedAt && run.status !== 'running');
+  let parts = finished ? settledParts(directory, run, files) : undefined;
+  if (parts && parts.round !== audit.round) {
+    if (audit.left > 0) {
+      audit.left -= run.events?.length ?? 0;
+      parts = undefined;
+    } else audit.behind = true;
+  }
+  if (!parts) {
+    parts = yield* storeParts(directory, run, files);
+    parts.round = audit.round;
+    if (finished) {
+      parts.shape = shape(run);
+      parts.receipts = (Array.isArray(run.events) ? run.events : []).filter(entry => entry?.type === 'convoke_chat_message')
+        .map(entry => ({ entry, values: capture([entry], 0, 1) }));
+      for (const list of parts.positions ?? []) {
+        // Entries stored in place can still change, so those lists stay copied.
+        if (list?.every(at => typeof at === 'number')) fixedArrays.set(list, { length: list.length * 7 });
+      }
+      settled.set(run, parts);
+    }
+  }
+  for (const name of parts.names) used.add(name);
+  const result = { ...run };
+  if (Array.isArray(run.events)) result.events = parts.events;
+  if (Array.isArray(run.approvals)) result.approvals = parts.approvals;
+  if (result.events === run.events && result.approvals === run.approvals) return run;
+  if (parts.positions) {
+    result.agents = run.agents.map((agent, i) => parts.positions[i] ? { ...agent, events: parts.positions[i] } : agent);
     // Positions must be rebuilt into objects even when the events stayed inline.
     result.storedPositions = true;
   }
@@ -164,14 +270,14 @@ function* storeRun(directory, run, used, files) {
 }
 
 // Returns the chat as written to the session file, adding the pieces it uses.
-function* storeChat(directory, chat, used, files) {
+function* storeChat(directory, chat, used, files, deferredForm) {
   let changed = false;
   function* lane(value) {
     if (!Array.isArray(value?.runs)) return value;
     const runs = [];
     let replaced = false;
     for (const run of value.runs) {
-      const stored = yield* storeRun(directory, run, used, files);
+      const stored = yield* storeRun(directory, run, used, files, deferredForm);
       replaced ||= stored !== run;
       runs.push(stored);
     }
@@ -282,7 +388,8 @@ function removeUnused(directory, used, candidates) {
   let names = candidates;
   if (!names) {
     try {
-      names = fs.readdirSync(folder).filter(file => file.endsWith('.tmp') || pieceName.test(file.replace(/\.json$/, '')))
+      // Turn summaries go with the pieces they describe.
+      names = fs.readdirSync(folder).filter(file => file.endsWith('.tmp') || /^[a-f0-9]{40}(\.turn|\.view)?\.json$/.test(file))
         .map(file => file.replace(/\.json$/, ''));
     } catch (error) {
       if (error.code === 'ENOENT') return;
@@ -295,4 +402,5 @@ function removeUnused(directory, used, candidates) {
   }
 }
 
-module.exports = { ACTIVITY_FOLDER, existing, storeChat, storedApart, restoreChat, restoreChatSync, removeUnused };
+module.exports = { ACTIVITY_FOLDER, beginSave, existing, fixedArrays, pieceFile, pool, readPiece, remember, replyTexts,
+  storeChat, storedApart, restoreChat, restoreChatSync, removeUnused };
