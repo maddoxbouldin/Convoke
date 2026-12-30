@@ -1946,7 +1946,7 @@ test('Ollama uses native tool calls when the Convoke worker launcher is the only
       return output;
     } });
   assert.equal(result.text, 'Review finished.');
-  assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), [workerLaunchToolName]);
+  assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), ['check_provider_usage', workerLaunchToolName]);
   assert.deepEqual(JSON.parse(bodies[1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'worker-call').content), output);
 });
 
@@ -1955,7 +1955,7 @@ test('private leads can look up connected models without granting worker launch 
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const model = 'fixture:4b';
   const localModels = mockOllama(model, ['completion', 'tools'], body => {
-    assert.deepEqual(body.tools.map(tool => tool.function.name), ['list_convoke_models']);
+    assert.deepEqual(body.tools.map(tool => tool.function.name), ['check_provider_usage', 'list_convoke_models']);
     const result = body.messages.find(message => message.role === 'tool');
     if (result) {
       assert.deepEqual(JSON.parse(result.content), { models: [{ provider: 'connection', model: 'freeai/auto/coding:free' }], total: 1 });
@@ -1979,7 +1979,7 @@ test('Ollama exposes worker history on its native tool transport with delegation
   const model = 'fixture:4b';
   const page = { workers: [{ id: 'past', label: 'Reviewer' }], total: 1 };
   const localModels = mockOllama(model, ['completion', 'tools'], body => {
-    assert.deepEqual(body.tools.map(tool => tool.function.name), ['list_subagents', 'read_subagent']);
+    assert.deepEqual(body.tools.map(tool => tool.function.name), ['check_provider_usage', 'list_subagents', 'read_subagent']);
     const result = body.messages.find(message => message.role === 'tool');
     if (result) {
       assert.deepEqual(JSON.parse(result.content), page);
@@ -2022,7 +2022,7 @@ test('Ollama uses native tool calls when peer messaging is the only managed capa
   assert.deepEqual(events.filter(event => event.type === 'text_delta').map(({ sectionId, text }) => [sectionId, text.trim()]), [
     ['ollama/1', 'Checking for the peer report.'], ['ollama/2', result.text],
   ]);
-  assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), ['list_active_agents', 'send_agent_message', 'read_agent_messages']);
+  assert.deepEqual(bodies[0].tools.map(tool => tool.function.name), ['check_provider_usage', 'list_active_agents', 'send_agent_message', 'read_agent_messages']);
   assert.deepEqual(JSON.parse(bodies[1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'peer-call').content), { messages });
 });
 

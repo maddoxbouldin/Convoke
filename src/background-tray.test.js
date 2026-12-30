@@ -16,8 +16,9 @@ function fixture(state) {
     destroy() {}
   }
   const background = createBackgroundTray({ Tray, Menu: { buildFromTemplate: items => items }, icon: 'icon',
-    isBusy: () => state.busy, isEnding: () => state.ending,
-    show: () => calls.push('show'), reload: () => calls.push('reload'), quit: () => calls.push('quit') });
+    isEnding: () => state.ending,
+    show: () => calls.push('show'), newChat: () => calls.push('new chat'), openSettings: () => calls.push('settings'),
+    stopAgents: () => calls.push('stop'), reload: () => calls.push('reload'), quit: () => calls.push('quit') });
   background.attach({ on: (_name, handler) => { close = handler; }, hide: () => calls.push('hide') });
   return { calls, menu: () => menu, close() {
     let prevented = false;
@@ -26,27 +27,27 @@ function fixture(state) {
   } };
 }
 
-test('closing while agents work hides the window and explains once', () => {
-  const view = fixture({ busy: true });
+test('closing the window hides it in the tray and explains once', () => {
+  const view = fixture({});
   assert.equal(view.close(), true);
   assert.equal(view.close(), true);
   assert.deepEqual(view.calls, ['hide', 'balloon', 'hide']);
 });
 
-test('closing an idle or quitting app is not blocked', () => {
-  assert.equal(fixture({ busy: false }).close(), false);
-  assert.equal(fixture({ busy: true, ending: true }).close(), false);
+test('quitting is not blocked', () => {
+  assert.equal(fixture({ ending: true }).close(), false);
 });
 
 test('a missing tray never leaves an unreachable window', t => {
   t.mock.method(console, 'warn', () => {});
-  assert.equal(fixture({ busy: true, noTray: true }).close(), false);
+  assert.equal(fixture({ noTray: true }).close(), false);
 });
 
-test('the tray reopens, reloads and quits', () => {
-  const state = { busy: true };
+test('clicking the tray reopens, and its menu acts and fully quits', () => {
+  const state = {};
   const view = fixture(state);
   state.tray.handlers.click();
   for (const item of view.menu()) item.click?.();
-  assert.deepEqual(view.calls, ['show', 'show', 'reload', 'quit']);
+  assert.deepEqual(view.calls, ['show', 'show', 'new chat', 'settings', 'stop', 'reload', 'quit']);
+  assert.equal(view.menu().at(-1).label, 'Fully quit Convoke');
 });

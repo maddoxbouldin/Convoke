@@ -153,6 +153,20 @@ test('restarts count afresh once a restarted turn was healthy', () => {
   assert.equal(failureMarker(long, 'Invalid API key', { now }), undefined);
 });
 
+test('stopping all agents stops every chat and leaves nothing to continue', async t => {
+  const dataDir = tempDir(t);
+  const first = await open(t, dataDir, working, both);
+  send(first.workspace, 'One');
+  send(first.workspace, 'Two');
+  await until(() => first.calls.length === 2);
+  first.workspace.stopAllTurns();
+  await until(() => first.workspace.getState().conversations.every(chat => chat.runs[0].status === 'cancelled'));
+  await first.workspace.close();
+  const second = await open(t, dataDir, done, both);
+  await settle();
+  assert.equal(second.calls.length, 0);
+});
+
 test('queued follow-ups and sub-agent chats carry on too', async t => {
   const queued = tempDir(t);
   const first = await open(t, queued, working, both);

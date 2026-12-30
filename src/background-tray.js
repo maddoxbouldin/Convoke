@@ -2,7 +2,7 @@
 
 // The window is only a view of the work running in the main process. A tray icon
 // keeps that work reachable after the window is closed, frozen or lost.
-function createBackgroundTray({ Tray, Menu, icon, isBusy, isEnding, show, reload, quit }) {
+function createBackgroundTray({ Tray, Menu, icon, isEnding, show, newChat, openSettings, stopAgents, reload, quit }) {
   let tray;
   let explained = false;
 
@@ -13,9 +13,13 @@ function createBackgroundTray({ Tray, Menu, icon, isBusy, isEnding, show, reload
     tray.setToolTip('Convoke');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Open Convoke', click: open },
+      { label: 'New chat', click: newChat },
+      { label: 'Settings', click: openSettings },
+      { type: 'separator' },
+      { label: 'Stop all agents', click: stopAgents },
       { label: 'Reload window', click: reload },
       { type: 'separator' },
-      { label: 'Quit Convoke', click: quit },
+      { label: 'Fully quit Convoke', click: quit },
     ]));
     tray.on('click', open);
     tray.on('double-click', open);
@@ -25,16 +29,16 @@ function createBackgroundTray({ Tray, Menu, icon, isBusy, isEnding, show, reload
     tray = undefined;
   }
 
-  // Closing the window while agents work hides it instead of stopping them.
+  // Closing the window keeps Convoke in the tray. Only Quit ends it.
   function attach(window) {
     window.on('close', event => {
-      if (!tray || isEnding() || !isBusy()) return;
+      if (!tray || isEnding()) return;
       event.preventDefault();
       window.hide();
       if (explained) return;
       explained = true;
-      tray.displayBalloon?.({ title: 'Convoke is still working',
-        content: 'Your agents keep running. Click the tray icon to reopen, or right-click it to quit.' });
+      tray.displayBalloon?.({ title: 'Convoke is still running',
+        content: 'It stays in the tray and agents keep working. Click the icon to reopen, or right-click it to quit.' });
     });
   }
 

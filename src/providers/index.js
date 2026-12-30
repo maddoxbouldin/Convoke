@@ -22,6 +22,7 @@ const claude = require('./claude');
 const { createClaudeQuota } = require('./claude-quota');
 const { realpath } = require('./workspace');
 const { knownImageModel, findSelectedModel } = require('./capabilities');
+const { usageReport, withUsageTool } = require('./usage-tool');
 const { commandAvailable, createCommandJobs } = require('./command');
 const { withOpenAIWorkspace } = require('./openai-tools');
 const { steerDirection, formatSteerDirections } = require('../steer-directions');
@@ -213,6 +214,13 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
     return pendingUsage;
   }
 
+  // The same figures the sidebar shows, for an agent that asks.
+  async function checkUsage() {
+    const rows = await usage();
+    const connected = await connections?.names?.() ?? [];
+    return usageReport(rows, { ...labels, ...Object.fromEntries(connected.map(({ id, kind }) => [id, kind])) });
+  }
+
   async function run({ provider, model, reasoningMode, serviceTier, prompt, cwd, signal, desktopTurnSignal, onEvent = () => {},
     accessMode = 'ask', toolsDisabled = false, approveAction, requestQuestion, peerMessaging, chatMessaging, launchWorker, workerDirectory, workerHistory, sessionInfo, attachments = [], skillText,
     registerNativeSteer, registerNativeWorkerSteer, takePendingSteers, deferPendingSteers, preventSteerRestart, nativeSession, logNativeUsage = false }) {
@@ -317,7 +325,9 @@ function createProviders({ dataDir, connections, localModels, mcp, webFetch, des
       });
       const questions = toolsDisabled ? desktop : withUserQuestionTool(desktop, requestQuestion, runSignal);
       const workers = withWorkerLaunchTool(withWorkerHistoryTools(questions, history, runSignal), workerLaunch, runSignal, directory);
-      const conversationTools = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
+      const chatTools = withConversationTools(withPeerMessagingTools(workers, peers, runSignal), chats, runSignal);
+      const usageAllowed = !toolsDisabled && (interactivePhases.has(sessionInfo?.phase) || sessionInfo?.phase === 'worker');
+      const conversationTools = withUsageTool(chatTools, usageAllowed && checkUsage, runSignal);
       const commandJobs = createCommandJobs();
       // A follow-up from the user should reach the agent now, not when a long command ends.
       const releaseCommands = handler => async (entry, ...rest) => {

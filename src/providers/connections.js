@@ -297,7 +297,8 @@ function createConnections({ dataDir, encrypt, decrypt }) {
   }
   const catalog = () => [...apiCatalog(), ...Object.values(cli).map(c => c.option === opencodeOption
     ? { ...c.option, freeaiTokenAvailable:freeAI.tokenAvailable() } : c.option), ...unavailable];
-  return { catalog, list, get, add, remove, run, usage };
+  const names = async () => (await read()).map(({ id, kind }) => ({ id, kind }));
+  return { catalog, list, get, add, remove, run, usage, names };
 }
 
 module.exports = { createConnections };

@@ -2,17 +2,16 @@
 
 window.convokeApplicationMenu = (host, menus, { createItem, onOpen }) => {
   const api = window.convoke;
-  if (api?.platform === 'darwin') {
-    const unsubscribe = api.onMenuCommand?.(command => {
-      if (typeof command !== 'string' || document.documentElement.hasAttribute('data-startup')) return;
-      const item = [...menus.file(), ...menus.view()].find(item => item.command === command);
-      if (!item || item.disabled) return;
-      onOpen();
-      item.run();
-    });
-    if (unsubscribe) window.addEventListener('beforeunload', unsubscribe, { once: true });
-    return;
-  }
+  // The macOS menu bar and the Windows tray icon send commands here.
+  const unsubscribe = api?.onMenuCommand?.(command => {
+    if (typeof command !== 'string' || document.documentElement.hasAttribute('data-startup')) return;
+    const item = [...menus.file(), ...menus.view()].find(item => item.command === command);
+    if (!item || item.disabled) return;
+    onOpen();
+    item.run();
+  });
+  if (unsubscribe) window.addEventListener('beforeunload', unsubscribe, { once: true });
+  if (api?.platform === 'darwin') return;
 
   const triggers = [...host.querySelectorAll('[data-application-menu]')];
   let active;

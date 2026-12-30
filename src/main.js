@@ -1267,9 +1267,13 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     if (process.platform === 'win32') {
       backgroundTray = createBackgroundTray({ Tray, Menu, icon,
-        isBusy: () => Boolean(workspace) && !workspace.canChangeConversationStorage(),
         isEnding: () => Boolean(shutdown) || sessionEnding,
-        show: showWindow, reload: () => { showWindow(); windowRecovery?.reload(); }, quit: () => app.quit() });
+        show: showWindow, reload: () => { showWindow(); windowRecovery?.reload(); }, quit: () => app.quit(),
+        newChat: () => { showWindow(); emit('menu-command', 'new-chat'); },
+        openSettings: () => { showWindow(); emit('menu-command', 'settings'); },
+        stopAgents: () => {
+          try { workspace?.stopAllTurns(); } catch (error) { console.error('Could not stop the agents:', error); }
+        } });
     }
     workspaceReady = initializeWorkspace();
     await Promise.all([createWindow(), workspaceReady]);

@@ -19,6 +19,7 @@ const { questionToolName } = require('../user-question');
 const { detectUsageLimit } = require('../usage-limit');
 const { isPeerMessagingTool } = require('./peer-tools');
 const { isConversationTool } = require('./conversation-tools');
+const { usageToolName } = require('./usage-tool');
 const { workerLaunchToolName, launchAnnotations, maxParallelLaunches, isWorkerDirectoryTool } = require('./worker-launch-tool');
 const { isWorkerHistoryTool } = require('./worker-history-tools');
 const { formatSteerDirections } = require('../steer-directions');
@@ -311,7 +312,7 @@ async function commandMessage(message, options) {
       const available = [...(commandAvailable(options) ? [commandTool, checkTool] : []), ...(options.mcp?.tools || [])];
       reply.result = { tools: available.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
         ...(name === workerLaunchToolName && { annotations: launchAnnotations }),
-        ...((name === checkTool.name || name === questionToolName || name === workerLaunchToolName || isWorkerDirectoryTool(name) || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
+        ...((name === checkTool.name || name === usageToolName || name === questionToolName || name === workerLaunchToolName || isWorkerDirectoryTool(name) || isWorkerHistoryTool(name) || isPeerMessagingTool(name) || isConversationTool(name) || options.mcp?.computerInstructions && name.startsWith('computer_')) &&
           { _meta: { 'anthropic/alwaysLoad': true } }) })) };
       break;
     }

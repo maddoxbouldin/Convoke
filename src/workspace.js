@@ -4149,6 +4149,18 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return getState();
   }
 
+  // Stops every chat at once, including turns still waiting to continue.
+  function stopAllTurns() {
+    if (closing) return;
+    for (const conversation of saved.conversations) {
+      const lanes = [conversation, ...(conversation.agentChats ?? [])];
+      for (const lane of lanes) delete lane.runs.at(-1)?.resume;
+      const running = lanes.map(lane => lane.runs.at(-1)).find(run => run?.status === 'running' && liveRuns.has(run.id));
+      if (running) stopTurns(conversation, running, true);
+    }
+    checkpoint();
+  }
+
   function configureBranch(original, branch) {
     branch.pinned = false;
     if (getNativePreferences().nativeSessions !== false) branch.nativeSessions = {};
@@ -4665,7 +4677,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     // Writes anything still waiting on a slow timer, e.g. before sleep or sign-out.
     flush: () => closing ? Promise.resolve() : flushCheckpoint(),
     renameConversation, renameProject, deleteProject, setConversationPinned, updateSettings, updateAccessSettings, sendMessage, sendAgentMessage,
-    forkConversation, editMessage, selectMessageVersion, cancelRun, resumeQueue, reorderQueuedMessage, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
+    forkConversation, editMessage, selectMessageVersion, cancelRun, stopAllTurns, resumeQueue, reorderQueuedMessage, removeQueuedMessage, beginQueuedMessageEdit, cancelQueuedMessageEdit,
     editQueuedMessage, steerQueuedMessage, retryAgentMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,
     canChangeConversationStorage, migrateConversationStorage, setUsageLimitAutoContinue, continueUsageLimitedTurn, scheduleUsageContinuations,
     conversationArchiveStatus, stopConversationArchiveRuns,
