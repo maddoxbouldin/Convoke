@@ -1035,7 +1035,8 @@ window.convokeResponseActivity = (() => {
     const visible = [], history = [];
     let answerMarkup;
     for (const row of work) {
-      let show = row.type === 'steer' || row.type === 'progress';
+      // Steered messages belong to the work, so they stay inside "Worked for".
+      let show = row.type === 'progress';
       if (row.type === 'commentary' && !answer.includes(row.text.trim())) {
         let hasImage = false;
         const newImage = markdown.visitReferences(markdown.imagePathMarkup(row.text), reference => {
@@ -1058,7 +1059,6 @@ window.convokeResponseActivity = (() => {
   function render({ run, agentId, key, live, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup,
     allAgentChanges = false }) {
     const box = node('div', 'response-activities');
-    const leadingSteers = [];
     const reveal = window.convokeStreamingText.forTurn(key, live);
     let answer = text;
     let workInfo;
@@ -1067,11 +1067,6 @@ window.convokeResponseActivity = (() => {
       if (live) {
         answer = reconcileLiveReply(rows, text);
         drawRows(box, rows, { run, key, live, answer, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal });
-        // Keep the response heading next to the assistant's first visible activity.
-        while (box.firstElementChild?.classList.contains('response-steer-message')) {
-          leadingSteers.push(box.firstElementChild);
-          box.firstElementChild.remove();
-        }
       } else {
         const archived = archivedTranscript(rows, text, steers);
         answer = archived.answer;
@@ -1085,7 +1080,7 @@ window.convokeResponseActivity = (() => {
     const files = !live && fileSummary(key, run, agentId, allAgentChanges);
     if (files) box.append(files);
     markReply(box);
-    return { activity: box.childElementCount ? box : null, leadingSteers, workInfo };
+    return { activity: box.childElementCount ? box : null, workInfo };
   }
 
   function historyInfo({ run, agentId, text, steers, omitTranscript = false }) {

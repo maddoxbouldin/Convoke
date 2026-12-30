@@ -337,9 +337,10 @@ test('each delivered steer reopens one Claude display summary even across tools 
     ['Starting.', steer.text, 'The other folder is empty.', next.text, 'Still empty.']);
   const finished = { ...options, run: { ...options.run, status: 'completed', finishedAt }, text: 'Done.' };
   assert.deepEqual(labels(view.render(finished).activity),
-    ['Starting.', steer.text, 'The other folder is empty.', next.text, 'Still empty.', 'Done.']);
+    ['Starting.', 'The other folder is empty.', 'Still empty.', 'Done.']);
   const history = labels(view.history({ ...finished, omitTranscript: true }).body);
   assert.ok(!history.includes('Still empty.') && !history.includes('The other folder is empty.'));
+  assert.ok(history.indexOf(steer.text) !== -1 && history.indexOf(steer.text) < history.indexOf(next.text));
 });
 
 test('pending steers, ordinary answers and repeated answer text do not expose an extra summary', () => {
@@ -375,7 +376,7 @@ test('reconstructs activity and the steer in a finished turn with an interrupted
   assert.ok(labels(result.body).includes(steer.text));
 });
 
-test('a completed turn shows the steer and subsequent preview before the final answer without opening work history', () => {
+test('a completed turn keeps the steer inside work history and the preview outside it', () => {
   const before = 'Checking the map.', photo = '[Daytime town](docs/v2/lead/town.jpg)';
   const events = [
     { type: 'assistant_commentary', sectionId: 'before', agentId: 'lead', at: startedAt, text: before },
@@ -384,14 +385,14 @@ test('a completed turn shows the steer and subsequent preview before the final a
   ];
   const options = { run: { ...run, status: 'completed', finishedAt, events }, agentId: 'lead', key: 'closed', steers: [steer], formatMarkup };
   const activity = window.convokeResponseActivity;
-  assert.deepEqual(labels(activity.render({ ...options, text: 'Done' }).activity), [before, steer.text, photo, 'Done']);
-  assert.equal(activity.history({ ...options, text: 'Done', omitTranscript: true }).body, null);
+  assert.deepEqual(labels(activity.render({ ...options, text: 'Done' }).activity), [before, photo, 'Done']);
+  assert.deepEqual(labels(activity.history({ ...options, text: 'Done', omitTranscript: true }).body), [steer.text]);
   const final = 'Done. [The map](docs/v2/lead/town.jpg)';
-  assert.deepEqual(labels(activity.render({ ...options, text: final }).activity), [before, steer.text, final]);
+  assert.deepEqual(labels(activity.render({ ...options, text: final }).activity), [before, final]);
   assert.deepEqual(labels(activity.render({ ...options, steers: [], text: 'Done' }).activity), [photo, 'Done']);
 });
 
-test('a saved answer that joins two streamed replies keeps its steer between those replies', () => {
+test('a saved answer that joins two streamed replies shows both, with its steer in work history', () => {
   const events = [
     { type: 'text_delta', sectionId: 'a', agentId: 'lead', at: startedAt, text: 'First reply.' },
     { type: 'user_steer_pending', agentId: 'lead', messageId: steer.id, at: steeredAt },
@@ -400,7 +401,8 @@ test('a saved answer that joins two streamed replies keeps its steer between tho
   const options = { run: { ...run, status: 'completed', finishedAt, events }, agentId: 'lead', key: 'joined', steers: [steer],
     text: 'First reply.\n\nNext reply.', formatMarkup };
   const result = window.convokeResponseActivity.render(options);
-  assert.deepEqual(labels(result.activity), ['First reply.', steer.text, 'Next reply.']);
+  assert.deepEqual(labels(result.activity), ['First reply.', 'Next reply.']);
+  assert.deepEqual(labels(window.convokeResponseActivity.history({ ...options, omitTranscript: true }).body), [steer.text]);
 });
 
 test('records cross-chat delivery status and destination in the source turn', () => {

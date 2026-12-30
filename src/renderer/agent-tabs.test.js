@@ -162,7 +162,7 @@ function setup() {
       metadata: () => null,
       render(options) {
         activities.push(options);
-        return { activity: Object.assign(node('div'), { textContent: options.text }), leadingSteers: [] };
+        return { activity: Object.assign(node('div'), { textContent: options.text }) };
       },
     },
     convokeConversationWork: {

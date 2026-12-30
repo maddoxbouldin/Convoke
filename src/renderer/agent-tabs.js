@@ -1390,7 +1390,7 @@ window.convokeAgentTabs = (() => {
     const turn = { id: chatKey, runId: run?.id, agentId: tab.id, messageId: sourceMessage?.id };
     const formatAnswer = tab.recovered ? context.formatMarkup
       : (text, asker) => context.formatReplyMarkup(text, asker ? { ...turn, agentId: asker } : turn);
-    const { activity, leadingSteers, workInfo } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
+    const { activity, workInfo } = window.convokeResponseActivity.render({ run, agentId: tab.id, key: activityKey, live: working.has(status),
       text, steers, openSource: context.openSource, makeChatLink: context.makeChatLink, formatMarkup: context.formatMarkup,
       formatAnswer });
     const workRecord = { run, agentId: tab.id, report: Boolean(reportAgent), text, steers, formatAnswer, workInfo };
@@ -1401,7 +1401,6 @@ window.convokeAgentTabs = (() => {
       if (work) article.append(work);
     }
 
-    heading.before(...leadingSteers);
     if (activity) article.append(activity);
     const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id), { live: working.has(status) });
     if (checklist) article.append(checklist);

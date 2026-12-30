@@ -2304,7 +2304,7 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
     notice.append(statusTag('waiting_for_input'), 'Needs your input');
     row.append(notice);
   }
-  const { activity, leadingSteers, workInfo } = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
+  const { activity, workInfo } = window.convokeResponseActivity.render({ run, agentId, key: activityKey, live: run?.status === 'running',
     text, steers, openSource: viewExternal, makeChatLink, formatMarkup, allAgentChanges: true,
     formatAnswer });
   if (run?.status === 'running') {
@@ -2314,7 +2314,6 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
       { openSource: viewExternal, makeChatLink, formatMarkup });
     if (worked) row.append(worked);
   }
-  heading.before(...leadingSteers);
   if (activity) row.append(activity);
   const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId), { live: run?.status === 'running' });
   if (checklist) row.append(checklist);

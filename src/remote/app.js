@@ -1712,11 +1712,10 @@ function phoneAssistantBody(message, lane) {
     const renderers = { formatMarkup: formatPhoneActivity, makeSteerMessage: phoneSteerMessage };
     const work = message.pending ? window.convokeConversationWork.renderLive(record) : phoneWork.renderTurn(key, record, renderers);
     if (work) content.append(work);
-    const { activity, leadingSteers } = window.convokeResponseActivity.render({
+    const { activity } = window.convokeResponseActivity.render({
       ...record, ...renderers, key, live: message.pending,
       formatAnswer: text => messageBody({ ...message, text }),
     });
-    if (leadingSteers.length) content.prepend(...leadingSteers);
     if (activity) content.append(activity);
     const tasks = run.events?.findLast(event => event.type === "checklist" && event.agentId === agentId)?.items;
     const checklist = window.ConvokeChecklist.render(tasks, { live: message.pending });
