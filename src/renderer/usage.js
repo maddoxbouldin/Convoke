@@ -242,7 +242,9 @@
     const filterRow = create('div', 'cvu-filter-row');
     filterRow.append(filterLabel, filterControl.wrap);
     modalTransfer = usageTransfer('usage-dialog-chat');
-    content = create('div', 'cvu-detail');
+    content = create('div', 'cvu-detail cvu-overview');
+    modalTransfer.wrapper = create('details', 'cvu-overview-card cvu-files');
+    modalTransfer.wrapper.append(create('summary', '', 'Export and import'), modalTransfer.section);
     refreshButton = button('outline-button cvu-refresh', 'Refresh limits');
     refreshButton.addEventListener('click', () => void refresh());
     importButton = button('outline-button cvu-import', 'Import conversations');
@@ -251,7 +253,7 @@
     importButton.addEventListener('click', () => window.convokeProviderImport?.open(filter));
     const actions = create('div', 'cvu-dialog-actions');
     actions.append(refreshButton, importButton);
-    shell.append(heading, filterRow, modalTransfer.section, content, actions);
+    shell.append(heading, filterRow, content, modalTransfer.wrapper, actions);
     modal.replaceChildren(shell);
     modal.addEventListener('click', event => {
       if (event.target !== modal) return;
@@ -283,7 +285,12 @@
       clock.title = new Date(reset).toLocaleString();
       period.append(clock);
     }
-    header.append(period, create('span', 'cvu-limit-remaining', value == null ? 'Unavailable' : percent.format(value) + '% left'));
+    const remaining = create('span', 'cvu-limit-remaining', value == null ? 'Unavailable' : '');
+    if (value != null) {
+      remaining.append(create('b', 'cvu-limit-percent', percent.format(value) + '%'), create('span', '', ' left'));
+      if (value <= 30) line.classList.add(value <= 10 ? 'cvu-limit-critical' : 'cvu-limit-low');
+    }
+    header.append(period, remaining);
     line.append(header);
     if (value != null) {
       const meter = create('div', 'cvu-limit-meter');
@@ -361,6 +368,7 @@
     view.backups.hidden = view.backup.hidden && view.restore.hidden && view.exportAll.hidden;
     view.chatRow.hidden = typeof api?.exportConversation !== 'function';
     view.section.hidden = view.backups.hidden && view.chatRow.hidden;
+    if (view.wrapper) view.wrapper.hidden = view.section.hidden;
     const signature = JSON.stringify(options);
     if (signature !== view.optionsSignature) {
       view.optionsSignature = signature;
@@ -431,10 +439,13 @@
     const scope = state.usageArchive?.runs.length ? 'Across saved Convoke chats and imported usage' : 'Across saved Convoke chats';
     section.append(create('h3', 'cvu-section-title', 'Local token usage'), create('p', 'cvu-caption', scope));
     const table = create('dl', 'cvu-metrics');
+    const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
     for (const [key, label] of metrics) {
       if (!Number.isFinite(totals[key])) continue;
       const line = create('div', 'cvu-metric');
-      line.append(create('dt', '', label), create('dd', '', (key === 'reportedCostUsd' ? cost : numeral).format(totals[key])));
+      const value = create('dd', '', (key === 'reportedCostUsd' ? cost : compact).format(totals[key]));
+      value.title = (key === 'reportedCostUsd' ? cost : numeral).format(totals[key]);
+      line.append(create('dt', '', label), value);
       table.append(line);
     }
     if (table.childElementCount) section.append(table);
@@ -453,7 +464,11 @@
       if (selected !== 'all' && selected !== id) continue;
       const provider = state.providerUsage?.find(item => item.id === id);
       const group = create('div', 'cvu-limit-row cvu-' + window.convokePickers.providerIcon(entry));
-      group.append(create('h4', 'cvu-limit-provider', providerLabel(entry)));
+      const title = create('h4', 'cvu-limit-provider', '');
+      const icon = svg('svg', { 'aria-hidden': 'true' });
+      icon.append(svg('use', { href: '#i-' + window.convokePickers.providerIcon(entry) }));
+      title.append(icon, create('span', '', providerLabel(entry)));
+      group.append(title);
       const items = create('div', 'cvu-limit-values');
       const reported = provider?.windows || [];
       for (const config of windows) {
@@ -463,7 +478,6 @@
           const detail = quota.label === config.label || quota.label === config.detail ? '' : quota.label?.replace(/^(5h|Weekly) · /, '');
           items.append(limitItem(quota, detail ? label + ' · ' + detail : label, provider.message));
         }
-        if (!matches.length && Object.hasOwn(names, id)) items.append(limitItem(null, label, provider?.message));
       }
       for (const quota of reported.filter(quota => windows.every(config => !matchesWindow(quota, config)))) {
         items.append(limitItem(quota, quota.label || 'Usage window', provider.message));
@@ -490,7 +504,8 @@
         });
         items.append(link);
       }
-      if (!items.childElementCount) items.append(create('span', '', provider?.message || 'Usage unavailable.'));
+      const explained = Object.hasOwn(names, id) && provider?.status !== 'ready' && provider?.message;
+      if (!items.childElementCount && !explained) items.append(create('span', '', provider?.message || 'Usage unavailable.'));
       if (entry.kind === 'opencode-cli' && window.convokeProviderConnections) {
         const freeAi = button('outline-button', 'FreeAI settings');
         freeAi.style.justifySelf = 'start';
@@ -533,7 +548,11 @@
     }
     filters.value = filter;
     const body = document.createDocumentFragment();
-    body.append(metricDetails(totals), limitDetails(rows, filter));
+    const limits = create('section', 'cvu-overview-limits');
+    limits.append(limitDetails(rows, filter));
+    const usageCard = create('section', 'cvu-overview-card');
+    usageCard.append(metricDetails(totals));
+    body.append(limits, usageCard);
     if (refreshError) body.append(create('p', 'dialog-error', refreshError));
     content.replaceChildren(body);
     refreshButton.hidden = typeof window.convoke?.refreshUsage !== 'function';
@@ -587,13 +606,15 @@
       toolbar.append(label, refreshLimits);
       const error = create('p', 'dialog-error');
       error.setAttribute('role', 'status');
-      const limits = create('section', 'cvu-overview-card');
+      const limits = create('section', 'cvu-overview-limits');
       const metricSection = create('section', 'cvu-overview-card');
       const transfer = usageTransfer('usage-settings-chat');
-      transfer.section.classList.add('cvu-overview-card');
+      // Files are an occasional chore, so they wait folded below the figures.
+      transfer.wrapper = create('details', 'cvu-overview-card cvu-files');
+      transfer.wrapper.append(create('summary', '', 'Export and import'), transfer.section);
       overview = { host, select, refresh: refreshLimits, error, limits, metrics: metricSection, transfer, selected: 'all' };
       host.classList.add('cvu-overview');
-      host.replaceChildren(toolbar, error, transfer.section, limits, metricSection);
+      host.replaceChildren(toolbar, error, limits, metricSection, transfer.wrapper);
     }
     if (provider) overview.selected = provider;
     drawOverview();

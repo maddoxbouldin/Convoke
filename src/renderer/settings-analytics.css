@@ -166,3 +166,51 @@
 .cva-ranking-name + small { display: block; margin-top: 1px; font-weight: 400; overflow-wrap: anywhere; }
 .cva-share { display: block; min-width: 25px; height: 3px; margin: 4px 0 0 auto; border-radius: 2px; background: var(--panel); }
 .cva-share::after { display: block; width: var(--share, 0%); height: 100%; border-radius: inherit; background: var(--cva-3); content: ''; }
+
+/* Usage: one card per provider, then the totals. */
+.cvu-overview-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; align-items: stretch; }
+.cvu-overview-limits > .cvu-section-title { display: none; }
+.cvu-overview-limits > .cvu-empty { grid-column: 1 / -1; }
+.cvu-overview .cvu-overview-limits .cvu-limit-row,
+.cvu-overview .cvu-overview-limits .cvu-limit-row:last-child {
+  align-content: start; gap: 16px; padding: 18px 20px 20px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface);
+}
+.cvu-overview .cvu-limit-provider { display: flex; align-items: center; gap: 9px; font-size: 14px; }
+.cvu-limit-provider svg { width: 18px; height: 18px; color: var(--quota-color, var(--ink)); }
+.cvu-overview .cvu-limit-values { gap: 18px; }
+.cvu-overview .cvu-limit-item { gap: 8px; }
+.cvu-overview .cvu-limit-header { align-items: flex-end; }
+.cvu-overview .cvu-limit-title { font-size: 12px; }
+.cvu-overview .cvu-limit-remaining { color: var(--muted); font-weight: 500; }
+.cvu-overview .cvu-limit-percent { color: var(--ink); font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
+.cvu-overview .cvu-limit-meter { height: 6px; border-radius: 99px; }
+.cvu-overview .cvu-limit-meter::before { border-radius: 99px; }
+.cvu-limit-low .cvu-limit-meter::before { background: #d9a13b; }
+.cvu-limit-critical .cvu-limit-meter::before { background: var(--red); }
+.cvu-overview .cvu-limit-critical .cvu-limit-percent { color: var(--red); }
+
+.cvu-overview .cvu-overview-card { border-radius: 16px; padding: 18px 20px; }
+.cvu-overview .cvu-metrics { gap: 10px; margin-top: 14px; }
+.cvu-overview .cvu-metric { padding: 12px 14px; border: 0; border-radius: 12px; background: var(--hover); }
+.cvu-overview .cvu-metric dd { margin-top: 4px; font-size: 26px; font-weight: 650; letter-spacing: -0.02em; }
+
+.cvu-overview .cvu-files { padding: 0; background: transparent; }
+.cvu-files > summary { padding: 13px 20px; color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; }
+.cvu-files > summary:hover { color: var(--ink); }
+.cvu-files > .cvu-transfer { padding: 0 20px 18px; }
+.cvu-files > .cvu-transfer > .cvu-section-title { display: none; }
+
+/* The usage pop-up opened from the sidebar shares that look. */
+#usage-dialog { width: min(640px, calc(100vw - 28px)); border-radius: 20px; }
+#usage-dialog .cvu-dialog-content { padding: 24px; }
+#usage-dialog .cvu-filter-row { margin: 14px 0 16px; }
+#usage-dialog .cvu-detail { gap: 14px; }
+#usage-dialog .cvu-section-title { margin-top: 0; font-size: 14px; }
+#usage-dialog .cvu-files { margin-top: 14px; border: 1px solid var(--border); border-radius: 16px; }
+
+/* The figure sits beside the limit's name; the reset time gets its own line. */
+.cvu-overview .cvu-limit-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 2px 12px; }
+.cvu-overview .cvu-limit-period { display: contents; }
+.cvu-overview .cvu-limit-title { grid-area: 1 / 1; align-self: center; }
+.cvu-overview .cvu-limit-remaining { grid-area: 1 / 2; }
+.cvu-overview .cvu-limit-reset { grid-area: 2 / 1 / 3 / -1; }
