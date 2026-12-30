@@ -22,13 +22,13 @@ window.ConvokeChecklist = {
     const states = { pending: 'Pending', in_progress: 'In progress', completed: 'Completed' };
     const list = document.createElement('ul');
     let completed = 0;
-    // Saved checklists can still contain several historical active rows.
-    const current = live && items.findLast(item => item?.status === 'in_progress' &&
-      typeof item.text === 'string' && item.text.trim());
+    // Several tasks can be active at once. A finished turn has none.
+    let active = false;
     for (const item of items) {
       if (!item || !Object.hasOwn(states, item.status) || typeof item.text !== 'string' || !item.text.trim()) continue;
       const row = document.createElement('li');
-      const status = item.status === 'in_progress' && item !== current ? 'pending' : item.status;
+      const status = item.status === 'in_progress' && !live ? 'pending' : item.status;
+      if (status === 'in_progress') active = true;
       row.dataset.status = status;
       const icon = document.createElement('span');
       icon.className = 'checklist-state';
@@ -51,7 +51,7 @@ window.ConvokeChecklist = {
     count.textContent = `${completed} of ${list.childElementCount} complete`;
     group.append(heading, count);
     // Claude can keep its unfinished tasks pending throughout an active turn.
-    if (live && !current && completed < list.childElementCount) {
+    if (live && !active && completed < list.childElementCount) {
       const progress = document.createElement('span');
       progress.className = 'checklist-progress';
       const label = document.createElement('span');

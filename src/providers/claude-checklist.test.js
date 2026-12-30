@@ -94,3 +94,20 @@ test('legacy TodoWrite reports successful replacements and clears', () => {
   reply('c', {});
   assert.deepEqual(events.at(-1), []);
 });
+
+test('tasks started by one reply stay active together until a later reply moves on', () => {
+  const { call, reply, events, observe } = fixture();
+  for (const id of ['1', '2', '3']) {
+    call(id, 'TaskCreate', { subject: 'Task ' + id });
+    reply(id, { task: { id } });
+  }
+  function start(message, taskId) {
+    observe({ type: 'assistant', message: { id: message, content: [
+      { type: 'tool_use', id: 'start-' + taskId, name: 'TaskUpdate', input: { taskId, status: 'in_progress' } }] } });
+    reply('start-' + taskId, { success: true });
+    return events.at(-1).map(item => item.status);
+  }
+  start('together', '1');
+  assert.deepEqual(start('together', '2'), ['in_progress', 'in_progress', 'pending']);
+  assert.deepEqual(start('later', '3'), ['pending', 'pending', 'in_progress']);
+});
