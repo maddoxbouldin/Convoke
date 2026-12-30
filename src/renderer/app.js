@@ -2315,8 +2315,6 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
     if (worked) row.append(worked);
   }
   if (activity) row.append(activity);
-  const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId), { live: run?.status === 'running' });
-  if (checklist) row.append(checklist);
   if (text && run?.status !== 'running') {
     const messageId = message.id;
     row.append(window.convokeMessageActions.assistant({
@@ -2340,6 +2338,9 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
   if (run?.status === 'cancelled') row.append(element('p', 'message-failure', run.error || 'This turn was cancelled.'));
   if (liveStatus && !(liveStatus === 'Thinking…' && activity?.querySelector('.response-thinking-label[data-active]'))) row.append(window.convokeResponseStatus.render(liveStatus, statusTag(
     lead?.status === 'planning' ? 'planning' : 'running', lead?.serviceTier)));
+  // The checklist stays last, below the line saying what the agent is doing now.
+  const checklist = window.ConvokeChecklist.render(checklistFor(run, agentId), { live: run?.status === 'running' });
+  if (checklist) row.append(checklist);
   return row;
 }
 

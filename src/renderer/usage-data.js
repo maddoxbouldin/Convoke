@@ -5,6 +5,7 @@
     ['totalTokens', 'Total tokens'], ['inputTokens', 'Input tokens'], ['outputTokens', 'Output tokens'],
     ['cachedInputTokens', 'Cached input'], ['cacheCreationInputTokens', 'Cache creation'],
     ['reasoningTokens', 'Reasoning tokens'], ['reportedCostUsd', 'Reported cost'],
+    ['estimatedCostUsd', 'Estimated cost'],
   ];
   const callsByEvents = new WeakMap();
   const isFinishedCall = event => event?.type === 'provider_call_finished';
@@ -54,21 +55,47 @@
     return calls;
   }
 
+  // Looked up on use: in the window the price list loads as a separate script.
+  function priceList() {
+    return typeof module === 'object' ? require('./openai-pricing') : window.convokeOpenAIPricing;
+  }
+
+  // Codex and the OpenAI API report tokens but no charge. Price those calls from
+  // the list price, saved at call time when possible.
+  function estimatedCost(entry, openai, at) {
+    const usage = entry?.usage;
+    if (!usage || Number.isFinite(usage.reportedCostUsd)) return null;
+    if (Number.isFinite(usage.estimatedCostUsd)) return usage.estimatedCostUsd;
+    if (!openai.has(entry.provider)) return null;
+    const options = { tier: entry.serviceTier, at: entry.at ?? at };
+    const prices = priceList();
+    return prices?.estimate(entry.resolvedModel, usage, options) ?? prices?.estimate(entry.model, usage, options) ?? null;
+  }
+
   function totalsFor(snapshot, provider = 'all') {
     const totals = {};
-    function add(usage) {
+    const openai = new Set(['codex', 'openai']);
+    for (const item of usageCatalog(snapshot)) {
+      if (item.kind === 'openai' || (!item.kind && item.label === 'OpenAI API')) openai.add(item.id);
+    }
+    function add(usage, estimate) {
       for (const [key] of metrics) {
-        if (Number.isFinite(usage?.[key])) totals[key] = (totals[key] ?? 0) + usage[key];
+        const value = key === 'estimatedCostUsd' ? estimate : usage?.[key];
+        if (Number.isFinite(value)) totals[key] = (totals[key] ?? 0) + value;
       }
     }
     for (const run of usageRuns(snapshot)) {
       const calls = finishedCalls(run.events);
       if (!calls.length && provider === 'all' && metrics.some(([key]) => Number.isFinite(run.usage?.[key]))) {
-        add(run.usage);
+        // One price only fits a run that used a single model.
+        const selections = [run.model, ...(run.agents ?? [])].filter(item => item?.provider);
+        const single = new Set(selections.map(item => item.provider + '/' + item.model)).size === 1;
+        add(run.usage, single ? estimatedCost({ ...selections[0], usage: run.usage }, openai, run.createdAt)
+          : run.usage?.estimatedCostUsd);
         continue;
       }
       for (const entry of calls.length ? calls : run.agents ?? []) {
-        if (provider === 'all' || entry.provider === provider) add(entry.usage);
+        if (provider === 'all' || entry.provider === provider) add(entry.usage, estimatedCost(entry, openai, run.createdAt));
       }
     }
     return totals;

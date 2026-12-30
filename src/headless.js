@@ -177,7 +177,8 @@ function reportMarkdown(result) {
   for (const run of answer.matchAll(/`{3,}/g)) fenceLength = Math.max(fenceLength, run[0].length + 1);
   const fence = '`'.repeat(fenceLength);
   const usageLabels = { inputTokens: 'Input tokens', outputTokens: 'Output tokens', totalTokens: 'Total tokens',
-    cachedInputTokens: 'Cached input tokens', cacheCreationInputTokens: 'Cache creation tokens', reasoningTokens: 'Reasoning tokens', reportedCostUsd: 'Reported cost (USD)' };
+    cachedInputTokens: 'Cached input tokens', cacheCreationInputTokens: 'Cache creation tokens', reasoningTokens: 'Reasoning tokens', reportedCostUsd: 'Reported cost (USD)',
+    estimatedCostUsd: 'Estimated cost (USD, API list prices)' };
   return [
     '# Convoke pipeline report', '', `Run \`${result.runId}\` · **${result.status}**`, '',
     '## Lead response', '', fence, answer, fence, '', '## Agents', '',

@@ -1402,8 +1402,6 @@ window.convokeAgentTabs = (() => {
     }
 
     if (activity) article.append(activity);
-    const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id), { live: working.has(status) });
-    if (checklist) article.append(checklist);
     const error = agent?.error ?? (reviewing ? undefined : run?.error);
     if (!reportAgent && status === 'failed' && run?.usageLimit) {
       const canContinue = run.id === tab.lane?.runs?.at(-1)?.id && !run.inherited && !context.conversation?.archived && !busyAgent(tab);
@@ -1431,6 +1429,9 @@ window.convokeAgentTabs = (() => {
         onFork: fork ? () => fork(tab.id, sourceMessage?.id, sourceRunId) : null,
       }));
     }
+    // The checklist stays last, below the line saying what the agent is doing now.
+    const checklist = window.ConvokeChecklist.render(context.checklistFor(run, tab.id), { live: working.has(status) });
+    if (checklist) article.append(checklist);
     return article;
   }
 

@@ -352,6 +352,9 @@ window.convokeWorkspace = (() => {
     if (Number.isFinite(usage?.reportedCostUsd)) {
       const cost = Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
       values.push('Reported cost ' + cost.format(usage.reportedCostUsd));
+    } else if (Number.isFinite(usage?.estimatedCostUsd)) {
+      const cost = Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
+      values.push('Estimated cost ' + cost.format(usage.estimatedCostUsd));
     }
     return values.length ? make('p', 'workspace-agent-note', values.join(' · ')) : null;
   }

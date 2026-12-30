@@ -443,13 +443,20 @@
     for (const [key, label] of metrics) {
       if (!Number.isFinite(totals[key])) continue;
       const line = create('div', 'cvu-metric');
-      const value = create('dd', '', (key === 'reportedCostUsd' ? cost : compact).format(totals[key]));
-      value.title = (key === 'reportedCostUsd' ? cost : numeral).format(totals[key]);
+      const money = key === 'reportedCostUsd' || key === 'estimatedCostUsd';
+      const value = create('dd', '', money
+        // Fractions of a cent only matter for tiny totals; long figures wrap the tile.
+        ? (totals[key] >= 1 ? new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' }) : cost).format(totals[key])
+        : compact.format(totals[key]));
+      value.title = (money ? cost : numeral).format(totals[key]);
       line.append(create('dt', '', label), value);
       table.append(line);
     }
     if (table.childElementCount) section.append(table);
     else section.append(create('p', 'cvu-empty', 'No token usage reported.'));
+    if (Number.isFinite(totals.estimatedCostUsd)) {
+      section.append(create('p', 'cvu-caption', 'Estimated cost uses OpenAI API list prices for usage that reported no charge. It is not a bill.'));
+    }
     return section;
   }
 

@@ -9,7 +9,11 @@
     ['gpt-6.3-astra', astra], ['gpt-6.2-astra', astra],
     ['gpt-6.3-astra-healthcare', astra], ['gpt-6.2-astra-healthcare', astra],
     ['gpt-6.3-astra-law', astra],
+    ['gpt-6-astra', [10, 1, 50]],
     ['gpt-6.2-sol', [2, 0.10, 10]],
+    ['gpt-6.1-sol', [2, 0.10, 10]],
+    ['gpt-5.6-sol', [5, 0.50, 30]],
+    ['gpt-5.5', [5, 0.50, 30]],
     ['gpt-6.1-terra', [1, 0.05, 5]],
     ['gpt-6-luna', [0.10, 0.01, 0.50]],
   ]);
