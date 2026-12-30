@@ -292,6 +292,84 @@ window.convokeResponseActivity = (() => {
     });
   }
 
+  // Claude's Read and Codex's image view both open a picture for the model.
+  function viewedPicture(event) {
+    return event.kind !== 'directory' && ['Read', 'view_image'].includes(event.tool) && /\.(?:png|jpe?g|gif|webp)$/i.test(event.path);
+  }
+
+  // Built previews are reused, so a redraw during a live turn does not reload them.
+  const viewedPreviews = new Map();
+
+  function viewedPreview(run, { file, agentId, key }) {
+    const id = JSON.stringify([run.id, key, file.path]);
+    let preview = viewedPreviews.get(id);
+    if (preview) return preview;
+    const name = fileName(file.path);
+    preview = { element: node('figure', 'response-viewed-image') };
+    let request;
+    const resolve = () => request ??= Promise.resolve()
+      .then(() => window.convoke?.replyMedia?.({ runId: run.id, agentId, reference: file.path, viewed: true }))
+      .catch(() => null).then(item => {
+        if (!item) request = null;
+        return item?.url;
+      });
+    preview.photo = { name, load: resolve };
+    let loading = false;
+    preview.show = async () => {
+      if (loading) return;
+      loading = true;
+      const notice = node('p', '', 'Loading picture…');
+      notice.setAttribute('role', 'status');
+      preview.element.replaceChildren(notice);
+      const source = await resolve();
+      if (!source) {
+        loading = false;
+        notice.textContent = 'This picture is no longer available.';
+        return;
+      }
+      const button = node('button', 'response-screenshot-preview');
+      button.type = 'button';
+      button.title = file.path;
+      button.setAttribute('aria-label', 'View ' + name);
+      button.setAttribute('aria-haspopup', 'dialog');
+      const image = node('img', '');
+      image.alt = name;
+      image.src = source;
+      image.addEventListener('error', () => {
+        loading = false;
+        request = null;
+        notice.textContent = 'This picture is no longer available.';
+        preview.element.replaceChildren(notice);
+      }, { once: true });
+      button.append(image);
+      button.addEventListener('click', () => window.convokeReplyMedia?.open({ tile: button, photo: preview.photo }));
+      preview.element.replaceChildren(button, node('figcaption', '', file.path));
+    };
+    viewedPreviews.set(id, preview);
+    if (viewedPreviews.size > 64) viewedPreviews.delete(viewedPreviews.keys().next().value);
+    return preview;
+  }
+
+  function viewedRow(run, key, rows) {
+    const label = 'Viewed ' + (rows.length > 1 ? integer.format(rows.length) + ' images' : fileName(rows[0].file.path));
+    let previews;
+    const load = () => previews ??= rows.map(row => viewedPreview(run, row));
+    function body() {
+      const content = node('div', 'response-activity-body');
+      for (const preview of load()) {
+        content.append(preview.element);
+        void preview.show();
+      }
+      return content;
+    }
+    const { details } = disclosure({ key, label, glyph: 'image', body });
+    // The viewer steps through these with the pictures in replies. A preview is
+    // only asked for once the viewer or this row actually shows it.
+    window.convokeReplyMedia?.register(details, rows.map(row => ({ name: fileName(row.file.path),
+      load: () => viewedPreview(run, row).photo.load() })));
+    return details;
+  }
+
   function recordFileChanges(changed, files) {
     for (const [order, file] of files.entries()) {
       if (!observedFile(file) || file.kind === 'directory' || file.action === 'read') continue;
@@ -582,7 +660,8 @@ window.convokeResponseActivity = (() => {
         row.text += delta;
         section.text += delta;
       } else if (event.type === 'workspace_file' && event.path) {
-        rows.push({ key: 'read/' + index, type: 'read', call, file: { action: 'read', path: event.path, kind: event.kind } });
+        rows.push({ key: 'read/' + index, type: 'read', call, file: { action: 'read', path: event.path, kind: event.kind },
+          ...(viewedPicture(event) && { viewed: true, agentId: event.agentId }) });
       } else if (activityTypes.has(event.type) && event.type !== 'workspace_file' &&
           (event.type !== 'browser_opened' || event.url) && (event.type !== 'computer_activity' || event.title)) {
         const eventId = event.commandId ?? event.searchId ?? event.activityId ?? event.id ??
@@ -830,8 +909,10 @@ window.convokeResponseActivity = (() => {
         while (rows[boundary]?.type === type) boundary++;
         const events = rows.slice(offset, boundary);
         if (type === 'read') {
-          const files = new Map(events.map(item => [item.file.path, item.file]));
+          const files = new Map(events.filter(item => !item.viewed).map(item => [item.file.path, item.file]));
           box.append(...fileRows(rowKey, [...files.values()]));
+          const pictures = new Map(events.filter(item => item.viewed).map(item => [item.file.path, item]));
+          if (pictures.size) box.append(viewedRow(run, rowKey + '/viewed', [...pictures.values()]));
         } else if (type === 'command_activity') {
           if (events.length === 1) box.append(commandRow(run, rowKey, row.event));
           else {

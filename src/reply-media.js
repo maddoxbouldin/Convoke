@@ -69,8 +69,14 @@ function byteRange(header, size) {
   return { start, end };
 }
 
-function createReplyMedia({ directory, openAttachment }) {
+function createReplyMedia({ directory, viewedLocation, openAttachment }) {
   const links = new Map();
+  function link(root, requested, format, name) {
+    const token = randomUUID();
+    links.set(token, { root, requested, format });
+    if (links.size > 1024) links.delete(links.keys().next().value);
+    return { url: `${scheme}://file/${token}`, mime: format[0], name };
+  }
   async function location(reference, turn, desktopPreview = false) {
     const requested = localPath(desktopPreview && typeof reference === 'string' ? fileTarget(reference) : reference);
     const result = await directory({ ...turn, reference, absolutePath: Boolean(requested && path.isAbsolute(requested)),
@@ -134,7 +140,22 @@ function createReplyMedia({ directory, openAttachment }) {
     return { file, handle, size, mime: media.format?.[0] ?? 'application/octet-stream' };
   }
 
-  async function resolve({ reference, ...turn } = {}) {
+  // A picture an agent opened is named by the exact path its activity recorded,
+  // which is a file path and not Markdown to be decoded.
+  async function resolveViewed({ reference, runId, agentId }) {
+    if (typeof reference !== 'string' || !formats[path.extname(reference).toLowerCase()]?.[0].startsWith('image/')) return null;
+    try {
+      const destination = await viewedLocation?.({ runId, agentId, reference });
+      if (!destination) return null;
+      const media = await open(destination.root, destination.requested, rasterFormats);
+      if (!media) return null;
+      await media.handle.close();
+      return link(destination.root, destination.requested, media.format, path.basename(reference));
+    } catch { return null; }
+  }
+
+  async function resolve({ reference, viewed, ...turn } = {}) {
+    if (viewed === true) return resolveViewed({ reference, ...turn });
     const original = typeof reference === 'string' && localPath(fileTarget(reference), true);
     if (!original) return null;
     const name = original.split(/[\\/]/).at(-1);
@@ -147,10 +168,7 @@ function createReplyMedia({ directory, openAttachment }) {
       const media = await open(root, requested, acceptedFormats(format));
       if (!media) return null;
       await media.handle.close();
-      const token = randomUUID();
-      links.set(token, { root, requested, format: media.format });
-      if (links.size > 1024) links.delete(links.keys().next().value);
-      return { url: `${scheme}://file/${token}`, mime: media.format[0], name };
+      return link(root, requested, media.format, name);
     } catch { return null; }
   }
 
@@ -169,6 +187,24 @@ function createReplyMedia({ directory, openAttachment }) {
       await preview.handle.close();
       return `${scheme}://attachment/${id}`;
     } catch { return null; }
+  }
+
+  // Saving and dragging a picture start from the address the window was given,
+  // so they reach only what it can already show.
+  async function item(address) {
+    let media;
+    try {
+      const url = new URL(address);
+      if (url.protocol !== scheme + ':' || url.search || url.hash) return null;
+      const token = url.pathname.slice(1);
+      const entry = url.hostname === 'file' ? links.get(token) : undefined;
+      if (entry) media = await open(entry.root, entry.requested, [entry.format]);
+      else if (url.hostname === 'attachment') media = await openAttachmentPreview(token);
+      if (!media) return null;
+      // Attachments are kept in private storage, so only their contents leave it.
+      return { mime: entry?.format[0] ?? media.mime, ...(entry ? { file: media.file } : { data: await media.handle.readFile() }) };
+    } catch { return null; }
+    finally { await media?.handle.close().catch(() => {}); }
   }
 
   async function serve(request) {
@@ -200,7 +236,7 @@ function createReplyMedia({ directory, openAttachment }) {
     finally { await media?.handle.close().catch(() => {}); }
   }
 
-  return { resolve, resolveAttachment, serve, openPhoneFile, desktopItem };
+  return { resolve, resolveAttachment, item, serve, openPhoneFile, desktopItem };
 }
 
 module.exports = { createReplyMedia, containsReplyMediaReference: hasReference, scheme, phoneReference, byteRange };

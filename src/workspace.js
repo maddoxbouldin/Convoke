@@ -1932,6 +1932,27 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return folders.get(agentId);
   }
 
+  // A picture an agent opened can be shown from the exact path that agent's own
+  // read recorded in that turn, and from no other.
+  async function viewedImageLocation({ runId, agentId, reference }) {
+    if (typeof runId !== 'string' || !path.isAbsolute(reference) || /^[\\/]{2}/.test(reference)) return null;
+    let run;
+    for (const conversation of saved.conversations) {
+      for (const lane of [conversation, ...(conversation.agentChats ?? [])]) {
+        run ??= [lane, ...savedVersions(lane)].flatMap(history => history.runs).find(candidate => candidate.id === runId);
+      }
+      if (run) break;
+    }
+    if (!run || run.agents?.find(agent => agent.id === agentId)?.role === 'reviewer') return null;
+    const viewed = run.events?.some(event => event.type === 'workspace_file' && ['Read', 'view_image'].includes(event.tool) &&
+      event.path === reference && (event.agentId ?? null) === (agentId ?? null));
+    if (!viewed) return null;
+    // A link put in the file's place since it was read is not the file that was read.
+    const actual = await fs.promises.realpath(reference).catch(() => null);
+    return actual && !path.relative(reference, actual)
+      ? { root: path.dirname(reference), requested: path.basename(reference) } : null;
+  }
+
   async function replyMediaDirectory({ id, runId, agentId, messageId, reference, absolutePath, archivedOnly, previewPath }) {
     const conversation = conversationFor(id);
     const archived = archivedMediaLocation(conversation, { runId, agentId, messageId, reference }, dataDir);
@@ -4696,7 +4717,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     editQueuedMessage, steerQueuedMessage, retryAgentMessage, answerQuestion, exportData, exportAllConversations, archiveConversation, deleteConversation,
     canChangeConversationStorage, migrateConversationStorage, setUsageLimitAutoContinue, continueUsageLimitedTurn, scheduleUsageContinuations,
     conversationArchiveStatus, stopConversationArchiveRuns,
-    workbenchDirectory, replyMediaDirectory, resolveActionApproval, remoteTurnAccess, updateRemoteTurnAccess, exportUsage, importUsage, close,
+    workbenchDirectory, replyMediaDirectory, viewedImageLocation, resolveActionApproval, remoteTurnAccess, updateRemoteTurnAccess, exportUsage, importUsage, close,
     hasPendingApproval: () => approvals.pending().length > 0,
   };
 }

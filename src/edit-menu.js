@@ -1,6 +1,8 @@
-function installEditMenu(owner, Menu) {
-  owner.webContents.on('context-menu', (_event, { isEditable, editFlags, selectionText, menuSourceType }) => {
+function installEditMenu(owner, Menu, imageMenu) {
+  owner.webContents.on('context-menu', (_event, params) => {
+    const { isEditable, editFlags, selectionText, menuSourceType } = params;
     if (!isEditable) {
+      if (imageMenu?.(params)) return;
       // Highlighted text outside a field can be copied from the right-click menu too.
       if (!selectionText?.trim()) return;
       Menu.buildFromTemplate([{ role: 'copy', accelerator: 'CommandOrControl+C' }])

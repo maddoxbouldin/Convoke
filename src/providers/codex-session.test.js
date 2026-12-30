@@ -241,6 +241,14 @@ function server() {
       if (mode === 'failed-turn') {
         return emit('turn/completed', { turn: { id: 'turn', status: 'failed', error: { message: 'Failed during turn.' } } });
       }
+      if (mode === 'viewed-image') {
+        writeFileSync(join(process.cwd(), 'r2.png'), '');
+        for (const path of [join(process.cwd(), 'r2.png'), join(process.cwd(), 'missing.png')]) {
+          emit('item/completed', { item: { id: path, type: 'imageView', path } });
+        }
+        return emit('turn/completed', { turn: { id: 'turn', status: 'completed',
+          items: [{ id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Looked.' }] } });
+      }
       if (mode === 'generated-image') {
         const saved = { id: 'ig-output', type: 'imageGeneration', status: 'completed', result: 'inline-bytes',
           savedPath: join(process.cwd(), 'generated_images', id, 'ig-output.png') };
@@ -640,6 +648,13 @@ test('Codex enables native image generation for chat and returns only that turnâ
   assert.equal(params.config.features.image_generation, true);
   assert.equal(params.sandbox, 'read-only');
   assert.equal(params.approvalPolicy, 'never');
+});
+
+test('Codex image views are recorded as reads of the real picture file', async t => {
+  const f = await setup(t, 'viewed-image');
+  assert.equal((await f.invoke()).text, 'Looked.');
+  assert.deepEqual(f.events.filter(event => event.type === 'workspace_file'),
+    [{ type: 'workspace_file', path: require('node:fs').realpathSync.native(path.join(f.cwd, 'r2.png')), tool: 'view_image' }]);
 });
 
 test('Codex image generation stays disabled for restricted and internal calls', async t => {

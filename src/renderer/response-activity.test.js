@@ -1132,3 +1132,31 @@ test('only Ctrl+Enter queues a separate message while a live or completed questi
   run.status = 'completed';
   assert.equal(queueShortcut(event, lane), undefined);
 });
+
+test('a picture an agent read appears as a viewed image and loads only when opened', async () => {
+  const requests = [], galleries = [];
+  const window = { convokeStreamingText: { forTurn: () => (_key, markup) => markup },
+    convoke: { replyMedia: async query => { requests.push(query); return { url: 'convoke-media://file/one' }; } },
+    convokeReplyMedia: { register: (_row, images) => galleries.push(images) } };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./response-activity'), 'utf8'), {
+    window, markdown: require('./markdown'), document: { createElement: element, createElementNS: element },
+  });
+  const read = (file, tool = 'Read') => ({ type: 'workspace_file', tool, agentId: 'lead', path: file });
+  const run = { id: 'viewed-run', status: 'running', agents: [{ id: 'lead', role: 'lead' }],
+    events: [read('C:\\work\\notes.txt'), read('C:\\work\\r2.png')] };
+  const { activity } = window.convokeResponseActivity.render({ run, agentId: 'lead', key: 'viewed', live: true,
+    formatMarkup: text => element(text) });
+  const all = node => [node, ...node.children.flatMap(all)];
+  // While a turn is live, consecutive steps sit inside one "Activity" row.
+  all(activity).find(node => node.tagName === 'details' && node.children[0].children.some(child => child.textContent === 'Activity')).expand();
+  const viewed = all(activity).find(node => node.tagName === 'details' &&
+    node.children[0].children.some(child => child.textContent === 'Viewed r2.png'));
+  assert.ok(labels(activity).includes('Read notes.txt'));
+  assert.equal(galleries[0][0].name, 'r2.png');
+  assert.equal(requests.length, 0);
+  viewed.expand();
+  await new Promise(setImmediate);
+  assert.equal(JSON.stringify(requests),
+    JSON.stringify([{ runId: 'viewed-run', agentId: 'lead', reference: 'C:\\work\\r2.png', viewed: true }]));
+  assert.equal(all(viewed).find(node => node.tagName === 'img').src, 'convoke-media://file/one');
+});

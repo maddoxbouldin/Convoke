@@ -10,6 +10,7 @@ const { createSessionStore } = require('./session-store');
 const { watchWindowPaint, watchRendererRecovery } = require('./window-paint');
 const { createBackgroundTray } = require('./background-tray');
 const { installEditMenu } = require('./edit-menu');
+const { createImageActions } = require('./image-actions');
 const { createConversationStorage } = require('./conversation-storage');
 const { createProviderImport } = require('./provider-import');
 const { exportConversationTransfer, importConversationTransfer } = require('./conversation-transfer');
@@ -190,8 +191,11 @@ protocol.registerSchemesAsPrivileged([{ scheme: replyMediaScheme, privileges: { 
 const attachmentStore = createAttachmentStore(dataDir);
 const providerImport = createProviderImport({ dataDir });
 const replyMedia = createReplyMedia({
-  directory: query => workspace.replyMediaDirectory(query), openAttachment: attachmentStore.openPreview,
+  directory: query => workspace.replyMediaDirectory(query), viewedLocation: query => workspace.viewedImageLocation(query),
+  openAttachment: attachmentStore.openPreview,
 });
+const imageActions = createImageActions({ media: replyMedia, Menu, dialog, shell,
+  nativeImage: require('electron').nativeImage, fileIcon: file => app.getFileIcon(file) });
 const composerDrafts = createComposerDrafts(dataDir);
 const activityScreenshots = createActivityScreenshots();
 const speechOutput = createSpeechOutput();
@@ -456,6 +460,7 @@ function registerIpc() {
   actions.saveComposerDraft = payload => composerDrafts.save(payload, payload?.text);
   actions.activityScreenshot = payload => activityScreenshots.preview(payload);
   actions.replyMedia = payload => replyMedia.resolve(payload);
+  actions.dragImage = payload => imageActions.drag(window, payload);
   const reportDraftError = error => console.error('Convoke could not save a composer draft:', error);
   for (const method of ['sendMessage', 'sendAgentMessage']) {
     actions[method] = async ({ attachmentIds, composerDraft, ...payload } = {}) => {
@@ -1017,7 +1022,7 @@ function createWindow() {
     },
   });
   const owner = window;
-  installEditMenu(owner, Menu);
+  installEditMenu(owner, Menu, params => imageActions.menu(owner, params));
   webPanel = require('./web-panel').createWebPanel(owner, emit);
   const report = (event, details = {}) => {
     const diagnostic = JSON.stringify({ at: new Date().toISOString(), version: app.getVersion(), event, ...details }) + '\n';

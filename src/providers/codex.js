@@ -3,6 +3,7 @@
 const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
 const os = require('node:os');
+const { realpathSync } = require('node:fs');
 const { realpath } = require('node:fs/promises');
 const { communicate } = require('./process');
 const { nativeIdPattern } = require('../native-conversations');
@@ -465,6 +466,13 @@ async function run(command, options) {
         onEvent({ type: 'mcp_tool_activity', activityId: 'video/' + p.item.id, server: 'Video Understanding',
           tool: p.item.tool, status: msg.method === 'item/started' ? 'running' : p.item.status === 'completed' ? 'completed' : 'failed' });
       }
+    }
+    if (activeTurnId && p.turnId === activeTurnId && msg.method === 'item/completed' && p.item?.type === 'imageView' &&
+        typeof p.item.path === 'string') {
+      // Record the file Codex opened by its real path, so its picture can be shown.
+      try {
+        onEvent({ type: 'workspace_file', path: realpathSync.native(path.resolve(cwd, p.item.path)), tool: 'view_image' });
+      } catch { /* The picture is already gone, so there is nothing to show. */ }
     }
     if (activeTurnId && p.turnId === activeTurnId && imageGeneration) {
       if (msg.method === 'item/started' && p.item?.type === 'imageGeneration' && typeof p.item.id === 'string') {

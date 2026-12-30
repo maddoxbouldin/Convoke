@@ -90,6 +90,8 @@ p.response-thinking-label { margin: 3px 0; }
 .response-activity-error { color: var(--red); margin-top: 4px; }
 .response-screenshot-preview { display: block; width: fit-content; max-width: 100%; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
 .response-screenshot-preview img { display: block; width: auto; max-width: 100%; max-height: 330px; object-fit: contain; }
+.response-viewed-image { margin: 0 0 8px; }
+.response-viewed-image figcaption { margin-top: 3px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .response-activity-status { display: flex; align-items: center; gap: 5px; }
 .response-activity-status > svg { width: 14px; height: 14px; }
 .response-activity-status[data-state="succeeded"] { color: var(--green); }

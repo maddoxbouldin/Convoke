@@ -31,7 +31,7 @@ const methods = [
   'archiveConversation', 'deleteConversation', 'resolveActionApproval',
   'siteIcon',
   'checkForRelease', 'openReleasePage',
-  'beginAttachment', 'appendAttachment', 'finishAttachment', 'stageSelection', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia',
+  'beginAttachment', 'appendAttachment', 'finishAttachment', 'stageSelection', 'discardAttachment', 'attachmentPreview', 'activityScreenshot', 'replyMedia', 'dragImage',
   'getComposerDrafts', 'saveComposerDraft',
   'getConversationStorage', 'chooseConversationStorageDirectory', 'listConversationMigration', 'migrateConversations',
   'conversationArchiveStatus', 'exportConversationArchive', 'importConversationArchive',

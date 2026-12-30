@@ -140,6 +140,28 @@
     }
   }
 
+  // Pictures that agents opened join the replies' gallery, one group per row.
+  function register(root, images) {
+    root.classList.add('reply-media-gallery');
+    galleries.set(root, images);
+  }
+
+  function open({ tile, photo, root = tile.closest('.reply-media-gallery'), restoreFocus }) {
+    if (!window.convokeImageViewer || !root) return;
+    const row = tile.closest('.message.assistant');
+    const transcript = row?.closest('.conversation-inner, .agent-conversation-messages');
+    const roots = transcript ? [...transcript.querySelectorAll('.reply-media-gallery')] : [root];
+    const groups = roots.map(node => ({ root: node, images: galleries.get(node)?.filter(image => !image.unavailable) }))
+      .filter(group => group.images?.length);
+    const index = groups.findIndex(group => group.root === root);
+    if (index < 0) return;
+    const images = groups[index].images;
+    // A viewed picture's row and its preview describe it separately.
+    const imageIndex = Math.max(images.indexOf(photo), images.findIndex(image => image.name === photo.name), 0);
+    window.convokeImageViewer.open({ groups, index, imageIndex, trigger: tile,
+      restoreFocus: restoreFocus && (() => restoreFocus(transcript, row)) });
+  }
+
   function format(source, openExternal, turn) {
     if (!(turn?.runId || turn?.messageId) || !window.convoke?.replyMedia) return markdown.render(source, openExternal);
     const images = [];
@@ -171,17 +193,10 @@
         images.push(photo);
         slot.addEventListener('click', () => {
           const tile = state.tile;
-          if (!window.convokeImageViewer || tile?.tagName !== 'BUTTON') return;
-          const row = tile.closest('.message.assistant');
-          const transcript = row?.closest('.conversation-inner, .agent-conversation-messages');
-          const roots = transcript ? [...transcript.querySelectorAll('.reply-media-gallery')] : [markup];
-          const groups = roots.map(root => ({ root, images: galleries.get(root)?.filter(image => !image.unavailable) }))
-            .filter(group => group.images?.length);
-          const index = groups.findIndex(group => group.root === markup);
-          if (index < 0) return;
-          const { messageId, runId } = row?.dataset ?? {};
-          window.convokeImageViewer.open({ groups, index, imageIndex: groups[index].images.indexOf(photo), trigger: tile,
-            restoreFocus() {
+          if (tile?.tagName !== 'BUTTON') return;
+          open({ tile, photo, root: markup,
+            restoreFocus(transcript, row) {
+              const { messageId, runId } = row?.dataset ?? {};
               if ((!messageId && !runId) || !transcript?.isConnected) return null;
               const replacement = [...transcript.children].find(child => messageId ? child.dataset.messageId === messageId
                 : child.classList.contains('assistant') && child.dataset.runId === runId);
@@ -200,5 +215,5 @@
     return markup;
   }
 
-  window.convokeReplyMedia = { format, reuse };
+  window.convokeReplyMedia = { format, reuse, register, open };
 })();

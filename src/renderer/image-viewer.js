@@ -10,6 +10,18 @@ window.convokeImageViewer = (() => {
         <h2 data-part="name" class="image-viewer-name"></h2>
         <p data-part="position" class="image-viewer-position" hidden></p>
       </div>
+      <div class="image-viewer-tools">
+        <button data-part="drag" class="icon-button" type="button" draggable="true" aria-label="Drag the picture file out" title="Drag this onto a folder or another app to drop the file there" hidden>
+          <svg aria-hidden="true"><use href="#i-drag-out"></use></svg>
+        </button>
+        <button data-part="zoomOut" class="icon-button" type="button" aria-label="Zoom out" title="Zoom out (-)">
+          <svg aria-hidden="true"><use href="#i-minus"></use></svg>
+        </button>
+        <button data-part="zoomReset" class="image-viewer-zoom" type="button" title="Fit to window (0)">100%</button>
+        <button data-part="zoomIn" class="icon-button" type="button" aria-label="Zoom in" title="Zoom in (+)">
+          <svg aria-hidden="true"><use href="#i-plus"></use></svg>
+        </button>
+      </div>
       <button data-part="close" class="icon-button" type="button" aria-label="Close image viewer" title="Close (Esc)" autofocus>
         <svg aria-hidden="true"><use href="#i-close"></use></svg>
       </button>
@@ -34,6 +46,67 @@ window.convokeImageViewer = (() => {
   let returnFocus;
   let findReturnFocus;
   let backdropDown = false;
+  const maxZoom = 8;
+  let zoom = 1, panX = 0, panY = 0;
+  let pan;
+  let dragSource;
+
+  const shownImage = () => parts.stage.querySelector?.('img');
+
+  // The picture's offset is kept so an edge never leaves the side of the stage
+  // it has already passed.
+  function applyZoom() {
+    const image = shownImage();
+    if (zoom === 1 || !image) panX = panY = 0;
+    else {
+      const width = parts.stage.clientWidth, height = parts.stage.clientHeight;
+      const fit = Math.min(width / image.naturalWidth, height / image.naturalHeight) || 0;
+      const limitX = Math.max(0, (image.naturalWidth * fit * zoom - width) / 2);
+      const limitY = Math.max(0, (image.naturalHeight * fit * zoom - height) / 2);
+      panX = Math.min(limitX, Math.max(-limitX, panX));
+      panY = Math.min(limitY, Math.max(-limitY, panY));
+    }
+    if (image) {
+      image.style.transform = zoom === 1 ? '' : `translate(${panX}px, ${panY}px) scale(${zoom})`;
+      // At fit a drag takes the file out; zoomed in it moves around the picture.
+      image.draggable = zoom === 1 && Boolean(dragSource);
+      image.title = dragSource && zoom === 1 ? 'Scroll to zoom. Drag to drop the file elsewhere.' : '';
+    }
+    parts.stage.dataset.zoomed = String(zoom > 1);
+    parts.zoomReset.textContent = Math.round(zoom * 100) + '%';
+    parts.zoomOut.setAttribute('aria-disabled', String(zoom === 1));
+    parts.zoomIn.setAttribute('aria-disabled', String(zoom === maxZoom));
+  }
+
+  // Keeps the spot under the pointer, or the middle, where it is.
+  function zoomTo(next, point) {
+    if (!shownImage()) return;
+    next = Math.min(maxZoom, Math.max(1, next));
+    if (next < 1.01) next = 1;
+    const rect = point && parts.stage.getBoundingClientRect();
+    const x = rect ? point.clientX - rect.left - rect.width / 2 : 0;
+    const y = rect ? point.clientY - rect.top - rect.height / 2 : 0;
+    panX = x - (x - panX) * next / zoom;
+    panY = y - (y - panY) * next / zoom;
+    zoom = next;
+    applyZoom();
+  }
+
+  function resetZoom() {
+    zoom = 1;
+    pan = null;
+    applyZoom();
+  }
+
+  function offerDrag(photo, source) {
+    dragSource = window.convoke?.dragImage && source?.startsWith('convoke-media:') ? { url: source, name: nameOf(photo) } : null;
+    parts.drag.hidden = !dragSource;
+  }
+
+  function dragOut(event) {
+    event.preventDefault();
+    if (dragSource) void window.convoke.dragImage(dragSource).catch(() => {});
+  }
 
   function nameOf(photo) { return photo.name || 'Attached image'; }
 
@@ -55,6 +128,8 @@ window.convokeImageViewer = (() => {
   function showImage(photo, name) {
     const loading = status('Loading image…');
     parts.stage.replaceChildren(loading);
+    offerDrag(photo, null);
+    resetZoom();
     void loadSource(photo).then(source => {
       if (loading.parentNode !== parts.stage) return;
       if (!source) {
@@ -64,8 +139,12 @@ window.convokeImageViewer = (() => {
       const image = document.createElement('img');
       image.alt = name;
       image.draggable = false;
+      image.addEventListener('dragstart', dragOut);
       image.addEventListener('load', () => {
-        if (loading.parentNode === parts.stage) loading.replaceWith(image);
+        if (loading.parentNode !== parts.stage) return;
+        loading.replaceWith(image);
+        offerDrag(photo, source);
+        applyZoom();
       }, { once: true });
       image.addEventListener('error', () => {
         loading.textContent = 'This image could not be loaded.';
@@ -203,6 +282,39 @@ window.convokeImageViewer = (() => {
   }
 
   parts.close.addEventListener('click', close);
+  parts.drag.addEventListener('dragstart', dragOut);
+  parts.zoomIn.addEventListener('click', () => zoomTo(zoom * 1.5));
+  parts.zoomOut.addEventListener('click', () => zoomTo(zoom / 1.5));
+  parts.zoomReset.addEventListener('click', resetZoom);
+  parts.stage.addEventListener('wheel', event => {
+    event.preventDefault();
+    // A line-based wheel reports far smaller numbers than a pixel-based one.
+    zoomTo(zoom * Math.exp(-event.deltaY * (event.deltaMode === 1 ? 0.05 : 0.002)), event);
+  }, { passive: false });
+  parts.stage.addEventListener('dblclick', event => {
+    if (zoom > 1) resetZoom();
+    else zoomTo(2.5, event);
+  });
+  parts.stage.addEventListener('pointerdown', event => {
+    // Cancelling this event would also cancel the double-click that resets.
+    if (event.button !== 0 || zoom === 1) return;
+    pan = { id: event.pointerId, x: event.clientX - panX, y: event.clientY - panY };
+    parts.stage.setPointerCapture(event.pointerId);
+    parts.stage.dataset.panning = '';
+  });
+  parts.stage.addEventListener('pointermove', event => {
+    if (pan?.id !== event.pointerId) return;
+    panX = event.clientX - pan.x;
+    panY = event.clientY - pan.y;
+    applyZoom();
+  });
+  const endPan = () => {
+    pan = null;
+    delete parts.stage.dataset.panning;
+  };
+  parts.stage.addEventListener('pointerup', endPan);
+  parts.stage.addEventListener('pointercancel', endPan);
+  parts.stage.addEventListener('lostpointercapture', endPan);
   parts.previous.addEventListener('click', () => move(-1));
   parts.next.addEventListener('click', () => move(1));
   dialog.addEventListener('keydown', event => {
@@ -212,7 +324,15 @@ window.convokeImageViewer = (() => {
       close();
       return;
     }
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (['+', '=', '-', '0'].includes(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === '0') resetZoom();
+      else zoomTo(event.key === '-' ? zoom / 1.5 : zoom * 1.5);
+      return;
+    }
+    if (event.shiftKey) return;
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
     event.stopPropagation();
