@@ -30,6 +30,7 @@ const { compactProviderHandoff } = require('./orchestration/context');
 const { nativeProviders, nativeLabels, nativeIdPattern, digest, externalMessages, reconcileNativeMessages, stripCodexContext } = require('./native-conversations');
 const { normalizeQuestion, questionFromReply } = require('./user-question');
 const { detectUsageLimit } = require('./usage-limit');
+const { chatSidebarStatus } = require('./renderer/chat-sidebar-status');
 
 const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex' };
 const progressEvents = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened',
@@ -4000,6 +4001,22 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       resumableTurns().some(({ run }) => run.resume.reason === 'offline' && markerAllowed(run.resume, getSessionPreferences()));
   }
 
+  // What the tray lists: chats with work going on first, then the latest others.
+  function trayChats(recent = 8) {
+    const approvalsWaiting = approvals.pending();
+    const preferences = getSessionPreferences();
+    const rows = saved.conversations.filter(chat => !chat.archived).map(chat => {
+      const status = chatSidebarStatus(chat, approvalsWaiting);
+      const offline = [chat, ...(chat.agentChats ?? [])].some(lane => {
+        const marker = lane.runs.at(-1)?.resume;
+        return marker?.reason === 'offline' && markerAllowed(marker, preferences);
+      });
+      const state = status === 'running' || status === 'waiting_for_input' ? status : offline ? 'offline' : '';
+      return { id: chat.id, title: chat.title || 'New chat', state, updatedAt: chat.updatedAt };
+    }).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    return { active: rows.filter(row => row.state), recent: rows.filter(row => !row.state).slice(0, recent) };
+  }
+
   function resumeTurn({ conversation, lane, run }) {
     const marker = run.resume;
     delete run.resume;
@@ -4795,7 +4812,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     conversationArchiveStatus, stopConversationArchiveRuns,
     workbenchDirectory, replyMediaDirectory, viewedImageLocation, resolveActionApproval, remoteTurnAccess, updateRemoteTurnAccess, exportUsage, importUsage, close,
     hasPendingApproval: () => approvals.pending().length > 0,
-    hasPendingWork,
+    hasPendingWork, trayChats,
   };
 }
 

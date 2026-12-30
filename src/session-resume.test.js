@@ -233,6 +233,17 @@ test('lost connections, busy services and real problems are told apart', () => {
   assert.equal(markerAllowed({ reason: 'offline', since: now - 25 * 3_600_000 }, { reconnect: true }), false);
 });
 
+test('the tray lists chats with agents at work ahead of the others', async t => {
+  const run = await open(t, tempDir(t), (input, count) => count === 1 ? done() : working(input), both);
+  send(run.workspace, 'Finished one');
+  await until(() => run.chat()?.runs[0]?.finishedAt);
+  send(run.workspace, 'Busy one');
+  await until(() => run.calls.length === 2);
+  const { active, recent } = run.workspace.trayChats();
+  assert.deepEqual(active.map(chat => [chat.title, chat.state]), [['Busy one', 'running']]);
+  assert.deepEqual(recent.map(chat => [chat.title, chat.state]), [['Finished one', '']]);
+});
+
 test('stopping all agents stops every chat and leaves nothing to continue', async t => {
   const dataDir = tempDir(t);
   const first = await open(t, dataDir, working, both);

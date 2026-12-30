@@ -1310,6 +1310,14 @@ if (!app.requestSingleInstanceLock()) {
       backgroundTray = createBackgroundTray({ Tray, Menu, icon,
         isEnding: () => Boolean(shutdown) || sessionEnding,
         show: showWindow, reload: () => { showWindow(); windowRecovery?.reload(); }, quit: () => app.quit(),
+        chats: () => workspace?.trayChats() ?? { active: [], recent: [] },
+        openChat: id => {
+          showWindow();
+          try {
+            workspace.selectConversation({ id }, { compact: true });
+            emit('phone-chat-opened', { id });
+          } catch (error) { console.error('Could not open the chat:', error); }
+        },
         newChat: () => { showWindow(); emit('menu-command', 'new-chat'); },
         openSettings: () => { showWindow(); emit('menu-command', 'settings'); },
         stopAgents: () => {
