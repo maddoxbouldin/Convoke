@@ -13,6 +13,9 @@ window.convokeWorkspace = (() => {
   let lastHeading = '';
   let selectedTurn = '';
   let previousChatId;
+  const FILE_ROWS = 200;
+  let allFiles = false;
+  let loadingActivity;
   let current;
   let openView = '';
   let panelSignature = '';
@@ -115,7 +118,7 @@ window.convokeWorkspace = (() => {
     const entries = new Map();
     if (project?.folder) {
       const path = project.folder;
-      entries.set('folder:' + path, { icon: 'folder', name: path.split(/[\\/]/).filter(Boolean).at(-1) || path, title: path });
+      entries.set('folder:' + path, { root: true, icon: 'folder', name: path.split(/[\\/]/).filter(Boolean).at(-1) || path, title: path });
     }
 
     for (const lane of [conversation, ...(conversation?.agentChats ?? [])]) {
@@ -134,13 +137,27 @@ window.convokeWorkspace = (() => {
       host.replaceChildren(make('p', 'workspace-empty', 'No files'));
       return;
     }
-    const items = entries.map(entry => {
+    const row = entry => {
       const item = make('div', 'workspace-file');
       item.title = entry.title;
       item.append(glyph(entry.icon), make('span', '', entry.name));
       return item;
-    });
-    host.replaceChildren(...items);
+    };
+    // A long chat reads thousands of files. Listing them all would slow every
+    // change to the window, so the latest show until the rest are asked for.
+    const files = entries.filter(entry => !entry.root);
+    const hidden = allFiles ? 0 : Math.max(0, files.length - FILE_ROWS);
+    const items = entries.filter(entry => entry.root).map(row);
+    if (hidden) {
+      const more = make('button', 'workspace-mini-button', 'Show ' + hidden.toLocaleString() + ' earlier files');
+      more.type = 'button';
+      more.addEventListener('click', () => {
+        allFiles = true;
+        showFiles(entries);
+      });
+      items.push(more);
+    }
+    host.replaceChildren(...items, ...files.slice(hidden).map(row));
   }
 
   function agentIcon(agent) {
@@ -274,6 +291,7 @@ window.convokeWorkspace = (() => {
     const chatId = context.conversation?.id ?? null;
     if (chatId !== previousChatId) {
       previousChatId = chatId;
+      allFiles = false;
       selectedTurn = '';
       panelSignature = '';
       if (get('agent-compare-dialog').open) get('agent-compare-dialog').close();
@@ -360,6 +378,12 @@ window.convokeWorkspace = (() => {
   }
 
   function renderDialog(context, run) {
+    // An older turn arrives shortened. Its full activity redraws this once loaded.
+    if (openView === 'activity' && run?.activityDeferred && loadingActivity !== run.id) {
+      loadingActivity = run.id;
+      void window.convoke?.loadRunActivity?.(run.activityDeferred).catch(() => {})
+        .finally(() => { loadingActivity = undefined; });
+    }
     const runData = openView === 'compare' ? run?.agents?.map(agent => [agent.label, agent.id, agent.provider, agent.model, agent.status, agent.error, agentOutput(agent, context.conversation, run)]) : [run?.usage, run?.events];
     const signature = JSON.stringify([openView, run?.id, runData]);
     if (signature === dialogSignature) return;

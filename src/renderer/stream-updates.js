@@ -105,11 +105,43 @@
       'computer_activity', 'browser_opened'].map(type => [type, 'action'])]);
   const replyTypes = new Set(['text_delta', 'assistant_commentary', 'assistant_commentary_delta', 'user_steered']);
   const heavyFields = ['command', 'files', 'text', 'lastLine', 'error', 'query', 'sources'];
+  const deltaTypes = new Set(['text_delta', 'assistant_commentary_delta']);
+  const commentaryTypes = new Set(['assistant_commentary', 'assistant_commentary_delta']);
+  // What a collapsed turn would show from commentary.
+  const pictureReference = /!\[|<img\b|\.(?:png|jpe?g|gif|webp|svg|avif|bmp)(?![a-z0-9])/i;
 
-  function stub(event) {
-    const copy = { ...event };
-    for (const field of heavyFields) delete copy[field];
-    return copy;
+  // Model, reasoning mode and update time are read only once a turn is opened,
+  // which loads the whole of it. Copying without them, instead of deleting them
+  // afterwards, keeps these many objects quick.
+  const brief = ({ model, reasoningMode, updatedAt, ...event }) => event;
+  function stub({ model, reasoningMode, updatedAt, ...event }) {
+    for (const field of heavyFields) {
+      if (field in event) {
+        const copy = {};
+        for (const key in event) if (!heavyFields.includes(key)) copy[key] = event[key];
+        return copy;
+      }
+    }
+    return event;
+  }
+
+  const sectionKey = event => (event.agentId ?? 'lead') + '\n' + (event.callId ?? event.phase) + '\n' + event.sectionId;
+
+  // A collapsed turn also shows the progress summary that follows a steer.
+  const summary = event => event.type === 'reasoning_delta' && event.provider === 'claude' && event.displaySummary !== false &&
+    event.phase !== 'planning' && event.phase !== 'review' && typeof event.text === 'string';
+
+  // Commentary shows in a collapsed turn only if it holds a picture or the
+  // reader steered the turn. Answers null when all of it has to be kept.
+  function picturedCommentary(events) {
+    if (events.some(event => event.type === 'user_steered')) return null;
+    const texts = new Map();
+    for (const event of events) {
+      if (!commentaryTypes.has(event.type) || typeof event.text !== 'string') continue;
+      const key = sectionKey(event);
+      texts.set(key, (texts.get(key) ?? '') + event.text);
+    }
+    return new Set([...texts].filter(([, text]) => pictureReference.test(text)).map(([key]) => key));
   }
 
   const commandKey = event => JSON.stringify([event.agentId ?? 'lead', event.callId ?? event.phase, event.commandId]);
@@ -162,6 +194,7 @@
     const keep = new Set(), latest = new Map(), stoodIn = new Map();
     const kinds = agent => stoodIn.get(agent) ?? stoodIn.set(agent, new Set()).get(agent);
     const commands = lastCommands(events);
+    const pictured = picturedCommentary(events);
     for (const [index, event] of events.entries()) {
       if (!bulkTypes.has(event.type)) { keep.add(index); continue; }
       const agent = event.agentId ?? 'lead';
@@ -182,19 +215,47 @@
     }
     for (const index of latest.values()) keep.add(index);
     const result = [];
+    // The last thing kept for each agent, which a following piece of the same
+    // reply can be joined to.
+    const tails = new Map();
+    // Agents that were steered and have not replied since. A steer sits where
+    // it was sent, which is before the provider confirms it.
+    const steered = new Set(), sent = new Set();
+    const add = (agent, event) => { tails.set(agent, result.length); result.push(event); };
     for (const [index, event] of events.entries()) {
       // The changed-files summary needs each command's final file list.
       const changed = event.type === 'command_activity' && event.files?.length &&
         (event.commandId == null || commands.get(commandKey(event)) === event);
       const agent = event.agentId ?? 'lead';
-      if (changed) {
+      if (pictured && commentaryTypes.has(event.type) && !pictured.has(sectionKey(event))) {
+        // One stand-in per gap keeps the work history and the replies around it apart.
+        if (event.text && !kinds(agent).has('commentary')) {
+          add(agent, { ...brief(event), type: 'assistant_commentary_delta', text: '…' });
+          kinds(agent).add('commentary');
+        }
+        continue;
+      }
+      if (event.type === 'user_steer_pending') {
+        steered.add(agent);
+        sent.add(event.messageId);
+      } else if (event.type === 'user_steered') {
+        if (!sent.has(event.messageId)) steered.add(agent);
+      } else if (deltaTypes.has(event.type) && event.text?.trim()) steered.delete(agent);
+      const summarized = steered.has(agent) && summary(event);
+      if (summarized || deltaTypes.has(event.type) && typeof event.text === 'string') {
+        const at = tails.get(agent);
+        const tail = result[at];
+        if (tail?.type === event.type && tail.callId === event.callId && tail.sectionId === event.sectionId &&
+            tail.phase === event.phase && typeof tail.text === 'string') tail.text += event.text;
+        else add(agent, brief(event));
+      } else if (changed) {
         const copy = stub(event);
         copy.files = event.files.map(({ patch, ...file }) => file);
-        result.push(copy);
+        add(agent, copy);
         kinds(agent).add('action');
-      } else if (keep.has(index)) result.push(event);
+      } else if (keep.has(index)) add(agent, event);
       else if (standInKinds.has(event.type) && !kinds(agent).has(standInKinds.get(event.type))) {
-        result.push(stub(event));
+        add(agent, stub(event));
         kinds(agent).add(standInKinds.get(event.type));
       }
       if (replyTypes.has(event.type)) stoodIn.delete(agent);

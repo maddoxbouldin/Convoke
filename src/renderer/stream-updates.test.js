@@ -49,3 +49,28 @@ test('a running turn keeps every event position for stream patches', () => {
   assert.equal(run.events[1].command, 'build 0');
   assert.equal(source.runs[0].events[0].command, 'build 0');
 });
+
+test('an old turn sends only what its collapsed view shows', () => {
+  const delta = (type, sectionId, text) => ({ type, agentId: 'lead', callId: 'call', sectionId, text, model: 'm' });
+  const filler = commands(3000);
+  const written = [delta('assistant_commentary_delta', 'a', 'Looking '), delta('assistant_commentary_delta', 'a', 'around.'),
+    delta('assistant_commentary_delta', 'b', 'Here it is: ![shot](sh'), delta('assistant_commentary_delta', 'b', 'ot.png)'),
+    delta('text_delta', 't', 'All '), delta('text_delta', 't', 'done.')];
+  const source = chat([...written, ...filler]);
+  const events = desktopChat(source, true).runs[0].events;
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(event => event.text), ['All done.']);
+  // Commentary without a picture is only counted; commentary with one is whole.
+  assert.deepEqual(events.filter(event => event.type === 'assistant_commentary_delta').map(event => event.text),
+    ['…', 'Here it is: ![shot](shot.png)']);
+  assert.equal(events.find(event => event.type === 'text_delta').model, undefined);
+  assert.equal(source.runs[0].events[4].text, 'All ');
+
+  // A steered turn shows its commentary and the progress note after the steer.
+  const steered = chat([{ type: 'user_steer_pending', agentId: 'lead', messageId: 'm1' },
+    { type: 'reasoning_delta', agentId: 'lead', provider: 'claude', sectionId: 'r', text: 'Checking that.' },
+    delta('assistant_commentary_delta', 'a', 'Looking around.'),
+    { type: 'reasoning_delta', agentId: 'lead', provider: 'claude', sectionId: 's', text: 'Hidden later thought.' },
+    { type: 'user_steered', agentId: 'lead', messageId: 'm1' }, ...filler]);
+  const shown = desktopChat(steered, true).runs[0].events;
+  assert.deepEqual(shown.filter(event => event.text).map(event => event.text), ['Checking that.', 'Looking around.']);
+});

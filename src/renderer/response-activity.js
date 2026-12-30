@@ -471,12 +471,22 @@ window.convokeResponseActivity = (() => {
     }
     footer.append(list(files.slice(0, 3)));
     if (files.length > 3) {
-      const more = list(files.slice(3));
+      // A turn can change hundreds of files. Their rows are built when asked for,
+      // so they do not add to the cost of every later layout.
+      const more = list([]);
+      let built = false;
+      const fill = () => {
+        if (built) return;
+        built = true;
+        more.append(...list(files.slice(3)).children);
+      };
       const count = files.length - 3;
       const toggle = activityToggle({ key: key + '/changed-files', label: `Show ${integer.format(count)} more ${count === 1 ? 'file' : 'files'}`,
         expandedLabel: 'Show fewer files',
         live: false, defaultOpen: false, body: more });
       toggle.classList.add('response-file-summary-more');
+      if (more.hidden) toggle.addEventListener('click', fill);
+      else fill();
       footer.append(more, toggle);
     }
     return footer;
