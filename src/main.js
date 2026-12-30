@@ -1152,6 +1152,7 @@ async function initializeWorkspace() {
     store, savedState, loadSelectedActivity: true, dataDir, providers, sessionRoot, providerImport,
     getGitPreferences: () => preferences.get().git,
     getNativePreferences: () => preferences.get().personalization,
+    getSessionPreferences: () => preferences.get().personalization,
     isShared: chat => liveRoom?.isShared(chat) === true,
     orchestrator: createOrchestrator({
       providers,

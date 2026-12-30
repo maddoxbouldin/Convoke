@@ -1588,6 +1588,23 @@
       sidebarAgents.disabled = false;
     });
 
+    const recovery = group(host, 'Reconnecting agents', 'A continued agent is sent “Continue.” with the chat’s current access mode.');
+    for (const [key, label, detail] of [
+      ['sessionTracking', 'Session tracking', 'Remember which agents are running. When Convoke reopens after a quit, restart or update, continue them.'],
+      ['crashRecovery', 'Automatic crash recovery', 'Restart an agent that fails and resume its session, up to three times. Also continues agents after Convoke crashes.'],
+    ]) {
+      const toggle = switchControl(preferences.personalization?.[key] !== false, label);
+      const feedback = status();
+      recovery.append(row(label, detail, toggle), feedback);
+      toggle.addEventListener('change', async () => {
+        toggle.disabled = true;
+        if (!await savePreferences('personalization', { [key]: toggle.checked }, feedback)) {
+          toggle.checked = preferences.personalization?.[key] !== false;
+        }
+        toggle.disabled = false;
+      });
+    }
+
     const sessions = group(host, 'Provider sessions');
     for (const [key, label, detail] of [
       ['nativeSessions', 'Link new chats to the provider', 'Use native history for supported CLI providers. API and local model chats keep their history in Convoke.'],

@@ -10,6 +10,7 @@ const { buildUsageArchive, describeChatUsage, pickRun } = require('./usage-archi
 const { prepareConversationLogRemoval } = require('./conversation-logs');
 const { createProviderImport } = require('./provider-import');
 const { claudeWorkerCandidates, recoverClaudeWorker } = require('./recovered-claude-workers');
+const { continueMessage, queueNotices, closedMarker, crashMarker, failureMarker, markerAllowed } = require('./session-resume');
 const { createWorkerHistory } = require('./orchestration/worker-history');
 const { canArchiveImportedCodexArtifact } = require('./imported-artifacts');
 const { hasReference, imagePathMarkup, imageSuffix } = require('./renderer/markdown');
@@ -141,7 +142,8 @@ async function deliverSteer(handler, entry, signal, waitForToolBoundary, transpo
 
 function createWorkspace({ store, dataDir, providers, orchestrator, isShared = () => false, sessionRoot = (provider, cwd) => convokeSessionRoot(dataDir, provider, cwd),
   getGitPreferences = () => ({}), getNativePreferences = () => ({ nativeSessions: false }), providerImport = createProviderImport({ dataDir }),
-  publish = () => {}, publishConversationUpdates, publishProviderState, reportError = console.error, savedState, loadSelectedActivity = false, agentSteerTimeoutMs = 10_000 }) {
+  publish = () => {}, publishConversationUpdates, publishProviderState, reportError = console.error, savedState, loadSelectedActivity = false, agentSteerTimeoutMs = 10_000,
+  getSessionPreferences = () => ({}), restartDelays }) {
   const saved = savedState ?? store.load();
   saved.accessSettings = accessModes.has(saved.accessSettings?.accessMode) ? readAccessSettings(saved.accessSettings) : null;
   for (const conversation of saved.conversations) {
@@ -176,6 +178,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let checkpointTimerForActivity = false;
   let checkpointWaiting = false;
   let usageContinuationTimer;
+  let resumeTimer;
   let nativeSyncTimer;
   let nativeSelectionTimer;
   let nativeSyncDirectoryCache;
@@ -2356,6 +2359,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         }
         const limit = detectUsageLimit(error, providerUsage.find(row => row.id === run.model.provider));
         if (limit) run.usageLimit = limit;
+        if (!limit && !closing && !run.providerErrorCode && getSessionPreferences().crashRecovery === true) {
+          const marker = failureMarker(run, error.message, { delays: restartDelays });
+          if (marker) run.resume = marker;
+        }
       }
       run.usage = error.usage ?? {};
       stopAgents(run, run.status, run.error);
@@ -3340,6 +3347,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     }
     try {
       const started = startTurn(conversation, conversation, { text, attachments, cwd, lead, workers, participant, userMessageId, saveAsync, compactReceipt,
+        recovery: edit?.recovery,
         collaboration: shared, autoDelegate: !participant && settings.autoDelegate, newConversation: fresh,
         ...(edit && { runSettings: { ...settings, lead, workers } }) }, onQueueFailure);
       return started instanceof Promise ? started.catch(restoreNewChat) : started;
@@ -3674,6 +3682,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       if (!directWorker.reasoningMode) delete lane.reasoningMode;
     }
     return startTurn(conversation, lane, { text: message, attachments, cwd, directWorker, workerContext, userMessageId, saveAsync, compactReceipt,
+      recovery: edit?.recovery,
       ...(remoteAccess && { collaboration: Boolean(restricted), remotePhone: true, participant: REMOTE_PHONE }) }, onQueueFailure);
   }
 
@@ -3855,7 +3864,71 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return pending;
   }
 
+  // Turns cut off by a close, a crash or a failed agent wait here until they can continue.
+  function resumableTurns() {
+    const turns = [];
+    for (const conversation of saved.conversations) {
+      for (const lane of [conversation, ...(conversation.agentChats ?? [])]) {
+        const run = lane.runs.at(-1);
+        if (run?.resume) turns.push({ conversation, lane, run });
+      }
+    }
+    return turns;
+  }
+
+  function canResume({ conversation, lane, run }) {
+    const provider = descriptions.find(row => row.id === run.model?.provider);
+    return Boolean(run.finishedAt && (run.status === 'cancelled' || run.status === 'failed') &&
+      provider?.authenticated && provider.models?.length &&
+      !activeLaneRun(conversation, lane, lane === conversation ? 'lead' : lane.id));
+  }
+
+  function scheduleResumes() {
+    clearTimeout(resumeTimer);
+    if (closing) return;
+    const next = resumableTurns().filter(canResume).reduce((due, { run }) => Math.min(due, run.resume.notBefore ?? 0), Infinity);
+    if (Number.isFinite(next)) resumeTimer = setTimeout(resumeTurns, Math.max(0, next - Date.now()));
+  }
+
+  function resumeTurns() {
+    if (closing) return;
+    for (const turn of resumableTurns()) {
+      // An earlier turn in this pass can make this one wait.
+      if (!canResume(turn) || (turn.run.resume.notBefore ?? 0) > Date.now()) continue;
+      try { resumeTurn(turn); }
+      catch (error) { reportError(error); }
+    }
+    scheduleResumes();
+  }
+
+  function resumeTurn({ conversation, lane, run }) {
+    const marker = run.resume;
+    delete run.resume;
+    const request = lane.messages.find(message => message.role === 'user' && message.runId === run.id);
+    // Only the person's own turns continue. Phone, room and agent requests carry their own permissions.
+    if (!markerAllowed(marker, getSessionPreferences()) || conversation.archived || isShared(conversation) ||
+        run.inherited || !request || request.participant) return checkpoint();
+    const agentId = lane === conversation ? 'lead' : lane.id;
+    const paused = lane.queuePaused;
+    // Follow-ups held only because the turn stopped carry on behind it.
+    if (queueNotices.includes(paused)) delete lane.queuePaused;
+    const userMessageId = randomUUID();
+    const recovery = { attempt: marker.attempt,
+      partial: run.agents.find(agent => agent.id === agentId)?.text?.trim().slice(-20_000) };
+    const patch = { id: conversation.id, text: continueMessage };
+    try {
+      if (lane === conversation) sendMessage({ ...patch, lead: run.model }, null, { userMessageId, recovery });
+      else sendAgentMessage({ ...patch, agentId: lane.id },
+        { userMessageId, recovery, worker: { ...workerFor(conversation, lane.id), ...run.model } });
+    } catch (error) {
+      if (paused) lane.queuePaused = paused;
+      checkpoint();
+      throw error;
+    }
+  }
+
   function scheduleUsageContinuations() {
+    scheduleResumes();
     clearTimeout(usageContinuationTimer);
     if (closing) return;
     const next = scheduledUsageContinuations().reduce((due, entry) => Math.min(due, entry.due), Infinity);
@@ -3898,6 +3971,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       id: randomUUID(), status: 'running', createdAt: now, model: selectionFor(details.directWorker || details.lead), agents: [],
       events: [{ type: 'run_started', at: now }], usage: {},
       ...(switched && { contextCompaction: { status: 'running', from: previousProvider } }),
+      ...(details.recovery && { recovery: details.recovery.attempt }),
     };
     const accessPolicy = details.collaboration ? DEFAULT_ACCESS_SETTINGS : saved.accessSettings ?? readAccessSettings(conversation.settings);
     if (lane === conversation) run.settings = structuredClone({ ...(details.runSettings ?? conversation.settings), ...accessPolicy });
@@ -3909,6 +3983,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (hadScheduledContinue) supersededLimit.autoContinue = false;
     const inReplyToQuestion = waitingQuestion(lane)?.prompt;
     const previousRun = lane.runs.at(-1);
+    // A newer turn replaces anything that was waiting to continue.
+    if (previousRun) delete previousRun.resume;
     const remainingQuestions = inReplyToQuestion && previousRun.queuedQuestions;
     if (remainingQuestions?.length) {
       const [next, ...remaining] = remainingQuestions;
@@ -3997,7 +4073,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       const nativeSession = eligible && { id: link?.id, home: link?.home, cwd: link?.cwd, adopted: link?.adopted, kind, userMessageId,
         group: native.groupNativeSessions !== false, title: conversation.title,
         history: history.slice(cutoff + 1).filter((_row, index) => !link || lane.messages[cutoff + 1 + index]?.nativeSource?.id !== link.id) };
-      const job = execute(conversation, lane, run, { ...details, history, priorWorkers, nativeSession, providerCatalog: descriptions,
+      // A linked native session already holds what the interrupted agent said.
+      const partial = details.recovery?.partial;
+      const job = execute(conversation, lane, run, { ...details, priorWorkers, nativeSession, providerCatalog: descriptions,
+        history: partial && !nativeSession?.id ? [...history, { role: 'assistant', text: partial }] : history,
         ...live.accessPolicy, getAccessPolicy: () => live.accessPolicy }, controller);
       live.job = job;
       job.catch(reportError);
@@ -4440,7 +4519,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return true;
   }
 
-  function recoverConversations(conversations) {
+  // Interrupted turns are continued only for this computer's own history, never an import.
+  function recoverConversations(conversations, { resumable = false } = {}) {
     let changed = false;
     for (const conversation of conversations) {
       const oldAutomaticTitle = !conversation.titleEdited && !conversation.titleGenerated && topicTitle(firstTitleMessage(conversation)?.text, true);
@@ -4472,6 +4552,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           changed = true;
         }
         for (const run of lane.runs) {
+          if (!resumable && run.resume) {
+            delete run.resume;
+            changed = true;
+          }
           if (run.status === 'failed' && run.error && !run.usageLimit) {
             const limit = detectUsageLimit(run.error, undefined, Date.parse(run.finishedAt));
             if (limit) {
@@ -4501,6 +4585,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
           } else {
             run.status = 'cancelled';
             run.error = reason;
+            if (resumable && run === lane.runs.at(-1)) {
+              const marker = crashMarker(run);
+              if (marker && markerAllowed(marker, getSessionPreferences())) run.resume = marker;
+            }
           }
           for (const approval of run.approvals || []) {
             if (approval.status !== 'pending' && approval.status !== 'reviewing') continue;
@@ -4516,11 +4604,27 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   function recover() {
-    if (recoverConversations(saved.conversations)) commit();
+    if (recoverConversations(saved.conversations, { resumable: true })) commit();
     for (const entry of saved.pendingLogDeletes || []) {
       if (saved.conversations.some(chat => chat.id === entry.id)) continue;
       try { finishLogDeletion(entry); } catch (error) { reportError(error); }
     }
+  }
+
+  // Remembered before quitting stops them, so reopening can continue them.
+  function markRunningTurns() {
+    let marked = false;
+    for (const conversation of saved.conversations) {
+      for (const lane of [conversation, ...(conversation.agentChats ?? [])]) {
+        const run = lane.runs.at(-1);
+        const live = run?.status === 'running' && liveRuns.get(run.id);
+        // A stopped turn, or one waiting for an answer, stays as it is.
+        if (!live || live.controller.signal.aborted || live.question && live.blockingQuestion) continue;
+        run.resume = closedMarker(run);
+        marked = true;
+      }
+    }
+    if (marked) checkpoint();
   }
 
   async function close() {
@@ -4532,6 +4636,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     clearTimeout(nativeSelectionTimer);
     clearTimeout(nativeSyncSaveTimer);
     clearTimeout(usageContinuationTimer);
+    clearTimeout(resumeTimer);
+    if (getSessionPreferences().sessionTracking === true) markRunningTurns();
     const jobs = [...liveRuns.values()];
     for (const { controller } of jobs) controller.abort();
     await Promise.allSettled([...jobs.map(({ job }) => job), ...pendingForks, providerImport.closeBackground?.()]);
