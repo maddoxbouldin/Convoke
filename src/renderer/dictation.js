@@ -2,9 +2,11 @@
 
 (() => {
   const rate = 16000;
-  const segmentTarget = 5 * rate;
-  const segmentLimit = 7 * rate;
-  const pauseLength = .18 * rate;
+  // Local recognition works through short pieces while you speak. OpenAI gets long
+  // ones, cut only at a real pause: a few seconds on their own lose the sentence
+  // around them and come back garbled.
+  const localPieces = { target: 5 * rate, limit: 7 * rate, pause: .18 * rate };
+  const cloudPieces = { target: 30 * rate, limit: 75 * rate, pause: .6 * rate };
   const overlapLength = .65 * rate;
   const recordingLimit = 300 * rate;
   const silentPeak = 8;
@@ -91,7 +93,7 @@
     return bytes;
   }
 
-  function createSegments(onChunk, minimumFrames = 0) {
+  function createSegments(onChunk, minimumFrames = 0, pieces = () => localPieces) {
     let frames = 0;
     let pending = [];
     let overlap = 0;
@@ -125,8 +127,9 @@
       let energy = 0;
       for (const sample of samples) energy += sample * sample;
       quiet = energy <= samples.length * 220 ** 2 ? quiet + samples.length : 0;
-      if (quiet >= pauseLength && frames >= segmentTarget) emit(false);
-      else if (frames >= segmentLimit) emit(true);
+      const { target, limit, pause } = pieces();
+      if (quiet >= pause && frames >= target) emit(false);
+      else if (frames >= limit) emit(true);
     }
     return { add, finish: () => emit(false) };
   }
@@ -313,7 +316,9 @@
     }
     await paintDictationStatus();
     check(session);
-    void Promise.resolve().then(session.prepare).catch(error => session.interrupt(error));
+    void Promise.resolve().then(session.prepare)
+      .then(prepared => { if (prepared?.engine === 'openai') session.pieces = cloudPieces; })
+      .catch(error => session.interrupt(error));
     // Opening the Windows audio engine can block the renderer even from an idle callback.
     const { context, ready } = standbyGraph ?? createAudioGraph();
     standbyGraph = undefined;
@@ -356,7 +361,8 @@
       check(session);
       const requestId = session.requestId = crypto.randomUUID();
       try {
-        const result = await session.transcribe({ wav, requestId });
+        // The words so far let the recognizer carry a sentence on into the next piece.
+        const result = await session.transcribe({ wav, requestId, ...(session.text && { context: session.text.slice(-600) }) });
         check(session);
         const text = typeof result?.text === 'string' ? result.text.trim() : '';
         session.text = joinTranscript(session.text, text, overlapped && session.previousChunkRecognized);
@@ -367,7 +373,8 @@
   }
 
   function start(session) {
-    session.segments = createSegments((wav, overlap) => queueChunk(session, wav, overlap), rate / 4);
+    session.pieces = localPieces;
+    session.segments = createSegments((wav, overlap) => queueChunk(session, wav, overlap), rate / 4, () => session.pieces);
     session.interruption = new Promise((_, reject) => { session.interrupt = reject; });
     active = session;
     session.interruption.catch(error => end(session, error));
@@ -606,7 +613,7 @@
     };
   }
 
-  if (typeof module === 'object') module.exports = { appendLevels, createSegments, makeWav, joinTranscript, mergeTranscript, insertTranscript };
+  if (typeof module === 'object') module.exports = { appendLevels, cloudPieces, createSegments, makeWav, joinTranscript, mergeTranscript, insertTranscript };
   else {
     window.convokeDictation = { attach, cancel, finish: finishKey, insertTranscript, mergeTranscript, subscribe };
     window.addEventListener('pagehide', () => {

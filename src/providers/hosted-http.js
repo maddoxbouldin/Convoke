@@ -15,10 +15,13 @@ function headers(kind, apiKey) {
   return { Authorization: 'Bearer ' + apiKey };
 }
 
-async function request(conn, path, { body, signal, stream } = {}) {
+// A stream may run for hours. It is given up only after this long without any data.
+const streamIdleMs = 15 * 60_000;
+
+async function request(conn, path, { body, signal, stream, idle } = {}) {
   const { kind, apiKey, baseUrl } = conn;
-  const timeout = AbortSignal.timeout(stream ? 900000 : 18000);
-  const lifetime = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const timeout = stream ? idle : AbortSignal.timeout(18000);
+  const lifetime = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
   let response;
   try {
     response = await fetch(baseUrl + '/' + path, {
@@ -29,7 +32,7 @@ async function request(conn, path, { body, signal, stream } = {}) {
     });
   } catch (err) {
     if (signal?.aborted) throw signal.reason;
-    throw new Error(timeout.aborted ? 'The provider connection timed out.' : 'Could not reach the provider endpoint.');
+    throw new Error(timeout?.aborted ? 'The provider connection timed out.' : 'Could not reach the provider endpoint.');
   }
   if (!response.ok) {
     const code = response.status;
@@ -118,7 +121,7 @@ async function discover(conn, signal) {
 }
 
 // Decode SSE records across arbitrary chunk boundaries (including CRLF and UTF-8).
-async function* events(body) {
+async function* events(body, heard) {
   const decoder = new TextDecoder();
   let pending = '';
   let data = [];
@@ -139,6 +142,7 @@ async function* events(body) {
     }
   }
   for await (const bytes of body) {
+    heard?.();
     pending += decoder.decode(bytes, { stream: true });
     let start = 0;
     let end;
@@ -216,8 +220,21 @@ async function streamTurn(conn, options) {
   return streamRequest(conn, route, body, signal, onEvent);
 }
 
-async function streamRequest(conn, route, body, signal, onEvent) {
-  const response = await request(conn, route, { body, signal, stream: true });
+async function streamRequest(conn, route, body, signal, onEvent, idleMs = streamIdleMs) {
+  const idle = new AbortController();
+  let idleTimer;
+  const heard = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => idle.abort(new Error('The provider stopped sending data.')), idleMs);
+  };
+  heard();
+  let response;
+  try {
+    response = await request(conn, route, { body, signal, stream: true, idle: idle.signal });
+  } catch (error) {
+    clearTimeout(idleTimer);
+    throw error;
+  }
   const protocol = kinds[conn.kind].protocol || 'chat';
   let text = '', rawUsage = {}, finished = false, failure = '';
   let output;
@@ -238,7 +255,7 @@ async function streamRequest(conn, route, body, signal, onEvent) {
     onEvent({ type: 'text_delta', text: chunk });
   }
   try {
-    for await (const raw of events(response.body)) {
+    for await (const raw of events(response.body, heard)) {
       if (raw === '[DONE]') { if (protocol === 'chat') finished = true; break; }
       let e;
       try { e = JSON.parse(raw); } catch { throw new Error('Provider returned an invalid stream event.'); }
@@ -294,10 +311,11 @@ async function streamRequest(conn, route, body, signal, onEvent) {
     const usage = readUsage();
     onEvent({ type: 'usage', usage });
     return { text, usage, ...(output && { output }) };
-  } catch (err) {
+  } catch (error) {
+    const err = idle.signal.aborted && !signal?.aborted ? idle.signal.reason : error;
     err.usage = readUsage();
     throw err;
-  }
+  } finally { clearTimeout(idleTimer); }
 }
 
 function money(value) {

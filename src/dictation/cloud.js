@@ -8,6 +8,8 @@ const { readWav } = require('./wav');
 const endpoint = 'https://api.openai.com/v1/audio/transcriptions';
 const transientStatuses = new Set([408, 500, 502, 503, 504]);
 const maxKeyLength = 1024;
+// Names said often here that a general recognizer gets wrong.
+const keywords = Object.freeze(['Convoke', 'Claude', 'Codex', 'sub-agent', 'GitHub']);
 const defaultOpenAiModel = 'gpt-transcribe';
 const openAiPricingUrl = 'https://developers.openai.com/api/docs/pricing';
 const legacyDescription = 'Scheduled to retire February 26, 2027.';
@@ -78,7 +80,7 @@ function createCloudDictation({ dataDir, encrypt, decrypt, fetch = globalThis.fe
     return next;
   }
 
-  async function transcribe(wav, { signal, model = defaultOpenAiModel } = {}) {
+  async function transcribe(wav, { signal, model = defaultOpenAiModel, context } = {}) {
     signal?.throwIfAborted();
     if (!openAiModels.some(option => option.id === model)) throw new Error('Choose a supported OpenAI dictation model in Settings.');
     const audio = readWav(wav);
@@ -96,20 +98,36 @@ function createCloudDictation({ dataDir, encrypt, decrypt, fetch = globalThis.fe
     const body = new FormData();
     body.set('model', model);
     body.set('response_format', 'json');
+    if (typeof context === 'string' && context.trim()) body.set('prompt', context.trim().slice(-600));
+    if (model === defaultOpenAiModel) for (const term of keywords) body.append('keywords[]', term);
     body.set('file', new Blob([audio.bytes], { type: 'audio/wav' }), 'dictation.wav');
-    const timeout = AbortSignal.timeout(15000);
+    // A longer recording takes longer to send and transcribe.
+    const timeout = AbortSignal.timeout(20000 + Math.round(audio.seconds * 500));
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let response;
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let retries = 1; ;) {
         requestSignal.throwIfAborted();
-        response = await fetch(endpoint, {
-          method: 'POST', body, headers: { Authorization: 'Bearer ' + key },
-          redirect: 'error', credentials: 'omit', signal: requestSignal,
-        });
+        try {
+          response = await fetch(endpoint, {
+            method: 'POST', body, headers: { Authorization: 'Bearer ' + key },
+            redirect: 'error', credentials: 'omit', signal: requestSignal,
+          });
+        } catch (error) {
+          // A dropped connection would otherwise lose everything just said.
+          if (!retries-- || requestSignal.aborted) throw error;
+          await new Promise(resolve => setTimeout(resolve, 800));
+          continue;
+        }
         if (response.ok) break;
         await response.body?.cancel().catch(() => {});
-        if (!transientStatuses.has(response.status)) break;
+        // The hints are optional. If the service refuses them, send the audio alone.
+        if (response.status === 400 && (body.has('prompt') || body.has('keywords[]'))) {
+          body.delete('prompt');
+          body.delete('keywords[]');
+          continue;
+        }
+        if (!transientStatuses.has(response.status) || !retries--) break;
       }
     } catch {
       signal?.throwIfAborted();

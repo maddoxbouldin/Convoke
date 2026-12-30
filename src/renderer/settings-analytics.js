@@ -8,6 +8,8 @@
   const number = new Intl.NumberFormat();
   const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
   const cost = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+  const wholeDollars = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  const centDollars = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' });
   const dateLong = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeZone: 'UTC' });
   const dateFull = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeZone: 'UTC' });
   const month = new Intl.DateTimeFormat(undefined, { month: 'short', timeZone: 'UTC' });
@@ -260,12 +262,14 @@
     const card = create('div', 'cva-card cva-stat');
     const figure = create('dd', 'cva-stat-value', value);
     if (exact) figure.title = exact;
+    figure.style.setProperty('--chars', String(value).length);
     card.append(create('dt', '', label), figure, create('dd', 'cva-caption', note));
     return card;
   }
 
   function costText(value, estimated) {
-    const dollars = value > 0 && value < 0.0001 ? '<' + cost.format(0.0001) : cost.format(value);
+    const dollars = value > 0 && value < 0.0001 ? '<' + cost.format(0.0001) :
+      (value >= 1000 ? wholeDollars : value >= 1 ? centDollars : cost).format(value);
     return (estimated ? '≈' : '') + dollars;
   }
 

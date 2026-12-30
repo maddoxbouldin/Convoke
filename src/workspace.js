@@ -32,6 +32,8 @@ const { normalizeQuestion, questionFromReply } = require('./user-question');
 const { detectUsageLimit } = require('./usage-limit');
 
 const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex' };
+const progressEvents = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened',
+  'mcp_tool_activity', 'computer_activity', 'convoke_chat_message']);
 const ACTIVE_AGENT_STATES = new Set(['queued', 'planning', 'running']);
 const CONVOKE_AGENT = 'convoke-agent';
 const DEFAULT_ACCESS_SETTINGS = { accessMode: 'ask', reviewCommands: false, safetyReviewer: null };
@@ -145,7 +147,8 @@ async function deliverSteer(handler, entry, signal, waitForToolBoundary, transpo
 function createWorkspace({ store, dataDir, providers, orchestrator, isShared = () => false, sessionRoot = (provider, cwd) => convokeSessionRoot(dataDir, provider, cwd),
   getGitPreferences = () => ({}), getNativePreferences = () => ({ nativeSessions: false }), providerImport = createProviderImport({ dataDir }),
   publish = () => {}, publishConversationUpdates, publishProviderState, reportError = console.error, savedState, loadSelectedActivity = false, agentSteerTimeoutMs = 10_000,
-  getSessionPreferences = () => ({}), restartDelays }) {
+  getSessionPreferences = () => ({}), restartDelays, checkConnection = async () => true, connectionCheckDelay = 10_000,
+  providerRetryDelay = 30_000 }) {
   const saved = savedState ?? store.load();
   saved.accessSettings = accessModes.has(saved.accessSettings?.accessMode) ? readAccessSettings(saved.accessSettings) : null;
   for (const conversation of saved.conversations) {
@@ -181,6 +184,11 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   let checkpointWaiting = false;
   let usageContinuationTimer;
   let resumeTimer;
+  // Turns being checked for a connection, and the wait for providers to load.
+  const connectionChecks = new Set();
+  let providerRetryTimer;
+  let providerRetryWait = providerRetryDelay;
+  let providerRetries = 0;
   let nativeSyncTimer;
   let nativeSelectionTimer;
   let nativeSyncDirectoryCache;
@@ -2388,8 +2396,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
         }
         const limit = detectUsageLimit(error, providerUsage.find(row => row.id === run.model.provider));
         if (limit) run.usageLimit = limit;
-        if (!limit && !closing && !run.providerErrorCode && getSessionPreferences().crashRecovery === true) {
-          const marker = failureMarker(run, error.message, { delays: restartDelays });
+        if (!limit && !closing && !run.providerErrorCode) {
+          const { crashRecovery, reconnect } = getSessionPreferences();
+          const marker = failureMarker(run, error.message, { delays: restartDelays, reconnect: reconnect === true,
+            crashRecovery: crashRecovery === true, progressed: madeProgress(run) });
           if (marker) run.resume = marker;
         }
       }
@@ -2438,6 +2448,13 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       }
       if (!closing && !controller.signal.aborted) void refreshUsage({ returnState: false, fresh: true });
     }
+  }
+
+  // Whether a failed turn got anything from its model before stopping. An error
+  // the CLI printed as its answer does not count.
+  function madeProgress(run) {
+    return run.events.some(event => progressEvents.has(event.type) ||
+      (event.type === 'text_delta' || event.type === 'reasoning_delta') && !/^\s*API Error/.test(event.text ?? ''));
   }
 
   function busyAssignment(conversation, agentId) {
@@ -3915,8 +3932,36 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   function scheduleResumes() {
     clearTimeout(resumeTimer);
     if (closing) return;
-    const next = resumableTurns().filter(canResume).reduce((due, { run }) => Math.min(due, run.resume.notBefore ?? 0), Infinity);
+    const waiting = resumableTurns();
+    const next = waiting.filter(turn => !connectionChecks.has(turn.run.id) && canResume(turn))
+      .reduce((due, { run }) => Math.min(due, run.resume.notBefore ?? 0), Infinity);
     if (Number.isFinite(next)) resumeTimer = setTimeout(resumeTurns, Math.max(0, next - Date.now()));
+    retryProviders(waiting);
+  }
+
+  // A turn can also wait because its provider did not load, for example when
+  // Convoke started without a connection. Look again, less often each time.
+  function retryProviders(waiting) {
+    const unready = waiting.some(({ run }) => run.finishedAt &&
+      !descriptions.find(row => row.id === run.model?.provider && row.authenticated && row.models?.length));
+    if (!unready) {
+      clearTimeout(providerRetryTimer);
+      providerRetryTimer = undefined;
+      providerRetryWait = providerRetryDelay;
+      providerRetries = 0;
+      return;
+    }
+    // About a day of looking is enough for a provider that was signed out or removed.
+    if (providerRetryTimer || providerRetries >= 300) return;
+    providerRetryTimer = setTimeout(() => {
+      providerRetries += 1;
+      void refreshProviders({ returnState: false }).catch(reportError).finally(() => {
+        providerRetryTimer = undefined;
+        providerRetryWait = Math.min(providerRetryWait * 2, 10 * providerRetryDelay);
+        scheduleResumes();
+      });
+    }, providerRetryWait);
+    providerRetryTimer.unref?.();
   }
 
   function resumeTurns() {
@@ -3924,10 +3969,35 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     for (const turn of resumableTurns()) {
       // An earlier turn in this pass can make this one wait.
       if (!canResume(turn) || (turn.run.resume.notBefore ?? 0) > Date.now()) continue;
+      if (turn.run.resume.reason === 'offline') { void resumeWhenConnected(turn); continue; }
       try { resumeTurn(turn); }
       catch (error) { reportError(error); }
     }
     scheduleResumes();
+  }
+
+  async function resumeWhenConnected(turn) {
+    const { lane, run } = turn;
+    if (connectionChecks.has(run.id)) return;
+    connectionChecks.add(run.id);
+    let connected = false;
+    try { connected = await checkConnection(run.model?.provider); } catch {}
+    connectionChecks.delete(run.id);
+    // Stop, a new message or quitting can all overtake the check.
+    if (closing) return;
+    if (run.resume && lane.runs.at(-1) === run && canResume(turn)) {
+      if (connected || !markerAllowed(run.resume, getSessionPreferences())) {
+        try { resumeTurn(turn); }
+        catch (error) { reportError(error); }
+      } else run.resume = { ...run.resume, notBefore: Date.now() + connectionCheckDelay };
+    }
+    scheduleResumes();
+  }
+
+  // Agents that are working, or waiting for the internet, keep the computer awake.
+  function hasPendingWork() {
+    return [...liveRuns.values()].some(live => !live.finishing && !(live.question && live.blockingQuestion)) ||
+      resumableTurns().some(({ run }) => run.resume.reason === 'offline' && markerAllowed(run.resume, getSessionPreferences()));
   }
 
   function resumeTurn({ conversation, lane, run }) {
@@ -3936,7 +4006,10 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     const request = lane.messages.find(message => message.role === 'user' && message.runId === run.id);
     // Only the person's own turns continue. Phone, room and agent requests carry their own permissions.
     if (!markerAllowed(marker, getSessionPreferences()) || conversation.archived || isShared(conversation) ||
-        run.inherited || !request || request.participant) return checkpoint();
+        run.inherited || !request || request.participant) {
+      checkpoint();
+      return void announce(false, conversation);
+    }
     const agentId = lane === conversation ? 'lead' : lane.id;
     const paused = lane.queuePaused;
     // Follow-ups held only because the turn stopped carry on behind it.
@@ -4183,7 +4256,9 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     if (closing) return;
     for (const conversation of saved.conversations) {
       const lanes = [conversation, ...(conversation.agentChats ?? [])];
-      for (const lane of lanes) delete lane.runs.at(-1)?.resume;
+      const waited = lanes.filter(lane => lane.runs.at(-1)?.resume);
+      for (const lane of waited) delete lane.runs.at(-1).resume;
+      if (waited.length) announce(false, conversation);
       const running = lanes.map(lane => lane.runs.at(-1)).find(run => run?.status === 'running' && liveRuns.has(run.id));
       if (running) stopTurns(conversation, running, true);
     }
@@ -4678,6 +4753,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     clearTimeout(nativeSyncSaveTimer);
     clearTimeout(usageContinuationTimer);
     clearTimeout(resumeTimer);
+    clearTimeout(providerRetryTimer);
     if (getSessionPreferences().sessionTracking === true) markRunningTurns();
     const jobs = [...liveRuns.values()];
     for (const { controller } of jobs) controller.abort();
@@ -4719,6 +4795,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     conversationArchiveStatus, stopConversationArchiveRuns,
     workbenchDirectory, replyMediaDirectory, viewedImageLocation, resolveActionApproval, remoteTurnAccess, updateRemoteTurnAccess, exportUsage, importUsage, close,
     hasPendingApproval: () => approvals.pending().length > 0,
+    hasPendingWork,
   };
 }
 

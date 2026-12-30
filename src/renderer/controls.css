@@ -166,9 +166,9 @@
 .cvu-caption, .cvu-empty { color: var(--muted); font-size: 12px; }
 .cvu-empty { margin: 10px 0; }
 .cvu-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 11px 0 4px; padding: 0; }
-.cvu-metric { min-width: 0; padding: 8px 5px 8px 0; border-top: 1px solid var(--border); }
+.cvu-metric { min-width: 0; container-type: inline-size; padding: 8px 5px 8px 0; border-top: 1px solid var(--border); }
 .cvu-metric dt { color: var(--muted); font-size: 11px; }
-.cvu-metric dd { margin: 1px 0 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cvu-metric dd { margin: 1px 0 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cvu-limit-row { display: grid; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
 .cvu-limit-provider { margin: 0; font-size: 13px; font-weight: 650; }
 .cvu-limit-values { display: grid; gap: 11px; color: var(--dim); }

@@ -156,7 +156,7 @@ window.convokeAgentTabs = (() => {
         }
       }
     }
-    for (const config of conversation?.settings?.workers ?? []) update(config.id, config);
+    for (const config of conversation?.settings?.workers ?? []) update(config.id, { ...config, manual: true });
     for (const lane of laneList(conversation)) {
       if (lane.nativeWorkerId) continue;
       const id = lane.agentId ?? lane.id;
@@ -602,7 +602,9 @@ window.convokeAgentTabs = (() => {
     const icon = make('span', 'chat-tab-icon');
     const name = make('span', 'chat-tab-label');
     const status = make('span', 'chat-tab-status');
-    button.append(icon, name, status);
+    const mark = make('span', 'manual-mark', 'manual');
+    mark.hidden = true;
+    button.append(icon, name, mark, status);
     button.addEventListener('click', event => {
       if (suppressClick !== id || event.detail === 0) selectTab(id);
       suppressClick = null;
@@ -625,7 +627,7 @@ window.convokeAgentTabs = (() => {
       context.onContextMenu(id, tabs.get(id)?.label, button, event, tabActions(id), Boolean(tabs.get(id)?.tool));
     });
     button.addEventListener('keydown', event => handleTabKey(event, id));
-    return { button, icon, name, status, sign: '' };
+    return { button, icon, name, mark, status, sign: '' };
   }
 
   function handleTabKey(event, id) {
@@ -678,12 +680,13 @@ window.convokeAgentTabs = (() => {
       record.button.classList.toggle('selected', focused);
       if (visible >= 0) record.button.setAttribute('aria-controls', slots[visible].element.id);
       else record.button.removeAttribute('aria-controls');
-      const sign = JSON.stringify([tab.label, tab.provider, tab.status, tab.serviceTier, tab.tool]);
+      const sign = JSON.stringify([tab.label, tab.provider, tab.status, tab.serviceTier, tab.tool, tab.manual]);
       if (sign === record.sign) continue;
       tabTrack = undefined;
       record.sign = sign;
       record.name.textContent = tab.label || 'Sub-agent';
-      record.button.title = record.name.textContent + (tab.tool
+      record.mark.hidden = !tab.manual;
+      record.button.title = record.name.textContent + (tab.manual ? ' (you added this sub-agent)' : '') + (tab.tool
         ? ' · Drag to reorder, dock in a pane, or move to the workspace sidebar. Ctrl+Alt+Backspace moves to the sidebar.'
         : ' · Drag along the tabs to reorder, or into the chat to dock. Ctrl+Alt+Left, Down or Right also docks.');
       record.button.dataset.status = tab.status ?? '';
@@ -715,8 +718,8 @@ window.convokeAgentTabs = (() => {
 
   function paintWorkerMenu() {
     const workers = latestTurnWorkers(context.conversation);
-    const signature = JSON.stringify([chatKey, workers.map(({ id, label, provider, status, serviceTier }) =>
-      [id, label, provider, status, serviceTier])]);
+    const signature = JSON.stringify([chatKey, workers.map(({ id, label, provider, status, serviceTier, manual }) =>
+      [id, label, provider, status, serviceTier, manual])]);
     if (signature === workerMenuSignature) return;
     workerMenuSignature = signature;
     const focused = workerMenu.contains(document.activeElement) && document.activeElement.dataset.workerTab;
@@ -730,6 +733,7 @@ window.convokeAgentTabs = (() => {
       choice.dataset.workerTab = worker.id;
       choice.append(glyph(['claude', 'codex'].includes(worker.provider) ? worker.provider : 'agents'),
         make('span', 'menu-label', worker.label || 'Sub-agent'));
+      if (worker.manual) choice.append(make('span', 'manual-mark', 'manual'));
       const status = context.statusTag?.(worker.status, worker.serviceTier);
       if (status) choice.append(status);
       choice.addEventListener('click', () => {

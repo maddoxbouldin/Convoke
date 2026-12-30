@@ -194,13 +194,20 @@ window.convokeWorkspace = (() => {
     return body;
   }
 
-  function makeAgentRow(agent, context) {
+  function makeAgentRow(agent, context, manual) {
     const button = make('button', 'workspace-agent-row workspace-agent-open');
     button.type = 'button';
     button.dataset.agentId = agent.id;
     button.title = agent.label || 'Sub-agent';
     const details = make('span', 'workspace-agent-details');
-    details.append(make('span', 'workspace-agent-name', button.title));
+    const name = make('span', 'workspace-agent-name', button.title);
+    if (manual) {
+      const line = make('span', 'workspace-agent-line');
+      const mark = make('span', 'manual-mark', 'manual');
+      mark.title = 'You added this sub-agent';
+      line.append(name, mark);
+      details.append(line);
+    } else details.append(name);
     if (agent.worktree?.branch) {
       const branch = make('span', 'workspace-agent-branch');
       branch.title = [agent.worktree.branch, agent.worktree.path].filter(Boolean).join('\n');
@@ -302,6 +309,7 @@ window.convokeWorkspace = (() => {
     const configured = typeof context.configuredAgents === 'function' ? context.configuredAgents() : context.configuredAgents ?? [];
     const agentsById = new Map();
     const workersOnly = list => list.filter(agent => agent.id !== 'lead' && agent.role !== 'lead');
+    const manual = new Set(workersOnly(configured).map(agent => agent.id));
     for (const agent of workersOnly(configured)) agentsById.set(agent.id, { agent, at: '' });
     for (const turn of context.conversation?.runs ?? []) {
       for (const agent of workersOnly(turn.agents ?? [])) {
@@ -326,14 +334,14 @@ window.convokeWorkspace = (() => {
     const files = workspaceEntries(context.conversation, context.project);
     const signature = JSON.stringify([
       files.map(file => [file.icon, file.name, file.title]), chatId, agents.map(agent => [agent.id, agent.label, agent.provider, agent.status, agent.role,
-        agent.worktree?.branch, agent.worktree?.path])
+        agent.worktree?.branch, agent.worktree?.path, manual.has(agent.id)])
     ]);
     if (signature !== panelSignature) {
       panelSignature = signature;
       const host = get('workspace-agents');
       const focusedAgent = host.contains(document.activeElement) ? document.activeElement.dataset.agentId : null;
       showFiles(files);
-      host.replaceChildren(...(agents.length ? agents.map(agent => makeAgentRow(agent, context)) : [make('p', 'workspace-empty', 'No sub-agents')]));
+      host.replaceChildren(...(agents.length ? agents.map(agent => makeAgentRow(agent, context, manual.has(agent.id))) : [make('p', 'workspace-empty', 'No sub-agents')]));
       const actionsHost = get('workspace-agent-actions');
       if (!actionsHost.childElementCount && context.onAddAgent) actionsHost.append(action('Add sub-agent', 'plus', () => current.onAddAgent()));
       if (focusedAgent) [...host.querySelectorAll('[data-agent-id]')].find(node => node.dataset.agentId === focusedAgent)?.focus({ preventScroll: true });

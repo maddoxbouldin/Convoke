@@ -1195,7 +1195,8 @@ function openAgentContext(id, label, trigger, event, chat = currentConversation(
       entries.push(sidebarAction('Dock ' + position, 'columns', () => inConversation(() => tabs.dockAgent(id, position))));
     }
     const worker = (chat?.settings ?? currentSettings()).workers?.find(item => item.id === id);
-    if (worker) entries.push(sidebarAction('Edit sub-agent…', 'pencil', () => inConversation(() => openAgentDialog(worker))));
+    if (worker) entries.push(sidebarAction('Edit sub-agent…', 'pencil', () => inConversation(() => openAgentDialog(worker))),
+      sidebarAction('Remove sub-agent', 'trash', () => inConversation(() => report(removeAgent(id)))));
   }
   if (tabChoices) {
     if (!tool) entries.push(element('div', 'menu-separator'));
@@ -1229,7 +1230,7 @@ function sidebarAgents(chat) {
     if (!id || id === 'main' || id === 'lead' || lane.role === 'reviewer') continue;
     agents.set(id, lane.label || configured.get(id)?.label || agents.get(id) || id);
   }
-  return [...agents];
+  return [...agents].map(([id, label]) => [id, label, configured.has(id)]);
 }
 
 function syncSidebarSelection(conversationId, agentId) {
@@ -1255,13 +1256,18 @@ function setSidebarWorkersExpanded(id, button, workers, expanded) {
   workers.hidden = !expanded;
 }
 
-function makeSidebarAgentRow(chat, [id, label]) {
+function makeSidebarAgentRow(chat, [id, label, manual]) {
   const row = element('div', 'sidebar-row sidebar-agent-row');
   row.dataset.chatId = chat.id;
   row.dataset.agentId = id;
   const button = makeButton(label, 'row-main', null, () => report(selectChat(chat.id, id)));
   button.lastChild.className = 'row-label';
-  button.setAttribute('aria-label', label + ', sub-agent in ' + (chat.title || 'New chat'));
+  if (manual) {
+    const mark = element('span', 'manual-mark', 'manual');
+    mark.title = 'You added this sub-agent';
+    button.append(mark);
+  }
+  button.setAttribute('aria-label', label + (manual ? ', sub-agent you added, in ' : ', sub-agent in ') + (chat.title || 'New chat'));
   row.append(button);
   const actions = element('div', 'row-actions chat-row-actions');
   const context = makeButton('Sub-agent actions for ' + label, 'icon-button compact chat-row-menu', 'ellipsis',
@@ -1825,9 +1831,14 @@ function openAgentDialog(agent = null) {
   setAgentModelMenu(false);
   byId('agent-instructions').value = agent?.instructions ?? '';
   byId('agent-error').hidden = true;
+  byId('remove-agent').hidden = !agent;
   byId('agent-dialog').showModal();
   byId('agent-label').focus();
   warmAgentModelMenu();
+}
+
+function removeAgent(id) {
+  return updateSettings({ workers: (currentSettings().workers ?? []).filter(worker => worker.id !== id) });
 }
 
 async function submitAgent(event) {
@@ -1906,18 +1917,6 @@ function renderComposer() {
   adjustPrompt();
   leadSlash?.refresh();
 
-  const container = byId('agent-chips');
-  const workers = settings.workers ?? [];
-  const chips = workers.map(agent => {
-    const chip = element('div', 'agent-chip');
-    const edit = makeButton(agent.label, 'tool-button', null, () => openAgentDialog(agent));
-    edit.title = agent.label + ' · ' + modelLabel(agent);
-    edit.prepend(providerIcon(agent.provider));
-    chip.append(edit, makeButton('Remove ' + agent.label, 'icon-button', 'close', () => report(updateSettings({ workers: (currentSettings().workers ?? []).filter(worker => worker.id !== agent.id) })), false));
-    return chip;
-  });
-  container.hidden = !chips.length;
-  container.replaceChildren(...chips);
   if (currentMenu === 'project') renderProjectMenu();
   if (started) {
     warmMenu(modelMenu, deadline => window.convokePickers.prepare(modelMenu, leadModelMenuOptions(), deadline));
@@ -2277,7 +2276,7 @@ async function branchConversation(method, payload) {
   if (branch?.id === result?.branchId && branch?.branchOf?.agentId) window.convokeAgentTabs.openAgent(branch.branchOf.agentId);
 }
 
-function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn, totals) {
+function renderAssistantMessage(message, run, chatId, needsInput, appearance, liveStatus, steers, canContinueUsageLimitedTurn, totals, waitingForConnection) {
   const participant = message?.participant;
   const lead = leadAgent(run) ?? run?.model ?? participant;
   const row = element('article', 'message assistant');
@@ -2334,6 +2333,9 @@ function renderAssistantMessage(message, run, chatId, needsInput, appearance, li
       onContinue: canContinueUsageLimitedTurn ? () => mutate('continueUsageLimitedTurn', payload) : null,
       onError: error => showError(errorMessage(error)),
     }) : element('p', 'message-failure', run.error || 'This turn failed.'));
+    if (waitingForConnection) {
+      row.append(element('p', 'message-reconnect', 'Waiting for the connection. Convoke will continue this by itself.'));
+    }
   }
   if (run?.status === 'cancelled') row.append(element('p', 'message-failure', run.error || 'This turn was cancelled.'));
   if (liveStatus && !(liveStatus === 'Thinking…' && activity?.querySelector('.response-thinking-label[data-active]'))) row.append(window.convokeResponseStatus.render(liveStatus, statusTag(
@@ -2527,7 +2529,8 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     const appearance = describeModel(lead ?? run?.model ?? message?.participant);
     const steers = steersByRun.get(run?.id) ?? [];
     const canContinueUsageLimitedTurn = Boolean(run?.usageLimit && run.id === lastRunId && !run.inherited && !chat?.archived);
-    const inputs = [message, run, needsInput, canContinueUsageLimitedTurn, appearance.icon, appearance.name,
+    const waitingForConnection = run?.resume?.reason === 'offline' && run.id === lastRunId && !chat?.archived;
+    const inputs = [message, run, needsInput, canContinueUsageLimitedTurn, waitingForConnection, appearance.icon, appearance.name,
       appearance.model, appearance.reasoning, ...tokenFields, ...steers];
     if (run?.status === 'running') {
       liveKey = key;
@@ -2543,9 +2546,9 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     }
     addRow(key, () =>
       [assistantRowData(message, run, needsInput, lead, '', steers), appearance.icon, message?.participant?.name || appearance.name,
-        appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn, ...tokenFields,
+        appearance.model, appearance.reasoning, run?.usageLimit, canContinueUsageLimitedTurn, waitingForConnection, ...tokenFields,
         window.convokeResponseActivity.signature(run, lead?.id)],
-      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, '', steers, canContinueUsageLimitedTurn, totals),
+      () => renderAssistantMessage(message, run, chatId, needsInput, appearance, '', steers, canContinueUsageLimitedTurn, totals, waitingForConnection),
       message?.id, run?.id, inputs);
   }
 
@@ -2874,6 +2877,17 @@ window.addEventListener('convoke:show-right-panel', () => {
   if (!rightPanelExpanded) setRightPanel(true);
 });
 byId('add-agent').addEventListener('click', () => openAgentDialog());
+byId('remove-agent').addEventListener('click', async () => {
+  if (!editingAgent) return;
+  try {
+    await removeAgent(editingAgent);
+    byId('agent-dialog').close();
+  } catch (error) {
+    const target = byId('agent-error');
+    target.textContent = errorMessage(error);
+    target.hidden = false;
+  }
+});
 byId('agent-model-button').addEventListener('click', () => setAgentModelMenu(byId('agent-model-menu').hidden));
 byId('agent-dialog').addEventListener('close', () => setAgentModelMenu(false));
 byId('agent-dialog').addEventListener('keydown', event => {

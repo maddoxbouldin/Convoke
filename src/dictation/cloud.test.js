@@ -73,6 +73,26 @@ test('OpenAI dictation sends a canonical WAV and an allowed model to the fixed t
   assert.deepEqual(sentModels, ['gpt-transcribe', 'gpt-4o-mini-transcribe']);
 });
 
+test('OpenAI dictation sends the earlier words and product names, and survives one dropped connection', async t => {
+  const settings = await options(t);
+  const bodies = [];
+  const api = createCloudDictation({ ...settings, async fetch(_url, { body }) {
+    bodies.push(body);
+    if (bodies.length === 1) throw new Error('network changed');
+    return Response.json({ text: 'Carried on.' });
+  } });
+  await api.setKey({ apiKey: key });
+
+  assert.deepEqual(await api.transcribe(wav, { context: 'x'.repeat(700) + ' the earlier words' }), { text: 'Carried on.' });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1].get('prompt').length, 600);
+  assert.ok(bodies[1].get('prompt').endsWith('the earlier words'));
+  assert.ok(bodies[1].getAll('keywords[]').includes('Convoke'));
+  await api.transcribe(wav, { model: 'whisper-1' });
+  assert.equal(bodies[2].get('prompt'), null);
+  assert.deepEqual(bodies[2].getAll('keywords[]'), []);
+});
+
 test('OpenAI dictation retries a temporary server error once and keeps protocol failures distinct', async t => {
   const settings = await options(t);
   const replies = [
@@ -80,6 +100,7 @@ test('OpenAI dictation retries a temporary server error once and keeps protocol 
     Response.json({ text: 'Recovered speech' }),
     Response.json({ text: ' ' }),
     Response.json({}),
+    new Response('invalid audio', { status: 400 }),
     new Response('invalid audio', { status: 400 }),
     new Response('unavailable', { status: 502 }),
     new Response('unavailable', { status: 502 }),
@@ -93,9 +114,9 @@ test('OpenAI dictation retries a temporary server error once and keeps protocol 
   assert.deepEqual(await api.transcribe(wav), { text: '' });
   await assert.rejects(api.transcribe(wav), /unreadable transcription response/);
   await assert.rejects(api.transcribe(wav), /HTTP 400/);
-  assert.equal(calls, 5);
+  assert.equal(calls, 6, 'a refused request is tried once more without the hints');
   await assert.rejects(api.transcribe(wav), /HTTP 502/);
-  assert.equal(calls, 7);
+  assert.equal(calls, 8);
 });
 
 test('OpenAI dictation hides server and transport diagnostics and honors cancellation', async t => {
@@ -107,7 +128,7 @@ test('OpenAI dictation hides server and transport diagnostics and honors cancell
     async fetch(_url, { signal }) {
       attempt++;
       if (attempt === 1) return new Response('sensitive response ' + key, { status: 401 });
-      if (attempt === 2) throw new Error('sensitive transport error ' + key);
+      if (attempt === 2 || attempt === 3) throw new Error('sensitive transport error ' + key);
       assert.ok(signal instanceof AbortSignal);
       controller.abort();
       signal.throwIfAborted();

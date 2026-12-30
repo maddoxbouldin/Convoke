@@ -179,6 +179,16 @@ const credentialStorage = {
 };
 const cloudDictation = createCloudDictation({ dataDir, ...credentialStorage,
   fetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit' }) });
+const providerSites = { claude: 'https://api.anthropic.com', codex: 'https://chatgpt.com' };
+// Whether the agent's service can be reached again. Any answer counts, even a refusal.
+async function internetReachable(provider) {
+  if (!net.isOnline()) return false;
+  const sites = providerSites[provider] ? [providerSites[provider]] : [...Object.values(providerSites), 'https://api.openai.com'];
+  try {
+    await Promise.any(sites.map(site => net.fetch(site, { method: 'HEAD', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(8000) })));
+    return true;
+  } catch { return false; }
+}
 const dictationOptions = {
   getTrimSilence: () => preferences?.get().personalization.trimDictationSilence === true,
   runCloudRecognition: (wav, options) => cloudDictation.transcribe(wav, {
@@ -729,12 +739,15 @@ function registerIpc() {
     window.webContents[command]();
   };
   actions.prepareDictation = async () => {
-    if (preferences.get().personalization.dictationModel === 'openai' && !(await cloudDictation.status()).configured) {
+    const cloud = preferences.get().personalization.dictationModel === 'openai';
+    if (cloud && !(await cloudDictation.status()).configured) {
       throw new Error('Add an OpenAI API key in Settings → Personalization → Dictation.');
     }
     await dictation.prepare();
+    // The recorder cuts speech differently for each engine.
+    return { engine: cloud ? 'openai' : 'local' };
   };
-  actions.transcribeAudio = ({ wav, requestId } = {}) => dictation.transcribe(wav, { requestId });
+  actions.transcribeAudio = ({ wav, requestId, context } = {}) => dictation.transcribe(wav, { requestId, context });
   actions.cancelDictationAudio = ({ requestId } = {}) => dictation.cancel(requestId);
   actions.getDictationApiKeyStatus = () => cloudDictation.status();
   actions.setDictationApiKey = payload => cloudDictation.setKey(payload);
@@ -1170,6 +1183,7 @@ async function initializeWorkspace() {
     getGitPreferences: () => preferences.get().git,
     getNativePreferences: () => preferences.get().personalization,
     getSessionPreferences: () => preferences.get().personalization,
+    checkConnection: internetReachable,
     isShared: chat => liveRoom?.isShared(chat) === true,
     orchestrator: createOrchestrator({
       providers,
@@ -1185,6 +1199,16 @@ async function initializeWorkspace() {
   });
   questionNotifications.update(workspace.getState(), true);
   powerMonitor.on('resume', workspace.scheduleUsageContinuations);
+  // Keep the computer awake while agents work. The display can still turn off.
+  let agentSleepBlocker;
+  setInterval(() => {
+    const busy = workspace.hasPendingWork?.() === true;
+    if (busy && agentSleepBlocker === undefined) agentSleepBlocker = powerSaveBlocker.start('prevent-app-suspension');
+    else if (!busy && agentSleepBlocker !== undefined) {
+      powerSaveBlocker.stop(agentSleepBlocker);
+      agentSleepBlocker = undefined;
+    }
+  }, 15_000).unref?.();
   // Streamed output may be waiting on a slow save timer. Sleep and Windows
   // sign-out do not go through quit.
   powerMonitor.on('suspend', flushWorkspace);

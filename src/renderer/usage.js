@@ -18,6 +18,10 @@
   const creditCount = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 });
   const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
   const cost = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+  const wholeDollars = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  const centDollars = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' });
+  // Cents are noise on a large total, and fractions of a cent only matter for a tiny one.
+  const dollars = value => (value >= 1000 ? wholeDollars : value >= 1 ? centDollars : cost).format(value);
   const resetDay = new Intl.DateTimeFormat(undefined, { weekday: 'long' });
   const resetHour = new Intl.DateTimeFormat(undefined, { hour: 'numeric' });
   const resetMinute = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -444,10 +448,10 @@
       if (!Number.isFinite(totals[key])) continue;
       const line = create('div', 'cvu-metric');
       const money = key === 'reportedCostUsd' || key === 'estimatedCostUsd';
-      const value = create('dd', '', money
-        // Fractions of a cent only matter for tiny totals; long figures wrap the tile.
-        ? (totals[key] >= 1 ? new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' }) : cost).format(totals[key])
-        : compact.format(totals[key]));
+      const text = money ? dollars(totals[key]) : compact.format(totals[key]);
+      const value = create('dd', '', text);
+      // A long figure shrinks to fit its tile instead of breaking in the middle.
+      value.style.setProperty('--chars', text.length);
       value.title = (money ? cost : numeral).format(totals[key]);
       line.append(create('dt', '', label), value);
       table.append(line);

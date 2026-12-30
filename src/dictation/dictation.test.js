@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { runInNewContext } = require('node:vm');
-const { createSegments, joinTranscript, makeWav, insertTranscript, mergeTranscript } = require('../renderer/dictation');
+const { cloudPieces, createSegments, joinTranscript, makeWav, insertTranscript, mergeTranscript } = require('../renderer/dictation');
 const { createTranscriber } = require('./index');
 const { ensureRuntime, listLocalModels, downloadLocalModel, localModelIds } = require('./runtime');
 const { readWav } = require('./wav');
@@ -44,6 +44,19 @@ test('dictation sends completed phrases during recording and flushes the remaind
   segments.finish();
   assert.deepEqual(chunks.map(({ seconds, overlap }) => [seconds, overlap]), [[5.1, false], [.1, false]]);
   assert.equal(chunks[1].bytes.readInt16LE(44), 2000);
+});
+
+test('OpenAI dictation keeps a sentence whole through short pauses', () => {
+  const chunks = [];
+  const segments = createSegments(wav => chunks.push(readWav(wav).seconds), 0, () => cloudPieces);
+  const speak = seconds => { for (let i = 0; i < seconds * 10; i++) segments.add(new Int16Array(1600).fill(1000)); };
+  const rest = seconds => { for (let i = 0; i < seconds * 10; i++) segments.add(new Int16Array(1600)); };
+  speak(20); rest(1); speak(8); rest(.3); speak(3);
+  assert.deepEqual(chunks, [], 'a short pause or an early one does not cut');
+  rest(1);
+  assert.deepEqual(chunks, [32.9]);
+  speak(76);
+  assert.deepEqual(chunks, [32.9, 75], 'speech without a pause is still cut eventually');
 });
 
 test('a forced cut overlaps samples once and avoids sending overlap alone at stop', () => {
@@ -213,6 +226,25 @@ test('stopping after an overlapped cut saves the spoken sentence once with eithe
       assert.deepEqual(durations, [trimSilence ? 6.35 : 7]);
     });
   }
+});
+
+test('the OpenAI engine records one long piece and hands each later piece the words before it', async t => {
+  const dictation = rendererDictation(t);
+  const sent = [];
+  const { view } = dictation.attach({
+    prepare: async () => ({ engine: 'openai' }),
+    transcribe: async ({ wav, context }) => {
+      sent.push({ seconds: readWav(wav).seconds, context });
+      return { text: sent.length === 1 ? 'First thought,' : 'and the rest of it.' };
+    },
+    onTranscript() {},
+  });
+  await view.toggle();
+  dictation.sample(31 * 16000);
+  for (let i = 0; i < 10; i++) dictation.sample(1600, 0);
+  dictation.sample(8 * 16000);
+  assert.equal(await view.finish(), 'First thought, and the rest of it.');
+  assert.deepEqual(sent, [{ seconds: 31.6, context: undefined }, { seconds: 8.4, context: 'First thought,' }]);
 });
 
 test('an empty chunk does not hide speech repeated after it', async t => {

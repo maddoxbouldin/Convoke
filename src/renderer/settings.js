@@ -1591,7 +1591,8 @@
     const recovery = group(host, 'Reconnecting agents', 'A continued agent is sent “Continue.” with the chat’s current access mode.');
     for (const [key, label, detail] of [
       ['sessionTracking', 'Session tracking', 'Remember which agents are running. When Convoke reopens after a quit, restart or update, continue them.'],
-      ['crashRecovery', 'Automatic crash recovery', 'Restart an agent that fails and resume its session, up to three times. Also continues agents after Convoke crashes.'],
+      ['crashRecovery', 'Automatic crash recovery', 'Restart an agent that fails and resume its session, a few times at most. Also continues agents after Convoke crashes.'],
+      ['reconnect', 'Reconnect after internet drops', 'When the connection is lost, wait for it to come back and then continue the agent.'],
     ]) {
       const toggle = switchControl(preferences.personalization?.[key] !== false, label);
       const feedback = status();

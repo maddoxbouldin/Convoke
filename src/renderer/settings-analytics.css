@@ -29,10 +29,10 @@
 .cva-segmented button:hover { background: var(--hover); color: var(--ink); }
 .cva-segmented button[aria-pressed='true'] { border-color: var(--border-strong); background: var(--surface); color: var(--ink); }
 .cva-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr)); gap: 9px; margin: 0; }
-.cva-stat { padding: 13px 14px; }
+.cva-stat { padding: 13px 14px; container-type: inline-size; }
 .cva-stat dt { color: var(--dim); font-size: 12px; font-weight: 650; }
 .cva-stat dd { margin: 0; }
-.cva-stat .cva-stat-value { margin: 3px 0 1px; font-size: clamp(20px, 2.8vw, 27px); font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.04em; overflow-wrap: anywhere; }
+.cva-stat .cva-stat-value { margin: 3px 0 1px; font-size: min(clamp(20px, 2.8vw, 27px), calc(160cqi / var(--chars, 1))); font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.04em; white-space: nowrap; }
 .cva-card-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 16px 10px; }
 .cva-card-heading h3 { margin: 0 0 2px; font-size: 15px; }
 .cva-card-content { min-width: 0; padding: 0 16px 13px; }
@@ -192,7 +192,7 @@
 .cvu-overview .cvu-overview-card { border-radius: 16px; padding: 18px 20px; }
 .cvu-overview .cvu-metrics { gap: 10px; margin-top: 14px; }
 .cvu-overview .cvu-metric { padding: 12px 14px; border: 0; border-radius: 12px; background: var(--hover); }
-.cvu-overview .cvu-metric dd { margin-top: 4px; font-size: 26px; font-weight: 650; letter-spacing: -0.02em; }
+.cvu-overview .cvu-metric dd { margin-top: 4px; font-size: min(26px, calc(160cqi / var(--chars, 1))); font-weight: 650; letter-spacing: -0.02em; }
 
 .cvu-overview .cvu-files { padding: 0; background: transparent; }
 .cvu-files > summary { padding: 13px 20px; color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; }

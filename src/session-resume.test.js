@@ -8,7 +8,7 @@ const path = require('node:path');
 const { createWorkspace } = require('./workspace');
 const { createSessionStore } = require('./session-store');
 const { createOrchestrator } = require('./orchestration');
-const { failureMarker, crashMarker } = require('./session-resume');
+const { failureMarker, crashMarker, markerAllowed } = require('./session-resume');
 
 const catalog = [{ id: 'codex', label: 'Codex', installed: true, authenticated: true,
   models: [{ id: 'default', label: 'Default', reasoningModes: [{ id: 'medium' }] }] }];
@@ -42,11 +42,12 @@ const working = input => new Promise((resolve, reject) => {
 });
 const done = async () => ({ text: 'Finished.' });
 
-async function open(t, dataDir, adapter, settings) {
+async function open(t, dataDir, adapter, settings, options = {}) {
   const calls = [];
   const providers = { list: async () => catalog, run: input => { calls.push(input); return adapter(input, calls.length); } };
   const workspace = createWorkspace({ dataDir, providers, store: createSessionStore(dataDir),
-    orchestrator: createOrchestrator({ providers }), getSessionPreferences: () => settings, restartDelays: [0, 0, 0] });
+    orchestrator: createOrchestrator({ providers }), getSessionPreferences: () => settings, restartDelays: [0, 0, 0],
+    connectionCheckDelay: 5, ...options });
   cleanup(t).workspaces.push(workspace);
   await workspace.refreshProviders();
   const chat = () => workspace.getState().conversations[0];
@@ -151,6 +152,85 @@ test('restarts count afresh once a restarted turn was healthy', () => {
   assert.equal(crashMarker(recent, now), undefined);
   assert.equal(failureMarker(long, 'fetch failed', { now }).attempt, 1);
   assert.equal(failureMarker(long, 'Invalid API key', { now }), undefined);
+});
+
+const dropped = async () => { throw new Error('API Error: Connection dropped (ECONNRESET). Check your network.'); };
+
+test('a turn that lost the connection waits until it is back, then continues', async t => {
+  let online = false, checks = 0;
+  const run = await open(t, tempDir(t), (input, count) => count === 1 ? dropped() : done(), { ...both, reconnect: true },
+    { checkConnection: async () => { checks++; return online; } });
+  send(run.workspace);
+  await until(() => checks >= 3);
+  assert.equal(run.calls.length, 1, 'nothing is retried while offline');
+  assert.equal(run.chat().runs[0].resume.reason, 'offline');
+  assert.equal(run.workspace.hasPendingWork(), true);
+  online = true;
+  await until(() => run.chat().runs.length === 2 && run.chat().runs[1].status === 'completed');
+  assert.deepEqual(run.asked(), ['Build the thing', 'Continue.']);
+  assert.equal(run.workspace.hasPendingWork(), false);
+});
+
+test('waiting for the connection survives a restart, and Stop all ends it', async t => {
+  const offline = { checkConnection: async () => false };
+  const dataDir = tempDir(t);
+  const first = await open(t, dataDir, dropped, { ...both, reconnect: true }, offline);
+  send(first.workspace);
+  await until(() => first.chat()?.runs[0]?.finishedAt);
+  await first.workspace.close();
+  const second = await open(t, dataDir, done, { ...both, reconnect: true });
+  await until(() => second.chat().runs.length === 2 && second.chat().runs[1].status === 'completed');
+
+  const stopped = await open(t, tempDir(t), dropped, { ...both, reconnect: true }, offline);
+  send(stopped.workspace);
+  await until(() => stopped.chat()?.runs[0]?.finishedAt);
+  stopped.workspace.stopAllTurns();
+  await settle();
+  assert.equal(stopped.chat().runs[0].resume, undefined);
+  assert.equal(stopped.workspace.hasPendingWork(), false);
+});
+
+test('with Reconnect off a dropped connection is an ordinary failure', async t => {
+  let checks = 0;
+  const always = await open(t, tempDir(t), dropped, { ...both, reconnect: false }, { checkConnection: async () => { checks++; return true; } });
+  send(always.workspace);
+  await until(() => always.calls.length === 4 && always.chat().runs.at(-1).finishedAt);
+  await settle();
+  assert.equal(always.calls.length, 4);
+  assert.equal(checks, 0);
+});
+
+test('a connection that keeps failing stops being retried', async t => {
+  const always = await open(t, tempDir(t), dropped, { ...both, reconnect: true });
+  send(always.workspace);
+  await until(() => always.calls.length === 4 && always.chat().runs.at(-1).finishedAt);
+  await settle();
+  assert.equal(always.calls.length, 4);
+});
+
+test('lost connections, busy services and real problems are told apart', () => {
+  const now = Date.now();
+  const run = { createdAt: new Date(now).toISOString() };
+  const reason = message => failureMarker(run, message, { now, reconnect: true })?.reason;
+  for (const message of ['API Error: Connection error.', 'Unable to connect to API (ENOTFOUND)', 'fetch failed', 'terminated',
+    'Could not reach the provider endpoint.', 'The provider stopped sending data.', 'workspace routing discovery failed',
+    'Codex timed out connecting to your ChatGPT workspace. The message was not sent.', 'stream disconnected before completion',
+    'The operation was aborted due to timeout']) assert.equal(reason(message), 'offline', message);
+  for (const message of ['API Error: 529 Overloaded', 'Provider returned HTTP 503. Check the endpoint and model compatibility.',
+    'Provider returned HTTP 429. Check rate limits or account credit.', 'Local CLI exited (1).']) {
+    assert.equal(reason(message), 'failure', message);
+  }
+  for (const message of ['API Error: 401 authentication_error', 'Your credit balance is too low', 'Model context length exceeded.']) {
+    assert.equal(reason(message), undefined, message);
+  }
+  // A busy service gets longer waits and more tries than a crash.
+  const tired = { ...run, recovery: 3 };
+  assert.equal(failureMarker(tired, 'API Error: 529 Overloaded', { now }).notBefore, now + 900_000);
+  assert.equal(failureMarker(tired, 'Local CLI exited (1).', { now }), undefined);
+  // Work done before the drop starts the count again.
+  assert.equal(failureMarker({ ...run, recovery: 6 }, 'fetch failed', { now, reconnect: true }), undefined);
+  assert.equal(failureMarker({ ...run, recovery: 6 }, 'fetch failed', { now, reconnect: true, progressed: true }).attempt, 1);
+  assert.equal(markerAllowed({ reason: 'offline', since: now - 25 * 3_600_000 }, { reconnect: true }), false);
 });
 
 test('stopping all agents stops every chat and leaves nothing to continue', async t => {

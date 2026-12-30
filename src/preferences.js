@@ -18,7 +18,7 @@ const defaults = {
   personalization: { messageSuggestions: true, replyStyle: 'default', tone: 'default', instructions: '', followUpBehavior: 'steer', dictationModel: 'auto',
     openAiDictationModel: defaultOpenAiModel, trimDictationSilence: false,
     nativeSessions: true, groupNativeSessions: true, logNativeUsage: false, showSidebarAgents: false,
-    sessionTracking: true, crashRecovery: true },
+    sessionTracking: true, crashRecovery: true, reconnect: true },
   screenStreaming: { enabled: false, fps: 8, bandwidthKbps: 3000, maxWidth: 1280, quality: 70 },
   git: { defaultBranch: '', branchPrefix: '', remote: 'origin', mergeMethod: 'merge', forcePush: false },
   shortcuts: Object.fromEntries(Object.entries(SHORTCUTS).map(([id, item]) => [id, { enabled: true, accelerator: item.accelerator }])),
@@ -101,7 +101,8 @@ function normalize(section, values, current, normalizeMcpServers) {
         nativeSessions: result.nativeSessions !== false, groupNativeSessions: result.groupNativeSessions !== false,
         logNativeUsage: result.logNativeUsage === true,
         showSidebarAgents: result.showSidebarAgents === true,
-        sessionTracking: result.sessionTracking !== false, crashRecovery: result.crashRecovery !== false };
+        sessionTracking: result.sessionTracking !== false, crashRecovery: result.crashRecovery !== false,
+        reconnect: result.reconnect !== false };
     case 'screenStreaming':
       return {
         enabled: option(result.enabled, [true, false], 'screen streaming setting'),

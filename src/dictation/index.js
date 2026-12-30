@@ -113,12 +113,12 @@ function createTranscriber({ prepareRuntime = ensureRuntime, runRecognition = re
     preflight.clear();
   }
 
-  async function enqueue(audio, signal) {
+  async function enqueue(audio, signal, context) {
     const model = selectedModel();
     if (model === 'openai') {
       signal?.throwIfAborted();
       if (!runCloudRecognition) throw new Error('OpenAI dictation is unavailable.');
-      return runCloudRecognition(audio.bytes, { signal });
+      return runCloudRecognition(audio.bytes, { signal, ...(typeof context === 'string' && context && { context }) });
     }
     // Each CLI invocation loads the model and uses several CPU threads. Serialize chunks
     // across chat lanes so simultaneous recordings do not contend for the same resources.
@@ -151,7 +151,7 @@ function createTranscriber({ prepareRuntime = ensureRuntime, runRecognition = re
     finally { listener[Symbol.dispose](); }
   }
 
-  async function transcribe(wav, { requestId, signal } = {}) {
+  async function transcribe(wav, { requestId, signal, context } = {}) {
     const controller = requestId === undefined ? null : new AbortController();
     if (controller) {
       if (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(requestId) || active.has(requestId)) {
@@ -165,7 +165,7 @@ function createTranscriber({ prepareRuntime = ensureRuntime, runRecognition = re
       signal?.throwIfAborted();
       const audio = readWav(wav, { trimSilence: getTrimSilence() === true });
       if (!audio.bytes) return { text: '' };
-      return await enqueue(audio, signal);
+      return await enqueue(audio, signal, context);
     } finally {
       if (controller) active.delete(requestId);
     }

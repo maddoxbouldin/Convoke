@@ -282,7 +282,7 @@
                     <div class="composer-area">
                       <div class="composer-inner">
                         <div id="error-banner" class="error-banner" hidden></div>
-                        <div class="agent-chips" id="agent-chips" hidden></div>
+                        
                         <div class="agent-question-host" id="lead-question" hidden></div>
                         <form class="composer" id="composer">
                           <div class="composer-project-row">
@@ -394,7 +394,7 @@
         <textarea id="agent-instructions" rows="4" placeholder="What should this agent focus on?"></textarea>
       </div>
       <p class="dialog-error" id="agent-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button type="button" class="outline-button" data-close="agent-dialog">Cancel</button><button type="submit" class="primary-button" id="save-agent">Add agent</button></div>
+      <div class="dialog-actions"><button type="button" class="outline-button" id="remove-agent" hidden>Remove agent</button><button type="button" class="outline-button" data-close="agent-dialog">Cancel</button><button type="submit" class="primary-button" id="save-agent">Add agent</button></div>
     </form>
   </dialog>
   <dialog id="rename-dialog" aria-labelledby="rename-dialog-title">

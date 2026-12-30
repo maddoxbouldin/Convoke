@@ -179,11 +179,11 @@ svg { display: inline-block; width: 18px; height: 18px; flex: 0 0 auto; stroke: 
 .composer-error-message { flex: 1 1 auto; min-width: 0; }
 .composer-error-close { flex: 0 0 24px; width: 24px; height: 24px; color: inherit; }
 .composer-error-close svg { width: 14px; height: 14px; }
-.agent-chips { margin: 0 0 7px; display: flex; flex-wrap: wrap; gap: 5px; }
-.agent-chip { display: inline-flex; min-width: 0; align-items: center; gap: 1px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--panel); }
-.agent-chip .tool-button { min-height: 27px; max-width: min(275px, 65vw); }
-.agent-chip .icon-button { width: 23px; height: 25px; }
-.agent-chip .icon-button svg { width: 11px; height: 11px; }
+.manual-mark { flex: 0 0 auto; padding: 0 4px; border: 1px solid var(--border-strong); border-radius: 4px; color: var(--muted); font-size: 9px; font-weight: 500; line-height: 12px; letter-spacing: .02em; }
+.manual-mark[hidden] { display: none; }
+.message-reconnect { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+#remove-agent { margin-right: auto; color: var(--red); }
+#remove-agent[hidden] { display: none; }
 .menu-anchor { position: relative; }
 .popover { z-index: 6; position: absolute; padding: 5px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow); }
 .composer-popover { left: 0; bottom: calc(100% + 9px); width: 226px; max-height: min(360px, 55vh); overflow-y: auto; }
