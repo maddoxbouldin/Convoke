@@ -335,6 +335,61 @@ for (const provider of ['codex', 'claude']) test(`new follow-ups reach the activ
   assert.deepEqual(calls.map(input => input.sessionInfo.phase), ['worker', 'coordination', 'synthesis']);
 });
 
+// The lead's own reply can end while the run waits on follow-up work. It used to
+// refuse pictures from then on, leaving them on "Steering..." for hours.
+for (const provider of ['one', 'codex']) test(`pictures reach a ${provider} lead whose reply ended while follow-up work continues`, { timeout: 5000 }, async () => {
+  const workerReady = Promise.withResolvers(), finishWorker = Promise.withResolvers(), endReply = Promise.withResolvers();
+  const replyEnded = Promise.withResolvers(), coordinating = Promise.withResolvers(), finishCoordination = Promise.withResolvers();
+  const later = Promise.withResolvers(), steers = new Map(), received = [];
+  const picture = { id: 'shot', name: 'shot.png', mime: 'image/png', kind: 'image' };
+  let coordinations = 0;
+  const { run } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      workerReady.resolve();
+      await finishWorker.promise;
+      return { text: 'Worker report.' };
+    }
+    if (input.sessionInfo.phase === 'coordination') {
+      if (coordinations++) {
+        later.resolve(input);
+        return { text: 'Pictures handled.' };
+      }
+      input.registerNativeSteer?.(entry => { received.push(entry); return true; });
+      coordinating.resolve();
+      await finishCoordination.promise;
+      return { text: 'Progress checked.' };
+    }
+    const release = input.registerNativeSteer(() => assert.fail('This reply already ended.'));
+    void input.launchWorker({ ...other, label: 'Reviewer', instructions: 'Review section A.' }).catch(() => {});
+    await endReply.promise;
+    release();
+    replyEnded.resolve();
+    return { text: 'Started the worker.' };
+  }, async () => [...catalog, { ...catalog[0], id: 'codex' }]);
+  const completed = run({ lead: { ...lead, provider }, autoDelegate: true, accessMode: 'full',
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  try {
+    await workerReady.promise;
+    assert.equal(await steers.get('lead')({ id: 'first', text: 'Check progress.' }), true);
+    await coordinating.promise;
+    finishWorker.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    endReply.resolve();
+    await replyEnded.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    const entry = { id: 'pictures', text: 'Match this effect.', attachments: [picture] };
+    assert.equal(await steers.get('lead')(entry), true);
+    finishCoordination.resolve();
+    if (provider === 'codex') assert.deepEqual(received, [entry]);
+    else {
+      const input = await later.promise;
+      assert.match(input.prompt, /Match this effect\./);
+      assert.deepEqual(input.attachments.map(file => [file.id, file.current]), [['shot', true]]);
+    }
+  } finally { endReply.resolve(); finishWorker.resolve(); finishCoordination.resolve(); }
+  await completed;
+});
+
 test('a running lead can launch every requested worker through the tracked tool', async () => {
   const assignments = Array.from({ length: 14 }, (_, index) => ({ ...other, label: `Worker ${index + 1}`,
     instructions: `Review section ${index + 1}.` }));

@@ -1,7 +1,7 @@
 'use strict';
 
 const { instruction: suggestionInstruction, titleInstruction, splitReplyMetadata, footerFilter } = require('../reply-suggestion');
-const { collectAttachments } = require('../attachments');
+const { collectAttachments, binaryMime } = require('../attachments');
 
 const { randomUUID } = require('node:crypto');
 const { agentUrl } = require('../providers/desktop-tools');
@@ -478,6 +478,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     const backgroundWorkers = new Set();
     const coordinationHistory = [];
     const pendingDirections = [];
+    const pendingFiles = [];
     let managedWaits = 0;
     let coordinationTask;
     let activeCoordination;
@@ -489,12 +490,14 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       return runWorker(worker, workerSignal);
     }
 
-    function coordinate(directions) {
+    function coordinate(directions, files = []) {
       pendingDirections.push(...directions);
+      pendingFiles.push(...files);
       if (coordinationTask || !pendingDirections.length) return;
       coordinationTask = Promise.resolve().then(async () => {
         while (pendingDirections.length && !coordinationSignal.aborted) {
           const batch = pendingDirections.splice(0);
+          const batchFiles = pendingFiles.splice(0);
           const assignments = [...agents.values()].filter(agent => agent.role === 'worker')
             .map(({ id, label, instructions, status }) => ({ id, label, instructions, status }));
           const prompt = context => [
@@ -521,7 +524,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
             async takePendingSteers() { return []; },
           };
           try {
-            const reply = await invoke('lead', prompt, 'coordination', coordinationSignal, active.starting ? steering : undefined, batch);
+            const reply = await invoke('lead', prompt, 'coordination', coordinationSignal, active.starting ? steering : undefined, batch, batchFiles);
             coordinationHistory.push({ directions: active.directions, progress: reply.text });
           } catch (error) {
             if (coordinationSignal.aborted) break;
@@ -539,8 +542,17 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       });
     }
 
+    // A follow-up can't be attached to a new call if the lead's model can't open it.
+    function leadCannotOpen(file) {
+      if (file.mime === 'text/plain' || file.mime === binaryMime) return false;
+      if (file.mime === 'application/pdf') return lead.provider !== 'claude';
+      return !file.mime?.startsWith('image/') || catalog.find(item => item.id === lead.provider)
+        ?.models?.find(item => item.id === lead.model)?.supportsImageInput === false;
+    }
+
     async function steerCoordination(entry, deliverySignal, transport) {
-      const direction = steerDirection(entry);
+      const files = entry.attachments ?? [];
+      const direction = steerDirection(entry.text?.trim() ? entry : { ...entry, text: 'Review the attached files.' });
       const active = activeCoordination;
       // A worker tool can only be added when the next provider call starts.
       const needsWorkerTool = !allowWorkerLaunch && !active?.canLaunch && typeof direction === 'string' &&
@@ -557,8 +569,10 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           if (accepted !== false || deliverySignal?.aborted || coordinationSignal.aborted) return accepted;
         }
       }
+      // Keep it queued for the next turn rather than lose a file here.
+      if (files.some(leadCannotOpen)) return 'deferred';
       allowDelegation(direction);
-      coordinate([direction]);
+      coordinate([direction], files);
       return true;
     }
 
@@ -638,7 +652,7 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     }
     const nativeAgentId = directWorker?.id || 'lead';
     const linkedSession = directWorker && !directWorker.nativeThreadId ? undefined : nativeSession;
-    async function invoke(id, prompt, phase, callSignal = signal, steering, coordinationDirections) {
+    async function invoke(id, prompt, phase, callSignal = signal, steering, coordinationDirections, coordinationFiles = []) {
       const agent = agents.get(id);
       const callCwd = agent.worktree?.cwd || cwd;
       const reviewing = phase === 'review';
@@ -894,7 +908,8 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
         let result;
         for (;;) {
           try {
-            const files = !link && rows === sourceRows ? turnAttachments : collectAttachments(attachments, rows);
+            const files = coordinationFiles.length ? collectAttachments([...coordinationFiles, ...attachments], rows)
+              : !link && rows === sourceRows ? turnAttachments : collectAttachments(attachments, rows);
             // Display only. Keep provisional counts out of provider metrics,
             // billing analytics and the usage archive.
             estimatedTokens = Math.ceil(prepared.length / 4);
@@ -948,7 +963,14 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
       } finally {
         open = false;
         lifetime.abort();
-        if (liveWorkers.size) await Promise.allSettled(liveWorkers);
+        if (liveWorkers.size) {
+          // This reply is over and can't take more input, though the run goes on.
+          if (steering) {
+            steering.ended = true;
+            void notifySteerReady?.(id);
+          }
+          await Promise.allSettled(liveWorkers);
+        }
         recordUsage(id, metrics);
         const event = { type: 'provider_call_finished', ...call, status, usage: addUsage({}, metrics) };
         const hasCount = value => [value?.inputTokens, value?.outputTokens, value?.totalTokens].some(Number.isFinite);
@@ -1000,10 +1022,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
           if (callSignal?.aborted || deliverySignal?.aborted) return false;
           const desktop = desktopDirection(entry.text);
           if ((desktop && phase === 'worker') || (desktopPointerOnly && phase !== 'worker')) return false;
-          if (id === 'lead' && managedWaits && !entry.attachments?.length && !desktop) {
-            return steerCoordination(entry, deliverySignal, transport);
-          }
-          if (steering.deferred) return 'deferred';
+          if (id === 'lead' && managedWaits && !desktop) return steerCoordination(entry, deliverySignal, transport);
+          // Refusing instead would leave the message on "Steering..." with nothing left to retry it.
+          if (steering.deferred || steering.ended) return 'deferred';
           // Resolve attachments only in a live native handler, never in text-only continuations.
           if (entry.attachments?.length && (!native || interrupt.signal.aborted)) return false;
           if (!entry.attachments?.length && continuation && !attemptSignal.aborted) {
@@ -1078,8 +1099,9 @@ function createOrchestrator({ providers, openBrowser, getInstructions = () => ''
     // During planning and delegation a main-chat steer belongs to the lead's
     // upcoming answer. Do not disclose it to other workers or safety reviewers.
     const releaseLead = !directWorker ? registerSteer?.('lead', (entry, deliverySignal, transport) => {
-      if (signal?.aborted || entry.attachments?.length || desktopPointerOnly) return false;
+      if (signal?.aborted || desktopPointerOnly) return false;
       if (managedWaits && !desktopDirection(entry.text)) return steerCoordination(entry, deliverySignal, transport);
+      if (entry.attachments?.length) return false;
       allowDelegation(steerDirection(entry));
       leadDirections.push(steerDirection(entry));
       return true;
