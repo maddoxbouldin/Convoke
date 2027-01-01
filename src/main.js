@@ -35,6 +35,7 @@ const openedRuns = new Set();
 const desktopSnapshot = value => projectSnapshot(value, id => openedRuns.has(id), standIn);
 const { readUsageArchive, writeUsageArchive } = require('./usage-archive');
 const { writeJsonArchive } = require('./json-archive');
+const { tokscaleTimeZone } = require('./usage-time-zone');
 const { createProviders } = require('./providers');
 const { convokeSessionRoot } = require('./providers/session-paths');
 const { supportsManagedCli, installManagedCli, isCliInstalled } = require('./providers/managed-cli');
@@ -1184,6 +1185,7 @@ async function initializeWorkspace() {
     getNativePreferences: () => preferences.get().personalization,
     getSessionPreferences: () => preferences.get().personalization,
     checkConnection: internetReachable,
+    usageTimeZone: tokscaleTimeZone,
     isShared: chat => liveRoom?.isShared(chat) === true,
     orchestrator: createOrchestrator({
       providers,

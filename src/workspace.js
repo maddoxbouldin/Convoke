@@ -5,7 +5,7 @@ const path = require('node:path');
 const { makeBranch } = require('./conversation-branch');
 const { topicTitle, firstMessageTitle, titleIsUnset, vagueOpening } = require('./renderer/chat-title');
 const { savedVersions, allRuns, splitHistory, versionGroup, withVersionMetadata } = require('./message-versions');
-const { liveRuns: liveUsageRuns, usageCatalog } = require('./renderer/usage-data');
+const { liveRuns: liveUsageRuns, usageCatalog, timeCall } = require('./renderer/usage-data');
 const { buildUsageArchive, describeChatUsage, pickRun } = require('./usage-archive');
 const { prepareConversationLogRemoval } = require('./conversation-logs');
 const { createProviderImport } = require('./provider-import');
@@ -149,7 +149,8 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   getGitPreferences = () => ({}), getNativePreferences = () => ({ nativeSessions: false }), providerImport = createProviderImport({ dataDir }),
   publish = () => {}, publishConversationUpdates, publishProviderState, reportError = console.error, savedState, loadSelectedActivity = false, agentSteerTimeoutMs = 10_000,
   getSessionPreferences = () => ({}), restartDelays, checkConnection = async () => true, connectionCheckDelay = 10_000,
-  providerRetryDelay = 30_000 }) {
+  providerRetryDelay = 30_000, usageTimeZone = () => undefined }) {
+  let usageDay = { read: 0 };
   const saved = savedState ?? store.load();
   saved.accessSettings = accessModes.has(saved.accessSettings?.accessMode) ? readAccessSettings(saved.accessSettings) : null;
   for (const conversation of saved.conversations) {
@@ -253,9 +254,16 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
     return agentChats?.some((lane, index) => lane !== conversation.agentChats[index]) ? { ...main, agentChats } : main;
   }
 
+  function usageZone() {
+    // State is read often. The setting it comes from hardly ever changes.
+    if (Date.now() - usageDay.read > 60_000) usageDay = { read: Date.now(), zone: usageTimeZone() };
+    return usageDay.zone;
+  }
+
   function getState() {
     const { projects, conversations, activeConversationId, accessSettings } = saved;
-    return { projects, conversations: conversations.map(conversationWithEdits), activeConversationId, accessSettings,
+    const zone = usageZone();
+    return { ...(zone && { usageTimeZone: zone }), projects, conversations: conversations.map(conversationWithEdits), activeConversationId, accessSettings,
       hasActiveAccessTurns: [...liveRuns.values()].some(canApplyAccess), usageArchive: saved.usageArchive,
       revision, ...getProviderState(), pendingApprovals: approvals.pending() };
   }
@@ -2172,6 +2180,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       return;
     }
     if (item.type === 'provider_call_finished') {
+      timeCall(run.events, item);
       for (const field of USAGE_FIELDS) {
         if (Number.isFinite(item.usage?.[field])) run.usage[field] = (run.usage[field] ?? 0) + item.usage[field];
       }

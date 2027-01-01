@@ -55,6 +55,84 @@
     return calls;
   }
 
+  const timedFields = ['totalTokens', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens', 'reasoningTokens'];
+  const quarterHour = 15 * 60 * 1000;
+  const timed = new WeakSet();
+
+  // Usage updates report a call so far, so what one adds over the last ran at
+  // its time. Quarter hours keep every time zone's midnight on a boundary.
+  // The result adds up to the call's own total.
+  function usageTimes(updates, total) {
+    const rows = new Map(), seen = {};
+    for (const { at, usage } of updates) {
+      const time = Date.parse(at);
+      if (!Number.isFinite(time)) continue;
+      const start = new Date(time - time % quarterHour).toISOString();
+      for (const key of timedFields) {
+        const value = usage?.[key];
+        if (!Number.isFinite(value) || value <= (seen[key] ?? 0)) continue;
+        if (!rows.has(start)) rows.set(start, {});
+        rows.get(start)[key] = (rows.get(start)[key] ?? 0) + value - (seen[key] ?? 0);
+        seen[key] = value;
+      }
+    }
+    if (!rows.size || !Number.isFinite(total?.totalTokens)) return null;
+    const times = [...rows].sort(([a], [b]) => a.localeCompare(b)).map(([at, usage]) => ({ at, usage }));
+    for (const key of timedFields) {
+      const final = total[key], counted = seen[key] ?? 0;
+      if (!Number.isFinite(final) || final === counted) continue;
+      const last = times.at(-1).usage;
+      if (final > counted) {
+        last[key] = (last[key] ?? 0) + final - counted;
+        continue;
+      }
+      let running = 0, given = 0;
+      for (const { usage } of times) {
+        if (usage[key] === undefined) continue;
+        running += usage[key];
+        const share = Math.round(running * final / counted);
+        usage[key] = share - given;
+        given = share;
+      }
+    }
+    return times;
+  }
+
+  // Notes on each finished call when its tokens were used. This has to happen
+  // before older updates are dropped from a finished turn's summary.
+  function timeCalls(events) {
+    const waiting = new Set();
+    for (const event of events ?? []) {
+      if (isFinishedCall(event) && !event.usageTimes && !timed.has(event)) waiting.add(event.callId);
+    }
+    if (!waiting.size) return;
+    const updates = new Map();
+    for (const event of events) {
+      if (!waiting.has(event?.callId)) continue;
+      if (event.type === 'usage') {
+        if (!updates.has(event.callId)) updates.set(event.callId, []);
+        updates.get(event.callId).push(event);
+      } else if (isFinishedCall(event) && updates.has(event.callId)) {
+        const times = usageTimes(updates.get(event.callId), event.usage);
+        if (times) event.usageTimes = times;
+        timed.add(event);
+      }
+    }
+  }
+
+  // The same for one call that has just finished, reading back only to its start.
+  function timeCall(events, call) {
+    const updates = [];
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event.callId !== call.callId) continue;
+      if (event.type === 'provider_call_started') break;
+      if (event.type === 'usage') updates.push(event);
+    }
+    const times = usageTimes(updates.reverse(), call.usage);
+    if (times) call.usageTimes = times;
+  }
+
   // Looked up on use: in the window the price list loads as a separate script.
   function priceList() {
     return typeof module === 'object' ? require('./openai-pricing') : window.convokeOpenAIPricing;
@@ -116,7 +194,7 @@
     return [...merged.values()];
   }
 
-  const data = { metrics, liveRuns, usageRuns, usageCatalog, totalsFor };
+  const data = { metrics, liveRuns, usageRuns, usageCatalog, totalsFor, timeCall, timeCalls };
   if (typeof module === 'object') module.exports = data;
   else window.convokeUsageData = data;
 })();

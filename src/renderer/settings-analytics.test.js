@@ -4,7 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readHistory, tally, add, grouped } = require('./settings-analytics');
 const { chartData } = require('./settings-analytics-chart');
-const { usageCatalog } = require('./usage-data');
+const { usageCatalog, timeCall } = require('./usage-data');
+const { compactEvents } = require('./stream-updates');
 const { pickRun } = require('../usage-archive');
 const { estimate } = require('./openai-pricing');
 
@@ -19,6 +20,44 @@ function seriesFor(snapshot, metric = 'tokens') {
   const catalog = new Map(usageCatalog(snapshot).map(provider => [provider.id, provider]));
   return chartData({ records, catalog, first: day, last: day, historyStart: day }, '', metric, 1, tally, add).series;
 }
+
+test('a call that crosses midnight is split between the days its requests ran', () => {
+  const update = (at, inputTokens, outputTokens) => ({ type: 'usage', callId: 'one', at,
+    usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } });
+  const events = () => [
+    { type: 'provider_call_started', callId: 'one', at: '2026-12-31T03:30:00Z' },
+    { type: 'usage', callId: 'one', at: '2026-12-31T03:30:00Z', usage: { estimatedTokens: 50 } },
+    // 22:40 and 00:10 in New York, which is UTC-5.
+    update('2026-12-31T03:40:00Z', 100, 10),
+    update('2026-12-31T05:10:00Z', 300, 20),
+    update('2026-12-31T05:11:00Z', 290, 20),
+    // The final count can include tokens that no update reported.
+    { type: 'provider_call_finished', callId: 'one', provider: 'claude', model: 'opus', at: '2026-12-31T20:00:00Z',
+      usage: { inputTokens: 300, outputTokens: 30, totalTokens: 330, reportedCostUsd: 3.3 } },
+  ];
+  const snapshot = (usageTimeZone, list = events()) => ({ usageTimeZone, conversations: [{ runs: [{ id: 'run',
+    status: 'completed', finishedAt: '2026-12-31T20:00:00Z', events: list }] }] });
+  const days = rows => rows.map(row => [new Date(row.day * 86400000).toISOString().slice(0, 10),
+    row.tokens, row.input, row.output, Number(row.cost.toFixed(4)), row.call]);
+  assert.deepEqual(days(readHistory(snapshot('America/New_York'))), [
+    ['2026-12-30', 110, 100, 10, 1.1, false], ['2026-12-31', 220, 200, 20, 2.2, true]]);
+  // The same requests are all on one day in another zone, and the total never changes.
+  assert.deepEqual(days(readHistory(snapshot('UTC'))), [['2026-12-31', 330, 300, 30, 3.3, true]]);
+
+  // A finished turn drops its older updates. The split has to survive that and a usage backup.
+  const list = events();
+  const compacted = compactEvents(list);
+  assert.equal(compacted.filter(event => event.type === 'usage').length, 1);
+  assert.deepEqual(days(readHistory(snapshot('America/New_York', compacted))).map(row => row.slice(0, 2)),
+    [['2026-12-30', 110], ['2026-12-31', 220]]);
+  const saved = pickRun(snapshot('America/New_York', compacted).conversations[0].runs[0]);
+  assert.deepEqual(days(readHistory({ usageTimeZone: 'America/New_York', usageArchive: { runs: [saved] } })).map(row => row.slice(0, 2)),
+    [['2026-12-30', 110], ['2026-12-31', 220]]);
+
+  const live = events();
+  timeCall(live, live.at(-1));
+  assert.deepEqual(live.at(-1).usageTimes, list.at(-1).usageTimes);
+});
 
 test('historical Codex and API costs share model prices but keep provider totals separate', () => {
   const priced = (provider, model) => ({ ...call(provider, model), usage: {

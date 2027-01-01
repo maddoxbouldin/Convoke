@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const { usageRuns, usageCatalog } = typeof module === 'object' ? require('./usage-data') : window.convokeUsageData;
+  const { usageRuns, usageCatalog, timeCalls } = typeof module === 'object' ? require('./usage-data') : window.convokeUsageData;
   const { estimate } = typeof module === 'object' ? require('./openai-pricing') : window.convokeOpenAIPricing;
   const dayMs = 24 * 60 * 60 * 1000;
   const periods = [['lifetime', 'Lifetime'], ['30', '30 days'], ['7', '7 days'], ['this-month', 'This month'], ['last-month', 'Last month']];
@@ -31,10 +31,43 @@
     return element;
   }
 
-  function localDay(value) {
+  const zoneDays = new Map();
+
+  // A day number, counted in the given time zone or this computer's.
+  function localDay(value, timeZone) {
     if (value == null) return null;
     const date = new Date(value);
-    return Number.isFinite(date.getTime()) ? Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / dayMs : null;
+    if (!Number.isFinite(date.getTime())) return null;
+    if (!timeZone) return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / dayMs;
+    let format = zoneDays.get(timeZone);
+    if (!format) zoneDays.set(timeZone, format = new Intl.DateTimeFormat('en-US',
+      { timeZone, year: 'numeric', month: 'numeric', day: 'numeric' }));
+    const parts = Object.fromEntries(format.formatToParts(date).map(part => [part.type, Number(part.value)]));
+    return Date.UTC(parts.year, parts.month - 1, parts.day) / dayMs;
+  }
+
+  // One record for each day a call's requests ran. The call is counted once,
+  // on its last day, and its cost follows the tokens.
+  function byDay(record, times, timeZone) {
+    const days = new Map();
+    for (const { at, usage } of times ?? []) {
+      const day = localDay(at, timeZone);
+      if (!days.has(day)) days.set(day, {});
+      const sum = days.get(day);
+      for (const [key, value] of Object.entries(usage)) sum[key] = (sum[key] ?? 0) + value;
+    }
+    if (!days.size) return [record];
+    const parts = [...days].sort(([a], [b]) => a - b);
+    if (parts.length === 1) return [{ ...record, day: parts[0][0] }];
+    const total = parts.reduce((sum, [, usage]) => sum + (usage.totalTokens ?? 0), 0);
+    const share = (metric, value) => record[metric] == null ? null : value ?? 0;
+    return parts.map(([day, usage], index) => ({
+      ...record, day, call: record.call && index === parts.length - 1,
+      tokens: share('tokens', usage.totalTokens), input: share('input', usage.inputTokens),
+      output: share('output', usage.outputTokens), cacheRead: share('cacheRead', usage.cachedInputTokens),
+      reasoning: share('reasoning', usage.reasoningTokens),
+      cost: record.cost == null || !total ? record.cost : record.cost * (usage.totalTokens ?? 0) / total,
+    }));
   }
 
   function dateRange(first, last) {
@@ -140,11 +173,15 @@
       return record;
     }
     const records = [];
+    const timeZone = snapshot?.usageTimeZone;
     for (const run of usageRuns(snapshot)) {
-      const runDay = localDay(run.finishedAt) ?? localDay(run.createdAt);
+      const runDay = localDay(run.finishedAt, timeZone) ?? localDay(run.createdAt, timeZone);
+      timeCalls(run.events);
       const calls = (run.events ?? []).filter(event => event.type === 'provider_call_finished');
       if (calls.length) {
-        for (const call of calls) records.push(readRecord(call, localDay(call.at) ?? runDay, true));
+        for (const call of calls) {
+          records.push(...byDay(readRecord(call, localDay(call.at, timeZone) ?? runDay, true), call.usageTimes, timeZone));
+        }
       } else if (run.status !== 'running') {
         const roster = run.agents ?? [];
         // An aggregate charge may already cover agents with no separate price.
@@ -184,7 +221,7 @@
         for (const message of lane.messages ?? []) {
           if (message.role !== 'user' && message.role !== 'assistant') continue;
           if (inheritedRuns.has(message.runId) || (message.id && seen.has(message.id))) continue;
-          const day = localDay(message.createdAt);
+          const day = localDay(message.createdAt, snapshot.usageTimeZone);
           if (day == null) continue;
           if (message.id) seen.add(message.id);
           byDay.set(day, (byDay.get(day) ?? 0) + 1);
@@ -652,11 +689,12 @@
       view = buildDashboard(host);
       dashboards.set(host, view);
     }
-    const today = localDay(Date.now());
+    const today = localDay(Date.now(), snapshot?.usageTimeZone);
     const conversations = snapshot?.conversations;
     const providers = snapshot?.providers;
     const archive = snapshot?.usageArchive;
-    if (view.conversationSource === conversations && view.providerSource === providers && view.usageSource === archive && view.today === today) return;
+    if (view.conversationSource === conversations && view.providerSource === providers && view.usageSource === archive && view.today === today &&
+        view.timeZone === snapshot?.usageTimeZone) return;
 
     const catalog = usageCatalog(snapshot);
     const records = readHistory(snapshot, catalog);
@@ -684,6 +722,7 @@
     view.conversationSource = conversations;
     view.providerSource = providers;
     view.usageSource = archive;
+    view.timeZone = snapshot?.usageTimeZone;
   }
 
   function hide(host) {

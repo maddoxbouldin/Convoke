@@ -12,7 +12,7 @@ const { ACTIVITY_FOLDER, pieceFile, pool, readPiece, remember, replyTexts } = re
 const { compactEvents } = require('./renderer/stream-updates');
 
 // Raise this whenever a summary gains or changes a field.
-const SUMMARY_VERSION = 1;
+const SUMMARY_VERSION = 2;
 const INDEX_TYPES = new Set(['provider_call_started', 'provider_call_finished', 'agent_assignment']);
 // An agent's own timeline is only searched for how it was dispatched.
 const WORKER_TYPES = new Set(['provider_call_started', 'agent_assignment']);

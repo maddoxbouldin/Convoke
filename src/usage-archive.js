@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const { writeJsonArchive } = require('./json-archive');
 const { reasoningModes } = require('./providers/capabilities');
-const { metrics, totalsFor, usageCatalog, usageRuns } = require('./renderer/usage-data');
+const { metrics, timeCalls, totalsFor, usageCatalog, usageRuns } = require('./renderer/usage-data');
 const { indexed } = require('./session-deferred');
 
 const format = 'Convoke usage';
@@ -23,14 +23,17 @@ function summarize(usage) {
 
 function pickRun(run) {
   const { id, status, createdAt, finishedAt } = run;
-  const events = (indexed(run) ?? []).filter(event => event.type === 'provider_call_finished').map(event => {
+  const saved = indexed(run) ?? [];
+  timeCalls(saved);
+  const events = saved.filter(event => event.type === 'provider_call_finished').map(event => {
     const { type, callId, agentId, phase, status, at } = event;
     return { type, callId, agentId, phase, status, at, ...selectionFor(event),
       ...(event.resolvedModel && { resolvedModel: event.resolvedModel }),
       ...(event.nativeUsage?.sessionId && { nativeUsage: { sessionId: event.nativeUsage.sessionId,
         ...(event.nativeUsage.turnId && { turnId: event.nativeUsage.turnId }) } }),
       usage: { ...summarize(event.usage), ...(Number.isFinite(event.usage?.estimatedCostUsd) && event.usage.estimatedCostUsd >= 0 &&
-        { estimatedCostUsd: event.usage.estimatedCostUsd }) } };
+        { estimatedCostUsd: event.usage.estimatedCostUsd }) },
+      ...(event.usageTimes && { usageTimes: event.usageTimes.map(time => ({ at: time.at, usage: summarize(time.usage) })) }) };
   });
   const agents = (run.agents ?? []).map(agent => ({ id: agent.id, role: agent.role, ...selectionFor(agent), usage: summarize(agent.usage) }));
   const usage = summarize(run.usage);
@@ -126,7 +129,9 @@ function validateArchive(value) {
       if (event?.nativeUsage !== undefined && (!record(event.nativeUsage) || !id(event.nativeUsage.sessionId) ||
           !string(event.nativeUsage.turnId) || (event.provider === 'codex' && !id(event.nativeUsage.turnId)))) invalid();
       if (!selection(event) || !string(event.resolvedModel) || event.type !== 'provider_call_finished' || !date(event.at) || !string(event.callId) ||
-          !string(event.agentId) || !string(event.phase) || !string(event.status) || !usage(event.usage)) invalid();
+          !string(event.agentId) || !string(event.phase) || !string(event.status) || !usage(event.usage) ||
+          event.usageTimes !== undefined && !(Array.isArray(event.usageTimes) &&
+            event.usageTimes.every(time => record(time) && id(time.at) && date(time.at) && usage(time.usage)))) invalid();
     }
     const normalized = pickRun(run);
     if (normalized && !runs.has(run.id)) runs.set(run.id, normalized);

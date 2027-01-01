@@ -191,6 +191,8 @@
   function compactEvents(events) {
     const cached = compactedEvents.get(events);
     if (cached?.length === events.length) return cached.result;
+    // The usage chart splits a call by day from updates that are dropped here.
+    (typeof module === 'object' ? require('./usage-data') : window.convokeUsageData).timeCalls(events);
     const keep = new Set(), latest = new Map(), stoodIn = new Map();
     const kinds = agent => stoodIn.get(agent) ?? stoodIn.set(agent, new Set()).get(agent);
     const commands = lastCommands(events);
