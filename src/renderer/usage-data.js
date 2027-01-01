@@ -57,7 +57,7 @@
 
   const timedFields = ['totalTokens', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens', 'reasoningTokens'];
   const quarterHour = 15 * 60 * 1000;
-  const timed = new WeakSet();
+  const timed = new WeakMap(); // finished call -> the same with its times
 
   // Usage updates report a call so far, so what one adds over the last ran at
   // its time. Quarter hours keep every time zone's midnight on a boundary.
@@ -98,28 +98,33 @@
     return times;
   }
 
-  // Notes on each finished call when its tokens were used. This has to happen
-  // before older updates are dropped from a finished turn's summary.
+  // The list with each finished call noting when its tokens were used. This has
+  // to happen before older updates are dropped from a finished turn's summary.
+  // Recorded entries can be frozen, so a call that gains this is a copy.
   function timeCalls(events) {
     const waiting = new Set();
+    let known = false;
     for (const event of events ?? []) {
-      if (isFinishedCall(event) && !event.usageTimes && !timed.has(event)) waiting.add(event.callId);
+      if (!isFinishedCall(event) || event.usageTimes) continue;
+      if (timed.has(event)) known = true;
+      else waiting.add(event.callId);
     }
-    if (!waiting.size) return;
-    const updates = new Map();
-    for (const event of events) {
-      if (!waiting.has(event?.callId)) continue;
-      if (event.type === 'usage') {
-        if (!updates.has(event.callId)) updates.set(event.callId, []);
-        updates.get(event.callId).push(event);
-      } else if (isFinishedCall(event) && updates.has(event.callId)) {
-        const times = usageTimes(updates.get(event.callId), event.usage);
-        if (times) event.usageTimes = times;
-        timed.add(event);
+    if (waiting.size) {
+      const updates = new Map();
+      for (const event of events) {
+        if (!waiting.has(event?.callId)) continue;
+        if (event.type === 'usage') {
+          if (!updates.has(event.callId)) updates.set(event.callId, []);
+          updates.get(event.callId).push(event);
+        } else if (isFinishedCall(event) && updates.has(event.callId)) {
+          const times = usageTimes(updates.get(event.callId), event.usage);
+          timed.set(event, times ? { ...event, usageTimes: times } : event);
+          known = true;
+        }
       }
     }
+    return known ? events.map(event => timed.get(event) ?? event) : events;
   }
-
   // The same for one call that has just finished, reading back only to its start.
   function timeCall(events, call) {
     const updates = [];

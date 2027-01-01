@@ -19,6 +19,7 @@ function containsReplyMediaReference(text, reference) {
 }
 const { archivedMediaLocation } = require('./conversation-transfer-media');
 const { indexed, load: loadActivity, mediaOf } = require('./session-deferred');
+const { USAGE_FIELDS, settleCalls, settleEarlierCalls, countPastCompactions } = require('./usage-recovery');
 const { replyTexts } = require('./session-activity');
 const { convokeSessionRoot, providerIdPattern } = require('./providers/session-paths');
 const { findSelectedModel } = require('./providers/capabilities');
@@ -46,10 +47,6 @@ const backgroundCheckpointMaximumMs = 3000;
 // Streamed agent activity alone may wait longer when a save is slow.
 const activityCheckpointMaximumMs = 60_000;
 const codexPluginTitle = /^<recommended_plugins>(?:\s|$)/;
-const USAGE_FIELDS = [
-  'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
-  'reasoningTokens', 'totalTokens', 'reportedCostUsd',
-];
 
 function readAccessSettings(settings) {
   return {
@@ -2419,6 +2416,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
       delete run.pendingQuestion;
       if (run.status !== 'running' && !run.finishedAt) {
         run.finishedAt = new Date().toISOString();
+        settleCalls(run);
         run.events.push({ type: 'run_finished', status: run.status, at: run.finishedAt, usage: run.usage });
         conversation.updatedAt = run.finishedAt;
       }
@@ -4736,6 +4734,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
             if (approval.status !== 'pending' && approval.status !== 'reviewing') continue;
             Object.assign(approval, { status: 'cancelled', reason, decidedBy: 'system' });
           }
+          settleCalls(run);
           run.events.push({ type: 'run_finished', status: run.status, text: run.error, at: run.finishedAt });
         }
       }
@@ -4789,6 +4788,27 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   recover();
+  const openedAt = new Date().toISOString();
+  // Once, for usage saved before cut-off calls and Codex compactions were counted.
+  async function countEarlierUsage() {
+    if (saved.earlierUsageCounted) return 0;
+    const save = async () => {
+      if (closing) return;
+      await store.prepare?.(saved);
+      if (!closing) await flushCheckpoint();
+    };
+    const settled = await settleEarlierCalls({ conversations: saved.conversations, save });
+    const counted = settled + await countPastCompactions({ conversations: saved.conversations,
+      archived: saved.usageArchive?.runs, before: openedAt, save,
+      homes: [path.dirname(path.dirname(sessionRoot('codex', dataDir)))] });
+    if (closing) return counted;
+    await save();
+    saved.earlierUsageCounted = true;
+    checkpoint();
+    if (counted) announce(true);
+    return counted;
+  }
+
   // Sends one chat to the window again, e.g. after it asks for more of a turn.
   // Brings unloaded turns in a file at a time, ahead of work that reads them.
   async function loadTurnActivity({ id, runId } = {}) {
@@ -4805,7 +4825,7 @@ function createWorkspace({ store, dataDir, providers, orchestrator, isShared = (
   }
 
   return {
-    loadTurnActivity, republishConversation, getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, observeUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
+    countEarlierUsage, loadTurnActivity, republishConversation, getState, getProviderState, refreshProviders, updateNativeCatalog, refreshUsage, observeUsage, createConversation, selectConversation, markConversationUnread, createProject, moveConversation, sendRoomText, addRoomWorker,
     createRemoteChat, sendRemoteText, sendRemoteAgentText, canSendRemoteAgentText, remoteLeadControls, steerRemoteMessage,
     changeRemoteQueuedMessage, stopRemoteText, setRemoteLeadModel,
     listProviderConversations, importProviderConversations, linkImportedConversation, originalConversation, openOriginalConversation, syncNativeConversation, watchNativeSessions,

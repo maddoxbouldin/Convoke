@@ -69,6 +69,22 @@ function byteRange(header, size) {
   return { start, end };
 }
 
+// Replies sometimes link a file with spaces where its name has hyphens or
+// underscores. The one file that differs only that way, or in case, is meant.
+const looseName = name => name.replace(/[ _-]+/g, '').toLowerCase();
+
+async function linkedFile(root, requested) {
+  try { return await scopedPath(root, requested); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const folder = await scopedPath(root, path.dirname(requested));
+    const wanted = looseName(path.basename(requested));
+    const matches = (await fs.readdir(folder)).filter(name => looseName(name) === wanted);
+    if (matches.length !== 1) throw error;
+    return scopedPath(root, path.join(folder, matches[0]));
+  }
+}
+
 function createReplyMedia({ directory, viewedLocation, openAttachment }) {
   const links = new Map();
   function link(root, requested, format, name) {
@@ -86,7 +102,9 @@ function createReplyMedia({ directory, viewedLocation, openAttachment }) {
   }
 
   async function open(root, requested, allowedFormats, forPhone = false) {
-    const file = await scopedPath(root, requested);
+    // The phone gets only the exact file it was sent.
+    const find = forPhone ? scopedPath : linkedFile;
+    const file = await find(root, requested);
     if (forPhone) {
       const relative = path.relative(await fs.realpath(root), file);
       if (!phoneReference(relative) || path.extname(file).toLowerCase() !== path.extname(requested).toLowerCase()) return null;
@@ -97,7 +115,7 @@ function createReplyMedia({ directory, viewedLocation, openAttachment }) {
     const handle = await fs.open(file, 'r');
     try {
       const stat = await handle.stat({ bigint: true });
-      const current = await scopedPath(root, requested);
+      const current = await find(root, requested);
       const size = Number(stat.size);
       // A Windows path stat can omit the volume ID even though the handle stat reports it.
       const sameDevice = checked.dev === stat.dev || (process.platform === 'win32' && checked.dev === 0n);
@@ -123,7 +141,7 @@ function createReplyMedia({ directory, viewedLocation, openAttachment }) {
   async function desktopItem({ reference, ...turn }) {
     const destination = await location(reference, turn, true);
     if (!destination) return null;
-    const file = await scopedPath(destination.root, destination.requested);
+    const file = await linkedFile(destination.root, destination.requested);
     const stat = await fs.stat(file);
     return stat.isFile() || stat.isDirectory() ? file : null;
   }

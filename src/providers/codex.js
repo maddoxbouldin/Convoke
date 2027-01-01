@@ -20,6 +20,7 @@ const { createCodexSkills, skillDirectory } = require('./codex-skills');
 const { openCodexHostBridge } = require('./codex-host-bridge');
 const workspace = require('./workspace');
 const { commandAvailable, commandTool, checkTool, runCommand, checkCommand } = require('./command');
+const { readCompactions } = require('../codex-compaction');
 const { reasoningModes, usageWindow, usageSummary, imageInputCapability } = require('./capabilities');
 const { detectUsageLimit } = require('../usage-limit');
 const { estimate } = require('../renderer/openai-pricing');
@@ -341,6 +342,11 @@ async function run(command, options) {
   const generatedImages = new Set();
   const pendingCommands = new Map();
   let usage = {};
+  // Compaction requests are billed but left out of the thread's total above.
+  let compacted = {};
+  let compactionsSeen = 0;
+  let counting = Promise.resolve();
+  let threadLog;
   let nativeUsage;
   let claimedSession;
   let priorUsage;
@@ -365,6 +371,39 @@ async function run(command, options) {
   function message(id) {
     if (!messages.has(id)) messages.set(id, { type: 'agentMessage', text: '', phase: null });
     return messages.get(id);
+  }
+  function allUsage() {
+    const sum = { ...usage };
+    for (const [key, value] of Object.entries(compacted)) {
+      // A cost is only added to a cost; an unpriced model stays unpriced.
+      if (key !== 'estimatedCostUsd' || !usage.totalTokens || usage.estimatedCostUsd != null) sum[key] = (sum[key] ?? 0) + value;
+    }
+    return sum;
+  }
+  async function readThreadCompactions() {
+    const rows = (await readCompactions(threadLog, threadId)).filter(row => row.turnId === activeTurnId);
+    const sum = {};
+    for (const row of rows) {
+      const usd = estimate(pricingModel, row.usage, { tier: options.serviceTier, request: true });
+      for (const [key, value] of Object.entries(row.usage)) sum[key] = (sum[key] ?? 0) + value;
+      if (usd != null) sum.estimatedCostUsd = (sum.estimatedCostUsd ?? 0) + usd;
+    }
+    return { sum, count: rows.length };
+  }
+  // Codex may announce a compaction a moment before its log has the record.
+  function countCompactions() {
+    if (!threadLog || !activeTurnId) return counting;
+    return counting = counting.then(async () => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 150));
+        const { sum, count } = await readThreadCompactions();
+        if (sum.totalTokens > (compacted.totalTokens ?? 0)) {
+          compacted = sum;
+          onEvent({ type: 'usage', usage: allUsage() });
+        }
+        if (count >= compactionsSeen) return;
+      }
+    }).catch(() => { /* Without its log, only the thread's total is known. */ });
   }
   function recordGeneratedImage(item) {
     if (!imageGeneration || item?.type !== 'imageGeneration' || typeof item.id !== 'string' ||
@@ -458,6 +497,10 @@ async function run(command, options) {
     // Codex records a follow-up as it hands it to the model.
     if (msg.method === 'item/started' && p.item?.type === 'userMessage') options.commandJobs?.resume();
     if (msg.method === 'thread/tokenUsage/updated') options.commandJobs?.settle();
+    if (msg.method === 'item/completed' && p.item?.type === 'contextCompaction' && p.turnId === activeTurnId) {
+      compactionsSeen++;
+      void countCompactions();
+    }
     reasoning.codex(msg.method, p);
     if (activeTurnId && p.turnId === activeTurnId && (msg.method === 'item/started' || msg.method === 'item/completed')) {
       audio?.observe(p.item, msg.method === 'item/completed');
@@ -527,7 +570,7 @@ async function run(command, options) {
         onEvent({ type: 'context_window', tokens: p.tokenUsage.modelContextWindow });
       }
       const context = (last.inputTokens ?? 0) + (last.outputTokens ?? 0);
-      onEvent({ type: 'usage', usage, ...(context > 0 && { context }) });
+      onEvent({ type: 'usage', usage: allUsage(), ...(context > 0 && { context }) });
     }
     if (msg.method === 'error' && p.willRetry) onEvent({ type: 'status', text: 'Codex is reconnecting.' });
     if (msg.method === 'model/rerouted') {
@@ -618,6 +661,7 @@ async function run(command, options) {
         throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
       }
       threadId = started.thread.id;
+      if (typeof started.thread.path === 'string' && path.isAbsolute(started.thread.path)) threadLog = started.thread.path;
       if (logNativeUsage) {
         // A live worker can briefly appear in Codex before it is archived.
         // Older servers may not support naming a thread before its first turn.
@@ -665,6 +709,8 @@ async function run(command, options) {
       });
       await replay;
       const turn = await completed;
+      // Read before the log is archived, which moves it.
+      if (compactionsSeen) await countCompactions();
       // Only archive the new, single-use logging thread, never a linked
       // conversation or a provider-owned child. Keep the rollout for Tokscale.
       if (nativeUsage && turn.id === nativeUsage.turnId) {
@@ -698,9 +744,10 @@ async function run(command, options) {
       if (audio) links.push(...await audio.links(answer));
       const text = [answer, ...links].filter(Boolean).join('\n\n');
       if (!text?.trim()) throw new Error('Codex finished without an answer.');
-      return { text, usage, ...(nativeUsage && { nativeUsage }) };
+      return { text, usage: allUsage(), ...(nativeUsage && { nativeUsage }) };
     });
   } catch (error) {
+    if (compactionsSeen) await countCompactions();
     if (nativeUsage && !turnFinished) {
       try { await archiveInterruptedLog(command, privateCwd, imageHome, nativeUsage); }
       catch { /* Preserve the original interruption and its usage receipt. */ }
@@ -711,7 +758,7 @@ async function run(command, options) {
       : writerConflict
       ? activeWriterError(error, !activeTurnId)
       : error;
-    failure.usage = usage;
+    failure.usage = allUsage();
     if (nativeUsage) failure.nativeUsage = nativeUsage;
     throw failure;
   }

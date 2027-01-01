@@ -23,8 +23,7 @@ function summarize(usage) {
 
 function pickRun(run) {
   const { id, status, createdAt, finishedAt } = run;
-  const saved = indexed(run) ?? [];
-  timeCalls(saved);
+  const saved = timeCalls(indexed(run) ?? []);
   const events = saved.filter(event => event.type === 'provider_call_finished').map(event => {
     const { type, callId, agentId, phase, status, at } = event;
     return { type, callId, agentId, phase, status, at, ...selectionFor(event),

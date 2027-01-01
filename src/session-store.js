@@ -666,7 +666,12 @@ function createSessionStore(dataDir, { journalQueues = false } = {}) {
     return checkpointWrite;
   }
 
-  return { load, loadAsync, save, saveCheckpoint, ...(journalQueues && { appendQueue: journal.append, appendTurn: journal.appendTurn }) };
+  // Writes changed activity a piece at a time, so the save that follows is short.
+  const prepare = async state => {
+    if (prepareFormatSync() === STORED_VERSION) await storeActivity(state, dataDir);
+  };
+
+  return { load, loadAsync, save, saveCheckpoint, prepare, ...(journalQueues && { appendQueue: journal.append, appendTurn: journal.appendTurn }) };
 }
 
 module.exports = { createSessionStore, parseSessionState, parseLargeJson, readSession };

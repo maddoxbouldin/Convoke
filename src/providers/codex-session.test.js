@@ -109,6 +109,13 @@ function server() {
     if (msg.method === 'project/create') return mode === 'no-project' ? error('Unknown method') : reply({ project: { id: 'project' } });
     if (msg.method === 'thread/start') {
       if (mode === 'invalid-thread-id') thread.id = '';
+      if (mode === 'compaction') {
+        thread.path = join(process.cwd(), 'rollout.jsonl');
+        const row = (turn, total) => JSON.stringify({ type: 'compacted', payload: { compaction_response_id: turn,
+          latest_token_usage_record: { response_id: turn, thread_id: id, turn_id: turn,
+            usage: { input_tokens: total - 10, output_tokens: 10, total_tokens: total } } } });
+        writeFileSync(thread.path, row('earlier', 900) + '\n' + row('turn', 110) + '\n');
+      }
       return reply({ thread: { ...thread, ephemeral: mode === 'forced-ephemeral' || msg.params.ephemeral }, ...permissions });
     }
     if (msg.method === 'thread/name/set') return mode === 'no-archive' ? error('Cannot name') : reply({});
@@ -237,6 +244,12 @@ function server() {
           { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Main answer.' }] } });
       }
       reply({ turn: { id: 'turn' } });
+      if (mode === 'compaction') {
+        emit('item/completed', { item: { id: 'shrink', type: 'contextCompaction' } });
+        return emit('turn/completed', { turn: { id: 'turn', status: 'completed', items: [
+          { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Done.' },
+        ] } });
+      }
       if (mode.startsWith('dropped')) return setTimeout(() => process.exit(1), 30);
       if (mode === 'failed-turn') {
         return emit('turn/completed', { turn: { id: 'turn', status: 'failed', error: { message: 'Failed during turn.' } } });
@@ -359,6 +372,13 @@ async function setup(t, mode, nativeSession, overrides = {}) {
   return { cwd, events, command, invoke: () => run(command, options),
     requests: async () => (await fs.readFile(path.join(cwd, 'requests.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('Codex counts the compaction request its thread total leaves out', async t => {
+  const f = await setup(t, 'compaction', undefined, { logNativeUsage: true });
+  const result = await f.invoke();
+  assert.equal(result.usage.totalTokens, 166);
+  assert.equal(f.events.findLast(event => event.type === 'usage').usage.totalTokens, 166);
+});
 
 test('Codex gets a running command back for a follow-up and can stop it', async t => {
   const commandJobs = require('./command').createCommandJobs({ graceMs: 100 });

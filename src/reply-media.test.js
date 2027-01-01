@@ -107,6 +107,25 @@ function rendererFixture(resolveMedia) {
   return { scroller, transcript, pager, opened, row, resize: () => resize() };
 }
 
+test('a link that wrote spaces for a file\u2019s hyphens still finds the one file it means', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-reply-names-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  await fs.mkdir(path.join(directory, 'Gallery'));
+  for (const name of ['10-Snowfall-charge.png', 'two-words.png', 'two_words.png']) {
+    await fs.writeFile(path.join(directory, 'Gallery', name), png);
+  }
+  const media = createReplyMedia({ directory: () => directory });
+  const preview = await media.resolve({ reference: 'Gallery/10-Snowfall%20charge.png' });
+  assert.equal(preview.mime, 'image/png');
+  assert.equal(path.basename((await media.item(preview.url)).file), '10-Snowfall-charge.png');
+  assert.equal(path.basename(await media.desktopItem({ reference: 'Gallery/10-snowfall%20charge.png' })), '10-Snowfall-charge.png');
+  // Two files could be meant, so neither is guessed. The phone gets exact names only.
+  assert.equal(await media.resolve({ reference: 'Gallery/two%20words.png' }), null);
+  assert.equal(await media.resolve({ reference: 'Gallery/missing.png' }), null);
+  await assert.rejects(media.openPhoneFile({ reference: 'Gallery/10-Snowfall%20charge.png' }), { code: 'ENOENT' });
+});
+
 test('sending follows late layout changes until the reader scrolls up or switches chats', () => {
   const { scroller, transcript, pager, row, resize } = rendererFixture();
   const messages = [row('first'), row('second'), row('sent')];

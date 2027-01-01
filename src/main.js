@@ -1328,6 +1328,9 @@ if (!app.requestSingleInstanceLock()) {
     }
     workspaceReady = initializeWorkspace();
     await Promise.all([createWindow(), workspaceReady]);
+    // Once the app has settled, so reading old logs does not slow opening it.
+    setTimeout(() => void workspace?.countEarlierUsage()
+      .catch(error => console.error('Could not count earlier usage:', error)), 20_000).unref?.();
     if (fs.existsSync(privateStore.file) && !remoteControl.workspaceState().enabled) {
       void remoteControl.setWorkspaceEnabled({enabled:true, mode:'tailscale', remember:true, useDesktopPermissions:false})
         .catch(() => console.warn('Could not resume private phone access.'));

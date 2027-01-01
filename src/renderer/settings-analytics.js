@@ -176,8 +176,7 @@
     const timeZone = snapshot?.usageTimeZone;
     for (const run of usageRuns(snapshot)) {
       const runDay = localDay(run.finishedAt, timeZone) ?? localDay(run.createdAt, timeZone);
-      timeCalls(run.events);
-      const calls = (run.events ?? []).filter(event => event.type === 'provider_call_finished');
+            const calls = (timeCalls(run.events) ?? []).filter(event => event.type === 'provider_call_finished');
       if (calls.length) {
         for (const call of calls) {
           records.push(...byDay(readRecord(call, localDay(call.at, timeZone) ?? runDay, true), call.usageTimes, timeZone));

@@ -10,6 +10,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { ACTIVITY_FOLDER, pieceFile, pool, readPiece, remember, replyTexts } = require('./session-activity');
 const { compactEvents } = require('./renderer/stream-updates');
+const { timeCalls } = require('./renderer/usage-data');
 
 // Raise this whenever a summary gains or changes a field.
 const SUMMARY_VERSION = 2;
@@ -111,7 +112,9 @@ async function load(runs) {
   }
 }
 
-function summarize(events, approvals, agents) {
+function summarize(recorded, approvals, agents) {
+  // The index keeps finished calls but not the updates that date their tokens.
+  const events = timeCalls(recorded);
   const reviewed = new Set(agents.map(agent => agent.approvalId).filter(Boolean));
   const own = agents.map(agent => agent.events ?? []);
   const folders = {}, replies = {};

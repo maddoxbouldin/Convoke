@@ -56,7 +56,7 @@ test('a call that crosses midnight is split between the days its requests ran', 
 
   const live = events();
   timeCall(live, live.at(-1));
-  assert.deepEqual(live.at(-1).usageTimes, list.at(-1).usageTimes);
+  assert.deepEqual(live.at(-1).usageTimes, compacted.find(event => event.type === 'provider_call_finished').usageTimes);
 });
 
 test('historical Codex and API costs share model prices but keep provider totals separate', () => {
