@@ -78,25 +78,46 @@ window.convokeTranscriptPagination = (() => {
       scrollCorrection = position - scroller.scrollTop;
     }
 
-    function replace(container, nodes, { forceBottom = false } = {}) {
+    // The new drawing of a row. One turn can have many replies, such as a
+    // sub-agent's reports, so its run alone does not say which one this is.
+    function redrawn(row, prior, nodes) {
+      const { rowKey, messageId, runId } = row.dataset;
+      const match = rowKey && nodes.find(node => node.dataset.rowKey === rowKey) ||
+        messageId && nodes.find(node => node.dataset.messageId === messageId);
+      if (match || !runId || !row.classList.contains('assistant')) return match;
+      const replies = list => list.filter(node => node.dataset.runId === runId && node.classList.contains('assistant'));
+      const same = replies(nodes);
+      return same[Math.min(replies(prior).indexOf(row), same.length - 1)];
+    }
+
+    // Notes where the reader is. Drawing new rows can move parts of the old ones
+    // into them, which shifts the old ones, so take this before drawing any.
+    function hold(container) {
       const prior = [...container.children];
       const top = scroller.scrollTop;
-      const following = forceBottom || tailObserver || scroller.scrollHeight - top - scroller.clientHeight <= 2;
+      const atEnd = scroller.scrollHeight - top - scroller.clientHeight <= 2;
+      const inView = [];
+      if (!atEnd) {
+        const viewportTop = scroller.getBoundingClientRect().top;
+        for (const row of prior) {
+          const bounds = row.getBoundingClientRect();
+          if (bounds.bottom > viewportTop) inView.push([row, bounds.top]);
+        }
+      }
+      return { prior, top, atEnd, inView };
+    }
+
+    function replace(container, nodes, { forceBottom = false, view = hold(container) } = {}) {
+      const { prior, top, atEnd, inView } = view;
+      const following = forceBottom || tailObserver || atEnd;
       const wanted = new Set(nodes);
       let anchor;
       let anchorTop;
       if (!following) {
-        const viewportTop = scroller.getBoundingClientRect().top;
-        for (const row of prior) {
-          const bounds = row.getBoundingClientRect();
-          if (bounds.bottom <= viewportTop) continue;
-          const { messageId, runId } = row.dataset;
-          anchor = wanted.has(row) ? row : messageId && nodes.find(node => node.dataset.messageId === messageId);
-          if (!anchor && runId && row.classList.contains('assistant')) {
-            anchor = nodes.find(node => node.dataset.runId === runId && node.classList.contains('assistant'));
-          }
+        for (const [row, at] of inView) {
+          anchor = wanted.has(row) ? row : redrawn(row, prior, nodes);
           if (!anchor) continue;
-          anchorTop = bounds.top;
+          anchorTop = at;
           break;
         }
       }
@@ -119,7 +140,9 @@ window.convokeTranscriptPagination = (() => {
         scrollToEnd();
         if (tailObserver) sync();
       } else {
-        scroller.scrollTop = anchor ? scroller.scrollTop + anchor.getBoundingClientRect().top - anchorTop : top;
+        const next = anchor ? scroller.scrollTop + anchor.getBoundingClientRect().top - anchorTop : top;
+        // Writing the same position would still cut short a scroll in progress.
+        if (next !== scroller.scrollTop) scroller.scrollTop = next;
         sync();
       }
     }
@@ -161,7 +184,7 @@ window.convokeTranscriptPagination = (() => {
         if (scroller.scrollTop <= 1) load();
       }
     });
-    return { sync, cancel, insert, replace, jumpToBottom };
+    return { sync, cancel, insert, hold, replace, jumpToBottom };
   }
 
   return { create, pageSize };

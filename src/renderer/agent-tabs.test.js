@@ -147,7 +147,7 @@ function setup() {
     convokeComposerError: error => text => { error.hidden = !text; error.textContent = text; },
     convokeTabUnderline: () => () => {},
     convokeTranscriptPagination: { pageSize: 20, create: () => ({
-      jumpToBottom() {}, sync() {}, cancel() {}, replace(container, nodes) { container.replaceChildren(...nodes); },
+      jumpToBottom() {}, sync() {}, cancel() {}, hold() {}, replace(container, nodes) { container.replaceChildren(...nodes); },
     }) },
     convokeStreamUpdates: { sameSnapshotValue: isDeepStrictEqual },
     convokeMessageActions: {

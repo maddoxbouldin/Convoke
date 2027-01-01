@@ -107,6 +107,36 @@ function rendererFixture(resolveMedia) {
   return { scroller, transcript, pager, opened, row, resize: () => resize() };
 }
 
+test('redrawing a turn with several replies keeps the reader on the same one', () => {
+  for (const keyed of [true, false]) {
+    const f = rendererFixture(async () => null);
+    // A sub-agent's reports all belong to the turn that dispatched it.
+    const draw = () => [1, 2, 3, 4, 5].map(number => {
+      const row = f.row('');
+      row.dataset.messageId = undefined;
+      row.dataset.runId = 'run';
+      if (keyed) row.dataset.rowKey = 'report' + number;
+      return row;
+    });
+    f.pager.replace(f.transcript, draw(), { forceBottom: true });
+    f.scroller.scrollTop = 250;
+    const rows = draw();
+    f.pager.replace(f.transcript, rows);
+    assert.equal(f.scroller.scrollTop, 250);
+    // Drawing can move a kept part out of the old rows before they are replaced.
+    const view = f.pager.hold(f.transcript);
+    const next = draw();
+    for (const row of f.transcript.children) row.height = 67;
+    f.pager.replace(f.transcript, next, { view });
+    assert.equal(f.scroller.scrollTop, 250);
+    // Earlier replies growing moves the view with the one being read.
+    const grown = draw();
+    grown[0].height = 160;
+    f.pager.replace(f.transcript, grown);
+    assert.equal(f.scroller.scrollTop, 310);
+  }
+});
+
 test('a link that wrote spaces for a file\u2019s hyphens still finds the one file it means', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'convoke-reply-names-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

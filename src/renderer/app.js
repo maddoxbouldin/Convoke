@@ -2611,6 +2611,8 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
     ? previousHistory?.start ? definitions.findIndex(row => row.key === firstKey) : 0
     : -1;
   const start = first < 0 ? tail : Math.min(first, tail);
+  // Noted before drawing, which takes kept parts out of the rows on screen.
+  const view = sameChat ? historyPager.hold(target) : undefined;
   for (let index = start; index < definitions.length; index++) {
     const definition = definitions[index];
     const row = definition.create(previousRows.get(definition.key));
@@ -2623,7 +2625,7 @@ function renderTranscript(chat, { byRun: steersByRun, pending }, optimistic, opt
 
   target.dataset.chatId = chatId;
   target.classList.remove('empty');
-  historyPager.replace(target, [...rows.values()].map(row => row.node), { forceBottom: !sameChat });
+  historyPager.replace(target, [...rows.values()].map(row => row.node), { forceBottom: !sameChat, view });
   observeLiveTranscript(rows.get(liveKey)?.node);
 }
 

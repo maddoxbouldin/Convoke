@@ -1521,11 +1521,18 @@ window.convokeAgentTabs = (() => {
     });
   }
 
+  // Tells a redrawn row from the others of its turn, so the view can stay on it.
+  function drawRow(row) {
+    const node = row.draw();
+    if (row.key && node.dataset) node.dataset.rowKey = row.key;
+    return node;
+  }
+
   function prependTranscriptRows(record, until, deadline = Infinity) {
     const { historyPager, messages, pages } = record;
     const newRows = [];
     while (pages.start > until && (!newRows.length || performance.now() < deadline)) {
-      newRows.push(pages.rows[--pages.start].draw());
+      newRows.push(drawRow(pages.rows[--pages.start]));
     }
     if (!newRows.length) return 0;
     pages.olderLoaded += newRows.length;
@@ -1535,9 +1542,17 @@ window.convokeAgentTabs = (() => {
 
   function replaceTranscriptRows(record, rows) {
     const { historyPager, messages, pages } = record;
+    const counts = new Map();
+    for (const row of rows) {
+      if (!row.messageId && !row.runId) continue;
+      const identity = JSON.stringify([row.messageId, row.runId, row.eventType]);
+      counts.set(identity, (counts.get(identity) ?? 0) + 1);
+      row.key = identity + counts.get(identity);
+    }
     pages.start = Math.max(0, rows.length - transcriptPageSize - pages.olderLoaded);
     pages.rows = rows;
-    historyPager.replace(messages, rows.slice(pages.start).map(row => row.draw()));
+    const view = historyPager.hold(messages);
+    historyPager.replace(messages, rows.slice(pages.start).map(drawRow), { view });
   }
 
   function renderThrough({ agentId, messageId, runId, eventType }) {
