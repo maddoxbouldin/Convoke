@@ -91,7 +91,16 @@ async function checkSignIn() {
     assert.doesNotMatch(parent.getUserAgent(), /Electron|Convoke/i);
     assert.match(parent.getUserAgent(), /Chrome\//);
     assert.equal(await parent.executeJavaScript("navigator.clipboard.writeText('copied').then(() => 'ok', e => e.name)", true), 'ok');
-    const status = () => browser.interact('fixture', { name: 'browser_status', signal: AbortSignal.timeout(5000) });
+    // A status poll can legitimately return loading while the response is committed
+    // but the renderer is still busy. Only assert the final page after it settles.
+    async function status() {
+      let result;
+      await until(async () => {
+        result = await browser.interact('fixture', { name: 'browser_status', signal: AbortSignal.timeout(10000) });
+        return !result.loading;
+      }, 'Browser status never settled');
+      return result;
+    }
     browser.navigate('fixture', first.id, { url: site + '/drop-once' });
     assert.equal((await status()).httpStatus, 200);
     assert.equal(parent.getTitle(), 'Recovered');
@@ -99,8 +108,9 @@ async function checkSignIn() {
     browser.navigate('fixture', first.id, { url: site + '/drop-always' });
     assert.match((await status()).error, /ERR_EMPTY_RESPONSE|ERR_CONNECTION_RESET/);
     assert.equal(attempts.get('/drop-always'), 2);
+    const failed = require('node:events').once(parent, 'did-fail-load');
     browser.navigate('fixture', first.id, { url: site + '/drop-cancel' });
-    await until(() => attempts.has('/drop-cancel'), 'Missing canceled navigation');
+    assert.equal((await failed)[3], site + '/drop-cancel');
     browser.navigate('fixture', first.id, { url: site + '/redirect' });
     const landed = await status();
     assert.equal(landed.httpStatus, 200);
