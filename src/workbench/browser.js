@@ -142,6 +142,22 @@ function createBrowsers(notify, getParentWindow) {
     publish(group);
     return entries(group).find(entry => entry.id === id);
   }
+  // Electron may reject loadURL before or after did-fail-load. Both paths
+  // must claim the same request so the order cannot skip or duplicate recovery.
+  function retryNavigation(group, tab, code, target) {
+    if (tab.retrying?.target === target) return true;
+    if (!transientErrors.has(code) || !tab.request?.canRetry || tab.request.target !== target) return false;
+    const attempt = tab.request;
+    tab.request = null;
+    tab.retrying = attempt;
+    setTimeout(() => {
+      if (tab.retrying !== attempt || tab.view.webContents.isDestroyed() || group.tabs.get(tab.id) !== tab ||
+          groups.get(group.conversationId) !== group) return;
+      navigate(group.conversationId, tab.id, { url: target }, true);
+    }, 400);
+    publish(group);
+    return true;
+  }
   function navigate(conversationId, id, { url, action }, retry = false) {
     const { group, tab } = lookup(conversationId, id);
     const wc = tab.view.webContents;
@@ -160,6 +176,7 @@ function createBrowsers(notify, getParentWindow) {
       tab.request = request;
       void wc.loadURL(target).catch(error => {
         if (tab.request === request && !wc.isDestroyed() && !tab.error && tab.url === target && error.code !== 'ERR_ABORTED' && error.errno !== -3) {
+          if (retryNavigation(group, tab, error.errno, target)) return;
           tab.error = 'Could not load ' + new URL(target).host + '. ' + (error.code || 'Navigation failed');
           updatePresentation();
           publish(group);
@@ -248,18 +265,7 @@ function createBrowsers(notify, getParentWindow) {
       if (mainFrame && code !== -3) {
         // Only replay a URL we explicitly opened with GET, never a form,
         // upload, history navigation, or a redirected sign-in request.
-        if (transientErrors.has(code) && tab.request?.canRetry && tab.request.target === target) {
-          const attempt = tab.request;
-          tab.request = null;
-          tab.retrying = attempt;
-          setTimeout(() => {
-            if (tab.retrying !== attempt || wc.isDestroyed() || group.tabs.get(tab.id) !== tab ||
-              groups.get(group.conversationId) !== group) return;
-            navigate(group.conversationId, tab.id, { url: target }, true);
-          }, 400);
-          publish(group);
-          return;
-        }
+        if (retryNavigation(group, tab, code, target)) return;
         let host;
         try { host = new URL(target).host; } catch {}
         fail('Could not load ' + (host || 'this page') + '. ' + (description || 'Network error') + ' (' + code + ')');
