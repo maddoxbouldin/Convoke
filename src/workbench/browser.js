@@ -5,6 +5,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const browserPartition = 'persist:convoke-workbench-browser';
 const tabLimit = 24;
+// Chromium network changes, temporary DNS failures, closed/reset connections,
+// timeouts and empty responses. Never retry HTTP refusals or TLS failures.
+const transientErrors = new Set([-21, -105, -100, -101, -7, -118, -324]);
 
 function webUrl(input) {
   if (typeof input !== 'string' || input.length > 16384) throw new Error('Enter an HTTP or HTTPS address.');
@@ -66,7 +69,8 @@ function createBrowsers(notify, getParentWindow) {
   function download(event, item, wc) {
     if (!visible(wc)) return event.preventDefault();
     // Let Chromium show the native Save As dialog. Never choose a path or open the file automatically.
-    item.setSaveDialogOptions({ title: 'Save download from ' + new URL(wc.getURL()).host });
+    const origin = URL.parse(wc.getURL())?.host;
+    item.setSaveDialogOptions({ title: origin ? 'Save download from ' + origin : 'Save download' });
   }
 
   function browserPreferences() {
@@ -80,7 +84,7 @@ function createBrowsers(notify, getParentWindow) {
       const wc = tab.view.webContents;
       const history = wc.navigationHistory;
       return { id: tab.id, title: tab.title, url: tab.url, active: group.active === tab.id, error: tab.error,
-        loading: wc.isLoadingMainFrame(), canGoBack: history.canGoBack(), canGoForward: history.canGoForward() };
+        loading: !!tab.retrying || wc.isLoadingMainFrame(), canGoBack: history.canGoBack(), canGoForward: history.canGoForward() };
     });
   }
   function publish(group) {
@@ -138,24 +142,30 @@ function createBrowsers(notify, getParentWindow) {
     publish(group);
     return entries(group).find(entry => entry.id === id);
   }
-  function navigate(conversationId, id, { url, action }) {
+  function navigate(conversationId, id, { url, action }, retry = false) {
     const { group, tab } = lookup(conversationId, id);
     const wc = tab.view.webContents;
     if (url != null) {
       tab.url = webUrl(url);
-      group.active = id;
+      if (!retry) group.active = id;
     }
     else if (!['reload', 'back', 'forward'].includes(action)) throw new Error('Unknown browser navigation action.');
     tab.error = '';
+    tab.retrying = null;
+    tab.request = null;
     if (url != null || (action === 'reload' && wc.getURL() !== tab.url)) {
       const target = tab.url;
       tab.title = new URL(target).host;
+      const request = { target, canRetry: !retry && url != null };
+      tab.request = request;
       void wc.loadURL(target).catch(error => {
-        if (!wc.isDestroyed() && !tab.error && tab.url === target && error.code !== 'ERR_ABORTED' && error.errno !== -3) {
-          tab.error = 'Could not load this page. ' + (error.code || error.message);
+        if (tab.request === request && !wc.isDestroyed() && !tab.error && tab.url === target && error.code !== 'ERR_ABORTED' && error.errno !== -3) {
+          tab.error = 'Could not load ' + new URL(target).host + '. ' + (error.code || 'Navigation failed');
           updatePresentation();
           publish(group);
         }
+      }).finally(() => {
+        if (tab.request === request) tab.request = null;
       });
     } else if (action === 'reload') wc.reload();
     else if (action === 'back') { if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack(); }
@@ -186,7 +196,10 @@ function createBrowsers(notify, getParentWindow) {
       if (!event.isMainFrame && /^(?:about:(?:blank|srcdoc)(?:[?#].*)?|blob:https?:\/\/.+)$/.test(event.url)) return;
       protect(event);
     });
-    wc.on('will-redirect', (event, target) => protect(event, target));
+    wc.on('will-redirect', (event, target) => {
+      if (event.isMainFrame && tab.request) tab.request.canRetry = false;
+      protect(event, target);
+    });
     wc.on('will-attach-webview', event => event.preventDefault());
     wc.setWindowOpenHandler(details => {
       if (attached?.tab !== tab || group.tabs.size >= tabLimit) return { action: 'deny' };
@@ -225,6 +238,7 @@ function createBrowsers(notify, getParentWindow) {
     wc.on('did-start-loading', () => publish(group));
     wc.on('did-stop-loading', () => publish(group));
     wc.on('did-start-navigation', event => {
+      if (event.isMainFrame) tab.retrying = null;
       if (event.isMainFrame && !event.isSameDocument) {
         tab.page = randomUUID();
         tab.status = undefined;
@@ -232,6 +246,20 @@ function createBrowsers(notify, getParentWindow) {
     });
     wc.on('did-fail-load', (_event, code, description, target, mainFrame) => {
       if (mainFrame && code !== -3) {
+        // Only replay a URL we explicitly opened with GET, never a form,
+        // upload, history navigation, or a redirected sign-in request.
+        if (transientErrors.has(code) && tab.request?.canRetry && tab.request.target === target) {
+          const attempt = tab.request;
+          tab.request = null;
+          tab.retrying = attempt;
+          setTimeout(() => {
+            if (tab.retrying !== attempt || wc.isDestroyed() || group.tabs.get(tab.id) !== tab ||
+              groups.get(group.conversationId) !== group) return;
+            navigate(group.conversationId, tab.id, { url: target }, true);
+          }, 400);
+          publish(group);
+          return;
+        }
         let host;
         try { host = new URL(target).host; } catch {}
         fail('Could not load ' + (host || 'this page') + '. ' + (description || 'Network error') + ' (' + code + ')');
@@ -239,6 +267,7 @@ function createBrowsers(notify, getParentWindow) {
     });
     wc.on('render-process-gone', () => fail('The page stopped responding. Reload to try again.'));
     function fail(message) {
+      tab.retrying = null;
       tab.error = message;
       updatePresentation();
       publish(group);
@@ -254,7 +283,7 @@ function createBrowsers(notify, getParentWindow) {
       signal.throwIfAborted();
       if (wc.isDestroyed()) throw new Error('Browser tab closed. Use browser_status to check the active tab.');
       if (tab.error) return;
-      const ready = !wc.isLoadingMainFrame() && wc.getURL() && wc.getURL() !== 'about:blank' && visible(wc);
+      const ready = !tab.retrying && !wc.isLoadingMainFrame() && wc.getURL() && wc.getURL() !== 'about:blank' && visible(wc);
       if (ready && stable === tab.page) return;
       stable = ready ? tab.page : null;
       await delay(100, undefined, { signal });
@@ -269,7 +298,7 @@ function createBrowsers(notify, getParentWindow) {
       const wc = tab.view.webContents;
       if (wc.isDestroyed()) throw new Error('Browser tab closed. Check browser_status again.');
       const result = { id: tab.id, tab: tab.id, active: current.active === tab.id, visible: visible(wc),
-        loading: wc.isLoadingMainFrame(), httpStatus: tab.status };
+        loading: !!tab.retrying || wc.isLoadingMainFrame(), httpStatus: tab.status };
       if (tab.error) return { ...result, error: tab.error };
       if (!result.active || !result.visible || result.loading || !/^https?:/.test(wc.getURL())) return result;
       // Keep OAuth codes, signed download links and other URL secrets inside the browser.
@@ -278,7 +307,7 @@ function createBrowsers(notify, getParentWindow) {
     }
     const { group, tab } = lookup(conversationId, id);
     const wc = tab.view.webContents;
-    if (wc.isLoadingMainFrame() || !attached) await settle(tab, signal, 2500);
+    if (tab.retrying || wc.isLoadingMainFrame() || !attached) await settle(tab, signal, 2500);
     const address = webUrl(url);
     const expected = page && !wc.isDestroyed() ? wc.getURL() : address;
     signal.throwIfAborted();
@@ -287,7 +316,7 @@ function createBrowsers(notify, getParentWindow) {
       signal.throwIfAborted();
       if (tab.error) throw new Error(tab.error);
       if (attached?.owner !== owner || group.active !== id || !visible(wc)) throw new Error('Tab is not visible. Use browser_status to check the active tab.');
-      if (wc.isLoadingMainFrame()) throw new Error('Page is still loading. Use browser_status before trying again.');
+      if (tab.retrying || wc.isLoadingMainFrame()) throw new Error('Page is still loading. Use browser_status before trying again.');
       if (wc.getURL() !== expected || (page && (tab.page !== page || new URL(expected).origin !== new URL(address).origin))) {
         throw new Error('The page changed from the approved URL. Use browser_status for the current tab, url and page.');
       }
@@ -326,7 +355,16 @@ function createBrowsers(notify, getParentWindow) {
     function pageAction(action, address, scrollDirection, buttonLabel) {
       if (location.href !== address) throw new Error('Page changed after approval.');
       if (action === 'browser_scroll') {
-        window.scrollBy({ top: (scrollDirection === 'up' ? -1 : 1) * Math.max(1, innerHeight - 60), behavior: 'instant' });
+        const sign = scrollDirection === 'up' ? -1 : 1;
+        // Web apps commonly put the file list inside a fixed-height layout.
+        let pane = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        for (; pane && pane !== document.scrollingElement; pane = pane.parentElement) {
+          if (pane.scrollHeight <= pane.clientHeight || !/^(auto|scroll|overlay)$/.test(getComputedStyle(pane).overflowY)) continue;
+          const previous = pane.scrollTop;
+          pane.scrollBy({ top: sign * Math.max(1, pane.clientHeight - 60), behavior: 'instant' });
+          if (pane.scrollTop !== previous) return { scrollY: pane.scrollTop, nested: true };
+        }
+        window.scrollBy({ top: sign * Math.max(1, innerHeight - 60), behavior: 'instant' });
         return { scrollY };
       }
       const visible = (element, rect) => {
@@ -335,8 +373,9 @@ function createBrowsers(notify, getParentWindow) {
         const y = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
         return element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && element.contains(document.elementFromPoint(x, y));
       };
+      const controls = 'button, [role="button"], a[href], [role="link"], [role="menuitem"], input[type=submit], input[type=button]';
       if (action === 'browser_click') {
-        const matches = Array.from(document.querySelectorAll('button, [role="button"], a[href], [role="link"], [role="menuitem"], input[type=submit], input[type=button]')).filter(button =>
+        const matches = Array.from(document.querySelectorAll(controls)).filter(button =>
           !button.matches(':disabled') && button.getAttribute('aria-disabled') !== 'true' &&
           [button.innerText, button.getAttribute('aria-label'), button instanceof HTMLInputElement && button.value]
             .some(text => text && text.trim() === buttonLabel) && visible(button, button.getBoundingClientRect()));
@@ -362,7 +401,14 @@ function createBrowsers(notify, getParentWindow) {
       const fileFields = Array.from(document.querySelectorAll('input[type=file]:enabled')).slice(0, 50)
         .map((input, i) => ({ field: String(i + 1), accept: input.accept.slice(0, 200),
           label: (input.getAttribute('aria-label') || input.name || input.id).slice(0, 120) }));
-      return { url: address, ...(fileFields.length && { fileFields }), text: parts.join('\n').slice(0, 8000) };
+      const labels = [];
+      for (const button of document.querySelectorAll(controls)) {
+        const label = button.getAttribute('aria-label')?.trim();
+        if (label && label.length <= 160 && !button.matches(':disabled,[aria-disabled="true"]') &&
+            visible(button, button.getBoundingClientRect()) && label !== button.innerText?.trim()) labels.push(label);
+        if (labels.length >= 30) break;
+      }
+      return { url: address, ...(labels.length && { controlLabels: labels }), ...(fileFields.length && { fileFields }), text: parts.join('\n').slice(0, 8000) };
     }
     const args = [name, expected, direction || '', label || ''].map(value => JSON.stringify(value)).join(',');
     const code = '(() => { try { return { result: (' + pageAction.toString() + ')(' + args +

@@ -34,7 +34,16 @@ async function checkSignIn() {
       response.setHeader('Content-Type', 'text/html');
       response.end('<title>Provider</title><script>window.linked = !!window.opener</script>');
     });
+    const attempts = new Map();
     const site = await serve((request, response) => {
+      // Don't reuse idle sockets. Chromium internally replays stale socket reads.
+      response.setHeader('Connection', 'close');
+      if (request.url.startsWith('/drop')) {
+        const count = (attempts.get(request.url) || 0) + 1;
+        attempts.set(request.url, count);
+        if (request.url !== '/drop-once' || count === 1) return request.socket.destroy();
+        return response.end('<title>Recovered</title>');
+      }
       if (request.url === '/redirect') {
         response.writeHead(302, { Location: '/drive?code=private#token' });
         return response.end();
@@ -83,6 +92,15 @@ async function checkSignIn() {
     assert.match(parent.getUserAgent(), /Chrome\//);
     assert.equal(await parent.executeJavaScript("navigator.clipboard.writeText('copied').then(() => 'ok', e => e.name)", true), 'ok');
     const status = () => browser.interact('fixture', { name: 'browser_status', signal: AbortSignal.timeout(5000) });
+    browser.navigate('fixture', first.id, { url: site + '/drop-once' });
+    assert.equal((await status()).httpStatus, 200);
+    assert.equal(parent.getTitle(), 'Recovered');
+    assert.equal(attempts.get('/drop-once'), 2);
+    browser.navigate('fixture', first.id, { url: site + '/drop-always' });
+    assert.match((await status()).error, /ERR_EMPTY_RESPONSE|ERR_CONNECTION_RESET/);
+    assert.equal(attempts.get('/drop-always'), 2);
+    browser.navigate('fixture', first.id, { url: site + '/drop-cancel' });
+    await until(() => attempts.has('/drop-cancel'), 'Missing canceled navigation');
     browser.navigate('fixture', first.id, { url: site + '/redirect' });
     const landed = await status();
     assert.equal(landed.httpStatus, 200);
@@ -92,6 +110,12 @@ async function checkSignIn() {
     const target = { page: landed.page, url: landed.url };
     const read = await act({ ...target, name: 'browser_read' });
     assert.match(read.text, /Folder/);
+    assert.deepEqual(read.controlLabels, ['Upload']);
+    await parent.executeJavaScript('document.body.insertAdjacentHTML("beforeend", ' +
+      JSON.stringify('<main style="height:280px;overflow:auto"><div style="height:1200px">Files</div></main>') + ')');
+    const scrolled = await act({ ...target, name: 'browser_scroll', direction: 'down' });
+    assert.equal(scrolled.nested, true);
+    assert.ok(scrolled.scrollY > 0);
     assert.doesNotMatch(JSON.stringify(read), /private|token/);
     await assert.rejects(act({ ...target, url: provider, name: 'browser_read' }), /approved URL/);
     await act({ ...target, name: 'browser_click', label: 'Upload' });
@@ -99,6 +123,9 @@ async function checkSignIn() {
     await act({ ...target, name: 'browser_click', label: 'Files' });
     await until(() => parent.getURL() === site + '/denied', 'Link did not navigate');
     assert.equal((await status()).httpStatus, 403);
+    await delay(450);
+    assert.equal(attempts.get('/drop-cancel'), 1);
+    assert.equal(parent.getURL(), site + '/denied');
     await assert.rejects(act({ ...target, name: 'browser_read' }), /approved URL/);
     browser.navigate('fixture', first.id, { url: site });
     await until(() => parent.getTitle() === 'Sign in', 'Return to login failed');
